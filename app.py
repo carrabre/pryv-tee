@@ -1,14 +1,12 @@
 import json
 
-from dotenv import dotenv_values, load_dotenv
 from flask import Flask, Response, abort, request, stream_with_context
 from flask_cors import CORS
 
 from functions import anonymize_prompt, stream_ai_response
+from utils import config
 
 MAX_TEXT_PROMPT_LENGTH = 4096
-load_dotenv()
-config = dotenv_values(".env")
 
 app = Flask(__name__)
 CORS(app)  # TEMP TODO Change this later to allowing only app origin
@@ -51,3 +49,7 @@ def prompt():
         stream_with_context(ndjson_response()),
         mimetype="application/x-ndjson",
     )
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000)

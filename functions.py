@@ -1,11 +1,8 @@
-from dotenv import dotenv_values
 from openai import OpenAI
 from presidio_analyzer import AnalyzerEngine
 
 from example import example_response_1
-from utils import multireplace, swap_dict_keys_values
-
-config = dotenv_values(".env")
+from utils import config, multireplace, swap_dict_keys_values
 
 # Set up the engine, loads the NLP module (spaCy model by default)
 # and other PII recognizers

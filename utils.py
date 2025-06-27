@@ -1,4 +1,11 @@
+import os
 import re
+
+from dotenv import dotenv_values, load_dotenv
+
+load_dotenv()
+# Assign environment variables; "posix" == Docker.
+config = os.environ if os.path.exists("/.dockerenv") else dotenv_values(".env")
 
 
 def multireplace(text: str, rep: dict[str, str]):
