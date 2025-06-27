@@ -1,6 +1,6 @@
 import json
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 from flask import Flask, Response, abort, request, stream_with_context
 from flask_cors import CORS
 
@@ -8,6 +8,7 @@ from functions import anonymize_prompt, stream_ai_response
 
 MAX_TEXT_PROMPT_LENGTH = 4096
 load_dotenv()
+config = dotenv_values(".env")
 
 app = Flask(__name__)
 CORS(app)  # TEMP TODO Change this later to allowing only app origin
@@ -16,13 +17,22 @@ CORS(app)  # TEMP TODO Change this later to allowing only app origin
 @app.route("/")
 def index():
     return """
-        <p style='font-family: "San Francisco", "Helvetica Neue", "Segoe UI", Calibri, Ubuntu, "Liberation Sans", sans-serif;'>Secure server runing in a TEE enclave.</p>
+        <p style='font-family: "San Francisco", "Helvetica Neue", "Segoe UI", Calibri, Ubuntu, "Liberation Sans", sans-serif;'>Secure server running in a TEE enclave.</p>
     """
 
 
 @app.post("/prompt")
 def prompt():
-    if "prompt" not in request.json:
+    # TEMP SECTION BEGIN For testing purposes
+    for var in [
+        "OPENAI_API_KEY",
+        "XAI_API_KEY",
+    ]:
+        if config.get(var, "") == "":
+            return {"message": "Failed to load environment variables."}, 500
+    # TEMP SECTION END
+
+    if not request.is_json or "prompt" not in request.json:
         abort(400)
 
     prompt = request.json["prompt"]

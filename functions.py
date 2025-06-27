@@ -11,13 +11,6 @@ config = dotenv_values(".env")
 # and other PII recognizers
 analyzer = AnalyzerEngine()
 
-ai = OpenAI(
-    # TEMP TODO ability to model switch
-    # api_key=config["OPENAI_API_KEY"],
-    api_key=config["XAI_API_KEY"],
-    base_url="https://api.x.ai/v1",
-)
-
 
 def anonymize_prompt(prompt: str):
     results = analyzer.analyze(
@@ -50,7 +43,7 @@ def anonymize_prompt(prompt: str):
             # "AU_ACN",
             # "AU_TFN",
             # "AU_MEDICARE",
-            #  "IN_PAN",
+            # "IN_PAN",
             # "IN_AADHAAR",
             # "IN_VEHICLE_REGISTRATION",
             # "IN_VOTER",
@@ -99,6 +92,13 @@ def anonymize_prompt(prompt: str):
 
 
 def stream_ai_response(clean_prompt: str):
+    ai = OpenAI(
+        # TEMP TODO ability to model switch
+        # api_key=config["OPENAI_API_KEY"],
+        api_key=config["XAI_API_KEY"],
+        base_url="https://api.x.ai/v1",
+    )
+
     buffer = ""
     minBufferLengthBeforeManip = 33
 

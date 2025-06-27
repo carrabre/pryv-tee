@@ -1,0 +1,6 @@
+services:
+  pryv-server:
+    image: kd0010/pryv-dev-1
+    network_mode: host
+    restart: unless-stopped
+    env_file: "/init-params/.env"
