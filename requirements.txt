@@ -4,3 +4,5 @@ python-dotenv==1.1.1
 openai==1.92.0
 presidio_analyzer==2.2.358
 presidio_anonymizer==2.2.358
+httpx==0.25.2
+requests==2.31.0

@@ -3,6 +3,7 @@ from presidio_analyzer import AnalyzerEngine
 
 from example import example_response_1
 from utils import config, multireplace, swap_dict_keys_values
+from secure_openai_client import create_secure_openai_client
 
 # Set up the engine, loads the NLP module (spaCy model by default)
 # and other PII recognizers
@@ -89,16 +90,16 @@ def anonymize_prompt(prompt: str):
 
 
 def stream_ai_response(clean_prompt: str):
-    ai = OpenAI(
-        # TEMP TODO ability to model switch
-        # api_key=config["OPENAI_API_KEY"],
+    # Use secure OpenAI client that implements network hardening playbook
+    ai = create_secure_openai_client(
         api_key=config["XAI_API_KEY"],
-        base_url="https://api.x.ai/v1",
+        base_url="https://api.x.ai/v1"
     )
 
     buffer = ""
     minBufferLengthBeforeManip = 33
 
+    # Configure streaming with secure client
     with ai.chat.completions.stream(
         # TEMP TODO ability to model switch
         # model="gpt-4.1-nano",
