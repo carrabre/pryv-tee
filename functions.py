@@ -93,9 +93,9 @@ def stream_ai_response(clean_prompt: str):
     # Use secure OpenAI client that implements network hardening playbook
     ai = create_secure_openai_client(
         # TEMP TODO ability to model switch
-        # api_key=config["XAI_API_KEY"],
         api_key=config["OPENAI_API_KEY"],
-        base_url="https://api.x.ai/v1",
+        # api_key=config["XAI_API_KEY"],
+        # base_url="https://api.x.ai/v1",
     )
 
     buffer = ""

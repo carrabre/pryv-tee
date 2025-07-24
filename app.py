@@ -82,7 +82,8 @@ def create_app():
     def add_security_headers(response):
         """Add security headers to all responses based on network hardening playbook"""
         # Clear any tracking data as per playbook recommendation
-        response.headers["Clear-Site-Data"] = "*"
+        # Error: Clear-Site-Data header on 'http://127.0.0.1:5000/prompt': The request's credentials mode prohibits modifying cookies and other local data.
+        # response.headers["Clear-Site-Data"] = "*"
 
         # Additional security headers
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -102,6 +103,7 @@ def create_app():
     return app
 
 
-# TEMP STAY
+# TEMP
 # if __name__ == "__main__":
+#     app = create_app()
 #     app.run(host="0.0.0.0", port=5000)
