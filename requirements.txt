@@ -4,3 +4,5 @@ Gunicorn==23.0.0
 python-dotenv==1.1.1
 openai==1.97.1
 presidio_analyzer==2.2.359
+httpx==0.25.2
+requests==2.31.0
