@@ -1,6 +1,6 @@
 Flask==3.1.1
 flask-cors==6.0.1
+Gunicorn==23.0.0
 python-dotenv==1.1.1
-openai==1.92.0
-presidio_analyzer==2.2.358
-presidio_anonymizer==2.2.358
+openai==1.97.1
+presidio_analyzer==2.2.359

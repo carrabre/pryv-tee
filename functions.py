@@ -91,9 +91,9 @@ def anonymize_prompt(prompt: str):
 def stream_ai_response(clean_prompt: str):
     ai = OpenAI(
         # TEMP TODO ability to model switch
-        # api_key=config["OPENAI_API_KEY"],
-        api_key=config["XAI_API_KEY"],
-        base_url="https://api.x.ai/v1",
+        api_key=config["OPENAI_API_KEY"],
+        # api_key=config["XAI_API_KEY"],
+        # base_url="https://api.x.ai/v1",
     )
 
     buffer = ""
@@ -101,8 +101,8 @@ def stream_ai_response(clean_prompt: str):
 
     with ai.chat.completions.stream(
         # TEMP TODO ability to model switch
-        # model="gpt-4.1-nano",
-        model="grok-3-mini",
+        model="gpt-4.1-nano",
+        # model="grok-3-mini",
         messages=[
             {
                 "role": "system",
