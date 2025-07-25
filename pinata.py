@@ -1,0 +1,333 @@
+import io
+import json
+import os
+import time
+
+from flask import current_app
+
+from secure_openai_client import SecureHTTPXClient
+from utils import dbg
+
+PNT_BASE_URL = "https://api.pinata.cloud/v3"
+PNT_UPLOADS_BASE_URL = "https://uploads.pinata.cloud/v3"
+PNT_GATEWAY_HOST = os.environ["PNT_GATEWAY_HOST"]
+PNT_JWT = os.environ["PNT_JWT"]
+PNT_NETWORK = "private"  # "private" or "public"
+
+MIN_USER_ID_LENGTH = 10
+MIN_CHAT_ID_LENGTH = 10
+MIN_CID_LENGTH = 20
+
+secure_httpx = SecureHTTPXClient(
+    timeout=30.0,
+    verify=True,  # Always verify SSL certificates
+    follow_redirects=False,  # Don't follow redirects automatically
+)
+
+secure_httpx.headers.update({"Authorization": f"Bearer {PNT_JWT}"})
+
+
+def setup_pinata():
+    groups_to_ensure = {
+        "PNT_CHAT_MSGS_GROUP_ID": "chat_msgs",
+        "PNT_CHAT_HISTORIES_GROUP_ID": "chat_histories",
+    }
+
+    # Get existing groups
+    res = secure_httpx.get(f"{PNT_BASE_URL}/groups/{PNT_NETWORK}")
+    data = res.json()["data"]
+    groups = data["groups"]
+
+    for var, group_name in groups_to_ensure.items():
+        group_id = None
+        for group in groups:
+            if group["name"] == group_name:
+                group_id = group["id"]
+
+        # Create the necessary group
+        if group_id is None:
+            create_res = secure_httpx.post(
+                f"{PNT_BASE_URL}/groups/{PNT_NETWORK}", json={"name": group_name}
+            )
+            if create_res.status_code == 200:
+                print(f"Created a new group on IPFS: {group_name}")
+                group_id = create_res.json()["data"]["id"]
+
+        # Save group IDs in global variables
+        if group_id is None:
+            print(f"FAILED TO FIND OR CREATE GROUP {group_name} ON IPFS")
+        else:
+            current_app.config[var] = group_id
+
+
+def save_chat_message(message: dict, user_id: str, chat_id: str):
+    if (
+        not isinstance(message, dict)
+        or not isinstance(user_id, str)
+        or not isinstance(chat_id, str)
+        or len(user_id) < MIN_USER_ID_LENGTH
+        or len(chat_id) < MIN_CHAT_ID_LENGTH
+    ):
+        raise ValueError("")
+
+    save_json(
+        message,
+        form_data={
+            "network": PNT_NETWORK,
+            "group_id": current_app.config["PNT_CHAT_MSGS_GROUP_ID"],
+            "keyvalues": json.dumps({"user_id": user_id, "chat_id": chat_id}),
+            "name": "chat-msg.json",
+        },
+    )
+
+
+def get_chat(user_id: str, chat_id: str):
+    if (
+        not isinstance(user_id, str)
+        or not isinstance(chat_id, str)
+        or len(user_id) < MIN_USER_ID_LENGTH
+        or len(chat_id) < MIN_CHAT_ID_LENGTH
+    ):
+        raise ValueError("")
+
+    res = secure_httpx.get(
+        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+        params={
+            "group": current_app.config["PNT_CHAT_MSGS_GROUP_ID"],
+            "keyvalues[user_id]": user_id,
+            "keyvalues[chat_id]": chat_id,
+            "order": "ASC",
+        },
+    )
+
+    data = res.json()["data"]
+
+    chat = []
+    for file in data["files"]:
+        cid = file["cid"]
+        chat_msg = get_json_from_cid(cid)
+        chat.append(chat_msg)
+
+    return chat
+
+
+def delete_chat(chat_id: str):
+    if not isinstance(chat_id, str) or len(chat_id) < MIN_CHAT_ID_LENGTH:
+        raise ValueError("")
+
+    # Get all files associated with chat
+    get_res = secure_httpx.get(
+        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+        params={
+            "keyvalues[chat_id]": chat_id,
+        },
+    )
+    files = get_res.json()["data"]["files"]
+
+    dbg(f"Found {len(files)} files for deletion.")
+
+    # Delete all files associated with chat
+    for file in files:
+        file_id = file["id"]
+        res = secure_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file_id}")
+        dbg("File deletion", res.status_code)
+
+
+def add_to_chat_history(user_id: str, chat_id: str):
+    if (
+        not isinstance(user_id, str)
+        or not isinstance(chat_id, str)
+        or len(user_id) < MIN_USER_ID_LENGTH
+        or len(chat_id) < MIN_CHAT_ID_LENGTH
+    ):
+        raise ValueError("")
+
+    # Get existing history
+    file = get_chat_history_file(user_id)
+
+    form_data = {
+        "network": PNT_NETWORK,
+        "group_id": current_app.config["PNT_CHAT_HISTORIES_GROUP_ID"],
+        "keyvalues": json.dumps({"user_id": user_id}),
+        "name": "chat-history.json",
+    }
+
+    if file is None:
+        # Create a new chat history
+        save_res = save_json(
+            [chat_id],
+            form_data=form_data,
+        )
+        dbg("Create new chat history", save_res.status_code)
+    else:
+        # Transform chat history object
+        chat_history = get_json_from_cid(file["cid"])
+
+        if chat_id not in chat_history:
+            chat_history.append(chat_id)
+
+            replace_json(
+                chat_history,
+                form_data=form_data,
+                file_id=file["id"],
+            )
+
+
+def get_chat_history(user_id: str):
+    if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
+        raise ValueError("")
+
+    file = get_chat_history_file(user_id)
+
+    if file is None:
+        dbg("No chat history saved, returning empty.")
+        return []
+
+    chat_history: list = get_json_from_cid(file["cid"])
+
+    return chat_history
+
+
+def get_chat_history_file(user_id: str):
+    if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
+        raise ValueError("")
+
+    res = secure_httpx.get(
+        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+        params={
+            "group": current_app.config["PNT_CHAT_HISTORIES_GROUP_ID"],
+            "keyvalues[user_id]": user_id,
+        },
+    )
+
+    files = res.json()["data"]["files"]
+
+    if len(files) == 0:
+        return None
+
+    if len(files) > 1:
+        dbg(
+            f"There should not be more than one file for chat history, found {len(files)}"
+        )
+
+    file = files[0]
+    return file
+
+
+def remove_from_chat_history(user_id: str, chat_id: str):
+    """Removes a chat ID from user's chat history."""
+    if (
+        not isinstance(user_id, str)
+        or not isinstance(chat_id, str)
+        or len(user_id) < MIN_USER_ID_LENGTH
+        or len(chat_id) < MIN_CHAT_ID_LENGTH
+    ):
+        raise ValueError("")
+
+    file = get_chat_history_file(user_id)
+    chat_history = get_json_from_cid(file["cid"])
+
+    if chat_id in chat_history:
+        chat_history.remove(chat_id)
+
+        replace_json(
+            chat_history,
+            form_data={
+                "network": PNT_NETWORK,
+                "group_id": current_app.config["PNT_CHAT_HISTORIES_GROUP_ID"],
+                "keyvalues": json.dumps({"user_id": user_id}),
+                "name": "chat-history.json",
+            },
+            file_id=file["id"],
+        )
+
+
+def delete_chat_history(user_id: str):
+    """Deletes the whole chat history for user."""
+    if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
+        raise ValueError("")
+
+    file = get_chat_history_file(user_id)
+
+    if file is None:
+        return
+
+    delete_res = secure_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file["id"]}")
+    dbg("Delete chat history", delete_res.status_code)
+
+
+def create_file_access_link(cid: str, expires=1800):
+    """
+    Uses JWT to sign and allow accessing actual data behind a file.
+    Default expiration is 1800 (30 seconds).
+    """
+    if not isinstance(cid, str) or len(cid) < MIN_CID_LENGTH:
+        raise ValueError("")
+
+    payload = {
+        "url": f"https://{PNT_GATEWAY_HOST}/files/{cid}",
+        "expires": expires,
+        "date": int(time.time()),
+        "method": "GET",
+    }
+
+    res = secure_httpx.post(f"{PNT_BASE_URL}/files/private/download_link", json=payload)
+    url = res.json()["data"]
+
+    return url
+
+
+def get_json_from_cid(cid: str):
+    dl_url = create_file_access_link(cid)
+    return secure_httpx.get(dl_url).json()
+
+
+def save_json(json_data: dict, form_data: dict):
+    file_name = form_data["name"] or "data.json"
+    json_bytes = json.dumps(json_data).encode("utf-8")
+    files = {"file": (file_name, io.BytesIO(json_bytes), "application/json")}
+
+    return secure_httpx.post(
+        f"{PNT_UPLOADS_BASE_URL}/files",
+        data=form_data,
+        files=files,
+    )
+
+
+def replace_json(json_data: dict, form_data: dict, file_id: str):
+    # Upload the new json
+    save_res = save_json(json_data=json_data, form_data=form_data)
+    dbg(f"Save new json", save_res.status_code)
+
+    # Delete the old json
+    delete_res = secure_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file_id}")
+    dbg(f"Delete old json", delete_res.status_code)
+
+    return save_res
+
+
+def get_all_files():
+    """DEV"""
+    return  # INVOKE SELECTIVELY (REASON: COULD EXPOSE ALL FILE METADATA)
+    res = secure_httpx.get(f"{PNT_BASE_URL}/files/{PNT_NETWORK}")
+    data = res.json()["data"]
+    return data
+
+
+def delete_all_groups():
+    """DEV"""
+    return  # INVOKE SELECTIVELY (REASON: COULD DELETE ALL GROUPS)
+    res = secure_httpx.get(f"{PNT_BASE_URL}/groups/{PNT_NETWORK}")
+    data = res.json()["data"]
+
+    for group in data["groups"]:
+        secure_httpx.delete(f"{PNT_BASE_URL}/groups/{PNT_NETWORK}/{group["id"]}")
+
+
+def populate_with_chat_msgs():
+    """DEV"""
+    user_id = "0xa9sd80i2kd90w"
+    chat_id = "ash98as-as9d0asj-asd9a0sn"
+    save_chat_message({"content": "Hi"}, user_id, chat_id)
+    save_chat_message({"content": "Hey"}, user_id, chat_id)
+    save_chat_message({"content": "Hello"}, user_id, chat_id)

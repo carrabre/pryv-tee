@@ -6,4 +6,4 @@ RUN pip install --no-cache-dir -r requirements.txt
 RUN python -m spacy download en_core_web_lg
 COPY . .
 EXPOSE 5000
-CMD ["python", "app.py"]
+CMD ["gunicorn", "-w", "4", "-b", "0.0.0.0:5000", "wsgi:app"]

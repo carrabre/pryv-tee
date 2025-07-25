@@ -1,10 +1,20 @@
 import json
 import os
 
-from flask import Flask, Response, abort, request, stream_with_context, send_file
+from flask import Flask, Response, abort, request, send_file, stream_with_context
 from flask_cors import CORS
 
 from functions import anonymize_prompt, stream_ai_response
+from pinata import (
+    add_to_chat_history,
+    delete_chat,
+    delete_chat_history,
+    get_chat,
+    get_chat_history,
+    remove_from_chat_history,
+    save_chat_message,
+    setup_pinata,
+)
 from utils import config
 
 MAX_TEXT_PROMPT_LENGTH = 4096
@@ -13,6 +23,9 @@ MAX_TEXT_PROMPT_LENGTH = 4096
 def create_app():
     app = Flask(__name__)
     CORS(app)  # TEMP TODO Change this later to allowing only app origin
+
+    with app.app_context():
+        setup_pinata()
 
     @app.route("/")
     def index():
@@ -62,10 +75,62 @@ def create_app():
             for words in stream_ai_response(analysis["clean_prompt"]):
                 yield json.dumps({"w": words}) + "\n"
 
+            # Save the new message onto IPFS
+            # ... TODO
+            # save_chat_message()
+
         return Response(
             stream_with_context(ndjson_response()),
             mimetype="application/x-ndjson",
         )
+
+    @app.get("/chat")
+    def get_c():
+        user_id = request.args.get("userId")
+        chat_id = request.args.get("chatId")
+        return get_chat(user_id, chat_id)
+
+    @app.put("/chat")
+    def put_c():
+        data = request.get_json()
+        message = data["message"]
+        user_id = data["userId"]
+        chat_id = data["chatId"]
+        save_chat_message(message, user_id, chat_id)
+        return "", 204
+
+    @app.delete("/chat")
+    def delete_c():
+        chat_id = request.args.get("chatId")
+        return delete_chat(chat_id)
+
+    @app.get("/chat-history")
+    def get_ch():
+        user_id = request.args.get("userId")
+        return get_chat_history(user_id)
+
+    @app.patch("/chat-history")
+    def patch_ch():
+        data = request.get_json()
+        user_id = data["userId"]
+        chat_id = data["chatId"]
+        action = data["action"]
+
+        if action not in ["add", "remove"]:
+            raise ValueError("action must be 'add' or 'remove'")
+
+        if action == "add":
+            add_to_chat_history(user_id, chat_id)
+        elif action == "remove":
+            remove_from_chat_history(user_id, chat_id)
+
+        return "", 204
+
+    @app.delete("/chat-history")
+    def delete_ch():
+        user_id = request.args.get("userId")
+        delete_chat_history(user_id)
+        return "", 204
 
     @app.route("/network-hardening-playbook.md")
     def serve_playbook():
@@ -76,6 +141,26 @@ def create_app():
     @app.route("/vars")
     def vars():
         return dict(os.environ)
+
+    # TEMP ROUTE
+    @app.route("/temp")
+    def temp():
+        data = None
+        user_id = "0xa9sd80i2kd90w"
+        chat_id = "ash98as-as9d0asj-asd9a0sn"
+        # populate_with_chat_msgs()
+        # data = save_chat_message(
+        #     {"content": "Hello there!", "created_at": int(time.time() * 1000)},
+        #     user_id=user_id,
+        #     chat_id=chat_id,
+        # )
+        # data = get_chat(user_id, chat_id)
+        # data = get_all_files()
+        # delete_chat(chat_id)
+        # add_to_chat_history(user_id, chat_id)
+        # remove_chat_from_history(user_id, chat_id)
+        # data = get_chat_history(user_id)
+        return data if data is not None else {}, 200
 
     # Security headers middleware based on network-hardening-playbook.md
     @app.after_request
@@ -101,9 +186,3 @@ def create_app():
         return response
 
     return app
-
-
-# TEMP
-# if __name__ == "__main__":
-#     app = create_app()
-#     app.run(host="0.0.0.0", port=5000)
