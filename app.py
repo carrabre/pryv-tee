@@ -1,5 +1,6 @@
 import json
 import os
+import time
 
 from flask import Flask, Response, abort, request, send_file, stream_with_context
 from flask_cors import CORS
@@ -15,9 +16,19 @@ from pinata import (
     save_chat_message,
     setup_pinata,
 )
-from utils import config
+from utils import (
+    DEBUG,
+    MAX_TEXT_PROMPT_LENGTH,
+    MIN_USER_ID_LENGTH,
+    MIN_CHAT_ID_LENGTH,
+    multireplace,
+    swap_dict_keys_values,
+)
 
-MAX_TEXT_PROMPT_LENGTH = 4096
+if DEBUG:
+    from dotenv import load_dotenv
+
+    load_dotenv()
 
 
 def create_app():
@@ -36,24 +47,55 @@ def create_app():
             </p>
         """
 
+    @app.errorhandler(404)
+    def page_not_found(err):
+        return (
+            """
+                <p style='font-family: "San Francisco", "Helvetica Neue", "Segoe UI", Calibri, Ubuntu, "Liberation Sans", sans-serif;'>
+                    Not Found
+                </p>
+            """,
+            404,
+        )
+
+    @app.errorhandler(Exception)
+    def all_other_errors(err):
+        if DEBUG:
+            return
+
+        code = getattr(err, "code", 500)
+        return (
+            """
+                <p style='font-family: "San Francisco", "Helvetica Neue", "Segoe UI", Calibri, Ubuntu, "Liberation Sans", sans-serif;'>
+                    Error
+                </p>
+            """,
+            code,
+        )
+
     @app.post("/prompt")
     def prompt():
-        # TEMP SECTION BEGIN For testing purposes
-        for var in [
-            "OPENAI_API_KEY",
-            "XAI_API_KEY",
-        ]:
-            if config.get(var, "") == "":
-                return {"message": "Failed to load environment variables."}, 500
-        # TEMP SECTION END
-
-        if not request.is_json or "prompt" not in request.json:
-            abort(400)
+        if (
+            not request.is_json
+            or "prompt" not in request.json
+            or "userId" not in request.json
+            or "chatId" not in request.json
+        ):
+            return {"error": "Missing parameters."}, 400
 
         prompt = request.json["prompt"]
+        user_id = request.json["userId"]
+        chat_id = request.json["chatId"]
 
-        if type(prompt) != str or len(prompt) > MAX_TEXT_PROMPT_LENGTH:
-            abort(400)
+        if (
+            not isinstance(prompt, str)
+            or not isinstance(user_id, str)
+            or not isinstance(chat_id, str)
+            or len(prompt) > MAX_TEXT_PROMPT_LENGTH
+            or len(user_id) < MIN_USER_ID_LENGTH
+            or len(chat_id) < MIN_CHAT_ID_LENGTH
+        ):
+            return {"error": "Invalid parameters."}, 400
 
         # if (
         #     not request.is_json
@@ -71,13 +113,32 @@ def create_app():
             analysis = anonymize_prompt(prompt)
             yield json.dumps({"analysis": analysis}) + "\n"
 
+            message_parts = []
+
             # Stream AI response using secure client (implements network hardening)
             for words in stream_ai_response(analysis["clean_prompt"]):
+                message_parts.extend(words)
                 yield json.dumps({"w": words}) + "\n"
 
+            # Make of clean AI response, the complete message with PII
+            message = " ".join(message_parts)
+            message_with_pii = multireplace(
+                text=message,
+                rep=swap_dict_keys_values(analysis["text_replacements"]),
+            )
+
             # Save the new message onto IPFS
-            # ... TODO
-            # save_chat_message()
+            save_chat_message(
+                {
+                    "content": message_with_pii,
+                    "role": "assistant",
+                    "created_at": int(time.time() * 1000),
+                },
+                user_id,
+                chat_id,
+            )
+
+            yield json.dumps({"complete": True}) + "\n"
 
         return Response(
             stream_with_context(ndjson_response()),
@@ -147,7 +208,7 @@ def create_app():
     def temp():
         data = None
         user_id = "0xa9sd80i2kd90w"
-        chat_id = "ash98as-as9d0asj-asd9a0sn"
+        chat_id = "ash98as-as9d0asj-asd9a0sn-asdsa"
         # populate_with_chat_msgs()
         # data = save_chat_message(
         #     {"content": "Hello there!", "created_at": int(time.time() * 1000)},

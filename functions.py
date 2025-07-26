@@ -1,9 +1,13 @@
-from openai import OpenAI
+import os
+
 from presidio_analyzer import AnalyzerEngine
 
 from example import example_response_1
-from utils import config, multireplace, swap_dict_keys_values
 from secure_openai_client import create_secure_openai_client
+from utils import multireplace, swap_dict_keys_values
+
+OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
+XAI_API_KEY = os.environ["XAI_API_KEY"]
 
 # Set up the engine, loads the NLP module (spaCy model by default)
 # and other PII recognizers
@@ -93,8 +97,8 @@ def stream_ai_response(clean_prompt: str):
     # Use secure OpenAI client that implements network hardening playbook
     ai = create_secure_openai_client(
         # TEMP TODO ability to model switch
-        api_key=config["OPENAI_API_KEY"],
-        # api_key=config["XAI_API_KEY"],
+        api_key=OPENAI_API_KEY,
+        # api_key=XAI_API_KEY,
         # base_url="https://api.x.ai/v1",
     )
 

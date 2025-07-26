@@ -1,7 +1,6 @@
 Flask==3.1.1
 flask-cors==6.0.1
 Gunicorn==23.0.0
-python-dotenv==1.1.1
 openai==1.97.1
 presidio_analyzer==2.2.359
 httpx==0.25.2

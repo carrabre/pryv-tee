@@ -6,17 +6,13 @@ import time
 from flask import current_app
 
 from secure_openai_client import SecureHTTPXClient
-from utils import dbg
+from utils import MIN_CHAT_ID_LENGTH, MIN_CID_LENGTH, MIN_USER_ID_LENGTH, dbg
 
 PNT_BASE_URL = "https://api.pinata.cloud/v3"
 PNT_UPLOADS_BASE_URL = "https://uploads.pinata.cloud/v3"
 PNT_GATEWAY_HOST = os.environ["PNT_GATEWAY_HOST"]
 PNT_JWT = os.environ["PNT_JWT"]
 PNT_NETWORK = "private"  # "private" or "public"
-
-MIN_USER_ID_LENGTH = 10
-MIN_CHAT_ID_LENGTH = 10
-MIN_CID_LENGTH = 20
 
 secure_httpx = SecureHTTPXClient(
     timeout=30.0,
@@ -69,6 +65,8 @@ def save_chat_message(message: dict, user_id: str, chat_id: str):
         or len(chat_id) < MIN_CHAT_ID_LENGTH
     ):
         raise ValueError("")
+
+    dbg("Saving message onto IPFS", message)
 
     save_json(
         message,
@@ -300,8 +298,11 @@ def replace_json(json_data: dict, form_data: dict, file_id: str):
     dbg(f"Save new json", save_res.status_code)
 
     # Delete the old json
-    delete_res = secure_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file_id}")
-    dbg(f"Delete old json", delete_res.status_code)
+    if save_res.status_code == 200:
+        delete_res = secure_httpx.delete(
+            f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file_id}"
+        )
+        dbg(f"Delete old json", delete_res.status_code)
 
     return save_res
 
