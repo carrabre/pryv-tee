@@ -1,6 +1,9 @@
 services:
   pryv-server:
     image: kd0010/pryv-dev-1
+    init: true
     network_mode: host
     restart: unless-stopped
     env_file: "/init-params/.env"
+    volumes:
+      - /app/ecdsa.sec:/app/ecdsa.sec
