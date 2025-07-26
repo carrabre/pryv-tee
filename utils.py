@@ -7,7 +7,7 @@ load_dotenv()
 # Assign environment variables
 config = os.environ if os.path.exists("/.dockerenv") else dotenv_values(".env")
 
-DEBUG = os.environ["FLASK_DEBUG"] == "1"
+DEBUG = os.environ.get("FLASK_DEBUG", "0") == "1"
 
 
 def multireplace(text: str, rep: dict[str, str]):
