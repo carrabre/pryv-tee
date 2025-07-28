@@ -21,7 +21,8 @@ from utils import (
     DEBUG,
     MAX_TEXT_PROMPT_LENGTH,
     MIN_USER_ID_LENGTH,
-    MIN_CHAT_ID_LENGTH,
+    MIN_CREATION_TIME,
+    MIN_UUID_LENGTH,
     multireplace,
     swap_dict_keys_values,
     camelize_dict,
@@ -80,25 +81,47 @@ def create_app():
         json_data = request.get_json(silent=True) or {}
 
         if (
-            "prompt" not in json_data
+            "message" not in json_data
             or "modelId" not in json_data
             or "userId" not in json_data
             or "chatId" not in json_data
         ):
             return {"error": "Missing parameters."}, 400
 
-        prompt = json_data["prompt"]
+        user_message = json_data["message"]
+
+        if (
+            not isinstance(user_message, dict)
+            or "id" not in user_message
+            or "content" not in user_message
+            or "role" not in user_message
+            or "createdAt" not in user_message
+        ):
+            return {"error": 'Missing parameters in "message".'}, 400
+
+        user_message_id = user_message["id"]
+        user_message_content = user_message["content"]
+        user_message_role = user_message["role"]
+        user_message_created_at = user_message["createdAt"]
+        #
         model_id = json_data["modelId"]
         user_id = json_data["userId"]
         chat_id = json_data["chatId"]
 
         if (
-            not isinstance(prompt, str)
+            not isinstance(user_message_id, str)
+            or not isinstance(user_message_content, str)
+            or not isinstance(user_message_role, str)
+            or not isinstance(user_message_created_at, int)
+            or len(user_message_id) < MIN_UUID_LENGTH
+            or len(user_message_content) > MAX_TEXT_PROMPT_LENGTH
+            or not user_message_role in ("user", "assistant")
+            or user_message_created_at < MIN_CREATION_TIME
+            #
             or not isinstance(user_id, str)
             or not isinstance(chat_id, str)
-            or len(prompt) > MAX_TEXT_PROMPT_LENGTH
             or len(user_id) < MIN_USER_ID_LENGTH
-            or len(chat_id) < MIN_CHAT_ID_LENGTH
+            or len(chat_id) < MIN_UUID_LENGTH
         ):
             return {"error": "Invalid parameters."}, 400
 
@@ -106,11 +129,26 @@ def create_app():
         no_save = json_data.get("noSave", False)
         no_pii_redaction = json_data.get("noPiiRedaction", False)
 
-        def ndjson_response():
-            analysis = anonymize_prompt(prompt)
-            yield json.dumps({"analysis": camelize_dict(analysis)}) + "\n"
+        # Save user message
+        if not no_save:
+            save_chat_message(
+                user_message,
+                user_id,
+                chat_id,
+            )
 
-            user_prompt = prompt if no_pii_redaction else analysis["clean_prompt"]
+        def ndjson_response():
+            analysis = anonymize_prompt(user_message_content)
+            yield json.dumps(
+                {
+                    "analysis": camelize_dict(analysis),
+                    "assistantMessageId": "asd",
+                }
+            ) + "\n"
+
+            user_prompt = (
+                user_message_content if no_pii_redaction else analysis["clean_prompt"]
+            )
 
             message_parts = []
 
@@ -126,20 +164,27 @@ def create_app():
                 rep=swap_dict_keys_values(analysis["pii_replacements"]),
             )
 
+            assistant_message = {
+                "id": str(uuid.uuid4()),
+                "content": message_with_pii,
+                "role": "assistant",
+                "createdAt": int(time.time() * 1000),
+            }
+
             # Save the new message onto IPFS
             if not no_save:
                 save_chat_message(
-                    {
-                        "id": str(uuid.uuid4()),
-                        "content": message_with_pii,
-                        "role": "assistant",
-                        "createdAt": int(time.time() * 1000),
-                    },
+                    assistant_message,
                     user_id,
                     chat_id,
                 )
 
-            yield json.dumps({"complete": True}) + "\n"
+            yield json.dumps(
+                {
+                    "complete": True,
+                    "assistantMessage": assistant_message,
+                }
+            ) + "\n"
 
         return Response(
             stream_with_context(ndjson_response()),
@@ -152,19 +197,14 @@ def create_app():
         chat_id = request.args.get("chatId")
         return get_chat(user_id, chat_id)
 
-    @app.put("/chat")
-    def put_c():
+    @app.post("/chat")
+    def post_c():
         data = request.get_json()
         message = data["message"]
         user_id = data["userId"]
         chat_id = data["chatId"]
         save_chat_message(
-            {
-                "id": str(uuid.uuid4()),
-                "content": message,
-                "role": "user",
-                "createdAt": int(time.time() * 1000),
-            },
+            message,
             user_id,
             chat_id,
         )

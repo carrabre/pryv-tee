@@ -6,7 +6,7 @@ import time
 from flask import current_app
 
 from secure_openai_client import SecureHTTPXClient
-from utils import MIN_CHAT_ID_LENGTH, MIN_CID_LENGTH, MIN_USER_ID_LENGTH, dbg
+from utils import MIN_UUID_LENGTH, MIN_CID_LENGTH, MIN_USER_ID_LENGTH, dbg
 
 PNT_BASE_URL = "https://api.pinata.cloud/v3"
 PNT_UPLOADS_BASE_URL = "https://uploads.pinata.cloud/v3"
@@ -59,12 +59,16 @@ def setup_pinata():
 def save_chat_message(message: dict, user_id: str, chat_id: str):
     if (
         not isinstance(message, dict)
+        or "id" not in message
+        or "content" not in message
+        or "role" not in message
+        or "createdAt" not in message
         or not isinstance(user_id, str)
         or not isinstance(chat_id, str)
         or len(user_id) < MIN_USER_ID_LENGTH
-        or len(chat_id) < MIN_CHAT_ID_LENGTH
+        or len(chat_id) < MIN_UUID_LENGTH
     ):
-        raise ValueError("")
+        raise ValueError("Invalid parameters.")
 
     dbg("Saving message onto IPFS", message)
 
@@ -84,9 +88,9 @@ def get_chat(user_id: str, chat_id: str):
         not isinstance(user_id, str)
         or not isinstance(chat_id, str)
         or len(user_id) < MIN_USER_ID_LENGTH
-        or len(chat_id) < MIN_CHAT_ID_LENGTH
+        or len(chat_id) < MIN_UUID_LENGTH
     ):
-        raise ValueError("")
+        raise ValueError("Invalid parameters.")
 
     res = secure_httpx.get(
         f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
@@ -110,8 +114,8 @@ def get_chat(user_id: str, chat_id: str):
 
 
 def delete_chat(chat_id: str):
-    if not isinstance(chat_id, str) or len(chat_id) < MIN_CHAT_ID_LENGTH:
-        raise ValueError("")
+    if not isinstance(chat_id, str) or len(chat_id) < MIN_UUID_LENGTH:
+        raise ValueError("Invalid parameters.")
 
     # Get all files associated with chat
     get_res = secure_httpx.get(
@@ -136,9 +140,9 @@ def add_to_chat_history(user_id: str, chat_id: str):
         not isinstance(user_id, str)
         or not isinstance(chat_id, str)
         or len(user_id) < MIN_USER_ID_LENGTH
-        or len(chat_id) < MIN_CHAT_ID_LENGTH
+        or len(chat_id) < MIN_UUID_LENGTH
     ):
-        raise ValueError("")
+        raise ValueError("Invalid parameters.")
 
     # Get existing history
     file = get_chat_history_file(user_id)
@@ -173,7 +177,7 @@ def add_to_chat_history(user_id: str, chat_id: str):
 
 def get_chat_history(user_id: str):
     if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
-        raise ValueError("")
+        raise ValueError("Invalid parameters.")
 
     file = get_chat_history_file(user_id)
 
@@ -188,7 +192,7 @@ def get_chat_history(user_id: str):
 
 def get_chat_history_file(user_id: str):
     if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
-        raise ValueError("")
+        raise ValueError("Invalid parameters.")
 
     res = secure_httpx.get(
         f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
@@ -218,9 +222,9 @@ def remove_from_chat_history(user_id: str, chat_id: str):
         not isinstance(user_id, str)
         or not isinstance(chat_id, str)
         or len(user_id) < MIN_USER_ID_LENGTH
-        or len(chat_id) < MIN_CHAT_ID_LENGTH
+        or len(chat_id) < MIN_UUID_LENGTH
     ):
-        raise ValueError("")
+        raise ValueError("Invalid parameters.")
 
     file = get_chat_history_file(user_id)
     chat_history = get_json_from_cid(file["cid"])
@@ -243,7 +247,7 @@ def remove_from_chat_history(user_id: str, chat_id: str):
 def delete_chat_history(user_id: str):
     """Deletes the whole chat history for user."""
     if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
-        raise ValueError("")
+        raise ValueError("Invalid parameters.")
 
     file = get_chat_history_file(user_id)
 
@@ -260,7 +264,7 @@ def create_file_access_link(cid: str, expires=1800):
     Default expiration is 1800 (30 seconds).
     """
     if not isinstance(cid, str) or len(cid) < MIN_CID_LENGTH:
-        raise ValueError("")
+        raise ValueError("Invalid parameters.")
 
     payload = {
         "url": f"https://{PNT_GATEWAY_HOST}/files/{cid}",
