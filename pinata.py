@@ -329,6 +329,6 @@ def populate_with_chat_msgs():
     """DEV"""
     user_id = "0xa9sd80i2kd90w"
     chat_id = "ash98as-as9d0asj-asd9a0sn"
-    save_chat_message({"content": "Hi"}, user_id, chat_id)
-    save_chat_message({"content": "Hey"}, user_id, chat_id)
-    save_chat_message({"content": "Hello"}, user_id, chat_id)
+    # save_chat_message({"content": "Hi"}, user_id, chat_id)
+    # save_chat_message({"content": "Hey"}, user_id, chat_id)
+    # save_chat_message({"content": "Hello"}, user_id, chat_id)

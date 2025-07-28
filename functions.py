@@ -80,15 +80,15 @@ def anonymize_prompt(prompt: str):
 
     clean_prompt = multireplace(text=prompt, rep=text_replacements)
 
-    formatted_result = multireplace(
-        text=example_response_1,
-        rep=swap_dict_keys_values(text_replacements),
-    )
+    # formatted_result = multireplace(
+    #     text=example_response_1,
+    #     rep=swap_dict_keys_values(text_replacements),
+    # )
 
     return {
         "clean_prompt": clean_prompt,
         "text_replacements": text_replacements,
-        "formatted_result": formatted_result,
+        # "formatted_result": formatted_result,
         "example": example_response_1,
     }
 
@@ -108,14 +108,18 @@ def stream_ai_response(clean_prompt: str):
     # Configure streaming with secure client
     with ai.chat.completions.stream(
         # TEMP TODO ability to model switch
-        model="gpt-4.1-nano",
+        # model="gpt-4.1-nano",
+        model="gpt-4.1-mini",
         # model="grok-3-mini",
         messages=[
             {
                 "role": "system",
-                "content": "Everything that you say should make a pesron laugh! The prompt may include labels such as <PERSON_[Nr.]>, <LOCATION_[Nr.]> etc. This is not sensetive information but rather representation of it; keep these intact!",
+                "content": "The prompt may include labels such as <PERSON_1>, <LOCATION_2>, ..., <EMAIL_ADDRESS_99> etc. This is not sensetive information but rather representation of it; keep these placeholders intact!",
             },
-            {"role": "user", "content": clean_prompt},
+            {
+                "role": "user",
+                "content": clean_prompt,
+            },
         ],
     ) as stream:
         for event in stream:
@@ -128,7 +132,8 @@ def stream_ai_response(clean_prompt: str):
                     # Hold onto last word; it could be incomplete.
                     lastWord = words.pop() or ""
                     buffer = lastWord
-                    yield words
+                    if words:
+                        yield words
 
     # Consume last of buffer
     words = buffer.split(" ")

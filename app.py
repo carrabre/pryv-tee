@@ -1,8 +1,9 @@
 import json
 import os
 import time
+import uuid
 
-from flask import Flask, Response, abort, request, send_file, stream_with_context
+from flask import Flask, Response, request, send_file, stream_with_context
 from flask_cors import CORS
 
 from functions import anonymize_prompt, stream_ai_response
@@ -61,7 +62,7 @@ def create_app():
     @app.errorhandler(Exception)
     def all_other_errors(err):
         if DEBUG:
-            return
+            return  # Returns details about the error onto page in browser
 
         code = getattr(err, "code", 500)
         return (
@@ -75,17 +76,18 @@ def create_app():
 
     @app.post("/prompt")
     def prompt():
+        json_data = request.get_json(silent=True) or {}
+
         if (
-            not request.is_json
-            or "prompt" not in request.json
-            or "userId" not in request.json
-            or "chatId" not in request.json
+            "prompt" not in json_data
+            or "userId" not in json_data
+            or "chatId" not in json_data
         ):
             return {"error": "Missing parameters."}, 400
 
-        prompt = request.json["prompt"]
-        user_id = request.json["userId"]
-        chat_id = request.json["chatId"]
+        prompt = json_data["prompt"]
+        user_id = json_data["userId"]
+        chat_id = json_data["chatId"]
 
         if (
             not isinstance(prompt, str)
@@ -97,26 +99,31 @@ def create_app():
         ):
             return {"error": "Invalid parameters."}, 400
 
+        # Testing variables
+        no_save = json_data.get("noSave", False)
+        no_pii_redaction = json_data.get("noPiiRedaction", False)
+
         # if (
-        #     not request.is_json
-        #     or "id" not in request.json
-        #     or "message" not in request.json
-        #     or "selectedChatModel" not in request.json
-        #     or "selectedVisibilityType" not in request.json
-        #     or "content" not in request.json["message"]
+        #     "id" not in json_data
+        #     or "message" not in json_data
+        #     or "selectedChatModel" not in json_data
+        #     or "selectedVisibilityType" not in json_data
+        #     or "content" not in json_data["message"]
         # ):
         #     abort(400)
         #
-        # prompt = request.json["message"]["content"]
+        # prompt = json_data["message"]["content"]
 
         def ndjson_response():
             analysis = anonymize_prompt(prompt)
             yield json.dumps({"analysis": analysis}) + "\n"
 
+            user_prompt = prompt if no_pii_redaction else analysis["clean_prompt"]
+
             message_parts = []
 
             # Stream AI response using secure client (implements network hardening)
-            for words in stream_ai_response(analysis["clean_prompt"]):
+            for words in stream_ai_response(user_prompt):
                 message_parts.extend(words)
                 yield json.dumps({"w": words}) + "\n"
 
@@ -128,15 +135,17 @@ def create_app():
             )
 
             # Save the new message onto IPFS
-            save_chat_message(
-                {
-                    "content": message_with_pii,
-                    "role": "assistant",
-                    "created_at": int(time.time() * 1000),
-                },
-                user_id,
-                chat_id,
-            )
+            if not no_save:
+                save_chat_message(
+                    {
+                        "id": str(uuid.uuid4()),
+                        "content": message_with_pii,
+                        "role": "assistant",
+                        "createdAt": int(time.time() * 1000),
+                    },
+                    user_id,
+                    chat_id,
+                )
 
             yield json.dumps({"complete": True}) + "\n"
 
@@ -157,7 +166,16 @@ def create_app():
         message = data["message"]
         user_id = data["userId"]
         chat_id = data["chatId"]
-        save_chat_message(message, user_id, chat_id)
+        save_chat_message(
+            {
+                "id": str(uuid.uuid4()),
+                "content": message,
+                "role": "user",
+                "createdAt": int(time.time() * 1000),
+            },
+            user_id,
+            chat_id,
+        )
         return "", 204
 
     @app.delete("/chat")
@@ -211,7 +229,7 @@ def create_app():
         chat_id = "ash98as-as9d0asj-asd9a0sn-asdsa"
         # populate_with_chat_msgs()
         # data = save_chat_message(
-        #     {"content": "Hello there!", "created_at": int(time.time() * 1000)},
+        #     {"content": "Hello there!", "createdAt": int(time.time() * 1000)},
         #     user_id=user_id,
         #     chat_id=chat_id,
         # )

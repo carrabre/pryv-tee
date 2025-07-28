@@ -14,6 +14,9 @@ def multireplace(text: str, rep: dict[str, str]):
         https://stackoverflow.com/a/6117124
     """
 
+    if not rep:
+        return text  # Return text without any string manipulation being done
+
     rep = dict((re.escape(k), v) for k, v in rep.items())
     pattern = re.compile("|".join(rep.keys()))
     return pattern.sub(lambda m: rep[re.escape(m.group(0))], text)
