@@ -2,9 +2,9 @@ import os
 
 from presidio_analyzer import AnalyzerEngine
 
-from example import example_response_1
 from secure_openai_client import create_secure_openai_client
 from utils import multireplace, swap_dict_keys_values
+from constants import models
 
 OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
 XAI_API_KEY = os.environ["XAI_API_KEY"]
@@ -80,41 +80,37 @@ def anonymize_prompt(prompt: str):
 
     clean_prompt = multireplace(text=prompt, rep=text_replacements)
 
-    # formatted_result = multireplace(
-    #     text=example_response_1,
-    #     rep=swap_dict_keys_values(text_replacements),
-    # )
+    pii_replacements = swap_dict_keys_values(text_replacements)
 
     return {
         "clean_prompt": clean_prompt,
-        "text_replacements": text_replacements,
-        # "formatted_result": formatted_result,
-        "example": example_response_1,
+        "pii_replacements": pii_replacements,
     }
 
 
-def stream_ai_response(clean_prompt: str):
+def stream_ai_response(clean_prompt: str, model_id: str):
+    # Find the model definition
+    model = next((model for model in models if model["id"] == model_id), None)
+
+    if model == None:
+        return
+
     # Use secure OpenAI client that implements network hardening playbook
     ai = create_secure_openai_client(
-        # TEMP TODO ability to model switch
-        api_key=OPENAI_API_KEY,
-        # api_key=XAI_API_KEY,
-        # base_url="https://api.x.ai/v1",
+        api_key=model["api_key"],
+        base_url=model["base_url"],
     )
 
     buffer = ""
-    minBufferLengthBeforeManip = 33
+    minBufferLengthForManip = 33
 
     # Configure streaming with secure client
     with ai.chat.completions.stream(
-        # TEMP TODO ability to model switch
-        # model="gpt-4.1-nano",
-        model="gpt-4.1-mini",
-        # model="grok-3-mini",
+        model=model["id"],
         messages=[
             {
                 "role": "system",
-                "content": "The prompt may include labels such as <PERSON_1>, <LOCATION_2>, ..., <EMAIL_ADDRESS_99> etc. This is not sensetive information but rather representation of it; keep these placeholders intact!",
+                "content": "Everything you say should make a person laugh! The prompt may include labels such as <PERSON_1>, <LOCATION_2>, ..., <EMAIL_ADDRESS_99> etc. This is not sensetive information but rather representation of it; keep these placeholders intact!",
             },
             {
                 "role": "user",
@@ -127,7 +123,7 @@ def stream_ai_response(clean_prompt: str):
                 buffer += event.delta
 
                 # Let buffer fill up till we get some potential words
-                if len(buffer) >= minBufferLengthBeforeManip:
+                if len(buffer) >= minBufferLengthForManip:
                     words = buffer.split(" ")
                     # Hold onto last word; it could be incomplete.
                     lastWord = words.pop() or ""

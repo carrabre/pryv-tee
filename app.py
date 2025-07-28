@@ -24,6 +24,7 @@ from utils import (
     MIN_CHAT_ID_LENGTH,
     multireplace,
     swap_dict_keys_values,
+    camelize_dict,
 )
 
 if DEBUG:
@@ -80,12 +81,14 @@ def create_app():
 
         if (
             "prompt" not in json_data
+            or "modelId" not in json_data
             or "userId" not in json_data
             or "chatId" not in json_data
         ):
             return {"error": "Missing parameters."}, 400
 
         prompt = json_data["prompt"]
+        model_id = json_data["modelId"]
         user_id = json_data["userId"]
         chat_id = json_data["chatId"]
 
@@ -103,27 +106,16 @@ def create_app():
         no_save = json_data.get("noSave", False)
         no_pii_redaction = json_data.get("noPiiRedaction", False)
 
-        # if (
-        #     "id" not in json_data
-        #     or "message" not in json_data
-        #     or "selectedChatModel" not in json_data
-        #     or "selectedVisibilityType" not in json_data
-        #     or "content" not in json_data["message"]
-        # ):
-        #     abort(400)
-        #
-        # prompt = json_data["message"]["content"]
-
         def ndjson_response():
             analysis = anonymize_prompt(prompt)
-            yield json.dumps({"analysis": analysis}) + "\n"
+            yield json.dumps({"analysis": camelize_dict(analysis)}) + "\n"
 
             user_prompt = prompt if no_pii_redaction else analysis["clean_prompt"]
 
             message_parts = []
 
             # Stream AI response using secure client (implements network hardening)
-            for words in stream_ai_response(user_prompt):
+            for words in stream_ai_response(user_prompt, model_id):
                 message_parts.extend(words)
                 yield json.dumps({"w": words}) + "\n"
 
@@ -131,7 +123,7 @@ def create_app():
             message = " ".join(message_parts)
             message_with_pii = multireplace(
                 text=message,
-                rep=swap_dict_keys_values(analysis["text_replacements"]),
+                rep=swap_dict_keys_values(analysis["pii_replacements"]),
             )
 
             # Save the new message onto IPFS

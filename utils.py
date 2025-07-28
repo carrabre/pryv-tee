@@ -1,5 +1,6 @@
 import os
 import re
+import pydash
 
 DEBUG = os.environ.get("FLASK_DEBUG", "0") == "1"
 MAX_TEXT_PROMPT_LENGTH = 4096
@@ -24,6 +25,13 @@ def multireplace(text: str, rep: dict[str, str]):
 
 def swap_dict_keys_values(key_values_dict: dict[str, str]):
     return dict((v, k) for k, v in key_values_dict.items())
+
+
+def camelize_dict(dict: dict[str, any]):
+    new_dict = {}
+    for [key, value] in dict.items():
+        new_dict[pydash.camel_case(key)] = value
+    return new_dict
 
 
 dbg = (lambda *a, **k: print("[DEBUG]", *a, **k)) if DEBUG else (lambda *a, **k: None)
