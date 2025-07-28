@@ -6,3 +6,4 @@ presidio_analyzer==2.2.359
 httpx==0.25.2
 requests==2.31.0
 pydash==8.0.5
+python-dotenv==1.1.1
