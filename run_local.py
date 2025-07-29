@@ -4,6 +4,11 @@ Local development server for testing Stripe subscriptions
 """
 
 import os
+
+# Set debug mode FIRST, before any imports that depend on it
+os.environ['FLASK_DEBUG'] = '1'
+os.environ['DEBUG'] = '1'
+
 from dotenv import load_dotenv
 from app import create_app
 
@@ -13,6 +18,7 @@ load_dotenv()
 # Debug: Check if variables are loaded
 print(f"DEBUG: STRIPE_SECRET_KEY loaded: {'✓' if os.environ.get('STRIPE_SECRET_KEY') else '✗'}")
 print(f"DEBUG: PNT_JWT loaded: {'✓' if os.environ.get('PNT_JWT') else '✗'}")
+print(f"DEBUG: FLASK_DEBUG set to: {os.environ.get('FLASK_DEBUG')}")
 
 if __name__ == "__main__":
     app = create_app()
