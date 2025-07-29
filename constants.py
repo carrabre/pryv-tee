@@ -1,7 +1,8 @@
 import os
 
-OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
-XAI_API_KEY = os.environ["XAI_API_KEY"]
+# Make environment variables optional for testing
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "test-key-not-set")
+XAI_API_KEY = os.environ.get("XAI_API_KEY", "test-key-not-set")
 
 # Copied definitions from front-end repo.
 models = [

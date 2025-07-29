@@ -6,8 +6,8 @@ from secure_openai_client import create_secure_openai_client
 from utils import multireplace, swap_dict_keys_values
 from constants import models
 
-OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
-XAI_API_KEY = os.environ["XAI_API_KEY"]
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "test-key-not-set")
+XAI_API_KEY = os.environ.get("XAI_API_KEY", "test-key-not-set")
 
 # Set up the engine, loads the NLP module (spaCy model by default)
 # and other PII recognizers
