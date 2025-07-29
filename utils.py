@@ -1,6 +1,8 @@
 import os
 import re
 import pydash
+import uuid
+import time
 
 DEBUG = os.environ.get("FLASK_DEBUG", "0") == "1"
 MAX_TEXT_PROMPT_LENGTH = 4096
@@ -33,6 +35,15 @@ def camelize_dict(dict: dict[str, any]):
     for [key, value] in dict.items():
         new_dict[pydash.camel_case(key)] = value
     return new_dict
+
+
+def generate_uuid():
+    return str(uuid.uuid4())
+
+
+def now():
+    """Returns a millisecond-timestamp of current time."""
+    return int(time.time() * 1000)
 
 
 dbg = (lambda *a, **k: print("[DEBUG]", *a, **k)) if DEBUG else (lambda *a, **k: None)

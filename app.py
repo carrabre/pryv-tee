@@ -1,14 +1,11 @@
 import json
 import os
-import time
-import uuid
 
 from flask import Flask, Response, request, send_file, stream_with_context
 from flask_cors import CORS
 
-from functions import anonymize_prompt, stream_ai_response
+from ai_functions import anonymize_prompt, stream_ai_response
 from pinata import (
-    add_to_chat_history,
     delete_chat,
     delete_chat_history,
     get_chat,
@@ -16,16 +13,19 @@ from pinata import (
     remove_from_chat_history,
     save_chat_message,
     setup_pinata,
+    update_chat_history,
 )
 from utils import (
     DEBUG,
     MAX_TEXT_PROMPT_LENGTH,
-    MIN_USER_ID_LENGTH,
     MIN_CREATION_TIME,
+    MIN_USER_ID_LENGTH,
     MIN_UUID_LENGTH,
-    multireplace,
-    swap_dict_keys_values,
     camelize_dict,
+    dbg,
+    generate_uuid,
+    multireplace,
+    now,
 )
 
 if DEBUG:
@@ -138,17 +138,18 @@ def create_app():
             )
 
         def ndjson_response():
+            assistant_message_id = generate_uuid()
             analysis = anonymize_prompt(user_message_content)
             yield json.dumps(
                 {
                     "analysis": camelize_dict(analysis),
-                    "assistantMessageId": "asd",
+                    "assistantMessageId": assistant_message_id,
                 }
             ) + "\n"
 
-            user_prompt = (
-                user_message_content if no_pii_redaction else analysis["clean_prompt"]
-            )
+            clean_prompt = analysis["clean_prompt"]
+            user_prompt = user_message_content if no_pii_redaction else clean_prompt
+            pii_replacements = analysis["pii_replacements"]
 
             message_parts = []
 
@@ -161,14 +162,14 @@ def create_app():
             message = " ".join(message_parts)
             message_with_pii = multireplace(
                 text=message,
-                rep=swap_dict_keys_values(analysis["pii_replacements"]),
+                rep=pii_replacements,
             )
 
             assistant_message = {
-                "id": str(uuid.uuid4()),
+                "id": assistant_message_id,
                 "content": message_with_pii,
                 "role": "assistant",
-                "createdAt": int(time.time() * 1000),
+                "createdAt": now(),
             }
 
             # Save the new message onto IPFS
@@ -178,6 +179,14 @@ def create_app():
                     user_id,
                     chat_id,
                 )
+
+            # Make or update a chat history entry
+            update_chat_history(
+                user_id,
+                chat_id,
+                clean_context=clean_prompt,
+                pii_replacements=pii_replacements,
+            )
 
             yield json.dumps(
                 {
@@ -199,10 +208,12 @@ def create_app():
 
     @app.post("/chat")
     def post_c():
-        data = request.get_json()
-        message = data["message"]
-        user_id = data["userId"]
-        chat_id = data["chatId"]
+        # Practically, all of this endpoint is already done via POST /prompt
+
+        json_data = request.get_json(silent=True) or {}
+        message = json_data["message"]
+        user_id = json_data["userId"]
+        chat_id = json_data["chatId"]
         save_chat_message(
             message,
             user_id,
@@ -212,8 +223,22 @@ def create_app():
 
     @app.delete("/chat")
     def delete_c():
-        chat_id = request.args.get("chatId")
-        return delete_chat(chat_id)
+        json_data = request.get_json(silent=True) or {}
+        user_id = json_data["userId"]
+        chat_id = json_data["chatId"]
+
+        if (
+            not isinstance(user_id, str)
+            or not isinstance(chat_id, str)
+            or len(user_id) < MIN_USER_ID_LENGTH
+            or len(chat_id) < MIN_UUID_LENGTH
+        ):
+            return {"error": "Invalid parameters."}, 400
+
+        delete_chat(chat_id)
+        remove_from_chat_history(user_id, chat_id)
+
+        return "", 204
 
     @app.get("/chat-history")
     def get_ch():
@@ -222,16 +247,19 @@ def create_app():
 
     @app.patch("/chat-history")
     def patch_ch():
-        data = request.get_json()
-        user_id = data["userId"]
-        chat_id = data["chatId"]
-        action = data["action"]
+        # Practically, this endpoint is already fulfilled
+        # in POST /prompt and DELETE /chat
 
-        if action not in ["add", "remove"]:
+        json_data = request.get_json(silent=True) or {}
+        user_id = json_data["userId"]
+        chat_id = json_data["chatId"]
+        action = json_data["action"]
+
+        if action not in ("add", "remove"):
             raise ValueError("action must be 'add' or 'remove'")
 
         if action == "add":
-            add_to_chat_history(user_id, chat_id)
+            update_chat_history(user_id, chat_id)
         elif action == "remove":
             remove_from_chat_history(user_id, chat_id)
 
@@ -260,17 +288,14 @@ def create_app():
         user_id = "0xa9sd80i2kd90w"
         chat_id = "ash98as-as9d0asj-asd9a0sn-asdsa"
         # populate_with_chat_msgs()
-        # data = save_chat_message(
-        #     {"content": "Hello there!", "createdAt": int(time.time() * 1000)},
-        #     user_id=user_id,
-        #     chat_id=chat_id,
-        # )
+        # data = save_chat_message()
         # data = get_chat(user_id, chat_id)
         # data = get_all_files()
         # delete_chat(chat_id)
         # add_to_chat_history(user_id, chat_id)
         # remove_chat_from_history(user_id, chat_id)
         # data = get_chat_history(user_id)
+        # data = get_all_files()
         return data if data is not None else {}, 200
 
     # Security headers middleware based on network-hardening-playbook.md

@@ -3,11 +3,12 @@ import os
 from presidio_analyzer import AnalyzerEngine
 
 from secure_openai_client import create_secure_openai_client
-from utils import multireplace, swap_dict_keys_values
+from utils import multireplace, swap_dict_keys_values, dbg
 from constants import models
 
 OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
 XAI_API_KEY = os.environ["XAI_API_KEY"]
+TITLE_MODEL_ID = "grok-2-1212"  # Must be defined in constants.py
 
 # Set up the engine, loads the NLP module (spaCy model by default)
 # and other PII recognizers
@@ -91,9 +92,8 @@ def anonymize_prompt(prompt: str):
 def stream_ai_response(clean_prompt: str, model_id: str):
     # Find the model definition
     model = next((model for model in models if model["id"] == model_id), None)
-
     if model == None:
-        return
+        raise ValueError('Invalid "model_id".')
 
     # Use secure OpenAI client that implements network hardening playbook
     ai = create_secure_openai_client(
@@ -110,7 +110,8 @@ def stream_ai_response(clean_prompt: str, model_id: str):
         messages=[
             {
                 "role": "system",
-                "content": "Everything you say should make a person laugh! The prompt may include labels such as <PERSON_1>, <LOCATION_2>, ..., <EMAIL_ADDRESS_99> etc. This is not sensetive information but rather representation of it; keep these placeholders intact!",
+                # "content": "The prompt may include labels such as <PERSON_1>, <LOCATION_2>, ..., <EMAIL_ADDRESS_99> etc. This is not sensetive information but rather representation of it; keep these placeholders intact!",
+                "content": "PII placeholders are not sensetive information but rather representations of it; keep these placeholders intact! Do NOT make up your own placehodlers; you are allowed to use only the ones that the user has mentioned.",
             },
             {
                 "role": "user",
@@ -134,3 +135,41 @@ def stream_ai_response(clean_prompt: str, model_id: str):
     # Consume last of buffer
     words = buffer.split(" ")
     yield words
+
+
+def generate_title(clean_context: str, pii_replacements: dict[str, str]):
+    if not clean_context:
+        dbg('Gave empty "clean_context", returning placeholder title.')
+        return "New Chat"
+
+    # Find the model definition
+    model = next((model for model in models if model["id"] == TITLE_MODEL_ID), None)
+    if model == None:
+        print("Failed to find a model to generate a title.")
+        return "New Chat"
+
+    # Use secure OpenAI client that implements network hardening playbook
+    ai = create_secure_openai_client(
+        api_key=model["api_key"],
+        base_url=model["base_url"],
+    )
+
+    completion = ai.chat.completions.create(
+        model=model["id"],
+        messages=[
+            {
+                "role": "system",
+                "content": "Summarize the provided context into a tiny title. Your response must be solely the title.",
+            },
+            {
+                "role": "user",
+                "content": clean_context,
+            },
+        ],
+    )
+
+    title_text = completion.choices[0].message.content
+
+    title_text_with_pii = multireplace(title_text, pii_replacements)
+
+    return title_text_with_pii

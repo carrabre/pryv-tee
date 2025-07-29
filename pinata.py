@@ -5,8 +5,9 @@ import time
 
 from flask import current_app
 
+from ai_functions import generate_title
 from secure_openai_client import SecureHTTPXClient
-from utils import MIN_UUID_LENGTH, MIN_CID_LENGTH, MIN_USER_ID_LENGTH, dbg
+from utils import MIN_CID_LENGTH, MIN_USER_ID_LENGTH, MIN_UUID_LENGTH, dbg, now
 
 PNT_BASE_URL = "https://api.pinata.cloud/v3"
 PNT_UPLOADS_BASE_URL = "https://uploads.pinata.cloud/v3"
@@ -126,7 +127,7 @@ def delete_chat(chat_id: str):
     )
     files = get_res.json()["data"]["files"]
 
-    dbg(f"Found {len(files)} files for deletion.")
+    dbg(f"Found {len(files)} chat message files for deletion.")
 
     # Delete all files associated with chat
     for file in files:
@@ -135,7 +136,12 @@ def delete_chat(chat_id: str):
         dbg("File deletion", res.status_code)
 
 
-def add_to_chat_history(user_id: str, chat_id: str):
+def update_chat_history(
+    user_id: str,
+    chat_id: str,
+    clean_context: str = None,
+    pii_replacements: dict[str, str] = None,
+):
     if (
         not isinstance(user_id, str)
         or not isinstance(chat_id, str)
@@ -143,6 +149,8 @@ def add_to_chat_history(user_id: str, chat_id: str):
         or len(chat_id) < MIN_UUID_LENGTH
     ):
         raise ValueError("Invalid parameters.")
+
+    current_time = now()
 
     # Get existing history
     file = get_chat_history_file(user_id)
@@ -156,18 +164,44 @@ def add_to_chat_history(user_id: str, chat_id: str):
 
     if file is None:
         # Create a new chat history
+        chat_history_item = {
+            "id": chat_id,
+            "title": generate_title(clean_context, pii_replacements),
+            "createdAt": current_time,
+            "updatedAt": current_time,
+        }
+
         save_res = save_json(
-            [chat_id],
+            [chat_history_item],
             form_data=form_data,
         )
         dbg("Create new chat history", save_res.status_code)
     else:
-        # Transform chat history object
+        # Get complete chat history from existent file
         chat_history = get_json_from_cid(file["cid"])
 
-        if chat_id not in chat_history:
-            chat_history.append(chat_id)
+        # Look if entry already exists
+        chat_history_item = next(
+            (item for item in chat_history if item["id"] == chat_id), None
+        )
 
+        # If found entry, update it with latest timestamp
+        if chat_history_item:
+            chat_history_item["updatedAt"] = current_time
+            replace_json(
+                chat_history,
+                form_data=form_data,
+                file_id=file["id"],
+            )
+        # Otherwise, add a whole new entry
+        if not chat_history_item:
+            chat_history_item = {
+                "id": chat_id,
+                "title": generate_title(clean_context, pii_replacements),
+                "createdAt": current_time,
+                "updatedAt": current_time,
+            }
+            chat_history.append(chat_history_item)
             replace_json(
                 chat_history,
                 form_data=form_data,
@@ -229,19 +263,19 @@ def remove_from_chat_history(user_id: str, chat_id: str):
     file = get_chat_history_file(user_id)
     chat_history = get_json_from_cid(file["cid"])
 
-    if chat_id in chat_history:
-        chat_history.remove(chat_id)
+    # Filter out the chat history item
+    chat_history = [item for item in chat_history if item["id"] != chat_id]
 
-        replace_json(
-            chat_history,
-            form_data={
-                "network": PNT_NETWORK,
-                "group_id": current_app.config["PNT_CHAT_HISTORIES_GROUP_ID"],
-                "keyvalues": json.dumps({"user_id": user_id}),
-                "name": "chat-history.json",
-            },
-            file_id=file["id"],
-        )
+    replace_json(
+        chat_history,
+        form_data={
+            "network": PNT_NETWORK,
+            "group_id": current_app.config["PNT_CHAT_HISTORIES_GROUP_ID"],
+            "keyvalues": json.dumps({"user_id": user_id}),
+            "name": "chat-history.json",
+        },
+        file_id=file["id"],
+    )
 
 
 def delete_chat_history(user_id: str):
@@ -254,6 +288,12 @@ def delete_chat_history(user_id: str):
     if file is None:
         return
 
+    # Delete all chat messages associated with user's chats
+    chat_history = get_json_from_cid(file["cid"])
+    for chat_id in chat_history:
+        delete_chat(chat_id)
+
+    # Delete the very chat history file
     delete_res = secure_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file["id"]}")
     dbg("Delete chat history", delete_res.status_code)
 
@@ -297,42 +337,49 @@ def save_json(json_data: dict, form_data: dict):
 
 
 def replace_json(json_data: dict, form_data: dict, file_id: str):
-    # Upload the new json
-    save_res = save_json(json_data=json_data, form_data=form_data)
-    dbg(f"Save new json", save_res.status_code)
+    # Upload the new JSON
+    if json_data:  # Upload only non-empty JSONs
+        save_res = save_json(json_data=json_data, form_data=form_data)
+        dbg(f"Save new json", save_res.status_code)
 
-    # Delete the old json
-    if save_res.status_code == 200:
+    # Delete the old JSON
+    if not json_data or save_res.status_code == 200:
         delete_res = secure_httpx.delete(
             f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file_id}"
         )
         dbg(f"Delete old json", delete_res.status_code)
 
-    return save_res
-
 
 def get_all_files():
     """DEV"""
     return  # INVOKE SELECTIVELY (REASON: COULD EXPOSE ALL FILE METADATA)
-    res = secure_httpx.get(f"{PNT_BASE_URL}/files/{PNT_NETWORK}")
-    data = res.json()["data"]
+
+    res = secure_httpx.get(f"{PNT_BASE_URL}/files/{PNT_NETWORK}?limit=999")
+    data = res.json()["data"]["files"]
     return data
+
+
+def delete_all_files():
+    """DEV"""
+    return  # INVOKE SELECTIVELY (REASON: DELETES ALL FILES)
+
+    files = get_all_files()
+    nr = 1
+
+    for file in files:
+        delete_res = secure_httpx.delete(
+            f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file["id"]}"
+        )
+        dbg(f"Delete file #{nr}", delete_res.status_code)
+        nr += 1
 
 
 def delete_all_groups():
     """DEV"""
-    return  # INVOKE SELECTIVELY (REASON: COULD DELETE ALL GROUPS)
+    return  # INVOKE SELECTIVELY (REASON: DELETES ALL GROUPS, BUT NOT FILES THEREIN)
+
     res = secure_httpx.get(f"{PNT_BASE_URL}/groups/{PNT_NETWORK}")
     data = res.json()["data"]
 
     for group in data["groups"]:
         secure_httpx.delete(f"{PNT_BASE_URL}/groups/{PNT_NETWORK}/{group["id"]}")
-
-
-def populate_with_chat_msgs():
-    """DEV"""
-    user_id = "0xa9sd80i2kd90w"
-    chat_id = "ash98as-as9d0asj-asd9a0sn"
-    # save_chat_message({"content": "Hi"}, user_id, chat_id)
-    # save_chat_message({"content": "Hey"}, user_id, chat_id)
-    # save_chat_message({"content": "Hello"}, user_id, chat_id)

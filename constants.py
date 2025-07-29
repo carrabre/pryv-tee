@@ -38,6 +38,14 @@ models = [
         "api_key": OPENAI_API_KEY,
     },
     {
+        "id": "grok-2-1212",
+        "name": "Grok 2 1212",
+        "description": "Title model.",
+        "provider": "xai",
+        "base_url": "https://api.x.ai/v1",
+        "api_key": XAI_API_KEY,
+    },
+    {
         "id": "gpt-4.1-nano",
         "name": "GPT-4.1-nano",
         "description": "Fast model for dev purposes.",
