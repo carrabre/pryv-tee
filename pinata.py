@@ -415,15 +415,23 @@ def save_user_subscription(user_id: str, subscription_id: str, status: str, webh
 
 def get_user_subscription(user_id: str):
     """Get user's subscription from IPFS."""
+    print(f"[DEBUG] 🔍 get_user_subscription called with: {user_id}")
+    
     if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
+        print(f"[DEBUG] ❌ Invalid user_id in get_user_subscription")
         raise ValueError("Invalid user_id")
 
+    print(f"[DEBUG] 📁 Looking for subscription file...")
     file = get_user_subscription_file(user_id)
+    print(f"[DEBUG] 📁 get_user_subscription_file returned: {file}")
     
     if file is None:
+        print(f"[DEBUG] 📭 No subscription file found")
         return None
     
+    print(f"[DEBUG] 📋 Fetching JSON from CID: {file.get('cid')}")
     subscription_data = get_json_from_cid(file["cid"])
+    print(f"[DEBUG] 📋 Subscription data from IPFS: {subscription_data}")
     return subscription_data
 
 
@@ -466,24 +474,34 @@ def get_subscription_from_stripe(subscription_id: str):
 
 def check_user_has_active_subscription(user_id: str):
     """Check if user has an active subscription."""
+    print(f"[DEBUG] 🔍 check_user_has_active_subscription called with: {user_id}")
+    print(f"[DEBUG] 📏 User ID length: {len(user_id) if isinstance(user_id, str) else 'not_string'}")
+    print(f"[DEBUG] 📏 MIN_USER_ID_LENGTH: {MIN_USER_ID_LENGTH}")
+    
     if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
+        print(f"[DEBUG] ❌ Invalid user_id validation failed")
         raise ValueError("Invalid user_id")
 
     user_subscription = get_user_subscription(user_id)
+    print(f"[DEBUG] 📋 get_user_subscription returned: {user_subscription}")
     
     if not user_subscription:
+        print(f"[DEBUG] 📭 No subscription found, returning false")
         return {"has_subscription": False, "status": None}
     
     # Check if status indicates active subscription
     status = user_subscription.get("status")
     is_active = status in ["active", "trialing"]
     
-    return {
+    result = {
         "has_subscription": is_active,
         "status": status,
         "subscription_id": user_subscription.get("subscription_id"),
         "expires_at": user_subscription.get("current_period_end")
     }
+    
+    print(f"[DEBUG] ✅ Final subscription check result: {result}")
+    return result
 
 
 def get_available_price_ids():
