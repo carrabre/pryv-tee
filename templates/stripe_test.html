@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Stripe Subscription Test</title>
+    <script src="https://js.stripe.com/v3/"></script>
+    <style>
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            max-width: 800px;
+            margin: 0 auto;
+            padding: 20px;
+            background: #f8f9fa;
+        }
+        .container {
+            background: white;
+            border-radius: 12px;
+            padding: 30px;
+            box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+        }
+        h1 {
+            color: #2c3e50;
+            text-align: center;
+            margin-bottom: 30px;
+        }
+        .section {
+            margin-bottom: 30px;
+            padding: 20px;
+            border-radius: 8px;
+            border: 1px solid #e9ecef;
+        }
+        .section h2 {
+            color: #495057;
+            margin-top: 0;
+            font-size: 1.2em;
+        }
+        .form-group {
+            margin-bottom: 15px;
+        }
+        label {
+            display: block;
+            margin-bottom: 5px;
+            font-weight: 500;
+            color: #495057;
+        }
+        input, select {
+            width: 100%;
+            padding: 10px;
+            border: 1px solid #ced4da;
+            border-radius: 4px;
+            font-size: 14px;
+        }
+        button {
+            background: #007bff;
+            color: white;
+            border: none;
+            padding: 12px 24px;
+            border-radius: 6px;
+            cursor: pointer;
+            font-size: 16px;
+            font-weight: 500;
+            transition: background-color 0.2s;
+        }
+        button:hover {
+            background: #0056b3;
+        }
+        button:disabled {
+            background: #6c757d;
+            cursor: not-allowed;
+        }
+        .result {
+            margin-top: 15px;
+            padding: 15px;
+            border-radius: 6px;
+            font-family: monospace;
+            font-size: 14px;
+            white-space: pre-wrap;
+        }
+        .success {
+            background: #d4edda;
+            border: 1px solid #c3e6cb;
+            color: #155724;
+        }
+        .error {
+            background: #f8d7da;
+            border: 1px solid #f5c6cb;
+            color: #721c24;
+        }
+        .info {
+            background: #d1ecf1;
+            border: 1px solid #bee5eb;
+            color: #0c5460;
+        }
+        .status-indicator {
+            display: inline-block;
+            width: 12px;
+            height: 12px;
+            border-radius: 50%;
+            margin-right: 8px;
+        }
+        .status-active { background: #28a745; }
+        .status-inactive { background: #dc3545; }
+        .status-unknown { background: #ffc107; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🧪 Stripe Subscription Test</h1>
+        
+        <!-- Configuration Check -->
+        <div class="section">
+            <h2>📋 Configuration Check</h2>
+            <button onclick="checkConfig()">Check Server Configuration</button>
+            <div id="configResult" class="result" style="display: none;"></div>
+        </div>
+
+        <!-- Available Prices -->
+        <div class="section">
+            <h2>💰 Available Subscription Plans</h2>
+            <button onclick="loadPrices()">Load Available Prices</button>
+            <div id="pricesResult" class="result" style="display: none;"></div>
+        </div>
+
+        <!-- User Subscription Status -->
+        <div class="section">
+            <h2>👤 Check User Subscription</h2>
+            <div class="form-group">
+                <label for="userId">User ID:</label>
+                <input type="text" id="userId" value="test-user-123" placeholder="Enter user ID">
+            </div>
+            <button onclick="checkSubscription()">Check Subscription Status</button>
+            <div id="subscriptionResult" class="result" style="display: none;"></div>
+        </div>
+
+        <!-- Create Checkout Session -->
+        <div class="section">
+            <h2>🛒 Create Stripe Checkout</h2>
+            <div class="form-group">
+                <label for="checkoutUserId">User ID:</label>
+                <input type="text" id="checkoutUserId" value="test-user-123" placeholder="Enter user ID">
+            </div>
+            <div class="form-group">
+                <label for="priceId">Price ID:</label>
+                <select id="priceId">
+                    <option value="">Select a price (load prices first)</option>
+                </select>
+            </div>
+            <button onclick="createCheckout()" id="checkoutBtn" disabled>Create Checkout Session</button>
+            <div id="checkoutResult" class="result" style="display: none;"></div>
+        </div>
+
+        <!-- Webhook Test -->
+        <div class="section">
+            <h2>🔗 Webhook Test</h2>
+            <p>To test webhooks, you'll need to:</p>
+            <ol>
+                <li>Set up ngrok: <code>ngrok http 8000</code></li>
+                <li>Configure webhook in Stripe Dashboard</li>
+                <li>Complete a checkout to trigger webhook</li>
+            </ol>
+            <button onclick="simulateWebhook()">Simulate Webhook (Test Only)</button>
+            <div id="webhookResult" class="result" style="display: none;"></div>
+        </div>
+    </div>
+
+    <script>
+        const API_BASE = 'http://localhost:8000';
+        
+        // Initialize Stripe with your real publishable key
+        const STRIPE_PUBLISHABLE_KEY = 'pk_test_51RY8Pr1N0mY0y9UXyz9aCafmWindzrShNAgHeTko4PBvo9XohKIsnPcwHrxkc7c7ggr6qi6gR9p5atbK7FuxtBAo007fLfJsOy';
+        let stripe = null;
+        
+        // Try to initialize Stripe, but handle if key is not real
+        try {
+            stripe = Stripe(STRIPE_PUBLISHABLE_KEY);
+        } catch (error) {
+            console.warn('Stripe not initialized - update STRIPE_PUBLISHABLE_KEY in frontend');
+        }
+
+        async function apiCall(endpoint, options = {}) {
+            try {
+                const response = await fetch(`${API_BASE}${endpoint}`, options);
+                const data = await response.json();
+                return { success: response.ok, data, status: response.status };
+            } catch (error) {
+                return { success: false, error: error.message };
+            }
+        }
+
+        function showResult(elementId, content, type = 'info') {
+            const element = document.getElementById(elementId);
+            element.className = `result ${type}`;
+            element.textContent = JSON.stringify(content, null, 2);
+            element.style.display = 'block';
+        }
+
+        async function checkConfig() {
+            const result = await apiCall('/test-stripe-config');
+            showResult('configResult', result, result.success ? 'success' : 'error');
+        }
+
+        async function loadPrices() {
+            const result = await apiCall('/stripe/prices');
+            showResult('pricesResult', result, result.success ? 'success' : 'error');
+            
+            if (result.success && result.data.prices) {
+                const select = document.getElementById('priceId');
+                select.innerHTML = '<option value="">Select a price</option>';
+                
+                Object.entries(result.data.prices).forEach(([plan, priceId]) => {
+                    const option = document.createElement('option');
+                    option.value = priceId;
+                    option.textContent = `${plan.charAt(0).toUpperCase() + plan.slice(1)} Plan (${priceId})`;
+                    select.appendChild(option);
+                });
+                
+                document.getElementById('checkoutBtn').disabled = false;
+            }
+        }
+
+        async function checkSubscription() {
+            const userId = document.getElementById('userId').value;
+            if (!userId) {
+                showResult('subscriptionResult', { error: 'Please enter a user ID' }, 'error');
+                return;
+            }
+            
+            const result = await apiCall(`/subscription-status?userId=${encodeURIComponent(userId)}`);
+            showResult('subscriptionResult', result, result.success ? 'success' : 'error');
+        }
+
+        async function createCheckout() {
+            const userId = document.getElementById('checkoutUserId').value;
+            const priceId = document.getElementById('priceId').value;
+            
+            if (!userId || !priceId) {
+                showResult('checkoutResult', { error: 'Please enter user ID and select a price' }, 'error');
+                return;
+            }
+
+            try {
+                // Create checkout session via our secure server endpoint
+                const result = await apiCall('/stripe/create-checkout-session', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                    },
+                    body: JSON.stringify({
+                        userId: userId,
+                        priceId: priceId
+                    })
+                });
+                
+                if (result.success && result.data.sessionId) {
+                    if (!stripe) {
+                        showResult('checkoutResult', { error: 'Stripe not initialized. Please update STRIPE_PUBLISHABLE_KEY in the frontend.' }, 'error');
+                        return;
+                    }
+                    
+                    // Redirect to Stripe Checkout
+                    const stripeResult = await stripe.redirectToCheckout({
+                        sessionId: result.data.sessionId
+                    });
+                    
+                    if (stripeResult.error) {
+                        showResult('checkoutResult', stripeResult.error, 'error');
+                    }
+                } else {
+                    showResult('checkoutResult', result, 'error');
+                }
+            } catch (error) {
+                showResult('checkoutResult', { error: error.message }, 'error');
+            }
+        }
+
+        async function simulateWebhook() {
+            const userId = document.getElementById('userId').value || 'test-user-123';
+            
+            // Note: This will likely fail signature verification in production
+            // but shows the webhook payload structure
+            const mockWebhookData = {
+                type: 'customer.subscription.created',
+                data: {
+                    object: {
+                        id: 'sub_test_' + Date.now(),
+                        status: 'active',
+                        metadata: { user_id: userId },
+                        current_period_start: Math.floor(Date.now() / 1000),
+                        current_period_end: Math.floor(Date.now() / 1000) + (30 * 24 * 60 * 60),
+                        items: {
+                            data: [{
+                                price: {
+                                    id: document.getElementById('priceId').value || 'price_test'
+                                }
+                            }]
+                        }
+                    }
+                }
+            };
+            
+            showResult('webhookResult', { 
+                message: 'This is a mock webhook payload. In production, webhooks come from Stripe with proper signatures.',
+                payload: mockWebhookData 
+            }, 'info');
+            
+            // Uncomment below to actually send to webhook endpoint (will fail signature verification)
+            /*
+            const result = await apiCall('/stripe/webhook', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Stripe-Signature': 'test-signature'
+                },
+                body: JSON.stringify(mockWebhookData)
+            });
+            showResult('webhookResult', result, result.success ? 'success' : 'error');
+            */
+        }
+
+        // Auto-load configuration on page load
+        window.addEventListener('load', () => {
+            checkConfig();
+            loadPrices();
+        });
+    </script>
+</body>
+</html> 

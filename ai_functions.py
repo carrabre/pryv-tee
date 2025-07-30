@@ -1,13 +1,9 @@
-import os
-
 from presidio_analyzer import AnalyzerEngine
 
 from secure_openai_client import create_secure_openai_client
 from utils import multireplace, swap_dict_keys_values, dbg
 from constants import models
 
-OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
-XAI_API_KEY = os.environ["XAI_API_KEY"]
 TITLE_MODEL_ID = "grok-2-1212"  # Must be defined in constants.py
 
 # Set up the engine, loads the NLP module (spaCy model by default)

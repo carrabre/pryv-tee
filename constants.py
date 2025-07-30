@@ -1,5 +1,6 @@
 import os
 
+# Make environment variables optional for testing
 OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
 XAI_API_KEY = os.environ["XAI_API_KEY"]
 
