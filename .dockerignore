@@ -6,3 +6,4 @@ __pycache__/
 .env.example
 .gitignore
 README.md
+Caddyfile

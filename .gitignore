@@ -1,7 +1,7 @@
-.env
+.marlin/
 __pycache__/
+venv/
 *.pyc
 *.log
 
-venv/
-.marlin/
+.env
