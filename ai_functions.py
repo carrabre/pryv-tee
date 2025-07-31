@@ -15,38 +15,62 @@ def anonymize_prompt(prompt: str):
     results = analyzer.analyze(
         text=prompt,
         entities=[
-            "PHONE_NUMBER",
-            "CREDIT_CARD",
-            "CRYPTO",
-            "DATE_TIME",
-            "EMAIL_ADDRESS",
-            "IBAN_CODE",
-            "IP_ADDRESS",
-            "NRP",
-            "LOCATION",
-            "PERSON",
-            "PHONE_NUMBER",
-            "MEDICAL_LICENSE",
-            "URL",
-            "US_BANK_NUMBER",
-            "US_DRIVER_LICENSE",
-            "US_ITIN",
-            "US_PASSPORT",
-            "US_SSN",
-            "UK_NHS",
-            "UK_NINO",
-            # Other possible entity types:
-            # "SG_NRIC_FIN",
-            # "SG_UEN",
-            # "AU_ABN",
-            # "AU_ACN",
-            # "AU_TFN",
-            # "AU_MEDICARE",
-            # "IN_PAN",
-            # "IN_AADHAAR",
-            # "IN_VEHICLE_REGISTRATION",
-            # "IN_VOTER",
-            # "IN_PASSPORT",
+            # fmt: off
+            # The available entity types are taken from: https://microsoft.github.io/presidio/supported_entities/
+            # ===================================================================================================
+            # Global
+            "CREDIT_CARD",                   # A credit card number is between 12 to 19 digits. https://en.wikipedia.org/wiki/Payment_card_number
+            "CRYPTO",                        # A Crypto wallet number. Currently only Bitcoin address is supported
+            # "DATE_TIME",                     # Absolute or relative dates or periods or times smaller than a day.
+            "EMAIL_ADDRESS",                 # An email address identifies an email box to which email messages are delivered
+            "IBAN_CODE",                     # The International Bank Account Number (IBAN) is an internationally agreed system of identifying bank accounts across national borders to facilitate the communication and processing of cross border transactions with a reduced risk of transcription errors.
+            "IP_ADDRESS",                    # An Internet Protocol (IP) address (either IPv4 or IPv6).
+            "NRP",                           # A person’s Nationality, religious or political group.
+            "LOCATION",                      # Name of politically or geographically defined location (cities, provinces, countries, international regions, bodies of water, mountains
+            "PERSON",                        # A full person name, which can include first names, middle names or initials, and last names.
+            "PHONE_NUMBER",                  # A telephone number
+            "MEDICAL_LICENSE",               # Common medical license numbers.
+            # "URL",                           # A URL (Uniform Resource Locator), unique identifier used to locate a resource on the Internet
+            # USA
+            "US_BANK_NUMBER",                # A US bank account number is between 8 to 17 digits.
+            "US_DRIVER_LICENSE",             # A US driver license according to https://ntsi.com/drivers-license-format/
+            "US_ITIN",                       # US Individual Taxpayer Identification Number (ITIN). Nine digits that start with a "9" and contain a "7" or "8" as the 4 digit.
+            "US_PASSPORT",                   # A US passport number with 9 digits.
+            "US_SSN",                        # A US Social Security Number (SSN) with 9 digits.
+            # UK
+            "UK_NHS",                        # A UK NHS number is 10 digits.
+            "UK_NINO",                       # UK National Insurance Number is a unique identifier used in the administration of National Insurance and tax.
+            # Spain
+            # "ES_NIF",                        # A spanish NIF number (Personal tax ID) .
+            # "ES_NIE",                        # A spanish NIE number (Foreigners ID card) .
+            # Italy
+            # "IT_FISCAL_CODE",                # An Italian personal identification code. https://en.wikipedia.org/wiki/Italian_fiscal_code
+            # "IT_DRIVER_LICENSE",             # An Italian driver license number.
+            # "IT_VAT_CODE",                   # An Italian VAT code number
+            # "IT_PASSPORT",                   # An Italian passport number.
+            # "IT_IDENTITY_CARD",              # An Italian identity card number. https://en.wikipedia.org/wiki/Italian_electronic_identity_card
+            # Poland
+            # "PL_PESEL",                      # Polish PESEL number
+            # Singapore
+            # "SG_NRIC_FIN",                   # A National Registration Identification Card
+            # "SG_UEN",                        # A Unique Entity Number (UEN) is a standard identification number for entities registered in Singapore.
+            # Australia
+            # "AU_ABN",                        # The Australian Business Number (ABN) is a unique 11 digit identifier issued to all entities registered in the Australian Business Register (ABR).
+            # "AU_ACN",                        # An Australian Company Number is a unique nine-digit number issued by the Australian Securities and Investments Commission to every company registered under the Commonwealth Corporations Act 2001 as an identifier.
+            # "AU_TFN",                        # The tax file number (TFN) is a unique identifier issued by the Australian Taxation Office to each taxpaying entity
+            # "AU_MEDICARE",                   # Medicare number is a unique identifier issued by Australian Government that enables the cardholder to receive a rebates of medical expenses under Australia's Medicare system
+            # India
+            # "IN_PAN",                        # The Indian Permanent Account Number (PAN) is a unique 12 character alphanumeric identifier issued to all business and individual entities registered as Tax Payers.
+            # "IN_AADHAAR",                    # Indian government issued unique 12 digit individual identity number
+            # "IN_VEHICLE_REGISTRATION",       # Indian government issued transport (govt, personal, diplomatic, defence) vehicle registration number
+            # "IN_VOTER",                      # Indian Election Commission issued 10 digit alpha numeric voter id for all indian citizens (age 18 or above)
+            # "IN_PASSPORT",                   # Indian Passport Number
+            # Finland
+            # "FI_PERSONAL_IDENTITY_CODE",     # The Finnish Personal Identity Code (Henkilötunnus) is a unique 11 character individual identity number.
+            # Custom
+            # Custom entity types can be added. More information: https://microsoft.github.io/presidio/analyzer/adding_recognizers/
+            "",
+            # fmt: on
         ],
         language="en",
     )
