@@ -179,7 +179,7 @@ def generate_title(clean_context: str, pii_replacements: dict[str, str]):
         messages=[
             {
                 "role": "system",
-                "content": "Summarize the provided context into a tiny title. Your response must be solely the title.",
+                "content": "Summarize the provided context into a tiny title. Your response must be solely the title. Do not use quotes or colons.",
             },
             {
                 "role": "user",
