@@ -1,8 +1,20 @@
 import os
+from typing import Literal
 
 # Make environment variables optional for testing
 OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
 XAI_API_KEY = os.environ["XAI_API_KEY"]
+
+PryvModelId = Literal[
+    "grok-3",
+    "gpt-4o",
+    "o3",
+    "o3-mini",
+    "grok-2-1212",
+    "gpt-4.1-nano",
+    "gpt-4.1-mini",
+    "grok-3-mini",
+]
 
 # Copied definitions from front-end repo.
 models = [

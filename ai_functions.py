@@ -1,10 +1,13 @@
+from typing import Iterable
+from openai.types.chat import ChatCompletionMessageParam
 from presidio_analyzer import AnalyzerEngine
 
 from secure_openai_client import create_secure_openai_client
 from utils import multireplace, swap_dict_keys_values, dbg
-from constants import models
+from models import PryvModelId, models
 
-TITLE_MODEL_ID = "grok-2-1212"  # Must be defined in constants.py
+TITLE_MODEL_ID: PryvModelId = "grok-2-1212"  # Must be defined in models.py
+SUMMARY_MODEL_ID: PryvModelId = "gpt-4.1-mini"  # Must be defined in models.py
 
 # Set up the engine, loads the NLP module (spaCy model by default)
 # and other PII recognizers
@@ -157,16 +160,16 @@ def stream_ai_response(clean_prompt: str, model_id: str):
     yield words
 
 
-def generate_title(clean_context: str, pii_replacements: dict[str, str]):
-    if not clean_context:
-        dbg('Gave empty "clean_context", returning placeholder title.')
-        return "New Chat"
-
+def get_ai_response(
+    model_id: PryvModelId | str,
+    messages: Iterable[ChatCompletionMessageParam],
+):
     # Find the model definition
-    model = next((model for model in models if model["id"] == TITLE_MODEL_ID), None)
+    model = next((model for model in models if model["id"] == model_id), None)
     if model == None:
-        print("Failed to find a model to generate a title.")
-        return "New Chat"
+        raise ValueError(
+            f"Model {model} is not defined in model definitions, therefore could not be used."
+        )
 
     # Use secure OpenAI client that implements network hardening playbook
     ai = create_secure_openai_client(
@@ -176,6 +179,21 @@ def generate_title(clean_context: str, pii_replacements: dict[str, str]):
 
     completion = ai.chat.completions.create(
         model=model["id"],
+        messages=messages,
+    )
+
+    response_text = completion.choices[0].message.content
+
+    return response_text
+
+
+def generate_title(clean_context: str, pii_replacements: dict[str, str]):
+    if not clean_context:
+        dbg('Gave empty "clean_context", returning placeholder title.')
+        return "New Chat"
+
+    title_text = get_ai_response(
+        model_id=TITLE_MODEL_ID,
         messages=[
             {
                 "role": "system",
@@ -188,8 +206,27 @@ def generate_title(clean_context: str, pii_replacements: dict[str, str]):
         ],
     )
 
-    title_text = completion.choices[0].message.content
-
     title_text_with_pii = multireplace(title_text, pii_replacements)
 
     return title_text_with_pii
+
+
+def generate_summary(clean_context: str, pii_replacements: dict[str, str]):
+    """Generate a summary of a longer piece of text, e.g. summarize AI response."""
+    summary_text = get_ai_response(
+        model_id=SUMMARY_MODEL_ID,
+        messages=[
+            {
+                "role": "system",
+                "content": 'Summarize the provided context into a short piece of content, one that consists strictly of one to three sentences. Include only the most significant and noteworthy information, extracting key facts and details from the context. Act from the point of view of a good friend who remembers the conversation that we just had, starting off with "Previously, we talked about".',
+            },
+            {
+                "role": "user",
+                "content": clean_context,
+            },
+        ],
+    )
+
+    summary_text_with_pii = multireplace(summary_text, pii_replacements)
+
+    return summary_text_with_pii

@@ -58,6 +58,7 @@ if STRIPE_SECRET_KEY:
 def setup_pinata():
     groups_to_ensure = {
         "PNT_CHAT_MSGS_GROUP_ID": "chat_msgs",
+        "PNT_CHATS_GROUP_ID": "chats",
         "PNT_CHAT_HISTORIES_GROUP_ID": "chat_histories",
         "PNT_USER_SUBSCRIPTIONS_GROUP_ID": "user_subscriptions",
     }
@@ -139,6 +140,7 @@ def get_chat(user_id: str, chat_id: str):
             "keyvalues[user_id]": user_id,
             "keyvalues[chat_id]": chat_id,
             "order": "ASC",
+            "limit": 999,  # Capped to 10 by default
         },
     )
 
@@ -184,8 +186,10 @@ def update_chat_history(
     if (
         not isinstance(user_id, str)
         or not isinstance(chat_id, str)
+        or not isinstance(clean_context, str)
         or len(user_id) < MIN_USER_ID_LENGTH
         or len(chat_id) < MIN_UUID_LENGTH
+        or not clean_context
     ):
         raise ValueError("Invalid parameters.")
 

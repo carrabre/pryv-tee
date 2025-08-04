@@ -1,5 +1,4 @@
 import json
-import os
 
 from flask import (
     Flask,
@@ -12,7 +11,7 @@ from flask import (
 )
 from flask_cors import CORS
 
-from ai_functions import anonymize_prompt, stream_ai_response
+from ai_functions import anonymize_prompt, generate_summary, stream_ai_response
 from pinata import (
     delete_chat,
     delete_chat_history,
@@ -34,6 +33,7 @@ from utils import (
     DEBUG,
     MAX_TEXT_PROMPT_LENGTH,
     MIN_CREATION_TIME,
+    MIN_MESSAGE_LENGTH_FOR_SUMMARY,
     MIN_USER_ID_LENGTH,
     MIN_UUID_LENGTH,
     camelize_dict,
@@ -166,63 +166,96 @@ def create_app():
                 chat_id,
             )
 
+        analysis = anonymize_prompt(user_message_content)
+        clean_prompt = analysis["clean_prompt"]
+        user_prompt = user_message_content if no_pii_redaction else clean_prompt
+        pii_replacements = analysis["pii_replacements"]
+
+        assistant_message_id = generate_uuid()
+        assistant_message_parts = []
+
         def ndjson_response():
-            assistant_message_id = generate_uuid()
-            analysis = anonymize_prompt(user_message_content)
-            yield json.dumps(
-                {
-                    "analysis": camelize_dict(analysis),
-                    "assistantMessageId": assistant_message_id,
-                }
-            ) + "\n"
+            try:
+                yield json.dumps(
+                    {
+                        "analysis": camelize_dict(analysis),
+                        "assistantMessageId": assistant_message_id,
+                    }
+                ) + "\n"
 
-            clean_prompt = analysis["clean_prompt"]
-            user_prompt = user_message_content if no_pii_redaction else clean_prompt
-            pii_replacements = analysis["pii_replacements"]
+                # Stream AI response using secure client (implements network hardening)
+                for words in stream_ai_response(user_prompt, model_id):
+                    assistant_message_parts.extend(words)
+                    yield json.dumps({"w": words}) + "\n"
 
-            message_parts = []
-
-            # Stream AI response using secure client (implements network hardening)
-            for words in stream_ai_response(user_prompt, model_id):
-                message_parts.extend(words)
-                yield json.dumps({"w": words}) + "\n"
-
-            # Make of clean AI response, the complete message with PII
-            message = " ".join(message_parts)
-            message_with_pii = multireplace(
-                text=message,
-                rep=pii_replacements,
-            )
-
-            assistant_message = {
-                "id": assistant_message_id,
-                "content": message_with_pii,
-                "role": "assistant",
-                "createdAt": now(),
-            }
-
-            # Save the new message onto IPFS
-            if not no_save:
-                save_chat_message(
-                    assistant_message,
-                    user_id,
-                    chat_id,
+                # Make the complete message with PII
+                message = " ".join(assistant_message_parts)
+                message_with_pii = multireplace(
+                    text=message,
+                    rep=pii_replacements,
                 )
 
-            # Make or update a chat history entry
-            update_chat_history(
-                user_id,
-                chat_id,
-                clean_context=clean_prompt,
-                pii_replacements=pii_replacements,
-            )
+                summary = message
+                if len(message) >= MIN_MESSAGE_LENGTH_FOR_SUMMARY:
+                    summary = generate_summary(
+                        clean_context=message,
+                        pii_replacements=pii_replacements,
+                    )
 
-            yield json.dumps(
-                {
-                    "complete": True,
-                    "assistantMessage": assistant_message,
+                assistant_message = {
+                    "id": assistant_message_id,
+                    "content": message_with_pii,
+                    "summary": summary,
+                    "role": "assistant",
+                    "createdAt": now(),
                 }
-            ) + "\n"
+
+                # Save the new assistant message onto IPFS
+                if not no_save:
+                    save_chat_message(
+                        assistant_message,
+                        user_id,
+                        chat_id,
+                    )
+
+                # Make or update a chat history entry
+                update_chat_history(
+                    user_id,
+                    chat_id,
+                    clean_context=clean_prompt,
+                    pii_replacements=pii_replacements,
+                )
+
+                yield json.dumps(
+                    {
+                        "complete": True,
+                        "assistantMessage": assistant_message,
+                    }
+                ) + "\n"
+            except GeneratorExit:
+                # Client disconnected mid-stream
+
+                # Make the complete message with PII
+                message = " ".join(assistant_message_parts)
+                message_with_pii = multireplace(
+                    text=message,
+                    rep=pii_replacements,
+                )
+                assistant_message = {
+                    "id": assistant_message_id,
+                    "content": message_with_pii,
+                    "role": "assistant",
+                    "createdAt": now(),
+                }
+
+                if not no_save:
+                    save_chat_message(
+                        assistant_message,
+                        user_id,
+                        chat_id,
+                    )
+            except Exception as e:
+                raise e
 
         return Response(
             stream_with_context(ndjson_response()),
