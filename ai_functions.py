@@ -141,7 +141,7 @@ def stream_ai_response(clean_prompt: str, model_id: str, context: str | None):
 
     if context:
         # Make sure context isn't too big
-        context = context[:600]  # Rough cutting it
+        context = context[-600:]  # Rough cutting it
         # Insert in between what was talked about before
         messages.insert(1, {"role": "assistant", "content": context})
 
@@ -226,7 +226,7 @@ def generate_summary(clean_context: str, pii_replacements: dict[str, str]):
         messages=[
             {
                 "role": "system",
-                "content": 'Summarize the provided context into a short piece of content, one that consists strictly of one to three sentences. Include only the most significant and noteworthy information, extracting key facts and details from the context. Act from the point of view of a good friend who remembers the conversation that we just had, starting off with "Previously, we talked about".',
+                "content": 'Summarize the provided context into a short piece of content, one that consists strictly of one to two sentences. Include only the most significant and noteworthy information, extracting key facts and details from the context. Act from the point of view of a good friend who remembers the conversation that we just had, starting off with "Previously, we talked about".',
             },
             {
                 "role": "user",

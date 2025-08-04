@@ -260,7 +260,7 @@ def create_app():
                     "createdAt": now(),
                 }
 
-                if not no_save:
+                if not no_save and message_with_pii:
                     save_chat_message(
                         assistant_message,
                         user_id,
