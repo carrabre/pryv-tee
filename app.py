@@ -38,9 +38,6 @@ from utils import (
     MIN_UUID_LENGTH,
     camelize_dict,
     dbg,
-    generate_uuid,
-    multireplace,
-    now,
 )
 
 if DEBUG:
@@ -364,13 +361,18 @@ def create_app():
         """Check if user has active subscription."""
         user_id = request.args.get("userId")
 
+        print(f"[DEBUG] 🔍 Subscription status check for: {user_id}")
+
         if not user_id:
+            print(f"[DEBUG] ❌ No userId provided")
             return {"error": "userId is required."}, 400
 
         try:
             status = check_user_has_active_subscription(user_id)
+            print(f"[DEBUG] ✅ Status result: {status}")
             return status, 200
         except Exception as e:
+            print(f"[DEBUG] ❌ Status check error: {str(e)}")
             return {"error": str(e)}, 400
 
     @app.get("/subscription-details")
@@ -401,117 +403,456 @@ def create_app():
 
         json_data = request.get_json(silent=True) or {}
 
+        # Force debug logging to see what's happening
+        print(
+            f"[DEBUG] 🛒 Creating checkout session for user: {json_data.get('userId')}, price: {json_data.get('priceId')}"
+        )
+
         if "userId" not in json_data or "priceId" not in json_data:
+            print(f"[DEBUG] ❌ Missing required fields: {json_data}")
             return {"error": "userId and priceId are required."}, 400
 
         try:
-            # Create checkout session with Stripe
+            # Create checkout session with Stripe - LOCALHOST SUCCESS FIRST
             session_data = {
                 "payment_method_types[0]": "card",
                 "line_items[0][price]": json_data["priceId"],
                 "line_items[0][quantity]": "1",
                 "mode": "subscription",
                 "success_url": f"{request.host_url}success?session_id={{CHECKOUT_SESSION_ID}}",
-                "cancel_url": f"{request.host_url}cancel",
+                "cancel_url": "https://pryv.xyz/chat?payment=cancelled",
                 "metadata[user_id]": json_data["userId"],
             }
+
+            print(f"[DEBUG] 📤 Sending request to Stripe with redirects to pryv.xyz")
 
             response = stripe_httpx.post(
                 f"{STRIPE_API_BASE}/checkout/sessions", data=session_data
             )
 
+            print(f"[DEBUG] 📥 Stripe response: {response.status_code}")
+
             if response.status_code == 200:
                 session = response.json()
+                print(f"[DEBUG] ✅ Session created: {session.get('id')}")
                 return {"sessionId": session["id"], "url": session["url"]}, 200
             else:
+                print(
+                    f"[DEBUG] ❌ Stripe error: {response.status_code} - {response.text}"
+                )
                 return {
                     "error": "Failed to create checkout session",
                     "details": response.text,
                 }, 400
 
         except Exception as e:
+            print(f"[DEBUG] ❌ Exception: {str(e)}")
             return {"error": str(e)}, 400
 
     @app.get("/success")
     def checkout_success():
-        """Checkout success page"""
+        """Enhanced checkout success page that auto-stores subscription"""
         session_id = request.args.get("session_id")
+
+        # Force debug logging regardless of DEBUG setting
+        print(f"[DEBUG] 🎉 SUCCESS PAGE HIT - Session ID: {session_id}")
+        print(f"[DEBUG] 🔍 DEBUG mode: {DEBUG}")
+        print(
+            f"[DEBUG] 🔍 Environment FLASK_DEBUG: {os.environ.get('FLASK_DEBUG', 'NOT_SET')}"
+        )
+
+        # Auto-store subscription for localhost testing
+        if session_id:
+            print(f"[DEBUG] 🔄 Attempting auto-storage for session: {session_id}")
+            try:
+                from pinata import (
+                    stripe_httpx,
+                    STRIPE_API_BASE,
+                    save_user_subscription,
+                    get_subscription_from_stripe,
+                )
+
+                print(f"[DEBUG] 📤 Fetching session from Stripe...")
+                response = stripe_httpx.get(
+                    f"{STRIPE_API_BASE}/checkout/sessions/{session_id}"
+                )
+
+                print(f"[DEBUG] 📥 Session fetch response: {response.status_code}")
+
+                if response.status_code == 200:
+                    session = response.json()
+                    user_id = session["metadata"].get("user_id")
+                    subscription_id = session.get("subscription")
+
+                    print(
+                        f"[DEBUG] 📋 Session data - User: {user_id}, Subscription: {subscription_id}"
+                    )
+
+                    if user_id and subscription_id:
+                        print(
+                            f"[DEBUG] 💾 Fetching subscription details from Stripe..."
+                        )
+
+                        subscription_details = get_subscription_from_stripe(
+                            subscription_id
+                        )
+                        print(
+                            f"[DEBUG] 📋 Subscription details: {subscription_details.get('status') if subscription_details else 'FAILED'}"
+                        )
+
+                        if subscription_details:
+                            print(f"[DEBUG] 💾 Saving to IPFS...")
+                            result = save_user_subscription(
+                                user_id=user_id,
+                                subscription_id=subscription_id,
+                                status=subscription_details["status"],
+                                webhook_data=subscription_details,
+                            )
+                            print(f"[DEBUG] ✅ IPFS save result: {result}")
+                        else:
+                            print(f"[DEBUG] ❌ Could not get subscription details")
+                    else:
+                        print(
+                            f"[DEBUG] ⚠️ Missing data - User: {bool(user_id)}, Sub: {bool(subscription_id)}"
+                        )
+                else:
+                    print(f"[DEBUG] ❌ Session fetch failed: {response.status_code}")
+
+            except Exception as e:
+                print(f"[DEBUG] ❌ Auto-storage error: {str(e)}")
+                import traceback
+
+                print(f"[DEBUG] 🔍 Full traceback: {traceback.format_exc()}")
+        else:
+            print(f"[DEBUG] ⚠️ No session_id provided")
+
         return f"""
             <html>
-                <head><title>Payment Successful</title></head>
+                <head>
+                    <title>Payment Successful</title>
+                    <script>
+                        // Auto redirect to pryv.xyz after 3 seconds
+                        setTimeout(function() {{
+                            window.location.href = 'https://pryv.xyz/chat?payment=success&session_id={session_id}';
+                        }}, 3000);
+                    </script>
+                </head>
                 <body style='font-family: sans-serif; max-width: 600px; margin: 50px auto; text-align: center;'>
                     <h1>✅ Payment Successful!</h1>
                     <p>Your subscription has been activated.</p>
                     <p><small>Session ID: {session_id}</small></p>
-                    <a href="/stripe-test">← Back to Test Page</a>
+                    <p>Redirecting to chat in 3 seconds...</p>
+                    <a href="https://pryv.xyz/chat?payment=success&session_id={session_id}">Continue to Chat →</a>
                 </body>
             </html>
         """
 
     @app.get("/cancel")
     def checkout_cancel():
-        """Checkout cancel page"""
+        """Checkout cancel page with redirect to pryv.xyz"""
         return """
             <html>
-                <head><title>Payment Cancelled</title></head>
+                <head>
+                    <title>Payment Cancelled</title>
+                    <script>
+                        // Auto redirect to pryv.xyz after 3 seconds
+                        setTimeout(function() {
+                            window.location.href = 'https://pryv.xyz/chat?payment=cancelled';
+                        }, 3000);
+                    </script>
+                </head>
                 <body style='font-family: sans-serif; max-width: 600px; margin: 50px auto; text-align: center;'>
                     <h1>❌ Payment Cancelled</h1>
                     <p>Your subscription was not activated.</p>
-                    <a href="/stripe-test">← Back to Test Page</a>
+                    <p>Redirecting to chat in 3 seconds...</p>
+                    <a href="https://pryv.xyz/chat?payment=cancelled">← Back to Chat</a>
                 </body>
             </html>
         """
 
     @app.post("/stripe/webhook")
     def stripe_webhook():
-        """Handle Stripe webhooks to track subscription changes."""
+        """Enhanced webhook handler for immediate IPFS storage of subscription data."""
         payload = request.get_data()
         signature = request.headers.get("Stripe-Signature")
 
         if not signature:
+            dbg("Webhook rejected: Missing Stripe signature")
             return {"error": "Missing Stripe signature."}, 400
 
-        if not verify_webhook_signature(payload, signature):
+        # Skip signature verification in development mode for testing
+        if not DEBUG and not verify_webhook_signature(payload, signature):
+            dbg("Webhook rejected: Invalid signature")
             return {"error": "Invalid signature."}, 400
 
         try:
             event = json.loads(payload)
-            dbg("Received Stripe webhook", event["type"])
+            event_type = event["type"]
+            dbg(
+                "🔔 Received Stripe webhook",
+                {"type": event_type, "id": event.get("id")},
+            )
 
-            if event["type"] == "customer.subscription.created":
+            # Handle checkout completion - fires immediately when payment succeeds
+            if event_type == "checkout.session.completed":
+                session = event["data"]["object"]
+                user_id = session["metadata"].get("user_id")
+
+                if user_id and session["mode"] == "subscription":
+                    dbg(
+                        "💳 Processing completed checkout for subscription",
+                        {"user_id": user_id, "session_id": session["id"]},
+                    )
+
+                    # Get the subscription ID from the session
+                    subscription_id = session.get("subscription")
+                    if subscription_id:
+                        # Fetch subscription details from Stripe to store complete data
+                        try:
+                            subscription_details = get_subscription_from_stripe(
+                                subscription_id
+                            )
+                            save_user_subscription(
+                                user_id=user_id,
+                                subscription_id=subscription_id,
+                                status=subscription_details["status"],
+                                webhook_data=subscription_details,
+                            )
+                            dbg(
+                                "✅ Subscription immediately saved to IPFS",
+                                {
+                                    "user_id": user_id,
+                                    "subscription_id": subscription_id,
+                                },
+                            )
+                        except Exception as e:
+                            dbg(
+                                "⚠️ Failed to fetch subscription details, will save when subscription.created fires",
+                                str(e),
+                            )
+
+            # Handle subscription creation - backup in case checkout.session.completed missed it
+            elif event_type == "customer.subscription.created":
                 subscription = event["data"]["object"]
                 user_id = subscription["metadata"].get("user_id")
 
                 if user_id:
+                    dbg(
+                        "📝 Processing subscription creation",
+                        {"user_id": user_id, "subscription_id": subscription["id"]},
+                    )
                     save_user_subscription(
                         user_id=user_id,
                         subscription_id=subscription["id"],
                         status=subscription["status"],
                         webhook_data=subscription,
                     )
+                    dbg(
+                        "✅ Subscription creation saved to IPFS",
+                        {"user_id": user_id, "subscription_id": subscription["id"]},
+                    )
 
-            elif event["type"] == "customer.subscription.updated":
+            # Handle subscription updates (status changes, renewals, etc.)
+            elif event_type == "customer.subscription.updated":
                 subscription = event["data"]["object"]
                 user_id = subscription["metadata"].get("user_id")
 
                 if user_id:
+                    dbg(
+                        "🔄 Processing subscription update",
+                        {
+                            "user_id": user_id,
+                            "subscription_id": subscription["id"],
+                            "status": subscription["status"],
+                        },
+                    )
                     save_user_subscription(
                         user_id=user_id,
                         subscription_id=subscription["id"],
                         status=subscription["status"],
                         webhook_data=subscription,
                     )
+                    dbg(
+                        "✅ Subscription update saved to IPFS",
+                        {"user_id": user_id, "status": subscription["status"]},
+                    )
 
-            elif event["type"] == "customer.subscription.deleted":
+            # Handle subscription cancellation/deletion
+            elif event_type == "customer.subscription.deleted":
                 subscription = event["data"]["object"]
                 user_id = subscription["metadata"].get("user_id")
 
                 if user_id:
+                    dbg(
+                        "🗑️ Processing subscription deletion",
+                        {"user_id": user_id, "subscription_id": subscription["id"]},
+                    )
                     remove_user_subscription(user_id)
+                    dbg("✅ Subscription removed from IPFS", {"user_id": user_id})
 
-            return {"status": "success"}, 200
+            # Handle invoice payment events (for recurring payments)
+            elif event_type == "invoice.payment_succeeded":
+                invoice = event["data"]["object"]
+                subscription_id = invoice.get("subscription")
+
+                if subscription_id:
+                    # Update subscription status to ensure it's marked as active
+                    try:
+                        subscription_details = get_subscription_from_stripe(
+                            subscription_id
+                        )
+                        user_id = subscription_details["metadata"].get("user_id")
+
+                        if user_id:
+                            dbg(
+                                "💰 Processing successful payment for subscription",
+                                {
+                                    "user_id": user_id,
+                                    "subscription_id": subscription_id,
+                                },
+                            )
+                            save_user_subscription(
+                                user_id=user_id,
+                                subscription_id=subscription_id,
+                                status=subscription_details["status"],
+                                webhook_data=subscription_details,
+                            )
+                            dbg(
+                                "✅ Payment success updated in IPFS",
+                                {"user_id": user_id},
+                            )
+                    except Exception as e:
+                        dbg("⚠️ Failed to process payment success", str(e))
+
+            # Handle failed payments
+            elif event_type == "invoice.payment_failed":
+                invoice = event["data"]["object"]
+                subscription_id = invoice.get("subscription")
+
+                if subscription_id:
+                    try:
+                        subscription_details = get_subscription_from_stripe(
+                            subscription_id
+                        )
+                        user_id = subscription_details["metadata"].get("user_id")
+
+                        if user_id:
+                            dbg(
+                                "❌ Processing failed payment for subscription",
+                                {
+                                    "user_id": user_id,
+                                    "subscription_id": subscription_id,
+                                },
+                            )
+                            save_user_subscription(
+                                user_id=user_id,
+                                subscription_id=subscription_id,
+                                status=subscription_details["status"],
+                                webhook_data=subscription_details,
+                            )
+                            dbg(
+                                "✅ Payment failure updated in IPFS",
+                                {"user_id": user_id},
+                            )
+                    except Exception as e:
+                        dbg("⚠️ Failed to process payment failure", str(e))
+
+            else:
+                dbg("ℹ️ Unhandled webhook event type", event_type)
+
+            return {"status": "success", "event_type": event_type}, 200
+
+        except json.JSONDecodeError as e:
+            dbg("❌ Webhook JSON decode error", str(e))
+            return {"error": "Invalid JSON payload"}, 400
         except Exception as e:
-            dbg("Webhook error", str(e))
+            dbg("❌ Webhook processing error", str(e))
+            return {"error": str(e)}, 500
+
+    @app.post("/stripe/webhook/test")
+    def test_webhook():
+        """Test endpoint to manually trigger webhook processing for development."""
+        if not DEBUG:
+            return {"error": "Test webhook only available in debug mode"}, 403
+
+        json_data = request.get_json(silent=True) or {}
+        user_id = json_data.get("userId", "test-user-12345678")
+
+        # Simulate a checkout.session.completed event
+        mock_event = {
+            "type": "checkout.session.completed",
+            "data": {
+                "object": {
+                    "id": f"cs_test_{int(time.time())}",
+                    "mode": "subscription",
+                    "subscription": f"sub_test_{int(time.time())}",
+                    "metadata": {"user_id": user_id},
+                    "customer": f"cus_test_{int(time.time())}",
+                }
+            },
+        }
+
+        try:
+            # Process the mock event
+            session = mock_event["data"]["object"]
+            subscription_id = session["subscription"]
+
+            # Create mock subscription data
+            mock_subscription = {
+                "id": subscription_id,
+                "status": "active",
+                "current_period_start": int(time.time()),
+                "current_period_end": int(time.time()) + (30 * 24 * 60 * 60),  # 30 days
+                "metadata": {"user_id": user_id},
+                "items": {
+                    "data": [{"price": {"id": "price_1RnaLJ1N0mY0y9UX6w1QmANL"}}]
+                },
+            }
+
+            save_user_subscription(
+                user_id=user_id,
+                subscription_id=subscription_id,
+                status="active",
+                webhook_data=mock_subscription,
+            )
+
+            dbg(
+                "🧪 Test webhook processed successfully",
+                {"user_id": user_id, "subscription_id": subscription_id},
+            )
+
+            return {
+                "status": "success",
+                "message": "Test subscription created and saved to IPFS",
+                "user_id": user_id,
+                "subscription_id": subscription_id,
+            }, 200
+
+        except Exception as e:
+            dbg("❌ Test webhook error", str(e))
+            return {"error": str(e)}, 500
+
+    @app.get("/stripe/user-data/<user_id>")
+    def get_user_stripe_data(user_id):
+        """Get complete Stripe data for a user from IPFS."""
+        print(f"[DEBUG] 🔍 Getting user data for: {user_id}")
+
+        try:
+            subscription_data = get_user_subscription(user_id)
+            print(f"[DEBUG] 📋 Retrieved data: {subscription_data}")
+
+            result = {
+                "user_id": user_id,
+                "subscription": subscription_data,
+                "has_active_subscription": bool(
+                    subscription_data
+                    and subscription_data.get("status") in ["active", "trialing"]
+                ),
+            }
+
+            return result, 200
+        except Exception as e:
+            print(f"[DEBUG] ❌ User data error: {str(e)}")
             return {"error": str(e)}, 400
 
     # ============================================================================
