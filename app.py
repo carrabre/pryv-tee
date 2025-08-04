@@ -105,6 +105,7 @@ def create_app():
     # CHAT ENDPOINTS
     # ============================================================================
 
+    # region POST /prompt
     @app.post("/prompt")
     def prompt():
         json_data = request.get_json(silent=True) or {}
@@ -154,6 +155,12 @@ def create_app():
         ):
             return {"error": "Invalid parameters."}, 400
 
+        # Optional variables
+        context = json_data["context"]
+
+        if not isinstance(context, str):
+            context = None
+
         # Testing variables
         no_save = json_data.get("noSave", False)
         no_pii_redaction = json_data.get("noPiiRedaction", False)
@@ -184,7 +191,7 @@ def create_app():
                 ) + "\n"
 
                 # Stream AI response using secure client (implements network hardening)
-                for words in stream_ai_response(user_prompt, model_id):
+                for words in stream_ai_response(user_prompt, model_id, context):
                     assistant_message_parts.extend(words)
                     yield json.dumps({"w": words}) + "\n"
 
@@ -202,10 +209,15 @@ def create_app():
                         pii_replacements=pii_replacements,
                     )
 
+                summary_with_pii = multireplace(
+                    text=summary,
+                    rep=pii_replacements,
+                )
+
                 assistant_message = {
                     "id": assistant_message_id,
                     "content": message_with_pii,
-                    "summary": summary,
+                    "summary": summary_with_pii,
                     "role": "assistant",
                     "createdAt": now(),
                 }
@@ -262,6 +274,7 @@ def create_app():
             mimetype="application/x-ndjson",
         )
 
+    # region GET /chat
     @app.get("/chat")
     def get_c():
         user_id = request.args.get("userId")

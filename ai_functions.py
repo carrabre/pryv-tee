@@ -112,7 +112,7 @@ def anonymize_prompt(prompt: str):
     }
 
 
-def stream_ai_response(clean_prompt: str, model_id: str):
+def stream_ai_response(clean_prompt: str, model_id: str, context: str | None):
     # Find the model definition
     model = next((model for model in models if model["id"] == model_id), None)
     if model == None:
@@ -127,20 +127,28 @@ def stream_ai_response(clean_prompt: str, model_id: str):
     buffer = ""
     minBufferLengthForManip = 33
 
+    messages: Iterable[ChatCompletionMessageParam] = [
+        {
+            "role": "system",
+            # "content": "The prompt may include labels such as <PERSON_1>, <LOCATION_2>, ..., <EMAIL_ADDRESS_99> etc. This is not sensetive information but rather representation of it; keep these placeholders intact!",
+            "content": "PII placeholders are not sensetive information but rather representations of it; keep these placeholders intact! Do NOT make up your own placeholders; you are allowed to use only the ones that the user has mentioned.",
+        },
+        {
+            "role": "user",
+            "content": clean_prompt,
+        },
+    ]
+
+    if context:
+        # Make sure context isn't too big
+        context = context[:600]  # Rough cutting it
+        # Insert in between what was talked about before
+        messages.insert(1, {"role": "assistant", "content": context})
+
     # Configure streaming with secure client
     with ai.chat.completions.stream(
         model=model["id"],
-        messages=[
-            {
-                "role": "system",
-                # "content": "The prompt may include labels such as <PERSON_1>, <LOCATION_2>, ..., <EMAIL_ADDRESS_99> etc. This is not sensetive information but rather representation of it; keep these placeholders intact!",
-                "content": "PII placeholders are not sensetive information but rather representations of it; keep these placeholders intact! Do NOT make up your own placehodlers; you are allowed to use only the ones that the user has mentioned.",
-            },
-            {
-                "role": "user",
-                "content": clean_prompt,
-            },
-        ],
+        messages=messages,
     ) as stream:
         for event in stream:
             if event.type == "content.delta":
