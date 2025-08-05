@@ -44,6 +44,7 @@ from utils import (
     multireplace,
     now,
 )
+from crypto_functions import verify_signature, salt_wallet_address
 
 if DEBUG:
     from dotenv import load_dotenv
@@ -102,6 +103,33 @@ def create_app():
     def serve_playbook():
         """Serve the network hardening playbook documentation"""
         return send_file("network-hardening-playbook.md", mimetype="text/markdown")
+
+    # ============================================================================
+    # USER ENDPOINTS
+    # ============================================================================
+
+    @app.get("/user-hash")
+    def get_uh():
+        wallet_address = request.args.get("walletAddress")
+        message = request.args.get("message")
+        signature = request.args.get("signature")
+
+        if (
+            not isinstance(wallet_address, str)
+            or not isinstance(message, str)
+            or not isinstance(signature, str)
+        ):
+            return {"error": "Missing or invalid parameters."}, 400
+
+        is_verified = verify_signature(message, signature, wallet_address)
+        dbg("is_verified", is_verified)
+
+        if not is_verified:
+            return {"error": "Failed to verify."}, 403
+
+        user_hash = salt_wallet_address(wallet_address)
+
+        return {"userHash": user_hash}, 200
 
     # ============================================================================
     # CHAT ENDPOINTS

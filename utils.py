@@ -5,6 +5,7 @@ import uuid
 import time
 
 DEBUG = os.environ.get("FLASK_DEBUG", "0") == "1"
+
 MAX_TEXT_PROMPT_LENGTH = 4096
 MIN_USER_ID_LENGTH = 10
 MIN_UUID_LENGTH = 10

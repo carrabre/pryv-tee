@@ -8,3 +8,4 @@ requests==2.31.0
 stripe==11.1.0
 pydash==8.0.5
 python-dotenv==1.1.1
+web3==7.13.0
