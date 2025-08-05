@@ -14,6 +14,9 @@ PNT_UPLOADS_BASE_URL = "https://uploads.pinata.cloud/v3"
 PNT_GATEWAY_HOST = os.environ["PNT_GATEWAY_HOST"]
 PNT_JWT = os.environ["PNT_JWT"]
 PNT_NETWORK = "private"  # "private" or "public"
+PNT_CHAT_FILE_NAME = "chat.json"
+PNT_CHAT_HISTORY_FILE_NAME = "chat-history.json"
+PNT_STRIPE_SUB_FILE_NAME = "stripe-subscription.json"
 
 # Stripe configuration
 STRIPE_SECRET_KEY = os.environ.get("STRIPE_SECRET_KEY")
@@ -57,7 +60,6 @@ if STRIPE_SECRET_KEY:
 
 def setup_pinata():
     groups_to_ensure = {
-        "PNT_CHAT_MSGS_GROUP_ID": "chat_msgs",
         "PNT_CHATS_GROUP_ID": "chats",
         "PNT_CHAT_HISTORIES_GROUP_ID": "chat_histories",
         "PNT_USER_SUBSCRIPTIONS_GROUP_ID": "user_subscriptions",
@@ -97,30 +99,36 @@ def setup_pinata():
             current_app.config[var] = group_id
 
 
-def save_chat_message(message: dict, user_id: str, chat_id: str):
+def save_chat(chat: list[dict], user_id: str, chat_id: str, old_file_id: str = None):
     if (
-        not isinstance(message, dict)
-        or "id" not in message
-        or "content" not in message
-        or "role" not in message
-        or "createdAt" not in message
-        or not isinstance(user_id, str)
+        not isinstance(user_id, str)
         or not isinstance(chat_id, str)
         or len(user_id) < MIN_USER_ID_LENGTH
         or len(chat_id) < MIN_UUID_LENGTH
     ):
         raise ValueError("Invalid parameters.")
 
-    dbg("Saving message onto IPFS", message)
+    for message in chat:
+        if (
+            not isinstance(message, dict)
+            or "id" not in message
+            or "content" not in message
+            or "role" not in message
+            or "createdAt" not in message
+        ):
+            raise ValueError("Invalid parameters.")
 
-    save_json(
-        message,
+    dbg(f"Replacing chat (has {len(chat)} messages) on IPFS")
+
+    return replace_json(
+        json_data=chat,
         form_data={
             "network": PNT_NETWORK,
-            "group_id": current_app.config["PNT_CHAT_MSGS_GROUP_ID"],
+            "group_id": current_app.config["PNT_CHATS_GROUP_ID"],
             "keyvalues": json.dumps({"user_id": user_id, "chat_id": chat_id}),
-            "name": "chat-msg.json",
+            "name": PNT_CHAT_FILE_NAME,
         },
+        old_file_id=old_file_id,
     )
 
 
@@ -136,23 +144,29 @@ def get_chat(user_id: str, chat_id: str):
     res = secure_httpx.get(
         f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
         params={
-            "group": current_app.config["PNT_CHAT_MSGS_GROUP_ID"],
+            "group": current_app.config["PNT_CHATS_GROUP_ID"],
             "keyvalues[user_id]": user_id,
             "keyvalues[chat_id]": chat_id,
-            "order": "ASC",
-            "limit": 999,  # Capped to 10 by default
+            "order": "DESC",
         },
     )
 
-    data = res.json()["data"]
+    files = res.json()["data"]["files"]
 
-    chat = []
-    for file in data["files"]:
-        cid = file["cid"]
-        chat_msg = get_json_from_cid(cid)
-        chat.append(chat_msg)
+    main_file_count = 1
+    if len(files) > main_file_count:
+        dbg(
+            f"Found more than 1 file for chat messages ({len(files)} files); user_id={user_id}, chat_id={chat_id}"
+        )
 
-    return chat
+    if len(files) < main_file_count:
+        dbg(f"Did not find chat messages; chat_id={chat_id}")
+        return ([], None)
+
+    file = files[0]
+    chat = get_json_from_cid(file["cid"])
+
+    return (chat, file["id"])
 
 
 def delete_chat(chat_id: str):
@@ -202,7 +216,7 @@ def update_chat_history(
         "network": PNT_NETWORK,
         "group_id": current_app.config["PNT_CHAT_HISTORIES_GROUP_ID"],
         "keyvalues": json.dumps({"user_id": user_id}),
-        "name": "chat-history.json",
+        "name": PNT_CHAT_HISTORY_FILE_NAME,
     }
 
     if file is None:
@@ -234,7 +248,7 @@ def update_chat_history(
             replace_json(
                 chat_history,
                 form_data=form_data,
-                file_id=file["id"],
+                old_file_id=file["id"],
             )
         # Otherwise, add a whole new entry
         if not chat_history_item:
@@ -248,7 +262,7 @@ def update_chat_history(
             replace_json(
                 chat_history,
                 form_data=form_data,
-                file_id=file["id"],
+                old_file_id=file["id"],
             )
 
 
@@ -315,9 +329,9 @@ def remove_from_chat_history(user_id: str, chat_id: str):
             "network": PNT_NETWORK,
             "group_id": current_app.config["PNT_CHAT_HISTORIES_GROUP_ID"],
             "keyvalues": json.dumps({"user_id": user_id}),
-            "name": "chat-history.json",
+            "name": PNT_CHAT_HISTORY_FILE_NAME,
         },
-        file_id=file["id"],
+        old_file_id=file["id"],
     )
 
 
@@ -379,18 +393,21 @@ def save_json(json_data: dict, form_data: dict):
     )
 
 
-def replace_json(json_data: dict, form_data: dict, file_id: str):
+def replace_json(json_data: dict, form_data: dict, old_file_id: str = None):
     # Upload the new JSON
     if json_data:  # Upload only non-empty JSONs
         save_res = save_json(json_data=json_data, form_data=form_data)
+        save_file_id: str = save_res.json()["data"]["id"]
         dbg(f"Save new json", save_res.status_code)
 
     # Delete the old JSON
-    if not json_data or save_res.status_code == 200:
+    if (not json_data or save_res.status_code == 200) and old_file_id:
         delete_res = secure_httpx.delete(
-            f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file_id}"
+            f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{old_file_id}"
         )
         dbg(f"Delete old json", delete_res.status_code)
+
+    return save_file_id if (json_data and save_res.status_code == 200) else None
 
 
 # ============================================================================
@@ -447,9 +464,9 @@ def save_user_subscription(
                 "network": PNT_NETWORK,
                 "group_id": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
                 "keyvalues": json.dumps({"user_id": user_id}),
-                "name": "subscription.json",
+                "name": PNT_STRIPE_SUB_FILE_NAME,
             },
-            file_id=existing_file["id"],
+            old_file_id=existing_file["id"],
         )
     else:
         # Create new record
@@ -459,7 +476,7 @@ def save_user_subscription(
                 "network": PNT_NETWORK,
                 "group_id": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
                 "keyvalues": json.dumps({"user_id": user_id}),
-                "name": "subscription.json",
+                "name": PNT_STRIPE_SUB_FILE_NAME,
             },
         )
 

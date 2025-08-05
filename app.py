@@ -20,7 +20,8 @@ from pinata import (
     get_chat,
     get_chat_history,
     remove_from_chat_history,
-    save_chat_message,
+    save_chat,
+    save_json,
     setup_pinata,
     update_chat_history,
     save_user_subscription,
@@ -122,7 +123,6 @@ def create_app():
             return {"error": "Missing or invalid parameters."}, 400
 
         is_verified = verify_signature(message, signature, wallet_address)
-        dbg("is_verified", is_verified)
 
         if not is_verified:
             return {"error": "Failed to verify."}, 403
@@ -195,12 +195,17 @@ def create_app():
         no_save = json_data.get("noSave", False)
         no_pii_redaction = json_data.get("noPiiRedaction", False)
 
+        # Get chat
+        (chat, old_chat_file_id) = get_chat(user_id, chat_id)
+
         # Save user message
         if not no_save:
-            save_chat_message(
-                user_message,
+            chat.append(user_message)
+            old_chat_file_id = save_chat(
+                chat,
                 user_id,
                 chat_id,
+                old_chat_file_id,
             )
 
         analysis = anonymize_prompt(user_message_content)
@@ -211,7 +216,7 @@ def create_app():
         assistant_message_id = generate_uuid()
         assistant_message_parts = []
 
-        def ndjson_response():
+        def ndjson_response(old_chat_file_id: str | None = None):
             try:
                 yield json.dumps(
                     {
@@ -254,10 +259,12 @@ def create_app():
 
                 # Save the new assistant message onto IPFS
                 if not no_save:
-                    save_chat_message(
-                        assistant_message,
+                    chat.append(assistant_message)
+                    old_chat_file_id = save_chat(
+                        chat,
                         user_id,
                         chat_id,
+                        old_chat_file_id,
                     )
 
                 # Make or update a chat history entry
@@ -291,16 +298,18 @@ def create_app():
                 }
 
                 if not no_save and message_with_pii:
-                    save_chat_message(
-                        assistant_message,
+                    chat.append(assistant_message)
+                    old_chat_file_id = save_chat(
+                        chat,
                         user_id,
                         chat_id,
+                        old_chat_file_id,
                     )
             except Exception as e:
                 raise e
 
         return Response(
-            stream_with_context(ndjson_response()),
+            stream_with_context(ndjson_response(old_chat_file_id)),
             mimetype="application/x-ndjson",
         )
 
@@ -309,22 +318,23 @@ def create_app():
     def get_c():
         user_id = request.args.get("userId")
         chat_id = request.args.get("chatId")
-        return get_chat(user_id, chat_id)
+        (chat, _) = get_chat(user_id, chat_id)
+        return chat
 
-    @app.post("/chat")
-    def post_c():
-        # Practically, all of this endpoint is already done via POST /prompt
-
-        json_data = request.get_json(silent=True) or {}
-        message = json_data["message"]
-        user_id = json_data["userId"]
-        chat_id = json_data["chatId"]
-        save_chat_message(
-            message,
-            user_id,
-            chat_id,
-        )
-        return "", 204
+    # @app.post("/chat")
+    # def post_c():
+    #     # Practically, all of this endpoint is already done via POST /prompt
+    #
+    #     json_data = request.get_json(silent=True) or {}
+    #     message = json_data["message"]
+    #     user_id = json_data["userId"]
+    #     chat_id = json_data["chatId"]
+    #     save_chat_message(
+    #         message,
+    #         user_id,
+    #         chat_id,
+    #     )
+    #     return "", 204
 
     @app.delete("/chat")
     def delete_c():
@@ -350,25 +360,25 @@ def create_app():
         user_id = request.args.get("userId")
         return get_chat_history(user_id)
 
-    @app.patch("/chat-history")
-    def patch_ch():
-        # Practically, this endpoint is already fulfilled
-        # in POST /prompt and DELETE /chat
-
-        json_data = request.get_json(silent=True) or {}
-        user_id = json_data["userId"]
-        chat_id = json_data["chatId"]
-        action = json_data["action"]
-
-        if action not in ("add", "remove"):
-            raise ValueError("action must be 'add' or 'remove'")
-
-        if action == "add":
-            update_chat_history(user_id, chat_id)
-        elif action == "remove":
-            remove_from_chat_history(user_id, chat_id)
-
-        return "", 204
+    # @app.patch("/chat-history")
+    # def patch_ch():
+    #     # Practically, this endpoint is already fulfilled
+    #     # in POST /prompt and DELETE /chat
+    #
+    #     json_data = request.get_json(silent=True) or {}
+    #     user_id = json_data["userId"]
+    #     chat_id = json_data["chatId"]
+    #     action = json_data["action"]
+    #
+    #     if action not in ("add", "remove"):
+    #         raise ValueError("action must be 'add' or 'remove'")
+    #
+    #     if action == "add":
+    #         update_chat_history(user_id, chat_id)
+    #     elif action == "remove":
+    #         remove_from_chat_history(user_id, chat_id)
+    #
+    #     return "", 204
 
     @app.delete("/chat-history")
     def delete_ch():
@@ -901,15 +911,6 @@ def create_app():
         data = None
         user_id = "0xa9sd80i2kd90w"
         chat_id = "ash98as-as9d0asj-asd9a0sn-asdsa"
-        # populate_with_chat_msgs()
-        # data = save_chat_message()
-        # data = get_chat(user_id, chat_id)
-        # data = get_all_files()
-        # delete_chat(chat_id)
-        # add_to_chat_history(user_id, chat_id)
-        # remove_chat_from_history(user_id, chat_id)
-        # data = get_chat_history(user_id)
-        # data = get_all_files()
         return data if data is not None else {}, 200
 
     # TEMP ROUTE
