@@ -219,7 +219,7 @@ def generate_title(clean_context: str, pii_replacements: dict[str, str]):
     return title_text_with_pii
 
 
-def generate_summary(clean_context: str, pii_replacements: dict[str, str]):
+def generate_summary(clean_context: str):
     """Generate a summary of a longer piece of text, e.g. summarize AI response."""
     summary_text = get_ai_response(
         model_id=SUMMARY_MODEL_ID,
@@ -235,6 +235,4 @@ def generate_summary(clean_context: str, pii_replacements: dict[str, str]):
         ],
     )
 
-    summary_text_with_pii = multireplace(summary_text, pii_replacements)
-
-    return summary_text_with_pii
+    return summary_text

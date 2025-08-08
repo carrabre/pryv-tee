@@ -21,7 +21,6 @@ from pinata import (
     get_chat_history,
     remove_from_chat_history,
     save_chat,
-    save_json,
     setup_pinata,
     update_chat_history,
     save_user_subscription,
@@ -60,9 +59,9 @@ def create_app():
     with app.app_context():
         setup_pinata()
 
-    # ============================================================================
+    # =========================================================================
     # HTML ENDPOINTS
-    # ============================================================================
+    # =========================================================================
 
     @app.route("/")
     def index():
@@ -105,9 +104,9 @@ def create_app():
         """Serve the network hardening playbook documentation"""
         return send_file("network-hardening-playbook.md", mimetype="text/markdown")
 
-    # ============================================================================
+    # =========================================================================
     # USER ENDPOINTS
-    # ============================================================================
+    # =========================================================================
 
     @app.get("/user-hash")
     def get_uh():
@@ -131,9 +130,9 @@ def create_app():
 
         return {"userHash": user_hash}, 200
 
-    # ============================================================================
+    # =========================================================================
     # CHAT ENDPOINTS
-    # ============================================================================
+    # =========================================================================
 
     # region POST /prompt
     @app.post("/prompt")
@@ -239,20 +238,19 @@ def create_app():
 
                 summary = message
                 if len(message) >= MIN_MESSAGE_LENGTH_FOR_SUMMARY:
-                    summary = generate_summary(
-                        clean_context=message,
-                        pii_replacements=pii_replacements,
-                    )
+                    summary = generate_summary(message)
 
-                summary_with_pii = multireplace(
-                    text=summary,
-                    rep=pii_replacements,
-                )
+                # Probably never to put with PII, retain placeholders
+                # (it's an internally used variable anyways)
+                # summary_with_pii = multireplace(
+                #     text=summary,
+                #     rep=pii_replacements,
+                # )
 
                 assistant_message = {
                     "id": assistant_message_id,
                     "content": message_with_pii,
-                    "summary": summary_with_pii,
+                    "summary": summary,
                     "role": "assistant",
                     "createdAt": now(),
                 }
@@ -386,9 +384,9 @@ def create_app():
         delete_chat_history(user_id)
         return "", 204
 
-    # ============================================================================
+    # =========================================================================
     # STRIPE SUBSCRIPTION ENDPOINTS
-    # ============================================================================
+    # =========================================================================
 
     @app.get("/stripe/prices")
     def get_price_ids():
@@ -898,9 +896,9 @@ def create_app():
             print(f"[DEBUG] ❌ User data error: {str(e)}")
             return {"error": str(e)}, 400
 
-    # ============================================================================
+    # =========================================================================
     # DEV ENDPOINTS
-    # ============================================================================
+    # =========================================================================
 
     # TEMP ROUTE
     @app.route("/temp")
@@ -926,9 +924,9 @@ def create_app():
 
         return render_template("stripe_test.html")
 
-    # ============================================================================
+    # =========================================================================
     # PRIVACY
-    # ============================================================================
+    # =========================================================================
 
     # Security headers middleware based on network-hardening-playbook.md
     @app.after_request
