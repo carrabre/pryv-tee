@@ -1,16 +1,25 @@
-services:
-  caddy-server:
-    image: aniket711/dns_caddy_service:arm64
-    init: true
-    network_mode: host
-    restart: unless-stopped
-    env_file: "/init-params/.env.caddy"
-    volumes:
-      - /app/ecdsa.sec:/app/ecdsa.sec
-      - /init-params/Caddyfile:/etc/caddy/caddy_config/Caddyfile
+version: "3.9"
 
+services:
   pryv-server:
     image: kd0010/pryv-dev-1:arm64
     network_mode: host
     restart: unless-stopped
     env_file: "/init-params/.env"
+    expose:
+      - "5000"
+    networks:
+      - web
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /init-params/Caddyfile:/etc/caddy/Caddyfile
+      - /init-params/caddy_data:/data
+      - /init-params/caddy_config:/config
+    networks:
+      - web
