@@ -83,17 +83,16 @@ deactivate
 * **For a set amount of time**
 
     ```bash
-    oyster-cvm deploy --instance-type r6g.xlarge --wallet-private-key <wallet_private_key> --duration-in-minutes <minutes> --docker-compose docker-compose.yml --init-params "Caddyfile:0:0:file:./Caddyfile" --init-params ".env:1:1:file:./.env"
+    oyster-cvm deploy --instance-type r6g.xlarge --wallet-private-key <wallet_private_key> --duration-in-minutes <minutes> --docker-compose docker-compose.yml --init-params "Caddyfile:0:0:file:./Caddyfile" --init-params ".env.caddy:0:0:file:./.env.caddy" --init-params ".env:1:1:file:./.env"
     ```
 
 * **Debug mode** *⚠️ .env file contents do not get encrypted*
 
     ```bash
-    oyster-cvm deploy --wallet-private-key <wallet_private_key> --duration-in-minutes <minutes> --docker-compose docker-compose.yml --init-params ".env:1:0:file:./.env" --instance-type r6g.xlarge --debug
+    oyster-cvm deploy --instance-type r6g.xlarge --wallet-private-key <wallet_private_key> --duration-in-minutes <minutes> --docker-compose docker-compose.yml --init-params "Caddyfile:0:0:file:./Caddyfile" --init-params ".env.caddy:0:0:file:./.env.caddy" --init-params ".env:1:0:file:./.env" --debug
     ```
 
 ### 3. Check Deployment
-
 
 ```bash
 oyster-cvm list --address <wallet_address>
