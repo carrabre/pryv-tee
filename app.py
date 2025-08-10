@@ -39,7 +39,6 @@ from utils import (
     MIN_MESSAGE_LENGTH_FOR_SUMMARY,
     MIN_USER_ID_LENGTH,
     MIN_UUID_LENGTH,
-    camelize_dict,
     dbg,
     generate_uuid,
     make_pii_placeholder,
@@ -228,7 +227,6 @@ def create_app():
                 existing_placeholder_types.get(ph_type, 0),
                 nr,
             )
-        dbg("existing_placeholder_types", existing_placeholder_types)
         #
         # Next, merge new PII parameters with pii_parameters, in the proper way,
         # and modify prompt if necessary.
@@ -269,7 +267,7 @@ def create_app():
             try:
                 yield json.dumps(
                     {
-                        "analysis": camelize_dict(analysis),
+                        "piiParameters": pii_parameters,
                         "assistantMessageId": assistant_message_id,
                     }
                 ) + "\n"
@@ -308,7 +306,6 @@ def create_app():
                 # Save the new assistant message onto IPFS
                 if not no_save:
                     chat["messages"].append(assistant_message)
-                    chat["pii_parameters"]
                     old_chat_file_id = save_chat(
                         chat,
                         user_id,
