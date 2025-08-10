@@ -7,6 +7,13 @@ import os
 from dotenv import load_dotenv
 from flask import Flask, request
 
+from pinata import (
+    STRIPE_BASIC_PRICE_ID,
+    STRIPE_PRO_PRICE_ID,
+    STRIPE_SECRET_KEY,
+    STRIPE_WEBHOOK_SECRET,
+)
+
 # Load environment variables
 load_dotenv()
 
@@ -57,8 +64,8 @@ def env_check():
 @app.route("/stripe/prices")
 def get_stripe_prices():
     """Test endpoint for Stripe prices"""
-    basic_price = os.environ.get("STRIPE_BASIC_PRICE_ID")
-    pro_price = os.environ.get("STRIPE_PRO_PRICE_ID")
+    basic_price = STRIPE_BASIC_PRICE_ID
+    pro_price = STRIPE_PRO_PRICE_ID
 
     prices = {}
     if basic_price:
@@ -88,8 +95,8 @@ def subscription_status():
 @app.route("/test-stripe-config")
 def test_stripe_config():
     """Test Stripe configuration"""
-    stripe_key = os.environ.get("STRIPE_SECRET_KEY")
-    webhook_secret = os.environ.get("STRIPE_WEBHOOK_SECRET")
+    stripe_key = STRIPE_SECRET_KEY
+    webhook_secret = STRIPE_WEBHOOK_SECRET
 
     return {
         "stripe_key_configured": bool(stripe_key),
@@ -103,8 +110,8 @@ def test_stripe_config():
             )
         ),
         "webhook_secret_configured": bool(webhook_secret),
-        "basic_price_id": os.environ.get("STRIPE_BASIC_PRICE_ID"),
-        "pro_price_id": os.environ.get("STRIPE_PRO_PRICE_ID"),
+        "basic_price_id": STRIPE_BASIC_PRICE_ID,
+        "pro_price_id": STRIPE_PRO_PRICE_ID,
     }
 
 

@@ -19,10 +19,11 @@ PNT_CHAT_HISTORY_FILE_NAME = "chat-history.json"
 PNT_STRIPE_SUB_FILE_NAME = "stripe-subscription.json"
 
 # Stripe configuration
-STRIPE_SECRET_KEY = os.environ.get("STRIPE_SECRET_KEY")
 STRIPE_API_BASE = "https://api.stripe.com/v1"
+STRIPE_SECRET_KEY = os.environ.get("STRIPE_SECRET_KEY")
 STRIPE_BASIC_PRICE_ID = os.environ.get("STRIPE_BASIC_PRICE_ID")
 STRIPE_PRO_PRICE_ID = os.environ.get("STRIPE_PRO_PRICE_ID")
+STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET")
 
 # Validate Stripe configuration
 if not STRIPE_SECRET_KEY:
@@ -609,7 +610,7 @@ def remove_user_subscription(user_id: str):
 
 def verify_webhook_signature(payload: bytes, signature: str) -> bool:
     """Verify Stripe webhook signature."""
-    webhook_secret = os.environ.get("STRIPE_WEBHOOK_SECRET")
+    webhook_secret = STRIPE_WEBHOOK_SECRET
     if not webhook_secret:
         raise ValueError("STRIPE_WEBHOOK_SECRET not configured")
 
