@@ -99,7 +99,7 @@ def setup_pinata():
             current_app.config[var] = group_id
 
 
-def save_chat(chat: list[dict], user_id: str, chat_id: str, old_file_id: str = None):
+def save_chat(chat: dict, user_id: str, chat_id: str, old_file_id: str = None):
     if (
         not isinstance(user_id, str)
         or not isinstance(chat_id, str)
@@ -108,7 +108,10 @@ def save_chat(chat: list[dict], user_id: str, chat_id: str, old_file_id: str = N
     ):
         raise ValueError("Invalid parameters.")
 
-    for message in chat:
+    if "messages" not in chat or "pii_parameters" not in chat:
+        raise ValueError("Invalid chat structure.")
+
+    for message in chat["messages"]:
         if (
             not isinstance(message, dict)
             or "id" not in message
@@ -116,9 +119,9 @@ def save_chat(chat: list[dict], user_id: str, chat_id: str, old_file_id: str = N
             or "role" not in message
             or "createdAt" not in message
         ):
-            raise ValueError("Invalid parameters.")
+            raise ValueError("Invalid chat structure.")
 
-    dbg(f"Replacing chat (has {len(chat)} messages) on IPFS")
+    dbg(f"Replacing chat (has {len(chat["messages"])} messages) on IPFS")
 
     return replace_json(
         json_data=chat,
@@ -161,15 +164,15 @@ def get_chat(user_id: str, chat_id: str):
 
     if len(files) < main_file_count:
         dbg(f"Did not find chat messages; chat_id={chat_id}")
-        return ([], None)
+        return ({"messages": [], "pii_parameters": {}}, None)
 
     file = files[0]
-    chat = get_json_from_cid(file["cid"])
+    chat: dict = get_json_from_cid(file["cid"])
 
     return (chat, file["id"])
 
 
-def delete_chat(chat_id: str):
+def delete_chat(user_id: str, chat_id: str):
     if not isinstance(chat_id, str) or len(chat_id) < MIN_UUID_LENGTH:
         raise ValueError("Invalid parameters.")
 
@@ -178,6 +181,7 @@ def delete_chat(chat_id: str):
         f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
         params={
             "keyvalues[chat_id]": chat_id,
+            "keyvalues[user_id]": user_id,
         },
     )
     files = get_res.json()["data"]["files"]
@@ -195,7 +199,7 @@ def update_chat_history(
     user_id: str,
     chat_id: str,
     clean_context: str = None,
-    pii_replacements: dict[str, str] = None,
+    pii_parameters: dict[str, str] = None,
 ):
     if (
         not isinstance(user_id, str)
@@ -223,7 +227,7 @@ def update_chat_history(
         # Create a new chat history
         chat_history_item = {
             "id": chat_id,
-            "title": generate_title(clean_context, pii_replacements),
+            "title": generate_title(clean_context, pii_parameters),
             "createdAt": current_time,
             "updatedAt": current_time,
         }
@@ -254,7 +258,7 @@ def update_chat_history(
         if not chat_history_item:
             chat_history_item = {
                 "id": chat_id,
-                "title": generate_title(clean_context, pii_replacements),
+                "title": generate_title(clean_context, pii_parameters),
                 "createdAt": current_time,
                 "updatedAt": current_time,
             }

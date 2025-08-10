@@ -1,10 +1,11 @@
 from typing import Iterable
+
 from openai.types.chat import ChatCompletionMessageParam
 from presidio_analyzer import AnalyzerEngine
 
-from secure_openai_client import create_secure_openai_client
-from utils import multireplace, swap_dict_keys_values, dbg
 from models import PryvModelId, models
+from secure_openai_client import create_secure_openai_client
+from utils import dbg, multireplace, swap_dict_keys_values
 
 TITLE_MODEL_ID: PryvModelId = "grok-2-1212"  # Must be defined in models.py
 SUMMARY_MODEL_ID: PryvModelId = "gpt-4.1-mini"  # Must be defined in models.py
@@ -108,7 +109,7 @@ def anonymize_prompt(prompt: str):
 
     return {
         "clean_prompt": clean_prompt,
-        "pii_replacements": pii_replacements,
+        "pii_parameters": pii_replacements,
     }
 
 
@@ -195,7 +196,7 @@ def get_ai_response(
     return response_text
 
 
-def generate_title(clean_context: str, pii_replacements: dict[str, str]):
+def generate_title(clean_context: str, pii_parameters: dict[str, str]):
     if not clean_context:
         dbg('Gave empty "clean_context", returning placeholder title.')
         return "New Chat"
@@ -214,7 +215,7 @@ def generate_title(clean_context: str, pii_replacements: dict[str, str]):
         ],
     )
 
-    title_text_with_pii = multireplace(title_text, pii_replacements)
+    title_text_with_pii = multireplace(title_text, pii_parameters)
 
     return title_text_with_pii
 
@@ -236,3 +237,7 @@ def generate_summary(clean_context: str):
     )
 
     return summary_text
+
+
+def merge_pii_parameters(pii_parameters: dict[str, str]):
+    """"""

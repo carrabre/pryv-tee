@@ -14,6 +14,29 @@ MIN_CID_LENGTH = 20
 MIN_MESSAGE_LENGTH_FOR_SUMMARY = 400
 
 
+dbg = (lambda *a, **k: print("[DEBUG]", *a, **k)) if DEBUG else (lambda *a, **k: None)
+
+
+def now():
+    """Returns a millisecond-timestamp of current time."""
+    return int(time.time() * 1000)
+
+
+def generate_uuid():
+    return str(uuid.uuid4())
+
+
+def swap_dict_keys_values(key_values_dict: dict[str, str]):
+    return dict((v, k) for k, v in key_values_dict.items())
+
+
+def camelize_dict(dict: dict[str, any]):
+    new_dict = {}
+    for [key, value] in dict.items():
+        new_dict[pydash.camel_case(key)] = value
+    return new_dict
+
+
 def multireplace(text: str, rep: dict[str, str]):
     """
     See also:
@@ -28,24 +51,12 @@ def multireplace(text: str, rep: dict[str, str]):
     return pattern.sub(lambda m: rep[re.escape(m.group(0))], text)
 
 
-def swap_dict_keys_values(key_values_dict: dict[str, str]):
-    return dict((v, k) for k, v in key_values_dict.items())
+def split_pii_placeholder(pii_placehoder: str):
+    parts = pii_placehoder[1:-1].split("_")
+    nr = int(parts.pop())
+    ph_type = "_".join(parts)
+    return (ph_type, nr)
 
 
-def camelize_dict(dict: dict[str, any]):
-    new_dict = {}
-    for [key, value] in dict.items():
-        new_dict[pydash.camel_case(key)] = value
-    return new_dict
-
-
-def generate_uuid():
-    return str(uuid.uuid4())
-
-
-def now():
-    """Returns a millisecond-timestamp of current time."""
-    return int(time.time() * 1000)
-
-
-dbg = (lambda *a, **k: print("[DEBUG]", *a, **k)) if DEBUG else (lambda *a, **k: None)
+def make_pii_placeholder(ph_type: str, nr: int):
+    return f"<{ph_type}_{nr}>"

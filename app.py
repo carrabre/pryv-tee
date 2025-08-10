@@ -5,30 +5,31 @@ import time
 from flask import (
     Flask,
     Response,
+    redirect,
+    render_template,
     request,
     send_file,
     stream_with_context,
-    render_template,
-    redirect,
 )
 from flask_cors import CORS
 
 from ai_functions import anonymize_prompt, generate_summary, stream_ai_response
+from crypto_functions import salt_wallet_address, verify_signature
 from pinata import (
+    check_user_has_active_subscription,
     delete_chat,
     delete_chat_history,
+    get_available_price_ids,
     get_chat,
     get_chat_history,
+    get_subscription_from_stripe,
+    get_user_subscription,
     remove_from_chat_history,
+    remove_user_subscription,
     save_chat,
+    save_user_subscription,
     setup_pinata,
     update_chat_history,
-    save_user_subscription,
-    get_user_subscription,
-    check_user_has_active_subscription,
-    get_available_price_ids,
-    get_subscription_from_stripe,
-    remove_user_subscription,
     verify_webhook_signature,
 )
 from utils import (
@@ -41,10 +42,11 @@ from utils import (
     camelize_dict,
     dbg,
     generate_uuid,
+    make_pii_placeholder,
     multireplace,
     now,
+    split_pii_placeholder,
 )
-from crypto_functions import verify_signature, salt_wallet_address
 
 if DEBUG:
     from dotenv import load_dotenv
@@ -199,7 +201,7 @@ def create_app():
 
         # Save user message
         if not no_save:
-            chat.append(user_message)
+            chat["messages"].append(user_message)
             old_chat_file_id = save_chat(
                 chat,
                 user_id,
@@ -207,10 +209,58 @@ def create_app():
                 old_chat_file_id,
             )
 
+        pii_parameters: dict[str, str] = chat["pii_parameters"]
+
         analysis = anonymize_prompt(user_message_content)
-        clean_prompt = analysis["clean_prompt"]
-        user_prompt = user_message_content if no_pii_redaction else clean_prompt
-        pii_replacements = analysis["pii_replacements"]
+        clean_prompt: str = analysis["clean_prompt"]
+        new_pii_parameters: dict[str, str] = analysis["pii_parameters"]
+
+        # Merge the new PII parameters with the pre-existing ones from chat.
+        # Take into account whether a label already exists, e.g. PERSON_1,
+        # and if it does not correspond to one and same string, alter
+        # all new mentions of already taken PII placeholder to a new one.
+        #
+        # First, create a dict of types of placeholders available and their max Nr.
+        existing_placeholder_types = {}
+        for placeholder in pii_parameters:
+            (ph_type, nr) = split_pii_placeholder(placeholder)
+            existing_placeholder_types[ph_type] = max(
+                existing_placeholder_types.get(ph_type, 0),
+                nr,
+            )
+        dbg("existing_placeholder_types", existing_placeholder_types)
+        #
+        # Next, merge new PII parameters with pii_parameters, in the proper way,
+        # and modify prompt if necessary.
+        for new_pii_placeholder, pii in new_pii_parameters.items():
+            (ph_type, _) = split_pii_placeholder(new_pii_placeholder)
+            is_new = ph_type not in existing_placeholder_types
+
+            if is_new:
+                pii_parameters[new_pii_placeholder] = pii
+            else:
+                new_label_text = ""
+
+                # Attempt to find corresponding string value
+                for existing_ph, existing_pii in pii_parameters.items():
+                    if pii.lower() == existing_pii.lower():
+                        new_label_text = existing_ph
+
+                # Make a new increment, if did not find same PII value
+                if not new_label_text:
+                    # Fix Nr.
+                    new_nr = existing_placeholder_types[ph_type] + 1
+                    new_label_text = make_pii_placeholder(ph_type, new_nr)
+
+                # Add and modify data
+                pii_parameters[new_label_text] = pii
+                clean_prompt = multireplace(
+                    clean_prompt,
+                    {new_pii_placeholder: new_label_text},
+                )
+
+        if no_pii_redaction:  # Reset hiding PII, based on DEV parameter
+            clean_prompt = user_message_content
 
         assistant_message_id = generate_uuid()
         assistant_message_parts = []
@@ -225,39 +275,40 @@ def create_app():
                 ) + "\n"
 
                 # Stream AI response using secure client (implements network hardening)
-                for words in stream_ai_response(user_prompt, model_id, context):
+                for words in stream_ai_response(clean_prompt, model_id, context):
                     assistant_message_parts.extend(words)
                     yield json.dumps({"w": words}) + "\n"
 
                 # Make the complete message with PII
-                message = " ".join(assistant_message_parts)
+                clean_message = " ".join(assistant_message_parts)
                 message_with_pii = multireplace(
-                    text=message,
-                    rep=pii_replacements,
+                    text=clean_message,
+                    rep=pii_parameters,
                 )
 
-                summary = message
-                if len(message) >= MIN_MESSAGE_LENGTH_FOR_SUMMARY:
-                    summary = generate_summary(message)
+                clean_summary = clean_message
+                if len(clean_message) >= MIN_MESSAGE_LENGTH_FOR_SUMMARY:
+                    clean_summary = generate_summary(clean_message)
 
                 # Probably never to put with PII, retain placeholders
                 # (it's an internally used variable anyways)
                 # summary_with_pii = multireplace(
                 #     text=summary,
-                #     rep=pii_replacements,
+                #     rep=pii_parameters,
                 # )
 
                 assistant_message = {
                     "id": assistant_message_id,
                     "content": message_with_pii,
-                    "summary": summary,
+                    "summary": clean_summary,
                     "role": "assistant",
                     "createdAt": now(),
                 }
 
                 # Save the new assistant message onto IPFS
                 if not no_save:
-                    chat.append(assistant_message)
+                    chat["messages"].append(assistant_message)
+                    chat["pii_parameters"]
                     old_chat_file_id = save_chat(
                         chat,
                         user_id,
@@ -270,7 +321,7 @@ def create_app():
                     user_id,
                     chat_id,
                     clean_context=clean_prompt,
-                    pii_replacements=pii_replacements,
+                    pii_parameters=pii_parameters,
                 )
 
                 yield json.dumps(
@@ -283,10 +334,10 @@ def create_app():
                 # Client disconnected mid-stream
 
                 # Make the complete message with PII
-                message = " ".join(assistant_message_parts)
+                clean_message = " ".join(assistant_message_parts)
                 message_with_pii = multireplace(
-                    text=message,
-                    rep=pii_replacements,
+                    text=clean_message,
+                    rep=pii_parameters,
                 )
                 assistant_message = {
                     "id": assistant_message_id,
@@ -296,7 +347,7 @@ def create_app():
                 }
 
                 if not no_save and message_with_pii:
-                    chat.append(assistant_message)
+                    chat["messages"].append(assistant_message)
                     old_chat_file_id = save_chat(
                         chat,
                         user_id,
@@ -348,7 +399,7 @@ def create_app():
         ):
             return {"error": "Invalid parameters."}, 400
 
-        delete_chat(chat_id)
+        delete_chat(user_id, chat_id)
         remove_from_chat_history(user_id, chat_id)
 
         return "", 204
@@ -440,7 +491,7 @@ def create_app():
     @app.post("/stripe/create-checkout-session")
     def create_checkout_session():
         """Create a Stripe checkout session securely on the server"""
-        from pinata import stripe_httpx, STRIPE_API_BASE
+        from pinata import STRIPE_API_BASE, stripe_httpx
 
         json_data = request.get_json(silent=True) or {}
 
@@ -507,10 +558,10 @@ def create_app():
             print(f"[DEBUG] 🔄 Attempting auto-storage for session: {session_id}")
             try:
                 from pinata import (
-                    stripe_httpx,
                     STRIPE_API_BASE,
-                    save_user_subscription,
                     get_subscription_from_stripe,
+                    save_user_subscription,
+                    stripe_httpx,
                 )
 
                 print(f"[DEBUG] 📤 Fetching session from Stripe...")
