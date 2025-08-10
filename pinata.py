@@ -159,7 +159,7 @@ def get_chat(user_id: str, chat_id: str):
     main_file_count = 1
     if len(files) > main_file_count:
         dbg(
-            f"Found more than 1 file for chat messages ({len(files)} files); user_id={user_id}, chat_id={chat_id}"
+            f"Found more than 1 file for single chat ({len(files)} files); user_id={user_id}, chat_id={chat_id}"
         )
 
     if len(files) < main_file_count:
