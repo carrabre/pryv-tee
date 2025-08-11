@@ -10,10 +10,11 @@ os.environ["FLASK_DEBUG"] = "1"
 os.environ["DEBUG"] = "1"
 
 from dotenv import load_dotenv
-from app import create_app
 
-# Load environment variables from .env file
+# Load environment variables from .env file BEFORE importing app (which reads env on import)
 load_dotenv()
+
+from app import create_app
 
 # Debug: Check if variables are loaded
 print(f"DEBUG: STRIPE_SECRET_KEY loaded: {'✓' if os.environ.get('STRIPE_SECRET_KEY') else '✗'}")

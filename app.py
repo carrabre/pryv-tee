@@ -456,9 +456,24 @@ def create_app():
             print(f"[DEBUG] ❌ No userId provided")
             return {"error": "userId is required."}, 400
 
+        def log_status_line(uid: str, status_obj: dict):
+            try:
+                line = f"{int(time.time()*1000)},{uid},{status_obj.get('has_subscription')},{status_obj.get('status')}\n"
+                with open("subscription_status.log", "a") as f:
+                    f.write(line)
+            except Exception as e:
+                print(f"[DEBUG] ⚠️ Failed to write status log: {e}")
+
+        # Safe default in debug when Pinata groups not initialized
+        if DEBUG and "PNT_USER_SUBSCRIPTIONS_GROUP_ID" not in app.config:
+            status = {"has_subscription": False, "status": None}
+            log_status_line(user_id, status)
+            return status, 200
+
         try:
             status = check_user_has_active_subscription(user_id)
             print(f"[DEBUG] ✅ Status result: {status}")
+            log_status_line(user_id, status)
             return status, 200
         except Exception as e:
             print(f"[DEBUG] ❌ Status check error: {str(e)}")
@@ -471,6 +486,10 @@ def create_app():
 
         if not user_id:
             return {"error": "userId is required."}, 400
+
+        # If Pinata not initialized in debug, report no subscription
+        if DEBUG and "PNT_USER_SUBSCRIPTIONS_GROUP_ID" not in app.config:
+            return {"error": "No subscription found."}, 404
 
         try:
             user_subscription = get_user_subscription(user_id)
@@ -537,6 +556,11 @@ def create_app():
         except Exception as e:
             print(f"[DEBUG] ❌ Exception: {str(e)}")
             return {"error": str(e)}, 400
+
+    # Alias route to support '/api/subscribe' used by some frontends
+    @app.post("/api/subscribe")
+    def api_subscribe_alias():
+        return create_checkout_session()
 
     @app.get("/success")
     def checkout_success():
@@ -942,6 +966,108 @@ def create_app():
             return result, 200
         except Exception as e:
             print(f"[DEBUG] ❌ User data error: {str(e)}")
+            return {"error": str(e)}, 400
+
+    @app.post("/stripe/create-portal-session")
+    def create_portal_session():
+        """Create a Stripe Billing Customer Portal session for the user.
+
+        Request JSON:
+          - userId: string (required if subscriptionId not provided)
+          - subscriptionId: string (optional, to bypass IPFS lookup)
+          - returnUrl: string (optional, where Stripe will return after managing billing)
+        """
+        from pinata import STRIPE_API_BASE, stripe_httpx
+
+        json_data = request.get_json(silent=True) or {}
+        user_id = json_data.get("userId")
+        provided_subscription_id = json_data.get("subscriptionId")
+        return_url = json_data.get("returnUrl") or "https://pryv.xyz/chat"
+
+        if not (user_id or provided_subscription_id):
+            return {"error": "userId or subscriptionId is required."}, 400
+
+        try:
+            # Determine subscription id
+            subscription_id = provided_subscription_id
+            if not subscription_id:
+                # If storage not initialized in debug, abort early with clear message
+                if DEBUG and "PNT_USER_SUBSCRIPTIONS_GROUP_ID" not in app.config:
+                    return {
+                        "error": "No stored subscription and IPFS storage not initialized. Provide subscriptionId or initialize Pinata."
+                    }, 404
+
+                user_subscription = get_user_subscription(user_id)
+                if not user_subscription:
+                    return {"error": "No subscription found for user."}, 404
+                subscription_id = user_subscription.get("subscription_id")
+
+            # Fetch subscription details to get the customer id
+            stripe_subscription = get_subscription_from_stripe(subscription_id)
+            customer_id = stripe_subscription.get("customer")
+            if not customer_id:
+                return {"error": "Stripe subscription has no customer id."}, 400
+
+            def try_create_session(configuration_id: str | None = None):
+                data = {
+                    "customer": customer_id,
+                    "return_url": return_url,
+                }
+                if configuration_id:
+                    data["configuration"] = configuration_id
+                return stripe_httpx.post(
+                    f"{STRIPE_API_BASE}/billing_portal/sessions", data=data
+                )
+
+            # First attempt without explicit configuration (will work if default is set)
+            resp = try_create_session()
+
+            # If missing configuration, ensure one exists then retry
+            if resp.status_code == 400 and "default configuration" in resp.text.lower():
+                # Try to find an existing configuration
+                list_res = stripe_httpx.get(
+                    f"{STRIPE_API_BASE}/billing_portal/configurations",
+                    params={"limit": "1"},
+                )
+                configuration_id = None
+                if list_res.status_code == 200:
+                    items = list_res.json().get("data", [])
+                    if items:
+                        configuration_id = items[0].get("id")
+
+                # Create a minimal configuration if none found
+                if not configuration_id:
+                    create_res = stripe_httpx.post(
+                        f"{STRIPE_API_BASE}/billing_portal/configurations",
+                        data={
+                            # Enable safe minimal features
+                            "features[invoice_history][enabled]": "true",
+                            "features[payment_method_update][enabled]": "true",
+                            "features[subscription_cancel][enabled]": "true",
+                            "features[subscription_cancel][mode]": "at_period_end",
+                        },
+                    )
+                    if create_res.status_code == 200:
+                        configuration_id = create_res.json().get("id")
+                    else:
+                        return {
+                            "error": "Failed to create portal configuration",
+                            "details": create_res.text,
+                        }, 400
+
+                # Retry session creation with the found/created configuration
+                resp = try_create_session(configuration_id)
+
+            if resp.status_code == 200:
+                portal = resp.json()
+                return {"url": portal.get("url")}, 200
+            else:
+                return {
+                    "error": "Failed to create portal session",
+                    "details": resp.text,
+                }, 400
+
+        except Exception as e:
             return {"error": str(e)}, 400
 
     # =========================================================================
