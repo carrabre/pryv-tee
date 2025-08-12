@@ -196,21 +196,11 @@ def create_app():
         no_save = json_data.get("noSave", False)
         no_pii_redaction = json_data.get("noPiiRedaction", False)
 
-        # Determine if Pinata groups are initialized
-        has_pinata = (
-            "PNT_CHATS_GROUP_ID" in app.config
-            and "PNT_CHAT_HISTORIES_GROUP_ID" in app.config
-        )
-
         # Get chat
-        if DEBUG and not has_pinata:
-            chat = {"messages": [], "pii_parameters": {}}
-            old_chat_file_id = None
-        else:
-            (chat, old_chat_file_id) = get_chat(user_id, chat_id)
+        (chat, old_chat_file_id) = get_chat(user_id, chat_id)
 
         # Save user message
-        if not no_save and has_pinata:
+        if not no_save:
             chat["messages"].append(user_message)
             old_chat_file_id = save_chat(
                 chat,
@@ -315,7 +305,7 @@ def create_app():
                 }
 
                 # Save the new assistant message onto IPFS
-                if not no_save and has_pinata:
+                if not no_save:
                     chat["messages"].append(assistant_message)
                     old_chat_file_id = save_chat(
                         chat,
@@ -325,13 +315,12 @@ def create_app():
                     )
 
                 # Make or update a chat history entry
-                if has_pinata:
-                    update_chat_history(
-                        user_id,
-                        chat_id,
-                        clean_context=clean_prompt,
-                        pii_parameters=pii_parameters,
-                    )
+                update_chat_history(
+                    user_id,
+                    chat_id,
+                    clean_context=clean_prompt,
+                    pii_parameters=pii_parameters,
+                )
 
                 yield json.dumps(
                     {
@@ -355,7 +344,7 @@ def create_app():
                     "createdAt": now(),
                 }
 
-                if not no_save and has_pinata and message_with_pii:
+                if not no_save and message_with_pii:
                     chat["messages"].append(assistant_message)
                     old_chat_file_id = save_chat(
                         chat,
@@ -416,9 +405,6 @@ def create_app():
     @app.get("/chat-history")
     def get_ch():
         user_id = request.args.get("userId")
-        # Return empty list if Pinata groups are not initialized in debug
-        if DEBUG and "PNT_CHAT_HISTORIES_GROUP_ID" not in app.config:
-            return []
         return get_chat_history(user_id)
 
     # @app.patch("/chat-history")
