@@ -31,7 +31,7 @@ def anonymize_prompt(prompt: str):
             "IP_ADDRESS",                    # An Internet Protocol (IP) address (either IPv4 or IPv6).
             "NRP",                           # A person’s Nationality, religious or political group.
             "LOCATION",                      # Name of politically or geographically defined location (cities, provinces, countries, international regions, bodies of water, mountains
-            "PERSON",                        # A full person name, which can include first names, middle names or initials, and last names.
+            # "PERSON",                        # A full person name, which can include first names, middle names or initials, and last names.
             "PHONE_NUMBER",                  # A telephone number
             "MEDICAL_LICENSE",               # Common medical license numbers.
             # "URL",                           # A URL (Uniform Resource Locator), unique identifier used to locate a resource on the Internet
