@@ -7,7 +7,14 @@ from flask import current_app
 
 from ai_functions import generate_title
 from secure_openai_client import SecureHTTPXClient
-from utils import MIN_CID_LENGTH, MIN_USER_ID_LENGTH, MIN_UUID_LENGTH, dbg, now
+from utils import (
+    MIN_CID_LENGTH,
+    MIN_USER_ID_LENGTH,
+    MIN_UUID_LENGTH,
+    dbg,
+    dbg_stripe,
+    now,
+)
 
 PNT_BASE_URL = "https://api.pinata.cloud/v3"
 PNT_UPLOADS_BASE_URL = "https://uploads.pinata.cloud/v3"
@@ -100,6 +107,12 @@ def setup_pinata():
             current_app.config[var] = group_id
 
 
+# ============================================================================
+# CHAT FUNCTIONS
+# ============================================================================
+# region Chat
+
+
 def save_chat(chat: dict, user_id: str, chat_id: str, old_file_id: str = None):
     if (
         not isinstance(user_id, str)
@@ -174,7 +187,12 @@ def get_chat(user_id: str, chat_id: str):
 
 
 def delete_chat(user_id: str, chat_id: str):
-    if not isinstance(chat_id, str) or len(chat_id) < MIN_UUID_LENGTH:
+    if (
+        not isinstance(user_id, str)
+        or not isinstance(chat_id, str)
+        or len(user_id) < MIN_USER_ID_LENGTH
+        or len(chat_id) < MIN_UUID_LENGTH
+    ):
         raise ValueError("Invalid parameters.")
 
     # Get all files associated with chat
@@ -360,6 +378,225 @@ def delete_chat_history(user_id: str):
     dbg("Delete chat history", delete_res.status_code)
 
 
+# ============================================================================
+# STRIPE SUBSCRIPTION TRACKING FUNCTIONS
+# ============================================================================
+# region Stripe
+
+
+def save_user_subscription(
+    user_id: str, subscription_id: str, status: str, webhook_data: dict = None
+):
+    """Save/update user subscription mapping on IPFS."""
+    if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
+        raise ValueError("Invalid user_id")
+
+    if not isinstance(subscription_id, str) or not subscription_id.startswith("sub_"):
+        raise ValueError("Invalid subscription_id")
+
+    subscription_record = {
+        "subscription_id": subscription_id,
+        "status": status,
+        "updated_at": int(time.time() * 1000),
+    }
+
+    # Add webhook data if provided
+    if webhook_data:
+        subscription_record.update(
+            {
+                "current_period_start": webhook_data.get("current_period_start"),
+                "current_period_end": webhook_data.get("current_period_end"),
+                "plan_id": (
+                    webhook_data.get("items", {})
+                    .get("data", [{}])[0]
+                    .get("price", {})
+                    .get("id")
+                    if webhook_data.get("items", {}).get("data")
+                    else None
+                ),
+            }
+        )
+
+    dbg_stripe(
+        "Saving user subscription",
+        {"user_id": user_id, "subscription_id": subscription_id},
+    )
+
+    # Check if user already has a subscription record
+    existing_file = get_user_subscription_file(user_id)
+
+    if existing_file:
+        # Update existing record
+        replace_json(
+            subscription_record,
+            form_data={
+                "network": PNT_NETWORK,
+                "group_id": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
+                "keyvalues": json.dumps({"user_id": user_id}),
+                "name": PNT_STRIPE_SUB_FILE_NAME,
+            },
+            old_file_id=existing_file["id"],
+        )
+    else:
+        # Create new record
+        save_json(
+            subscription_record,
+            form_data={
+                "network": PNT_NETWORK,
+                "group_id": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
+                "keyvalues": json.dumps({"user_id": user_id}),
+                "name": PNT_STRIPE_SUB_FILE_NAME,
+            },
+        )
+
+    return subscription_record
+
+
+def get_user_subscription(user_id: str):
+    """Get user's subscription from IPFS."""
+    dbg_stripe(f"🔍 get_user_subscription called with: {user_id}")
+
+    if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
+        dbg_stripe(f"❌ Invalid user_id in get_user_subscription")
+        raise ValueError("Invalid user_id")
+
+    dbg_stripe(f"📁 Looking for subscription file...")
+    file = get_user_subscription_file(user_id)
+    dbg_stripe(f"📁 get_user_subscription_file returned: {file}")
+
+    if file is None:
+        dbg_stripe(f"📭 No subscription file found")
+        return None
+
+    dbg_stripe(f"📋 Fetching JSON from CID: {file.get('cid')}")
+    subscription_data = get_json_from_cid(file["cid"])
+    dbg_stripe(f"📋 Subscription data from IPFS: {subscription_data}")
+    return subscription_data
+
+
+def get_user_subscription_file(user_id: str):
+    """Get the IPFS file containing user's subscription."""
+    if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
+        raise ValueError("Invalid user_id")
+
+    res = secure_httpx.get(
+        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+        params={
+            "group": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
+            "keyvalues[user_id]": user_id,
+        },
+    )
+
+    files = res.json()["data"]["files"]
+
+    if len(files) == 0:
+        return None
+
+    if len(files) > 1:
+        dbg_stripe(
+            f"Multiple subscription files found for user {user_id}, using latest"
+        )
+
+    return files[0]  # Most recent
+
+
+def get_subscription_from_stripe(subscription_id: str):
+    """Lookup subscription details from Stripe API."""
+    if not isinstance(subscription_id, str) or not subscription_id.startswith("sub_"):
+        raise ValueError("Invalid subscription_id")
+
+    response = stripe_httpx.get(f"{STRIPE_API_BASE}/subscriptions/{subscription_id}")
+
+    if response.status_code == 200:
+        return response.json()
+    else:
+        response.raise_for_status()
+
+
+def check_user_has_active_subscription(user_id: str):
+    """Check if user has an active subscription."""
+    dbg_stripe(f"🔍 check_user_has_active_subscription called with: {user_id}")
+    dbg_stripe(
+        f"📏 User ID length: {len(user_id) if isinstance(user_id, str) else 'not_string'}"
+    )
+    dbg_stripe(f"📏 MIN_USER_ID_LENGTH: {MIN_USER_ID_LENGTH}")
+
+    if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
+        dbg_stripe(f"❌ Invalid user_id validation failed")
+        raise ValueError("Invalid user_id")
+
+    user_subscription = get_user_subscription(user_id)
+    dbg_stripe(f"📋 get_user_subscription returned: {user_subscription}")
+
+    if not user_subscription:
+        dbg_stripe(f"📭 No subscription found, returning false")
+        return {"has_subscription": False, "status": None}
+
+    # Check if status indicates active subscription
+    status = user_subscription.get("status")
+    is_active = status in ["active", "trialing"]
+
+    result = {
+        "has_subscription": is_active,
+        "status": status,
+        "subscription_id": user_subscription.get("subscription_id"),
+        "expires_at": user_subscription.get("current_period_end"),
+    }
+
+    dbg_stripe(f"✅ Final subscription check result: {result}")
+    return result
+
+
+def get_available_price_ids():
+    """Get the configured price IDs."""
+    prices = {}
+
+    if STRIPE_BASIC_PRICE_ID:
+        prices["basic"] = STRIPE_BASIC_PRICE_ID
+
+    if STRIPE_PRO_PRICE_ID:
+        prices["pro"] = STRIPE_PRO_PRICE_ID
+
+    return prices
+
+
+def remove_user_subscription(user_id: str):
+    """Remove user subscription record (when cancelled/expired)."""
+    if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
+        raise ValueError("Invalid user_id")
+
+    file = get_user_subscription_file(user_id)
+
+    if file:
+        delete_res = secure_httpx.delete(
+            f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file['id']}"
+        )
+        dbg_stripe("Removed user subscription record", delete_res.status_code)
+
+
+def verify_webhook_signature(payload: bytes, signature: str) -> bool:
+    """Verify Stripe webhook signature."""
+    webhook_secret = STRIPE_WEBHOOK_SECRET
+    if not webhook_secret:
+        raise ValueError("STRIPE_WEBHOOK_SECRET not configured")
+
+    import stripe
+
+    stripe.api_key = STRIPE_SECRET_KEY
+
+    try:
+        stripe.Webhook.construct_event(payload, signature, webhook_secret)
+        return True
+    except (stripe.error.SignatureVerificationError, ValueError):
+        return False
+
+
+# ============================================================================
+# CORE FUNCTIONS
+# ============================================================================
+# region Core
+
+
 def create_file_access_link(cid: str, expires=1800):
     """
     Uses JWT to sign and allow accessing actual data behind a file.
@@ -399,11 +636,19 @@ def save_json(json_data: dict, form_data: dict):
 
 
 def replace_json(json_data: dict, form_data: dict, old_file_id: str = None):
+    save_file_id = None
+
     # Upload the new JSON
     if json_data:  # Upload only non-empty JSONs
         save_res = save_json(json_data=json_data, form_data=form_data)
         save_file_id: str = save_res.json()["data"]["id"]
         dbg(f"Save new json", save_res.status_code)
+
+    # If the following were to be true, then that means new file and old file
+    # contents are completely same, therefore do not proceed with deletion
+    # (would delete the only file that is on IPFS of this content).
+    if save_file_id and save_file_id == old_file_id:
+        return save_file_id
 
     # Delete the old JSON
     if (not json_data or save_res.status_code == 200) and old_file_id:
@@ -412,217 +657,13 @@ def replace_json(json_data: dict, form_data: dict, old_file_id: str = None):
         )
         dbg(f"Delete old json", delete_res.status_code)
 
-    return save_file_id if (json_data and save_res.status_code == 200) else None
+    return save_file_id
 
 
 # ============================================================================
-# STRIPE SUBSCRIPTION TRACKING FUNCTIONS
+# DEV FUNCTIONS
 # ============================================================================
-
-
-def save_user_subscription(
-    user_id: str, subscription_id: str, status: str, webhook_data: dict = None
-):
-    """Save/update user subscription mapping on IPFS."""
-    if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
-        raise ValueError("Invalid user_id")
-
-    if not isinstance(subscription_id, str) or not subscription_id.startswith("sub_"):
-        raise ValueError("Invalid subscription_id")
-
-    subscription_record = {
-        "subscription_id": subscription_id,
-        "status": status,
-        "updated_at": int(time.time() * 1000),
-    }
-
-    # Add webhook data if provided
-    if webhook_data:
-        subscription_record.update(
-            {
-                "current_period_start": webhook_data.get("current_period_start"),
-                "current_period_end": webhook_data.get("current_period_end"),
-                "plan_id": (
-                    webhook_data.get("items", {})
-                    .get("data", [{}])[0]
-                    .get("price", {})
-                    .get("id")
-                    if webhook_data.get("items", {}).get("data")
-                    else None
-                ),
-            }
-        )
-
-    dbg(
-        "Saving user subscription",
-        {"user_id": user_id, "subscription_id": subscription_id},
-    )
-
-    # Check if user already has a subscription record
-    existing_file = get_user_subscription_file(user_id)
-
-    if existing_file:
-        # Update existing record
-        replace_json(
-            subscription_record,
-            form_data={
-                "network": PNT_NETWORK,
-                "group_id": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
-                "keyvalues": json.dumps({"user_id": user_id}),
-                "name": PNT_STRIPE_SUB_FILE_NAME,
-            },
-            old_file_id=existing_file["id"],
-        )
-    else:
-        # Create new record
-        save_json(
-            subscription_record,
-            form_data={
-                "network": PNT_NETWORK,
-                "group_id": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
-                "keyvalues": json.dumps({"user_id": user_id}),
-                "name": PNT_STRIPE_SUB_FILE_NAME,
-            },
-        )
-
-    return subscription_record
-
-
-def get_user_subscription(user_id: str):
-    """Get user's subscription from IPFS."""
-    print(f"[DEBUG] 🔍 get_user_subscription called with: {user_id}")
-
-    if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
-        print(f"[DEBUG] ❌ Invalid user_id in get_user_subscription")
-        raise ValueError("Invalid user_id")
-
-    print(f"[DEBUG] 📁 Looking for subscription file...")
-    file = get_user_subscription_file(user_id)
-    print(f"[DEBUG] 📁 get_user_subscription_file returned: {file}")
-
-    if file is None:
-        print(f"[DEBUG] 📭 No subscription file found")
-        return None
-
-    print(f"[DEBUG] 📋 Fetching JSON from CID: {file.get('cid')}")
-    subscription_data = get_json_from_cid(file["cid"])
-    print(f"[DEBUG] 📋 Subscription data from IPFS: {subscription_data}")
-    return subscription_data
-
-
-def get_user_subscription_file(user_id: str):
-    """Get the IPFS file containing user's subscription."""
-    if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
-        raise ValueError("Invalid user_id")
-
-    res = secure_httpx.get(
-        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
-        params={
-            "group": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
-            "keyvalues[user_id]": user_id,
-        },
-    )
-
-    files = res.json()["data"]["files"]
-
-    if len(files) == 0:
-        return None
-
-    if len(files) > 1:
-        dbg(f"Multiple subscription files found for user {user_id}, using latest")
-
-    return files[0]  # Most recent
-
-
-def get_subscription_from_stripe(subscription_id: str):
-    """Lookup subscription details from Stripe API."""
-    if not isinstance(subscription_id, str) or not subscription_id.startswith("sub_"):
-        raise ValueError("Invalid subscription_id")
-
-    response = stripe_httpx.get(f"{STRIPE_API_BASE}/subscriptions/{subscription_id}")
-
-    if response.status_code == 200:
-        return response.json()
-    else:
-        response.raise_for_status()
-
-
-def check_user_has_active_subscription(user_id: str):
-    """Check if user has an active subscription."""
-    print(f"[DEBUG] 🔍 check_user_has_active_subscription called with: {user_id}")
-    print(
-        f"[DEBUG] 📏 User ID length: {len(user_id) if isinstance(user_id, str) else 'not_string'}"
-    )
-    print(f"[DEBUG] 📏 MIN_USER_ID_LENGTH: {MIN_USER_ID_LENGTH}")
-
-    if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
-        print(f"[DEBUG] ❌ Invalid user_id validation failed")
-        raise ValueError("Invalid user_id")
-
-    user_subscription = get_user_subscription(user_id)
-    print(f"[DEBUG] 📋 get_user_subscription returned: {user_subscription}")
-
-    if not user_subscription:
-        print(f"[DEBUG] 📭 No subscription found, returning false")
-        return {"has_subscription": False, "status": None}
-
-    # Check if status indicates active subscription
-    status = user_subscription.get("status")
-    is_active = status in ["active", "trialing"]
-
-    result = {
-        "has_subscription": is_active,
-        "status": status,
-        "subscription_id": user_subscription.get("subscription_id"),
-        "expires_at": user_subscription.get("current_period_end"),
-    }
-
-    print(f"[DEBUG] ✅ Final subscription check result: {result}")
-    return result
-
-
-def get_available_price_ids():
-    """Get the configured price IDs."""
-    prices = {}
-
-    if STRIPE_BASIC_PRICE_ID:
-        prices["basic"] = STRIPE_BASIC_PRICE_ID
-
-    if STRIPE_PRO_PRICE_ID:
-        prices["pro"] = STRIPE_PRO_PRICE_ID
-
-    return prices
-
-
-def remove_user_subscription(user_id: str):
-    """Remove user subscription record (when cancelled/expired)."""
-    if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
-        raise ValueError("Invalid user_id")
-
-    file = get_user_subscription_file(user_id)
-
-    if file:
-        delete_res = secure_httpx.delete(
-            f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file['id']}"
-        )
-        dbg("Removed user subscription record", delete_res.status_code)
-
-
-def verify_webhook_signature(payload: bytes, signature: str) -> bool:
-    """Verify Stripe webhook signature."""
-    webhook_secret = STRIPE_WEBHOOK_SECRET
-    if not webhook_secret:
-        raise ValueError("STRIPE_WEBHOOK_SECRET not configured")
-
-    import stripe
-
-    stripe.api_key = STRIPE_SECRET_KEY
-
-    try:
-        stripe.Webhook.construct_event(payload, signature, webhook_secret)
-        return True
-    except (stripe.error.SignatureVerificationError, ValueError):
-        return False
+# region Dev
 
 
 def get_all_files():

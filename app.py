@@ -40,6 +40,7 @@ from utils import (
     MIN_USER_ID_LENGTH,
     MIN_UUID_LENGTH,
     dbg,
+    dbg_stripe,
     generate_uuid,
     make_pii_placeholder,
     multireplace,
@@ -435,6 +436,7 @@ def create_app():
     # =========================================================================
     # STRIPE SUBSCRIPTION ENDPOINTS
     # =========================================================================
+    # region Stripe
 
     @app.get("/stripe/prices")
     def get_price_ids():
@@ -450,10 +452,10 @@ def create_app():
         """Check if user has active subscription."""
         user_id = request.args.get("userId")
 
-        print(f"[DEBUG] 🔍 Subscription status check for: {user_id}")
+        dbg_stripe(f"🔍 Subscription status check for: {user_id}")
 
         if not user_id:
-            print(f"[DEBUG] ❌ No userId provided")
+            dbg_stripe(f"❌ No userId provided")
             return {"error": "userId is required."}, 400
 
         def log_status_line(uid: str, status_obj: dict):
@@ -462,7 +464,7 @@ def create_app():
                 with open("subscription_status.log", "a") as f:
                     f.write(line)
             except Exception as e:
-                print(f"[DEBUG] ⚠️ Failed to write status log: {e}")
+                dbg_stripe(f"⚠️ Failed to write status log: {e}")
 
         # Safe default in debug when Pinata groups not initialized
         if DEBUG and "PNT_USER_SUBSCRIPTIONS_GROUP_ID" not in app.config:
@@ -472,11 +474,11 @@ def create_app():
 
         try:
             status = check_user_has_active_subscription(user_id)
-            print(f"[DEBUG] ✅ Status result: {status}")
+            dbg_stripe(f"✅ Status result: {status}")
             log_status_line(user_id, status)
             return status, 200
         except Exception as e:
-            print(f"[DEBUG] ❌ Status check error: {str(e)}")
+            dbg_stripe(f"❌ Status check error: {str(e)}")
             return {"error": str(e)}, 400
 
     @app.get("/subscription-details")
@@ -512,12 +514,12 @@ def create_app():
         json_data = request.get_json(silent=True) or {}
 
         # Force debug logging to see what's happening
-        print(
-            f"[DEBUG] 🛒 Creating checkout session for user: {json_data.get('userId')}, price: {json_data.get('priceId')}"
+        dbg_stripe(
+            f"🛒 Creating checkout session for user: {json_data.get('userId')}, price: {json_data.get('priceId')}"
         )
 
         if "userId" not in json_data or "priceId" not in json_data:
-            print(f"[DEBUG] ❌ Missing required fields: {json_data}")
+            dbg_stripe(f"❌ Missing required fields: {json_data}")
             return {"error": "userId and priceId are required."}, 400
 
         try:
@@ -532,29 +534,27 @@ def create_app():
                 "metadata[user_id]": json_data["userId"],
             }
 
-            print(f"[DEBUG] 📤 Sending request to Stripe with redirects to pryv.xyz")
+            dbg_stripe(f"📤 Sending request to Stripe with redirects to pryv.xyz")
 
             response = stripe_httpx.post(
                 f"{STRIPE_API_BASE}/checkout/sessions", data=session_data
             )
 
-            print(f"[DEBUG] 📥 Stripe response: {response.status_code}")
+            dbg_stripe(f"📥 Stripe response: {response.status_code}")
 
             if response.status_code == 200:
                 session = response.json()
-                print(f"[DEBUG] ✅ Session created: {session.get('id')}")
+                dbg_stripe(f"✅ Session created: {session.get('id')}")
                 return {"sessionId": session["id"], "url": session["url"]}, 200
             else:
-                print(
-                    f"[DEBUG] ❌ Stripe error: {response.status_code} - {response.text}"
-                )
+                dbg_stripe(f"❌ Stripe error: {response.status_code} - {response.text}")
                 return {
                     "error": "Failed to create checkout session",
                     "details": response.text,
                 }, 400
 
         except Exception as e:
-            print(f"[DEBUG] ❌ Exception: {str(e)}")
+            dbg_stripe(f"❌ Exception: {str(e)}")
             return {"error": str(e)}, 400
 
     # Alias route to support '/api/subscribe' used by some frontends
@@ -568,15 +568,15 @@ def create_app():
         session_id = request.args.get("session_id")
 
         # Force debug logging regardless of DEBUG setting
-        print(f"[DEBUG] 🎉 SUCCESS PAGE HIT - Session ID: {session_id}")
-        print(f"[DEBUG] 🔍 DEBUG mode: {DEBUG}")
-        print(
-            f"[DEBUG] 🔍 Environment FLASK_DEBUG: {os.environ.get('FLASK_DEBUG', 'NOT_SET')}"
+        dbg_stripe(f"🎉 SUCCESS PAGE HIT - Session ID: {session_id}")
+        dbg_stripe(f"🔍 DEBUG mode: {DEBUG}")
+        dbg_stripe(
+            f"🔍 Environment FLASK_DEBUG: {os.environ.get('FLASK_DEBUG', 'NOT_SET')}"
         )
 
         # Auto-store subscription for localhost testing
         if session_id:
-            print(f"[DEBUG] 🔄 Attempting auto-storage for session: {session_id}")
+            dbg_stripe(f"🔄 Attempting auto-storage for session: {session_id}")
             try:
                 from pinata import (
                     STRIPE_API_BASE,
@@ -585,59 +585,57 @@ def create_app():
                     stripe_httpx,
                 )
 
-                print(f"[DEBUG] 📤 Fetching session from Stripe...")
+                dbg_stripe(f"📤 Fetching session from Stripe...")
                 response = stripe_httpx.get(
                     f"{STRIPE_API_BASE}/checkout/sessions/{session_id}"
                 )
 
-                print(f"[DEBUG] 📥 Session fetch response: {response.status_code}")
+                dbg_stripe(f"📥 Session fetch response: {response.status_code}")
 
                 if response.status_code == 200:
                     session = response.json()
                     user_id = session["metadata"].get("user_id")
                     subscription_id = session.get("subscription")
 
-                    print(
-                        f"[DEBUG] 📋 Session data - User: {user_id}, Subscription: {subscription_id}"
+                    dbg_stripe(
+                        f"📋 Session data - User: {user_id}, Subscription: {subscription_id}"
                     )
 
                     if user_id and subscription_id:
-                        print(
-                            f"[DEBUG] 💾 Fetching subscription details from Stripe..."
-                        )
+                        dbg_stripe(f"💾 Fetching subscription details from Stripe...")
 
                         subscription_details = get_subscription_from_stripe(
                             subscription_id
                         )
-                        print(
-                            f"[DEBUG] 📋 Subscription details: {subscription_details.get('status') if subscription_details else 'FAILED'}"
+                        dbg_stripe(
+                            f"📋 Subscription details: {subscription_details.get('status') if subscription_details else 'FAILED'}"
                         )
 
                         if subscription_details:
-                            print(f"[DEBUG] 💾 Saving to IPFS...")
+                            dbg_stripe(f"💾 Saving to IPFS...")
                             result = save_user_subscription(
                                 user_id=user_id,
                                 subscription_id=subscription_id,
                                 status=subscription_details["status"],
                                 webhook_data=subscription_details,
                             )
-                            print(f"[DEBUG] ✅ IPFS save result: {result}")
+                            dbg_stripe(f"✅ IPFS save result: {result}")
                         else:
-                            print(f"[DEBUG] ❌ Could not get subscription details")
+                            dbg_stripe(f"❌ Could not get subscription details")
                     else:
-                        print(
-                            f"[DEBUG] ⚠️ Missing data - User: {bool(user_id)}, Sub: {bool(subscription_id)}"
+                        dbg_stripe(
+                            f"⚠️ Missing data - User: {bool(user_id)}, Sub: {bool(subscription_id)}"
                         )
                 else:
-                    print(f"[DEBUG] ❌ Session fetch failed: {response.status_code}")
+                    dbg_stripe(f"❌ Session fetch failed: {response.status_code}")
 
             except Exception as e:
-                print(f"[DEBUG] ❌ Auto-storage error: {str(e)}")
+                dbg_stripe(f"❌ Auto-storage error: {str(e)}")
                 import traceback
 
-                print(f"[DEBUG] 🔍 Full traceback: {traceback.format_exc()}")
+                dbg_stripe(f"🔍 Full traceback: {traceback.format_exc()}")
         else:
-            print(f"[DEBUG] ⚠️ No session_id provided")
+            dbg_stripe(f"⚠️ No session_id provided")
 
         return f"""
             <html>
@@ -690,18 +688,18 @@ def create_app():
         signature = request.headers.get("Stripe-Signature")
 
         if not signature:
-            dbg("Webhook rejected: Missing Stripe signature")
+            dbg_stripe("Webhook rejected: Missing Stripe signature")
             return {"error": "Missing Stripe signature."}, 400
 
         # Skip signature verification in development mode for testing
         if not DEBUG and not verify_webhook_signature(payload, signature):
-            dbg("Webhook rejected: Invalid signature")
+            dbg_stripe("Webhook rejected: Invalid signature")
             return {"error": "Invalid signature."}, 400
 
         try:
             event = json.loads(payload)
             event_type = event["type"]
-            dbg(
+            dbg_stripe(
                 "🔔 Received Stripe webhook",
                 {"type": event_type, "id": event.get("id")},
             )
@@ -712,7 +710,7 @@ def create_app():
                 user_id = session["metadata"].get("user_id")
 
                 if user_id and session["mode"] == "subscription":
-                    dbg(
+                    dbg_stripe(
                         "💳 Processing completed checkout for subscription",
                         {"user_id": user_id, "session_id": session["id"]},
                     )
@@ -731,7 +729,7 @@ def create_app():
                                 status=subscription_details["status"],
                                 webhook_data=subscription_details,
                             )
-                            dbg(
+                            dbg_stripe(
                                 "✅ Subscription immediately saved to IPFS",
                                 {
                                     "user_id": user_id,
@@ -739,7 +737,7 @@ def create_app():
                                 },
                             )
                         except Exception as e:
-                            dbg(
+                            dbg_stripe(
                                 "⚠️ Failed to fetch subscription details, will save when subscription.created fires",
                                 str(e),
                             )
@@ -750,7 +748,7 @@ def create_app():
                 user_id = subscription["metadata"].get("user_id")
 
                 if user_id:
-                    dbg(
+                    dbg_stripe(
                         "📝 Processing subscription creation",
                         {"user_id": user_id, "subscription_id": subscription["id"]},
                     )
@@ -760,7 +758,7 @@ def create_app():
                         status=subscription["status"],
                         webhook_data=subscription,
                     )
-                    dbg(
+                    dbg_stripe(
                         "✅ Subscription creation saved to IPFS",
                         {"user_id": user_id, "subscription_id": subscription["id"]},
                     )
@@ -771,7 +769,7 @@ def create_app():
                 user_id = subscription["metadata"].get("user_id")
 
                 if user_id:
-                    dbg(
+                    dbg_stripe(
                         "🔄 Processing subscription update",
                         {
                             "user_id": user_id,
@@ -785,7 +783,7 @@ def create_app():
                         status=subscription["status"],
                         webhook_data=subscription,
                     )
-                    dbg(
+                    dbg_stripe(
                         "✅ Subscription update saved to IPFS",
                         {"user_id": user_id, "status": subscription["status"]},
                     )
@@ -796,12 +794,14 @@ def create_app():
                 user_id = subscription["metadata"].get("user_id")
 
                 if user_id:
-                    dbg(
+                    dbg_stripe(
                         "🗑️ Processing subscription deletion",
                         {"user_id": user_id, "subscription_id": subscription["id"]},
                     )
                     remove_user_subscription(user_id)
-                    dbg("✅ Subscription removed from IPFS", {"user_id": user_id})
+                    dbg_stripe(
+                        "✅ Subscription removed from IPFS", {"user_id": user_id}
+                    )
 
             # Handle invoice payment events (for recurring payments)
             elif event_type == "invoice.payment_succeeded":
@@ -817,7 +817,7 @@ def create_app():
                         user_id = subscription_details["metadata"].get("user_id")
 
                         if user_id:
-                            dbg(
+                            dbg_stripe(
                                 "💰 Processing successful payment for subscription",
                                 {
                                     "user_id": user_id,
@@ -830,12 +830,12 @@ def create_app():
                                 status=subscription_details["status"],
                                 webhook_data=subscription_details,
                             )
-                            dbg(
+                            dbg_stripe(
                                 "✅ Payment success updated in IPFS",
                                 {"user_id": user_id},
                             )
                     except Exception as e:
-                        dbg("⚠️ Failed to process payment success", str(e))
+                        dbg_stripe("⚠️ Failed to process payment success", str(e))
 
             # Handle failed payments
             elif event_type == "invoice.payment_failed":
@@ -850,7 +850,7 @@ def create_app():
                         user_id = subscription_details["metadata"].get("user_id")
 
                         if user_id:
-                            dbg(
+                            dbg_stripe(
                                 "❌ Processing failed payment for subscription",
                                 {
                                     "user_id": user_id,
@@ -863,23 +863,23 @@ def create_app():
                                 status=subscription_details["status"],
                                 webhook_data=subscription_details,
                             )
-                            dbg(
+                            dbg_stripe(
                                 "✅ Payment failure updated in IPFS",
                                 {"user_id": user_id},
                             )
                     except Exception as e:
-                        dbg("⚠️ Failed to process payment failure", str(e))
+                        dbg_stripe("⚠️ Failed to process payment failure", str(e))
 
             else:
-                dbg("ℹ️ Unhandled webhook event type", event_type)
+                dbg_stripe("ℹ️ Unhandled webhook event type", event_type)
 
             return {"status": "success", "event_type": event_type}, 200
 
         except json.JSONDecodeError as e:
-            dbg("❌ Webhook JSON decode error", str(e))
+            dbg_stripe("❌ Webhook JSON decode error", str(e))
             return {"error": "Invalid JSON payload"}, 400
         except Exception as e:
-            dbg("❌ Webhook processing error", str(e))
+            dbg_stripe("❌ Webhook processing error", str(e))
             return {"error": str(e)}, 500
 
     @app.post("/stripe/webhook/test")
@@ -929,7 +929,7 @@ def create_app():
                 webhook_data=mock_subscription,
             )
 
-            dbg(
+            dbg_stripe(
                 "🧪 Test webhook processed successfully",
                 {"user_id": user_id, "subscription_id": subscription_id},
             )
@@ -942,17 +942,17 @@ def create_app():
             }, 200
 
         except Exception as e:
-            dbg("❌ Test webhook error", str(e))
+            dbg_stripe("❌ Test webhook error", str(e))
             return {"error": str(e)}, 500
 
     @app.get("/stripe/user-data/<user_id>")
     def get_user_stripe_data(user_id):
         """Get complete Stripe data for a user from IPFS."""
-        print(f"[DEBUG] 🔍 Getting user data for: {user_id}")
+        dbg_stripe(f"🔍 Getting user data for: {user_id}")
 
         try:
             subscription_data = get_user_subscription(user_id)
-            print(f"[DEBUG] 📋 Retrieved data: {subscription_data}")
+            dbg_stripe(f"📋 Retrieved data: {subscription_data}")
 
             result = {
                 "user_id": user_id,
@@ -965,7 +965,7 @@ def create_app():
 
             return result, 200
         except Exception as e:
-            print(f"[DEBUG] ❌ User data error: {str(e)}")
+            dbg_stripe(f"❌ User data error: {str(e)}")
             return {"error": str(e)}, 400
 
     @app.post("/stripe/create-portal-session")
@@ -1074,7 +1074,6 @@ def create_app():
     # DEV ENDPOINTS
     # =========================================================================
 
-    # TEMP ROUTE
     @app.route("/temp")
     def temp():
         if not DEBUG:
@@ -1084,11 +1083,6 @@ def create_app():
         user_id = "0xa9sd80i2kd90w"
         chat_id = "ash98as-as9d0asj-asd9a0sn-asdsa"
         return data if data is not None else {}, 200
-
-    # TEMP ROUTE
-    # @app.route("/vars")
-    # def vars():
-    #     return dict(os.environ)
 
     @app.route("/stripe-test")
     def stripe_test():

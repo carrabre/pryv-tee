@@ -5,6 +5,7 @@ import uuid
 import time
 
 DEBUG = os.environ.get("FLASK_DEBUG", "0") == "1"
+DISABLE_STRIPE_LOGS = os.environ.get("DISABLE_STRIPE_LOGS", "0") == "1"
 
 MAX_TEXT_PROMPT_LENGTH = 4096
 MIN_USER_ID_LENGTH = 10
@@ -15,6 +16,7 @@ MIN_MESSAGE_LENGTH_FOR_SUMMARY = 400
 
 
 dbg = (lambda *a, **k: print("[DEBUG]", *a, **k)) if DEBUG else (lambda *a, **k: None)
+dbg_stripe = dbg if not DISABLE_STRIPE_LOGS else (lambda *a, **k: None)
 
 
 def now():
