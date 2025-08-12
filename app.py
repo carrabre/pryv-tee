@@ -1,6 +1,7 @@
 import json
 import os
 import time
+from functools import wraps
 
 from flask import (
     Flask,
@@ -39,6 +40,8 @@ from utils import (
     MIN_MESSAGE_LENGTH_FOR_SUMMARY,
     MIN_USER_ID_LENGTH,
     MIN_UUID_LENGTH,
+    camelize_json,
+    snakeize_json,
     dbg,
     dbg_stripe,
     generate_uuid,
@@ -56,7 +59,7 @@ if DEBUG:
 
 def create_app():
     app = Flask(__name__)
-    CORS(app)  # TEMP TODO Change this later to allowing only app origin
+    CORS(app)
 
     with app.app_context():
         setup_pinata()
@@ -111,6 +114,7 @@ def create_app():
     # =========================================================================
 
     @app.get("/user-hash")
+    @proper_casings
     def get_uh():
         wallet_address = request.args.get("walletAddress")
         message = request.args.get("message")
@@ -130,7 +134,7 @@ def create_app():
 
         user_hash = salt_wallet_address(wallet_address)
 
-        return {"userHash": user_hash}, 200
+        return {"user_hash": user_hash}, 200
 
     # =========================================================================
     # CHAT ENDPOINTS
@@ -138,14 +142,13 @@ def create_app():
 
     # region POST /prompt
     @app.post("/prompt")
-    def prompt():
-        json_data = request.get_json(silent=True) or {}
-
+    @proper_casings
+    def prompt(json_data: dict):
         if (
             "message" not in json_data
-            or "modelId" not in json_data
-            or "userId" not in json_data
-            or "chatId" not in json_data
+            or "model_id" not in json_data
+            or "user_id" not in json_data
+            or "chat_id" not in json_data
         ):
             return {"error": "Missing parameters."}, 400
 
@@ -156,18 +159,18 @@ def create_app():
             or "id" not in user_message
             or "content" not in user_message
             or "role" not in user_message
-            or "createdAt" not in user_message
+            or "created_at" not in user_message
         ):
             return {"error": 'Missing parameters in "message".'}, 400
 
         user_message_id = user_message["id"]
         user_message_content = user_message["content"]
         user_message_role = user_message["role"]
-        user_message_created_at = user_message["createdAt"]
+        user_message_created_at = user_message["created_at"]
         #
-        model_id = json_data["modelId"]
-        user_id = json_data["userId"]
-        chat_id = json_data["chatId"]
+        model_id = json_data["model_id"]
+        user_id = json_data["user_id"]
+        chat_id = json_data["chat_id"]
 
         if (
             not isinstance(user_message_id, str)
@@ -187,14 +190,19 @@ def create_app():
             return {"error": "Invalid parameters."}, 400
 
         # Optional variables
-        context = json_data["context"]
-
+        context = json_data.get("context")
+        #
         if not isinstance(context, str):
             context = None
 
         # Testing variables
-        no_save = json_data.get("noSave", False)
-        no_pii_redaction = json_data.get("noPiiRedaction", False)
+        no_save = json_data.get("no_save")
+        no_pii_redaction = json_data.get("no_pii_redaction")
+        #
+        if not isinstance(no_save, bool):
+            no_save = False
+        if not isinstance(no_pii_redaction, bool):
+            no_pii_redaction = False
 
         # Get chat
         (chat, old_chat_file_id) = get_chat(user_id, chat_id)
@@ -267,10 +275,12 @@ def create_app():
         def ndjson_response(old_chat_file_id: str | None = None):
             try:
                 yield json.dumps(
-                    {
-                        "piiParameters": pii_parameters,
-                        "assistantMessageId": assistant_message_id,
-                    }
+                    camelize_json(
+                        {
+                            "pii_parameters": pii_parameters,
+                            "assistant_message_id": assistant_message_id,
+                        }
+                    )
                 ) + "\n"
 
                 # Stream AI response using secure client (implements network hardening)
@@ -301,7 +311,7 @@ def create_app():
                     "content": message_with_pii,
                     "summary": clean_summary,
                     "role": "assistant",
-                    "createdAt": now(),
+                    "created_at": now(),
                 }
 
                 # Save the new assistant message onto IPFS
@@ -323,10 +333,12 @@ def create_app():
                 )
 
                 yield json.dumps(
-                    {
-                        "complete": True,
-                        "assistantMessage": assistant_message,
-                    }
+                    camelize_json(
+                        {
+                            "complete": True,
+                            "assistant_message": assistant_message,
+                        }
+                    )
                 ) + "\n"
             except GeneratorExit:
                 # Client disconnected mid-stream
@@ -341,7 +353,7 @@ def create_app():
                     "id": assistant_message_id,
                     "content": message_with_pii,
                     "role": "assistant",
-                    "createdAt": now(),
+                    "created_at": now(),
                 }
 
                 if not no_save and message_with_pii:
@@ -362,32 +374,18 @@ def create_app():
 
     # region GET /chat
     @app.get("/chat")
+    @proper_casings
     def get_c():
         user_id = request.args.get("userId")
         chat_id = request.args.get("chatId")
         (chat, _) = get_chat(user_id, chat_id)
         return chat
 
-    # @app.post("/chat")
-    # def post_c():
-    #     # Practically, all of this endpoint is already done via POST /prompt
-    #
-    #     json_data = request.get_json(silent=True) or {}
-    #     message = json_data["message"]
-    #     user_id = json_data["userId"]
-    #     chat_id = json_data["chatId"]
-    #     save_chat_message(
-    #         message,
-    #         user_id,
-    #         chat_id,
-    #     )
-    #     return "", 204
-
     @app.delete("/chat")
-    def delete_c():
-        json_data = request.get_json(silent=True) or {}
-        user_id = json_data["userId"]
-        chat_id = json_data["chatId"]
+    @proper_casings
+    def delete_c(json_data: dict):
+        user_id = json_data.get("user_id")
+        chat_id = json_data.get("chat_id")
 
         if (
             not isinstance(user_id, str)
@@ -395,7 +393,7 @@ def create_app():
             or len(user_id) < MIN_USER_ID_LENGTH
             or len(chat_id) < MIN_UUID_LENGTH
         ):
-            return {"error": "Invalid parameters."}, 400
+            return {"error": "Missing or invalid parameters."}, 400
 
         delete_chat(user_id, chat_id)
         remove_from_chat_history(user_id, chat_id)
@@ -403,6 +401,7 @@ def create_app():
         return "", 204
 
     @app.get("/chat-history")
+    @proper_casings
     def get_ch():
         user_id = request.args.get("userId")
         return get_chat_history(user_id)
@@ -428,8 +427,13 @@ def create_app():
     #     return "", 204
 
     @app.delete("/chat-history")
-    def delete_ch():
-        user_id = request.args.get("userId")
+    @proper_casings
+    def delete_ch(json_data: dict):
+        user_id = json_data.get("user_id")
+
+        if not isinstance(user_id, str):
+            return {"error": "Missing or invalid parameters."}, 400
+
         delete_chat_history(user_id)
         return "", 204
 
@@ -1120,3 +1124,30 @@ def create_app():
         return response
 
     return app
+
+
+def proper_casings(func):
+    """
+    Wrap a endpoint function to transform all incoming json_data
+    from camelCase to snake_case, and transform any outgoing data
+    from snake_case to camelCase (POST endpoints).
+    """
+
+    @wraps(func)
+    def wrapper():
+        json_data = None
+        if request.content_type == "application/json":
+            json_data = request.get_json(silent=True) or {}
+            json_data = snakeize_json(json_data)
+            result = func(json_data)
+        else:
+            result = func()
+
+        is_response_with_data = isinstance(result, tuple)
+        if is_response_with_data:
+            (data, status_code) = result
+            result = (camelize_json(data), status_code)
+
+        return result
+
+    return wrapper

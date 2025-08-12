@@ -126,7 +126,7 @@ def stream_ai_response(clean_prompt: str, model_id: str, context: str | None):
     )
 
     buffer = ""
-    minBufferLengthForManip = 33
+    min_buffer_length_for_manip = 33
 
     messages: Iterable[ChatCompletionMessageParam] = [
         {
@@ -156,11 +156,11 @@ def stream_ai_response(clean_prompt: str, model_id: str, context: str | None):
                 buffer += event.delta
 
                 # Let buffer fill up till we get some potential words
-                if len(buffer) >= minBufferLengthForManip:
+                if len(buffer) >= min_buffer_length_for_manip:
                     words = buffer.split(" ")
                     # Hold onto last word; it could be incomplete.
-                    lastWord = words.pop() or ""
-                    buffer = lastWord
+                    last_word = words.pop() or ""
+                    buffer = last_word
                     if words:
                         yield words
 
@@ -237,7 +237,3 @@ def generate_summary(clean_context: str):
     )
 
     return summary_text
-
-
-def merge_pii_parameters(pii_parameters: dict[str, str]):
-    """"""

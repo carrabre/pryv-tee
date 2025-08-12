@@ -6,6 +6,7 @@ import time
 from flask import current_app
 
 from ai_functions import generate_title
+from data_structures import Chat, ChatHistory
 from secure_openai_client import SecureHTTPXClient
 from utils import (
     MIN_CID_LENGTH,
@@ -113,7 +114,7 @@ def setup_pinata():
 # region Chat
 
 
-def save_chat(chat: dict, user_id: str, chat_id: str, old_file_id: str = None):
+def save_chat(chat: Chat, user_id: str, chat_id: str, old_file_id: str = None):
     if (
         not isinstance(user_id, str)
         or not isinstance(chat_id, str)
@@ -131,7 +132,7 @@ def save_chat(chat: dict, user_id: str, chat_id: str, old_file_id: str = None):
             or "id" not in message
             or "content" not in message
             or "role" not in message
-            or "createdAt" not in message
+            or "created_at" not in message
         ):
             raise ValueError("Invalid chat structure.")
 
@@ -149,7 +150,7 @@ def save_chat(chat: dict, user_id: str, chat_id: str, old_file_id: str = None):
     )
 
 
-def get_chat(user_id: str, chat_id: str):
+def get_chat(user_id: str, chat_id: str) -> tuple[Chat, str | None]:
     if (
         not isinstance(user_id, str)
         or not isinstance(chat_id, str)
@@ -181,7 +182,7 @@ def get_chat(user_id: str, chat_id: str):
         return ({"messages": [], "pii_parameters": {}}, None)
 
     file = files[0]
-    chat: dict = get_json_from_cid(file["cid"])
+    chat: Chat = get_json_from_cid(file["cid"])
 
     return (chat, file["id"])
 
@@ -247,8 +248,8 @@ def update_chat_history(
         chat_history_item = {
             "id": chat_id,
             "title": generate_title(clean_context, pii_parameters),
-            "createdAt": current_time,
-            "updatedAt": current_time,
+            "created_at": current_time,
+            "updated_at": current_time,
         }
 
         save_res = save_json(
@@ -258,7 +259,7 @@ def update_chat_history(
         dbg("Create new chat history", save_res.status_code)
     else:
         # Get complete chat history from existent file
-        chat_history = get_json_from_cid(file["cid"])
+        chat_history: ChatHistory = get_json_from_cid(file["cid"])
 
         # Look if entry already exists
         chat_history_item = next(
@@ -267,7 +268,7 @@ def update_chat_history(
 
         # If found entry, update it with latest timestamp
         if chat_history_item:
-            chat_history_item["updatedAt"] = current_time
+            chat_history_item["updated_at"] = current_time
             replace_json(
                 chat_history,
                 form_data=form_data,
@@ -278,8 +279,8 @@ def update_chat_history(
             chat_history_item = {
                 "id": chat_id,
                 "title": generate_title(clean_context, pii_parameters),
-                "createdAt": current_time,
-                "updatedAt": current_time,
+                "created_at": current_time,
+                "updated_at": current_time,
             }
             chat_history.append(chat_history_item)
             replace_json(
@@ -299,7 +300,7 @@ def get_chat_history(user_id: str):
         dbg("No chat history saved, returning empty.")
         return []
 
-    chat_history: list = get_json_from_cid(file["cid"])
+    chat_history: ChatHistory = get_json_from_cid(file["cid"])
 
     return chat_history
 
@@ -341,9 +342,8 @@ def remove_from_chat_history(user_id: str, chat_id: str):
         raise ValueError("Invalid parameters.")
 
     file = get_chat_history_file(user_id)
-    chat_history = get_json_from_cid(file["cid"])
+    chat_history: ChatHistory = get_json_from_cid(file["cid"])
 
-    # Filter out the chat history item
     chat_history = [item for item in chat_history if item["id"] != chat_id]
 
     replace_json(
@@ -369,7 +369,7 @@ def delete_chat_history(user_id: str):
         return
 
     # Delete all chat messages associated with user's chats
-    chat_history = get_json_from_cid(file["cid"])
+    chat_history: ChatHistory = get_json_from_cid(file["cid"])
     for chat_id in chat_history:
         delete_chat(chat_id)
 

@@ -32,11 +32,34 @@ def swap_dict_keys_values(key_values_dict: dict[str, str]):
     return dict((v, k) for k, v in key_values_dict.items())
 
 
-def camelize_dict(dict: dict[str, any]):
-    new_dict = {}
-    for [key, value] in dict.items():
-        new_dict[pydash.camel_case(key)] = value
-    return new_dict
+def create_keyize_json(key_modifier):
+    def keyize_json(json: dict[str, any] | list[any]):
+        """Recursively camelize all keys of all dicts in any given JSON."""
+        is_dict = isinstance(json, dict)
+        new_json = {} if is_dict else [] if isinstance(json, list) else None
+        if new_json is None:
+            return json
+
+        for item_or_key in json:
+            if is_dict:
+                key = item_or_key
+                value = json[key]
+            else:
+                key = None
+                value = item_or_key
+
+            if is_dict:
+                new_json[key_modifier(key)] = keyize_json(value)
+            else:
+                new_json.append(keyize_json(value))
+
+        return new_json
+
+    return keyize_json
+
+
+camelize_json = create_keyize_json(pydash.camel_case)
+snakeize_json = create_keyize_json(pydash.snake_case)
 
 
 def multireplace(text: str, rep: dict[str, str]):

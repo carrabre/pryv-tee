@@ -1,5 +1,5 @@
 import os
-from typing import Literal
+from typing import List, Literal, TypedDict
 
 # Make environment variables optional for testing
 OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
@@ -16,8 +16,22 @@ PryvModelId = Literal[
     "grok-3-mini",
 ]
 
-# Copied definitions from front-end repo.
-models = [
+
+class PryvChatModel(TypedDict):
+    id: PryvModelId
+    name: str
+    description: str
+    provider: str
+    base_url: str
+    api_key: str
+
+
+PryvChatModels = List[PryvChatModel]
+
+
+# Should always be kept in-sync with `models.ts` in `pryv-chat-ui`,
+# except for server-side variables.
+models: PryvChatModels = [
     {
         "id": "grok-3",
         "name": "Grok 3",
