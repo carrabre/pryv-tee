@@ -1,3 +1,5 @@
+import os
+
 from typing import TypedDict
 
 from data_structures import UserTier
@@ -20,14 +22,14 @@ plans: dict[UserTier, Plan] = {
     "basic": {
         "tier": "basic",
         "max_usd_spent": 7.50,
-        "plan_id": "price_1RvQAR0wbTGYvVPERZAM3KZt",
-        "product_id": "prod_Sr8RPAvjV97Nmp",
+        "plan_id": os.environ["STRIPE_PRICE_ID_BASIC"],
+        "product_id": os.environ["STRIPE_PRODUCT_ID_BASIC"],
     },
     "pro": {
         "tier": "pro",
         "max_usd_spent": 18.75,
-        "plan_id": "price_1Rvgcc0wbTGYvVPEZoj5WOaq",
-        "product_id": "prod_SrPRiFoDmVmr6d",
+        "plan_id": os.environ["STRIPE_PRICE_ID_PRO"],
+        "product_id": os.environ["STRIPE_PRODUCT_ID_PRO"],
     },
 }
 

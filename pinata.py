@@ -16,7 +16,7 @@ from data_structures import (
     validate_user,
     validate_user_id,
 )
-from plans import get_plan_by_id
+from plans import plans, get_plan_by_id
 from secure_openai_client import SecureHTTPXClient
 from utils import (
     MIN_CID_LENGTH,
@@ -40,18 +40,22 @@ PNT_USER_FILE_NAME = "user.json"
 # Stripe configuration
 STRIPE_API_BASE = "https://api.stripe.com/v1"
 STRIPE_SECRET_KEY = os.environ.get("STRIPE_SECRET_KEY")
-STRIPE_BASIC_PRICE_ID = os.environ.get("STRIPE_BASIC_PRICE_ID")
-STRIPE_PRO_PRICE_ID = os.environ.get("STRIPE_PRO_PRICE_ID")
 STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET")
+STRIPE_PRICE_ID_BASIC = os.environ.get("STRIPE_PRICE_ID_BASIC")
+STRIPE_PRICE_ID_PRO = os.environ.get("STRIPE_PRICE_ID_PRO")
 
 # Validate Stripe configuration
 if not STRIPE_SECRET_KEY:
     print(
         "WARNING: STRIPE_SECRET_KEY not configured - Stripe functionality will be disabled"
     )
-if not STRIPE_BASIC_PRICE_ID:
+if not STRIPE_PRICE_ID_BASIC:
     print(
-        "WARNING: STRIPE_BASIC_PRICE_ID not configured - Basic pricing will be unavailable"
+        "WARNING: STRIPE_PRICE_ID_BASIC not configured - Basic pricing will be unavailable"
+    )
+if not STRIPE_PRICE_ID_PRO:
+    print(
+        "WARNING: STRIPE_PRICE_ID_PRO not configured - Pro pricing will be unavailable"
     )
 
 pinata_httpx = SecureHTTPXClient(
@@ -580,11 +584,9 @@ def get_available_price_ids():
     """Get the configured price IDs."""
     prices = {}
 
-    if STRIPE_BASIC_PRICE_ID:
-        prices["basic"] = STRIPE_BASIC_PRICE_ID
-
-    if STRIPE_PRO_PRICE_ID:
-        prices["pro"] = STRIPE_PRO_PRICE_ID
+    for plan in plans.values():
+        if plan["plan_id"]:
+            prices[plan["tier"]] = plan["plan_id"]
 
     return prices
 
