@@ -15,6 +15,21 @@ MIN_CREATION_TIME = 1753700000000  # Jul 28 2025
 MIN_CID_LENGTH = 20
 MIN_MESSAGE_LENGTH_FOR_SUMMARY = 400
 
+DEFAULT_SYSTEM_PROMPT = "PII placeholders are not sensetive information but rather representations of it; keep these placeholders intact! Do NOT make up your own placeholders; you are allowed to use only the ones that the user has mentioned."
+DEFAULT_TITLE_SYSTEM_PROMPT = "Summarize the provided context into a tiny title. Your response must be solely the title. Do not use quotes or colons."
+DEFAULT_SUMMARY_SYSTEM_PROMPT = 'Summarize the provided context into a short piece of content, one that consists strictly of one to two sentences. Include only the most significant and noteworthy information, extracting key facts and details from the context. Act from the point of view of a good friend who remembers the conversation that we just had, starting off with "Previously, we talked about".'
+#
+SYSTEM_PROMPT = os.environ.get("SYSTEM_PROMPT", DEFAULT_SYSTEM_PROMPT)
+TITLE_SYSTEM_PROMPT = os.environ.get("TITLE_SYSTEM_PROMPT", DEFAULT_TITLE_SYSTEM_PROMPT)
+SUMMARY_SYSTEM_PROMPT = os.environ.get(
+    "SUMMARY_SYSTEM_PROMPT", DEFAULT_SUMMARY_SYSTEM_PROMPT
+)
+#
+# Keep these for checking in PROD
+print(f"Using SYSTEM_PROMPT: {SYSTEM_PROMPT[:100]}...")
+print(f"Using TITLE_SYSTEM_PROMPT: {TITLE_SYSTEM_PROMPT[:100]}...")
+print(f"Using SUMMARY_SYSTEM_PROMPT: {SUMMARY_SYSTEM_PROMPT[:100]}...")
+
 
 dbg = (lambda *a, **k: print("[DEBUG]", *a, **k)) if DEBUG else (lambda *a, **k: None)
 dbg_stripe = dbg if not DISABLE_STRIPE_LOGS else (lambda *a, **k: None)

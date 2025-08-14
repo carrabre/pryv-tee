@@ -6,7 +6,14 @@ from presidio_analyzer import AnalyzerEngine
 
 from models import XAI_API_KEY, ModelId, models
 from secure_openai_client import SecureHTTPXClient, create_secure_openai_client
-from utils import dbg, multireplace, swap_dict_keys_values
+from utils import (
+    SUMMARY_SYSTEM_PROMPT,
+    SYSTEM_PROMPT,
+    TITLE_SYSTEM_PROMPT,
+    dbg,
+    multireplace,
+    swap_dict_keys_values,
+)
 
 TITLE_MODEL_ID: ModelId = "grok-2-1212"  # Must be defined in models.py
 SUMMARY_MODEL_ID: ModelId = "gpt-4.1-mini"  # Must be defined in models.py
@@ -136,8 +143,7 @@ def stream_ai_response(clean_prompt: str, model_id: ModelId, context: str | None
     messages: Iterable[ChatCompletionMessageParam] = [
         {
             "role": "system",
-            # "content": "The prompt may include labels such as <PERSON_1>, <LOCATION_2>, ..., <EMAIL_ADDRESS_99> etc. This is not sensetive information but rather representation of it; keep these placeholders intact!",
-            "content": "PII placeholders are not sensetive information but rather representations of it; keep these placeholders intact! Do NOT make up your own placeholders; you are allowed to use only the ones that the user has mentioned.",
+            "content": SYSTEM_PROMPT,
         },
         {
             "role": "user",
@@ -206,7 +212,7 @@ def generate_title(clean_context: str, pii_parameters: dict[str, str]):
         messages=[
             {
                 "role": "system",
-                "content": "Summarize the provided context into a tiny title. Your response must be solely the title. Do not use quotes or colons.",
+                "content": TITLE_SYSTEM_PROMPT,
             },
             {
                 "role": "user",
@@ -227,7 +233,7 @@ def generate_summary(clean_context: str):
         messages=[
             {
                 "role": "system",
-                "content": 'Summarize the provided context into a short piece of content, one that consists strictly of one to two sentences. Include only the most significant and noteworthy information, extracting key facts and details from the context. Act from the point of view of a good friend who remembers the conversation that we just had, starting off with "Previously, we talked about".',
+                "content": SUMMARY_SYSTEM_PROMPT,
             },
             {
                 "role": "user",
