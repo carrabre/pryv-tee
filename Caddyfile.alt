@@ -1,3 +1,0 @@
-pryv-tee.duckdns.org {
-    reverse_proxy 0.0.0.0:5000
-}
