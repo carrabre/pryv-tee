@@ -1,18 +1,26 @@
-from typing import Iterable
+from typing import Iterable, Literal
 
+import tiktoken
 from openai.types.chat import ChatCompletionMessageParam
 from presidio_analyzer import AnalyzerEngine
 
-from models import PryvModelId, models
-from secure_openai_client import create_secure_openai_client
+from models import XAI_API_KEY, ModelId, models
+from secure_openai_client import SecureHTTPXClient, create_secure_openai_client
 from utils import dbg, multireplace, swap_dict_keys_values
 
-TITLE_MODEL_ID: PryvModelId = "grok-2-1212"  # Must be defined in models.py
-SUMMARY_MODEL_ID: PryvModelId = "gpt-4.1-mini"  # Must be defined in models.py
+TITLE_MODEL_ID: ModelId = "grok-2-1212"  # Must be defined in models.py
+SUMMARY_MODEL_ID: ModelId = "gpt-4.1-mini"  # Must be defined in models.py
 
 # Set up the engine, loads the NLP module (spaCy model by default)
 # and other PII recognizers
 analyzer = AnalyzerEngine()
+
+
+ai_httpx = SecureHTTPXClient(
+    timeout=30.0,
+    verify=True,  # Always verify SSL certificates
+    follow_redirects=False,  # Don't follow redirects automatically
+)
 
 
 def anonymize_prompt(prompt: str):
@@ -113,11 +121,8 @@ def anonymize_prompt(prompt: str):
     }
 
 
-def stream_ai_response(clean_prompt: str, model_id: str, context: str | None):
-    # Find the model definition
-    model = next((model for model in models if model["id"] == model_id), None)
-    if model == None:
-        raise ValueError('Invalid "model_id".')
+def stream_ai_response(clean_prompt: str, model_id: ModelId, context: str | None):
+    model = models[model_id]
 
     # Use secure OpenAI client that implements network hardening playbook
     ai = create_secure_openai_client(
@@ -142,7 +147,7 @@ def stream_ai_response(clean_prompt: str, model_id: str, context: str | None):
 
     if context:
         # Make sure context isn't too big
-        context = context[-600:]  # Rough cutting it
+        context = context[-600:]  # Rough cutting it, last 600
         # Insert in between what was talked about before
         messages.insert(1, {"role": "assistant", "content": context})
 
@@ -170,15 +175,10 @@ def stream_ai_response(clean_prompt: str, model_id: str, context: str | None):
 
 
 def get_ai_response(
-    model_id: PryvModelId | str,
+    model_id: ModelId,
     messages: Iterable[ChatCompletionMessageParam],
 ):
-    # Find the model definition
-    model = next((model for model in models if model["id"] == model_id), None)
-    if model == None:
-        raise ValueError(
-            f"Model {model} is not defined in model definitions, therefore could not be used."
-        )
+    model = models[model_id]
 
     # Use secure OpenAI client that implements network hardening playbook
     ai = create_secure_openai_client(
@@ -237,3 +237,47 @@ def generate_summary(clean_context: str):
     )
 
     return summary_text
+
+
+def count_tokens(text: str, model_id: ModelId):
+    if model_id == "gpt-5":
+        dbg(
+            "[count_tokens] Because of how new GPT-5 is, defaulting tokenizer to that of GPT-4o"
+        )
+        model_id = "gpt-4o"
+
+    model = models[model_id]
+
+    # OpenAI model tokens can be counted locally
+    if model["provider"] == "openai":
+        enc = tiktoken.encoding_for_model(model_id)
+        return len(enc.encode(text))
+
+    # xAI provides a way to count tokens via API
+    if model["provider"] == "xai":
+        res = ai_httpx.post(
+            "https://api.x.ai/v1/tokenize-text",
+            headers={"Authorization": f"Bearer {XAI_API_KEY}"},
+            json={"text": text, "model": model_id},
+        )
+        return len(res.json()["token_ids"])
+
+    raise ValueError(f"No corresponding model found for model_id: {model_id}")
+
+
+def calculate_price_for_text(
+    text: str,
+    type: Literal["input", "output"],
+    model_id: ModelId,
+):
+    if type not in ("input", "output"):
+        raise ValueError(f'Incorrect value given for "type": {type}')
+
+    model = models[model_id]
+    token_count = count_tokens(text, model_id)
+    price = model["input_price" if type == "input" else "output_price"]
+
+    # Price is per 1M tokens
+    total_price = token_count / 1_000_000 * price
+
+    return total_price

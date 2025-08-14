@@ -6,7 +6,15 @@ import time
 from flask import current_app
 
 from ai_functions import generate_title
-from data_structures import Chat, ChatHistory
+from data_structures import (
+    Chat,
+    ChatHistory,
+    User,
+    validate_chat_id,
+    validate_user,
+    validate_user_id,
+)
+from models import ModelId
 from secure_openai_client import SecureHTTPXClient
 from utils import (
     MIN_CID_LENGTH,
@@ -25,6 +33,7 @@ PNT_NETWORK = "private"  # "private" or "public"
 PNT_CHAT_FILE_NAME = "chat.json"
 PNT_CHAT_HISTORY_FILE_NAME = "chat-history.json"
 PNT_STRIPE_SUB_FILE_NAME = "stripe-subscription.json"
+PNT_USER_FILE_NAME = "user.json"
 
 # Stripe configuration
 STRIPE_API_BASE = "https://api.stripe.com/v1"
@@ -43,13 +52,13 @@ if not STRIPE_BASIC_PRICE_ID:
         "WARNING: STRIPE_BASIC_PRICE_ID not configured - Basic pricing will be unavailable"
     )
 
-secure_httpx = SecureHTTPXClient(
+pinata_httpx = SecureHTTPXClient(
     timeout=30.0,
     verify=True,  # Always verify SSL certificates
     follow_redirects=False,  # Don't follow redirects automatically
 )
 
-secure_httpx.headers.update({"Authorization": f"Bearer {PNT_JWT}"})
+pinata_httpx.headers.update({"Authorization": f"Bearer {PNT_JWT}"})
 
 # Separate Stripe HTTP client
 stripe_httpx = SecureHTTPXClient(
@@ -72,10 +81,11 @@ def setup_pinata():
         "PNT_CHATS_GROUP_ID": "chats",
         "PNT_CHAT_HISTORIES_GROUP_ID": "chat_histories",
         "PNT_USER_SUBSCRIPTIONS_GROUP_ID": "user_subscriptions",
+        "PNT_USERS": "users",
     }
 
     # Get existing groups
-    res = secure_httpx.get(f"{PNT_BASE_URL}/groups/{PNT_NETWORK}")
+    res = pinata_httpx.get(f"{PNT_BASE_URL}/groups/{PNT_NETWORK}")
 
     if res.status_code != 200:
         print(
@@ -94,7 +104,7 @@ def setup_pinata():
 
         # Create the necessary group
         if group_id is None:
-            create_res = secure_httpx.post(
+            create_res = pinata_httpx.post(
                 f"{PNT_BASE_URL}/groups/{PNT_NETWORK}", json={"name": group_name}
             )
             if create_res.status_code == 200:
@@ -136,7 +146,7 @@ def save_chat(chat: Chat, user_id: str, chat_id: str, old_file_id: str = None):
         ):
             raise ValueError("Invalid chat structure.")
 
-    dbg(f"Replacing chat (has {len(chat["messages"])} messages) on IPFS")
+    dbg(f"Replacing chat (has {len(chat["messages"])} messages) file on IPFS")
 
     return replace_json(
         json_data=chat,
@@ -159,7 +169,7 @@ def get_chat(user_id: str, chat_id: str) -> tuple[Chat, str | None]:
     ):
         raise ValueError("Invalid parameters.")
 
-    res = secure_httpx.get(
+    res = pinata_httpx.get(
         f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
         params={
             "group": current_app.config["PNT_CHATS_GROUP_ID"],
@@ -197,11 +207,13 @@ def delete_chat(user_id: str, chat_id: str):
         raise ValueError("Invalid parameters.")
 
     # Get all files associated with chat
-    get_res = secure_httpx.get(
+    get_res = pinata_httpx.get(
         f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
         params={
+            "group": current_app.config["PNT_CHATS_GROUP_ID"],
             "keyvalues[chat_id]": chat_id,
             "keyvalues[user_id]": user_id,
+            "order": "DESC",
         },
     )
     files = get_res.json()["data"]["files"]
@@ -211,7 +223,7 @@ def delete_chat(user_id: str, chat_id: str):
     # Delete all files associated with chat
     for file in files:
         file_id = file["id"]
-        res = secure_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file_id}")
+        res = pinata_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file_id}")
         dbg("File deletion", res.status_code)
 
 
@@ -291,13 +303,12 @@ def update_chat_history(
 
 
 def get_chat_history(user_id: str):
-    if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
-        raise ValueError("Invalid parameters.")
+    validate_user_id(user_id)
 
     file = get_chat_history_file(user_id)
 
     if file is None:
-        dbg("No chat history saved, returning empty.")
+        dbg("No chat history found, returning empty.")
         return []
 
     chat_history: ChatHistory = get_json_from_cid(file["cid"])
@@ -306,14 +317,14 @@ def get_chat_history(user_id: str):
 
 
 def get_chat_history_file(user_id: str):
-    if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
-        raise ValueError("Invalid parameters.")
+    validate_user_id(user_id)
 
-    res = secure_httpx.get(
+    res = pinata_httpx.get(
         f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
         params={
             "group": current_app.config["PNT_CHAT_HISTORIES_GROUP_ID"],
             "keyvalues[user_id]": user_id,
+            "order": "DESC",
         },
     )
 
@@ -368,13 +379,13 @@ def delete_chat_history(user_id: str):
     if file is None:
         return
 
-    # Delete all chat messages associated with user's chats
+    # Delete all individual chats
     chat_history: ChatHistory = get_json_from_cid(file["cid"])
     for chat_id in chat_history:
         delete_chat(chat_id)
 
-    # Delete the very chat history file
-    delete_res = secure_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file["id"]}")
+    # Delete the chat history file
+    delete_res = pinata_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file["id"]}")
     dbg("Delete chat history", delete_res.status_code)
 
 
@@ -479,11 +490,12 @@ def get_user_subscription_file(user_id: str):
     if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
         raise ValueError("Invalid user_id")
 
-    res = secure_httpx.get(
+    res = pinata_httpx.get(
         f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
         params={
             "group": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
             "keyvalues[user_id]": user_id,
+            "order": "DESC",
         },
     )
 
@@ -568,7 +580,7 @@ def remove_user_subscription(user_id: str):
     file = get_user_subscription_file(user_id)
 
     if file:
-        delete_res = secure_httpx.delete(
+        delete_res = pinata_httpx.delete(
             f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file['id']}"
         )
         dbg_stripe("Removed user subscription record", delete_res.status_code)
@@ -591,10 +603,93 @@ def verify_webhook_signature(payload: bytes, signature: str) -> bool:
         return False
 
 
-# ============================================================================
-# CORE FUNCTIONS
-# ============================================================================
+# =============================================================================
+# region User
+# =============================================================================
+
+
+def get_user(user_id: str) -> tuple[User, str | None]:
+    validate_user_id(user_id)
+
+    file = get_user_file(user_id)
+
+    if file is None:
+        dbg("No user data found, returning empty.")
+        return (
+            {
+                "tier": "free",
+                "usd_spent_in_period": 0,
+                "period_begin_time": now(),
+            },
+            None,
+        )
+
+    user: User = get_json_from_cid(file["cid"])
+
+    return (user, file["id"])
+
+
+def get_user_file(user_id: str):
+    validate_user_id(user_id)
+
+    res = pinata_httpx.get(
+        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+        params={
+            "group": current_app.config["PNT_USERS"],
+            "keyvalues[user_id]": user_id,
+            "order": "DESC",
+        },
+    )
+
+    files = res.json()["data"]["files"]
+
+    if len(files) == 0:
+        return None
+
+    if len(files) > 1:
+        dbg(f"There should not be more than one file for user, found {len(files)}")
+
+    file = files[0]
+    return file
+
+
+def save_user(user: User, user_id: str, old_file_id: str = None):
+    validate_user(user)
+    validate_user_id(user_id)
+
+    dbg(f"Replacing user file on IPFS")
+
+    return replace_json(
+        json_data=user,
+        form_data={
+            "network": PNT_NETWORK,
+            "group_id": current_app.config["PNT_USERS"],
+            "keyvalues": json.dumps({"user_id": user_id}),
+            "name": PNT_USER_FILE_NAME,
+        },
+        old_file_id=old_file_id,
+    )
+
+
+def delete_user(user_id: str):
+    validate_user_id(user_id)
+
+    file = get_user_file(user_id)
+
+    if file is None:
+        return
+
+    delete_res = pinata_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file["id"]}")
+    dbg("Delete user", delete_res.status_code)
+
+
+def is_user_allowed_to_prompt(user_id: str, model_id: ModelId):
+    return True  # TEMP
+
+
+# =============================================================================
 # region Core
+# =============================================================================
 
 
 def create_file_access_link(cid: str, expires=1800):
@@ -612,7 +707,7 @@ def create_file_access_link(cid: str, expires=1800):
         "method": "GET",
     }
 
-    res = secure_httpx.post(f"{PNT_BASE_URL}/files/private/download_link", json=payload)
+    res = pinata_httpx.post(f"{PNT_BASE_URL}/files/private/download_link", json=payload)
     url = res.json()["data"]
 
     return url
@@ -620,7 +715,7 @@ def create_file_access_link(cid: str, expires=1800):
 
 def get_json_from_cid(cid: str):
     dl_url = create_file_access_link(cid)
-    return secure_httpx.get(dl_url).json()
+    return pinata_httpx.get(dl_url).json()
 
 
 def save_json(json_data: dict, form_data: dict):
@@ -628,7 +723,7 @@ def save_json(json_data: dict, form_data: dict):
     json_bytes = json.dumps(json_data).encode("utf-8")
     files = {"file": (file_name, io.BytesIO(json_bytes), "application/json")}
 
-    return secure_httpx.post(
+    return pinata_httpx.post(
         f"{PNT_UPLOADS_BASE_URL}/files",
         data=form_data,
         files=files,
@@ -652,7 +747,7 @@ def replace_json(json_data: dict, form_data: dict, old_file_id: str = None):
 
     # Delete the old JSON
     if (not json_data or save_res.status_code == 200) and old_file_id:
-        delete_res = secure_httpx.delete(
+        delete_res = pinata_httpx.delete(
             f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{old_file_id}"
         )
         dbg(f"Delete old json", delete_res.status_code)
@@ -670,7 +765,7 @@ def get_all_files():
     """DEV"""
     return  # INVOKE SELECTIVELY (REASON: COULD EXPOSE ALL FILE METADATA)
 
-    res = secure_httpx.get(f"{PNT_BASE_URL}/files/{PNT_NETWORK}?limit=999")
+    res = pinata_httpx.get(f"{PNT_BASE_URL}/files/{PNT_NETWORK}?limit=999")
     data = res.json()["data"]["files"]
     return data
 
@@ -683,7 +778,7 @@ def delete_all_files():
     nr = 1
 
     for file in files:
-        delete_res = secure_httpx.delete(
+        delete_res = pinata_httpx.delete(
             f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file["id"]}"
         )
         dbg(f"Delete file #{nr}", delete_res.status_code)
@@ -694,8 +789,8 @@ def delete_all_groups():
     """DEV"""
     return  # INVOKE SELECTIVELY (REASON: DELETES ALL GROUPS, BUT NOT FILES THEREIN)
 
-    res = secure_httpx.get(f"{PNT_BASE_URL}/groups/{PNT_NETWORK}")
+    res = pinata_httpx.get(f"{PNT_BASE_URL}/groups/{PNT_NETWORK}")
     data = res.json()["data"]
 
     for group in data["groups"]:
-        secure_httpx.delete(f"{PNT_BASE_URL}/groups/{PNT_NETWORK}/{group["id"]}")
+        pinata_httpx.delete(f"{PNT_BASE_URL}/groups/{PNT_NETWORK}/{group["id"]}")

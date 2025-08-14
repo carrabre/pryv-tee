@@ -14,7 +14,12 @@ from flask import (
 )
 from flask_cors import CORS
 
-from ai_functions import anonymize_prompt, generate_summary, stream_ai_response
+from ai_functions import (
+    anonymize_prompt,
+    calculate_price_for_text,
+    generate_summary,
+    stream_ai_response,
+)
 from crypto_functions import salt_wallet_address, verify_signature
 from pinata import (
     check_user_has_active_subscription,
@@ -24,30 +29,34 @@ from pinata import (
     get_chat,
     get_chat_history,
     get_subscription_from_stripe,
+    get_user,
     get_user_subscription,
     remove_from_chat_history,
     remove_user_subscription,
     save_chat,
+    save_user,
     save_user_subscription,
     setup_pinata,
     update_chat_history,
     verify_webhook_signature,
 )
+from plans import plans
 from utils import (
     DEBUG,
-    MAX_TEXT_PROMPT_LENGTH,
+    MAX_USER_PROMPT_LENGTH,
     MIN_CREATION_TIME,
     MIN_MESSAGE_LENGTH_FOR_SUMMARY,
     MIN_USER_ID_LENGTH,
     MIN_UUID_LENGTH,
+    MONTH_MILLISECONDS,
     camelize_json,
-    snakeize_json,
     dbg,
     dbg_stripe,
     generate_uuid,
     make_pii_placeholder,
     multireplace,
     now,
+    snakeize_json,
     split_pii_placeholder,
 )
 
@@ -65,7 +74,7 @@ def create_app():
         setup_pinata()
 
     # =========================================================================
-    # HTML ENDPOINTS
+    # region HTML
     # =========================================================================
 
     @app.route("/")
@@ -110,7 +119,7 @@ def create_app():
         return send_file("network-hardening-playbook.md", mimetype="text/markdown")
 
     # =========================================================================
-    # USER ENDPOINTS
+    # region User
     # =========================================================================
 
     @app.get("/user-hash")
@@ -137,10 +146,9 @@ def create_app():
         return {"user_hash": user_hash}, 200
 
     # =========================================================================
-    # CHAT ENDPOINTS
+    # region Chat
     # =========================================================================
 
-    # region POST /prompt
     @app.post("/prompt")
     @proper_casings
     def prompt(json_data: dict):
@@ -178,7 +186,7 @@ def create_app():
             or not isinstance(user_message_role, str)
             or not isinstance(user_message_created_at, int)
             or len(user_message_id) < MIN_UUID_LENGTH
-            or len(user_message_content) > MAX_TEXT_PROMPT_LENGTH
+            or len(user_message_content) > MAX_USER_PROMPT_LENGTH
             or not user_message_role in ("user", "assistant")
             or user_message_created_at < MIN_CREATION_TIME
             #
@@ -203,6 +211,15 @@ def create_app():
             no_save = False
         if not isinstance(no_pii_redaction, bool):
             no_pii_redaction = False
+
+        # Get user
+        (user, old_user_file_id) = get_user(user_id)
+        limit = plans[user["tier"]]["max_usd_spent"]
+
+        # Ensure user has not reached their spending limit
+        is_new_period = now() - user["period_begin_time"] > MONTH_MILLISECONDS
+        if not is_new_period and user["usd_spent_in_period"] > limit:
+            return {"limit_reached": True}, 200
 
         # Get chat
         (chat, old_chat_file_id) = get_chat(user_id, chat_id)
@@ -269,10 +286,16 @@ def create_app():
         if no_pii_redaction:  # Reset hiding PII, based on DEV parameter
             clean_prompt = user_message_content
 
-        assistant_message_id = generate_uuid()
-        assistant_message_parts = []
+        # Calculate price for prompt
+        input_price = calculate_price_for_text(clean_prompt, "input", model_id)
+        dbg(f"input_price ${input_price:8f}")
 
-        def ndjson_response(old_chat_file_id: str | None = None):
+        def ndjson_response():
+            assistant_message = {}
+            assistant_message_id = generate_uuid()
+            assistant_message_parts = []
+            has_user_exited = False
+
             try:
                 yield json.dumps(
                     camelize_json(
@@ -287,7 +310,13 @@ def create_app():
                 for words in stream_ai_response(clean_prompt, model_id, context):
                     assistant_message_parts.extend(words)
                     yield json.dumps({"w": words}) + "\n"
-
+            except GeneratorExit:
+                # Client disconnected mid-stream
+                dbg("Client disconnected mid-stream")
+                has_user_exited = True
+            except Exception as e:
+                raise e
+            finally:
                 # Make the complete message with PII
                 clean_message = " ".join(assistant_message_parts)
                 message_with_pii = multireplace(
@@ -317,7 +346,7 @@ def create_app():
                 # Save the new assistant message onto IPFS
                 if not no_save:
                     chat["messages"].append(assistant_message)
-                    old_chat_file_id = save_chat(
+                    save_chat(
                         chat,
                         user_id,
                         chat_id,
@@ -332,6 +361,25 @@ def create_app():
                     pii_parameters=pii_parameters,
                 )
 
+                # Calculate price for assistant message
+                output_price = calculate_price_for_text(
+                    message_with_pii,
+                    "output",
+                    model_id,
+                )
+                dbg(f"output_price ${output_price:8f}")
+
+                total_price = input_price + output_price
+                dbg("total_price", f"{total_price:8f}")
+
+                # Update user
+                user["usd_spent_in_period"] += total_price
+                if is_new_period:
+                    user["period_begin_time"] = now()
+
+                save_user(user, user_id, old_user_file_id)
+
+            if not has_user_exited:
                 yield json.dumps(
                     camelize_json(
                         {
@@ -340,39 +388,12 @@ def create_app():
                         }
                     )
                 ) + "\n"
-            except GeneratorExit:
-                # Client disconnected mid-stream
-
-                # Make the complete message with PII
-                clean_message = " ".join(assistant_message_parts)
-                message_with_pii = multireplace(
-                    text=clean_message,
-                    rep=pii_parameters,
-                )
-                assistant_message = {
-                    "id": assistant_message_id,
-                    "content": message_with_pii,
-                    "role": "assistant",
-                    "created_at": now(),
-                }
-
-                if not no_save and message_with_pii:
-                    chat["messages"].append(assistant_message)
-                    old_chat_file_id = save_chat(
-                        chat,
-                        user_id,
-                        chat_id,
-                        old_chat_file_id,
-                    )
-            except Exception as e:
-                raise e
 
         return Response(
-            stream_with_context(ndjson_response(old_chat_file_id)),
+            stream_with_context(ndjson_response()),
             mimetype="application/x-ndjson",
         )
 
-    # region GET /chat
     @app.get("/chat")
     @proper_casings
     def get_c():
@@ -438,9 +459,8 @@ def create_app():
         return "", 204
 
     # =========================================================================
-    # STRIPE SUBSCRIPTION ENDPOINTS
-    # =========================================================================
     # region Stripe
+    # =========================================================================
 
     @app.get("/stripe/prices")
     def get_price_ids():
@@ -1075,7 +1095,7 @@ def create_app():
             return {"error": str(e)}, 400
 
     # =========================================================================
-    # DEV ENDPOINTS
+    # region Dev
     # =========================================================================
 
     @app.route("/temp")
@@ -1097,7 +1117,7 @@ def create_app():
         return render_template("stripe_test.html")
 
     # =========================================================================
-    # PRIVACY
+    # region Privacy
     # =========================================================================
 
     # Security headers middleware based on network-hardening-playbook.md
@@ -1124,6 +1144,11 @@ def create_app():
         return response
 
     return app
+
+
+# =============================================================================
+# region Decorators
+# =============================================================================
 
 
 def proper_casings(func):
