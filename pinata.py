@@ -6,15 +6,17 @@ import time
 from flask import current_app
 
 from ai_functions import generate_title
+from crypto_functions import salt_wallet_address
 from data_structures import (
     Chat,
     ChatHistory,
     User,
+    create_new_user,
     validate_chat_id,
     validate_user,
     validate_user_id,
 )
-from models import ModelId
+from plans import get_plan_by_id
 from secure_openai_client import SecureHTTPXClient
 from utils import (
     MIN_CID_LENGTH,
@@ -396,7 +398,10 @@ def delete_chat_history(user_id: str):
 
 
 def save_user_subscription(
-    user_id: str, subscription_id: str, status: str, webhook_data: dict = None
+    user_id: str,
+    subscription_id: str,
+    status: str,
+    webhook_data: dict | None = None,
 ):
     """Save/update user subscription mapping on IPFS."""
     if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
@@ -408,25 +413,42 @@ def save_user_subscription(
     subscription_record = {
         "subscription_id": subscription_id,
         "status": status,
-        "updated_at": int(time.time() * 1000),
+        "updated_at": now(),
     }
+
+    user_hash = salt_wallet_address(user_id)
+    (user, old_user_file_id) = get_user(user_hash)
 
     # Add webhook data if provided
     if webhook_data:
+        plan_id = (
+            webhook_data.get("items", {})
+            .get("data", [{}])[0]
+            .get("price", {})
+            .get("id")
+            if webhook_data.get("items", {}).get("data")
+            else None
+        )
+
+        current_period_start = webhook_data.get("current_period_start")
+
         subscription_record.update(
             {
-                "current_period_start": webhook_data.get("current_period_start"),
+                "current_period_start": current_period_start,
                 "current_period_end": webhook_data.get("current_period_end"),
-                "plan_id": (
-                    webhook_data.get("items", {})
-                    .get("data", [{}])[0]
-                    .get("price", {})
-                    .get("id")
-                    if webhook_data.get("items", {}).get("data")
-                    else None
-                ),
+                "plan_id": plan_id,
             }
         )
+
+        plan = get_plan_by_id(plan_id)
+        if plan:
+            user["tier"] = plan["tier"]
+            user["usd_spent_in_period"] = 0
+            user["period_begin_time"] = current_period_start or now()
+            dbg_stripe(f"Saving updated user", user)
+            save_user(user, user_hash, old_user_file_id)
+        else:
+            print(f"[ERROR] Did not find plan with plan_id: {plan_id}")
 
     dbg_stripe(
         "Saving user subscription",
@@ -527,11 +549,6 @@ def get_subscription_from_stripe(subscription_id: str):
 
 def check_user_has_active_subscription(user_id: str):
     """Check if user has an active subscription."""
-    dbg_stripe(f"🔍 check_user_has_active_subscription called with: {user_id}")
-    dbg_stripe(
-        f"📏 User ID length: {len(user_id) if isinstance(user_id, str) else 'not_string'}"
-    )
-    dbg_stripe(f"📏 MIN_USER_ID_LENGTH: {MIN_USER_ID_LENGTH}")
 
     if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
         dbg_stripe(f"❌ Invalid user_id validation failed")
@@ -585,6 +602,19 @@ def remove_user_subscription(user_id: str):
         )
         dbg_stripe("Removed user subscription record", delete_res.status_code)
 
+    # Update user data
+    #
+    user_hash = salt_wallet_address(user_id)
+    (user, old_user_file_id) = get_user(user_hash)
+
+    user_defaults = create_new_user()
+    user["tier"] = user_defaults["tier"]
+    user["period_begin_time"] = user_defaults["period_begin_time"]
+    user["usd_spent_in_period"] = user_defaults["usd_spent_in_period"]
+
+    dbg_stripe("Saving updated user (stripping subscription)", user)
+    save_user(user, user_hash, old_user_file_id)
+
 
 def verify_webhook_signature(payload: bytes, signature: str) -> bool:
     """Verify Stripe webhook signature."""
@@ -614,15 +644,8 @@ def get_user(user_id: str) -> tuple[User, str | None]:
     file = get_user_file(user_id)
 
     if file is None:
-        dbg("No user data found, returning empty.")
-        return (
-            {
-                "tier": "free",
-                "usd_spent_in_period": 0,
-                "period_begin_time": now(),
-            },
-            None,
-        )
+        dbg("No previous user data found, returning new user.")
+        return (create_new_user(), None)
 
     user: User = get_json_from_cid(file["cid"])
 
@@ -681,10 +704,6 @@ def delete_user(user_id: str):
 
     delete_res = pinata_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file["id"]}")
     dbg("Delete user", delete_res.status_code)
-
-
-def is_user_allowed_to_prompt(user_id: str, model_id: ModelId):
-    return True  # TEMP
 
 
 # =============================================================================
@@ -761,11 +780,18 @@ def replace_json(json_data: dict, form_data: dict, old_file_id: str = None):
 # region Dev
 
 
-def get_all_files():
+def get_all_files(group_name: str = None):
     """DEV"""
-    return  # INVOKE SELECTIVELY (REASON: COULD EXPOSE ALL FILE METADATA)
+    return  # INVOKE SELECTIVELY (REASON: EXPOSES ALL FILE METADATA)
 
-    res = pinata_httpx.get(f"{PNT_BASE_URL}/files/{PNT_NETWORK}?limit=999")
+    res = pinata_httpx.get(
+        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+        params={
+            "limit": 999,
+            "group": current_app.config[group_name] if group_name else None,
+        },
+    )
+
     data = res.json()["data"]["files"]
     return data
 

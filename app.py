@@ -25,6 +25,7 @@ from pinata import (
     check_user_has_active_subscription,
     delete_chat,
     delete_chat_history,
+    get_all_files,
     get_available_price_ids,
     get_chat,
     get_chat_history,
@@ -144,6 +145,14 @@ def create_app():
         user_hash = salt_wallet_address(wallet_address)
 
         return {"user_hash": user_hash}, 200
+
+    @app.get("/user")
+    @proper_casings
+    def get_u():
+        user_id = request.args.get("userId")
+        (user, _) = get_user(user_id)
+
+        return {"user": user}, 200
 
     # =========================================================================
     # region Chat

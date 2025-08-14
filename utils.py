@@ -8,7 +8,7 @@ DEBUG = os.environ.get("FLASK_DEBUG", "0") == "1"
 DISABLE_STRIPE_LOGS = os.environ.get("DISABLE_STRIPE_LOGS", "0") == "1"
 
 MONTH_MILLISECONDS = 2_592_000_000
-MAX_USER_PROMPT_LENGTH = 2048  # OpenAI API allows up to 4096 (may vary per model)
+MAX_USER_PROMPT_LENGTH = 4000  # OpenAI API allows up to 4096 (may vary per model)
 MIN_USER_ID_LENGTH = 10
 MIN_UUID_LENGTH = 10
 MIN_CREATION_TIME = 1753700000000  # Jul 28 2025

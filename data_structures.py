@@ -1,6 +1,6 @@
 from typing import Literal, TypedDict
 
-from utils import MIN_USER_ID_LENGTH, MIN_UUID_LENGTH
+from utils import MIN_USER_ID_LENGTH, MIN_UUID_LENGTH, now
 
 
 ###############################################################################
@@ -48,6 +48,10 @@ class User(TypedDict):
     period_begin_time: int
 
 
+def create_new_user() -> User:
+    return {"tier": "free", "usd_spent_in_period": 0, "period_begin_time": now()}
+
+
 ###############################################################################
 # region Validation
 ###############################################################################
@@ -64,4 +68,9 @@ def validate_chat_id(chat_id: str):
 
 
 def validate_user(user: User):
-    return  # TEMP TODO
+    if (
+        not user.get("tier") in ("free", "basic", "pro")
+        or not isinstance(user.get("usd_spent_in_period"), (int, float))
+        or not isinstance(user.get("period_begin_time"), int)
+    ):
+        raise ValueError("Invalid User structure.")
