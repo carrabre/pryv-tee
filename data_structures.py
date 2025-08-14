@@ -1,7 +1,7 @@
 from typing import Literal, TypedDict
 
+from models import ModelId
 from utils import MIN_USER_ID_LENGTH, MIN_UUID_LENGTH, now
-
 
 ###############################################################################
 # region Chat Structures
@@ -17,6 +17,7 @@ class ChatMessageRequiredFields(TypedDict):
 
 class ChatMessage(ChatMessageRequiredFields, total=False):
     summary: str
+    model_id: ModelId
 
 
 class Chat(TypedDict):

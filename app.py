@@ -348,6 +348,7 @@ def create_app():
                     "id": assistant_message_id,
                     "content": message_with_pii,
                     "summary": clean_summary,
+                    "model_id": model_id,
                     "role": "assistant",
                     "created_at": now(),
                 }
