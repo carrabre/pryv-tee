@@ -64,18 +64,20 @@ deactivate
 
 ## 🦪 Deploying to Oyster CVM
 
-### 1. Build a Docker image
+### 1. Build the Docker image
 
-* **macOS/Linux**
+The image should be built for ARM, not AMD. Otherwise, in `oyster-cvm deploy` provide argument for AMD (`--arch amd64`) and choose AWS instance with correct architecture (`--instance-type <aws_instance>`).
+
+* **macOS/Linux (on ARM-based machines)**
 
   ```bash
-  docker build -t <docker_user>/<image_name>:arm64 --push .
+  docker build -t <docker_user>/<repository>:arm64 --push .
   ```
 
-* **Windows (CMD)**
+* **Windows (on AMD-based machines)**
 
   ```cmd
-  docker buildx build --platform linux/arm64 -t <docker_user>/<image_name>:arm64 --push .
+  docker buildx build --platform linux/arm64 -t <docker_user>/<repository>:arm64 --push .
   ```
 
 ### 2. Deploy via Oyster CVM CLI Tool
@@ -92,26 +94,38 @@ deactivate
     oyster-cvm deploy --instance-type r6g.xlarge --wallet-private-key <wallet_private_key> --duration-in-minutes <minutes> --docker-compose docker-compose.yml --init-params "Caddyfile:0:0:file:./Caddyfile" --init-params ".env.caddy:0:0:file:./.env.caddy" --init-params ".env:1:0:file:./.env" --debug
     ```
 
-### 3. Check Deployment
+Check active deployments:
 
-#### List active jobs
 ```bash
 oyster-cvm list --address <wallet_address>
 ```
 
-#### Verify enclave image
+ℹ️ Deployment usually takes 15 minutes: initial stage, docker image building stage, IP acquire stage. May take even longer if there are any network issues while downloading python packages. It may be wise to deploy with debug mode enabled for transparency, however, then the .env contents are unencrypted.
+
+### 3. Get HTTPS Link
+
+Get subdomain:
+
 ```bash
-oyster-cvm verify --enclave-ip <ip> --image-id <image_id>
+curl -X GET https://getmysubdomain.hostedapp.work/subdomain/<ip>
 ```
 
-For more information follow the guide: https://docs.marlin.org/oyster/build-cvm/tutorials/setup
+Complete link: `https://<subdomain>.hostedapp.work`
+
+### 4. Update Environment Variables
+
+* **Vercel**
+  * Update `NEXT_PUBLIC_TEE_ENCLAVE_URL` (production variable)
+  * Redeploy latest production deployment for environment variables to be applied (opt in using build cache)
+
+* **Stripe**
+  * Update production webhook URL
+
+### 5. Top Up Deployed Instance
+
+See: https://docs.marlin.org/oyster/build-cvm/tutorials/deposit#deposit-funds
 
 ## 🚧 Development CLI Commands
-
-### Push to DockerHub
-```bash
-docker buildx build --platform linux/arm64 -t <user>/<repository>:<tag> --push .
-```
 
 ### Run the image locally
 ```bash
@@ -128,6 +142,11 @@ oyster-cvm update --wallet-private-key <wallet_private_key> --debug true --job-i
 oyster-cvm logs --start-from 0 --ip <ip>
 ```
 
+### Verify enclave image
+```bash
+oyster-cvm verify --enclave-ip <ip> --image-id <image_id>
+```
+
 ### Shutdown enclave
 ```bash
 oyster-cvm stop --wallet-private-key <wallet_private_key> --job-id <job_id>
@@ -139,3 +158,6 @@ oyster-cvm stop --wallet-private-key <wallet_private_key> --job-id <job_id>
 + `us-west-1` – US West (N. California)
 + `us-west-2` – US West (Oregon)
 + `ca-central-1` – Canada (Central)
+
+### Info
+For more information follow the guide: https://docs.marlin.org/oyster/build-cvm/tutorials/setup
