@@ -25,9 +25,15 @@ SUMMARY_SYSTEM_PROMPT = os.environ.get(
     "SUMMARY_SYSTEM_PROMPT", DEFAULT_SUMMARY_SYSTEM_PROMPT
 )
 #
-print(f"Using SYSTEM_PROMPT: {SYSTEM_PROMPT[:100]}...")
-print(f"Using TITLE_SYSTEM_PROMPT: {TITLE_SYSTEM_PROMPT[:100]}...")
-print(f"Using SUMMARY_SYSTEM_PROMPT: {SUMMARY_SYSTEM_PROMPT[:100]}...")
+print(
+    f"Using SYSTEM_PROMPT: {SYSTEM_PROMPT[:50]}[.....]{SYSTEM_PROMPT[-50:]}",
+)
+print(
+    f"Using TITLE_SYSTEM_PROMPT: {TITLE_SYSTEM_PROMPT[:50]}[.....]{TITLE_SYSTEM_PROMPT[-50:]}",
+)
+print(
+    f"Using SUMMARY_SYSTEM_PROMPT: {SUMMARY_SYSTEM_PROMPT[:50]}[.....]{SUMMARY_SYSTEM_PROMPT[-50:]}",
+)
 
 
 dbg = (lambda *a, **k: print("[DEBUG]", *a, **k)) if DEBUG else (lambda *a, **k: None)

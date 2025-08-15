@@ -15,19 +15,19 @@ class Plan(TypedDict):
 plans: dict[UserTier, Plan] = {
     "free": {
         "tier": "free",
-        "max_usd_spent": 0.30,
+        "max_usd_spent": float(os.environ["PLAN_MAX_USD_SPENT_FREE"]),
         "plan_id": None,
         "product_id": None,
     },
     "basic": {
         "tier": "basic",
-        "max_usd_spent": 7.50,
+        "max_usd_spent": float(os.environ["PLAN_MAX_USD_SPENT_BASIC"]),
         "plan_id": os.environ["STRIPE_PRICE_ID_BASIC"],
         "product_id": os.environ["STRIPE_PRODUCT_ID_BASIC"],
     },
     "pro": {
         "tier": "pro",
-        "max_usd_spent": 18.75,
+        "max_usd_spent": float(os.environ["PLAN_MAX_USD_SPENT_PRO"]),
         "plan_id": os.environ["STRIPE_PRICE_ID_PRO"],
         "product_id": os.environ["STRIPE_PRODUCT_ID_PRO"],
     },
