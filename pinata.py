@@ -11,13 +11,13 @@ from data_structures import (
     Chat,
     ChatHistory,
     User,
-    create_new_user,
     validate_chat_id,
     validate_user,
     validate_user_id,
 )
-from plans import plans, get_plan_by_id
+from plans import get_plan_by_id, plans
 from secure_openai_client import SecureHTTPXClient
+from user_functions import create_new_user
 from utils import (
     MIN_CID_LENGTH,
     MIN_USER_ID_LENGTH,
@@ -125,9 +125,8 @@ def setup_pinata():
 
 
 # ============================================================================
-# CHAT FUNCTIONS
-# ============================================================================
 # region Chat
+# ============================================================================
 
 
 def save_chat(chat: Chat, user_id: str, chat_id: str, old_file_id: str = None):
@@ -396,9 +395,8 @@ def delete_chat_history(user_id: str):
 
 
 # ============================================================================
-# STRIPE SUBSCRIPTION TRACKING FUNCTIONS
-# ============================================================================
 # region Stripe
+# ============================================================================
 
 
 def save_user_subscription(
@@ -446,10 +444,18 @@ def save_user_subscription(
 
         plan = get_plan_by_id(plan_id)
         if plan:
-            user["tier"] = plan["tier"]
-            user["usd_spent_in_period"] = 0
-            user["period_begin_time"] = current_period_start or now()
+            user_defaults = create_new_user()
+            user["tier"] = plan["tier"]  # Assign new tier
+
+            # Reassign defaults
+            user["usd_spent_in_period"] = user_defaults["usd_spent_in_period"]
+            user["period_begin_time"] = (
+                current_period_start or user_defaults["period_begin_time"]
+            )
+            user["spent_on_model"] = user_defaults["spent_on_model"]
+            user["requests_by_model"] = user_defaults["requests_by_model"]
             dbg_stripe(f"Saving updated user", user)
+
             save_user(user, user_hash, old_user_file_id)
         else:
             print(f"[ERROR] Did not find plan with plan_id: {plan_id}")
@@ -613,6 +619,8 @@ def remove_user_subscription(user_id: str):
     user["tier"] = user_defaults["tier"]
     user["period_begin_time"] = user_defaults["period_begin_time"]
     user["usd_spent_in_period"] = user_defaults["usd_spent_in_period"]
+    user["spent_on_model"] = user_defaults["spent_on_model"]
+    user["requests_by_model"] = user_defaults["requests_by_model"]
 
     dbg_stripe("Saving updated user (stripping subscription)", user)
     save_user(user, user_hash, old_user_file_id)
@@ -777,9 +785,8 @@ def replace_json(json_data: dict, form_data: dict, old_file_id: str = None):
 
 
 # ============================================================================
-# DEV FUNCTIONS
-# ============================================================================
 # region Dev
+# ============================================================================
 
 
 def get_all_files(group_name: str = None):

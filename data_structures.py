@@ -1,7 +1,7 @@
 from typing import Literal, TypedDict
 
 from models import ModelId
-from utils import MIN_USER_ID_LENGTH, MIN_UUID_LENGTH, now
+from utils import MIN_USER_ID_LENGTH, MIN_UUID_LENGTH
 
 ###############################################################################
 # region Chat Structures
@@ -45,12 +45,10 @@ UserTier = Literal["free", "basic", "pro"]
 
 class User(TypedDict):
     tier: UserTier
-    usd_spent_in_period: int
+    usd_spent_in_period: float
     period_begin_time: int
-
-
-def create_new_user() -> User:
-    return {"tier": "free", "usd_spent_in_period": 0, "period_begin_time": now()}
+    spent_on_model: dict[ModelId, float]
+    requests_by_model: dict[ModelId, int]
 
 
 ###############################################################################

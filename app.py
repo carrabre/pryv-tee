@@ -42,6 +42,7 @@ from pinata import (
     verify_webhook_signature,
 )
 from plans import plans
+from user_functions import calc_requests_left
 from utils import (
     DEBUG,
     MAX_USER_PROMPT_LENGTH,
@@ -147,20 +148,33 @@ def create_app():
         return {"user_hash": user_hash}, 200
 
     @app.get("/user")
-    @proper_casings
     def get_u():
-        user_id = request.args.get("userId")
-        (user, _) = get_user(user_id)
+        user_hash = request.args.get("userHash")
+        (user, _) = get_user(user_hash)
 
-        return {"user": user}, 200
+        public_user = {}
+        public_user["tier"] = user["tier"]
+        public_user["requestsLeft"] = {}
+
+        # Calculate requests left for each model with at least one request made
+        for model_id in user["requests_by_model"]:
+            value = user["requests_by_model"][model_id]
+            if value > 0:
+                public_user["requestsLeft"][model_id] = calc_requests_left(
+                    user,
+                    model_id,
+                )
+
+        return {"user": public_user}, 200
 
     # =========================================================================
     # region Chat
     # =========================================================================
 
     @app.post("/prompt")
-    @proper_casings
-    def prompt(json_data: dict):
+    def prompt():
+        json_data = snakeize_json(request.get_json(silent=True) or {})
+
         if (
             "message" not in json_data
             or "model_id" not in json_data
@@ -226,9 +240,17 @@ def create_app():
         limit = plans[user["tier"]]["max_usd_spent"]
 
         # Ensure user has not reached their spending limit
-        is_new_period = now() - user["period_begin_time"] > MONTH_MILLISECONDS
+        current_time_in_period = now() - user["period_begin_time"]
+        current_time_in_period += 24.750 * 24 * 60 * 60 * 1000  # TEMP
+        is_new_period = current_time_in_period > MONTH_MILLISECONDS
         if not is_new_period and user["usd_spent_in_period"] > limit:
-            return {"limit_reached": True}, 200
+            time_until_reset = MONTH_MILLISECONDS - current_time_in_period
+            days_until_reset = round(time_until_reset / 1000 / 60 / 60 / 24, 1)
+            return {
+                "limit_reached": True,
+                "timeUntilReset": time_until_reset,
+                "daysUntilReset": days_until_reset,
+            }, 200
 
         # Get chat
         (chat, old_chat_file_id) = get_chat(user_id, chat_id)
@@ -307,12 +329,10 @@ def create_app():
 
             try:
                 yield json.dumps(
-                    camelize_json(
-                        {
-                            "pii_parameters": pii_parameters,
-                            "assistant_message_id": assistant_message_id,
-                        }
-                    )
+                    {
+                        "piiParameters": pii_parameters,
+                        "assistantMessageId": assistant_message_id,
+                    }
                 ) + "\n"
 
                 # Stream AI response using secure client (implements network hardening)
@@ -384,19 +404,29 @@ def create_app():
 
                 # Update user
                 user["usd_spent_in_period"] += total_price
+                spent_on_model = user["spent_on_model"].get(model_id, 0)
+                user["spent_on_model"][model_id] = spent_on_model + total_price
+                requests_made = user["requests_by_model"].get(model_id, 0)
+                user["requests_by_model"][model_id] = requests_made + 1
+                #
                 if is_new_period:
+                    # Override values, starting from this very prompt request
                     user["period_begin_time"] = now()
+                    user["usd_spent_in_period"] = total_price
+                    user["spent_on_model"] = {model_id: total_price}
+                    user["requests_by_model"] = {model_id: 1}
+
+                requests_left = calc_requests_left(user, model_id)
+                dbg("requests_left", requests_left)  # TEMP 🚧
 
                 save_user(user, user_id, old_user_file_id)
 
             if not has_user_exited:
                 yield json.dumps(
-                    camelize_json(
-                        {
-                            "complete": True,
-                            "assistant_message": assistant_message,
-                        }
-                    )
+                    {
+                        "complete": True,
+                        "assistantMessage": assistant_message,
+                    }
                 ) + "\n"
 
         return Response(
@@ -1178,11 +1208,15 @@ def proper_casings(func):
         else:
             result = func()
 
-        is_response_with_data = isinstance(result, tuple)
-        if is_response_with_data:
+        if isinstance(result, tuple):
             (data, status_code) = result
             result = (camelize_json(data), status_code)
-
-        return result
+            return result
+        elif isinstance(result, dict):
+            data = result
+            data = camelize_json(data)
+            return data
+        else:
+            return result
 
     return wrapper

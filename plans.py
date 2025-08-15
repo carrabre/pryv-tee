@@ -34,5 +34,5 @@ plans: dict[UserTier, Plan] = {
 }
 
 
-def get_plan_by_id(plan_id):
+def get_plan_by_id(plan_id: str):
     return next((plan for plan in plans.values() if plan["plan_id"] == plan_id), None)
