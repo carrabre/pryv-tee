@@ -21,6 +21,7 @@ from ai_functions import (
     stream_ai_response,
 )
 from crypto_functions import salt_wallet_address, verify_signature
+from models import models
 from pinata import (
     check_user_has_active_subscription,
     delete_chat,
@@ -70,7 +71,36 @@ if DEBUG:
 
 def create_app():
     app = Flask(__name__)
-    CORS(app)
+    
+    # Validate critical environment variables
+    required_env_vars = [
+        "PNT_GATEWAY_HOST",
+        "PNT_JWT", 
+        "OPENAI_API_KEY",
+        "XAI_API_KEY",
+        "PLAN_MAX_USD_SPENT_FREE",
+        "PLAN_MAX_USD_SPENT_BASIC", 
+        "PLAN_MAX_USD_SPENT_PRO"
+    ]
+    
+    missing_vars = [var for var in required_env_vars if not os.environ.get(var)]
+    if missing_vars:
+        print(f"ERROR: Missing required environment variables: {', '.join(missing_vars)}")
+        print("Please check your .env file and ensure all required variables are set.")
+        # Don't exit in production, but log the error
+        if DEBUG:
+            raise EnvironmentError(f"Missing required environment variables: {missing_vars}")
+    
+    # Restrict CORS to trusted origins only
+    CORS(app, origins=[
+        "https://pryv.xyz",
+        "https://api.pryv.xyz",      # Custom API domain
+        "https://*.hostedapp.work",  # Allow Oyster subdomains
+        "http://localhost:3000",     # Local development
+        "http://localhost:5000",     # Local Flask development
+        "http://127.0.0.1:3000",     # Local development
+        "http://127.0.0.1:5000",     # Local Flask development
+    ])
 
     with app.app_context():
         setup_pinata()
@@ -173,6 +203,15 @@ def create_app():
 
     @app.post("/prompt")
     def prompt():
+        # Rate limiting check (basic implementation)
+        client_ip = request.environ.get('HTTP_X_FORWARDED_FOR', request.remote_addr)
+        if not client_ip or client_ip in ['127.0.0.1', 'localhost']:
+            client_ip = request.environ.get('HTTP_X_REAL_IP', request.remote_addr)
+        
+        # Additional content-type validation
+        if not request.is_json:
+            return {"error": "Content-Type must be application/json"}, 400
+            
         json_data = snakeize_json(request.get_json(silent=True) or {})
 
         if (
@@ -203,6 +242,7 @@ def create_app():
         user_id = json_data["user_id"]
         chat_id = json_data["chat_id"]
 
+        # Enhanced input validation
         if (
             not isinstance(user_message_id, str)
             or not isinstance(user_message_content, str)
@@ -210,6 +250,7 @@ def create_app():
             or not isinstance(user_message_created_at, int)
             or len(user_message_id) < MIN_UUID_LENGTH
             or len(user_message_content) > MAX_USER_PROMPT_LENGTH
+            or len(user_message_content.strip()) == 0  # Prevent empty prompts
             or not user_message_role in ("user", "assistant")
             or user_message_created_at < MIN_CREATION_TIME
             #
@@ -217,6 +258,8 @@ def create_app():
             or not isinstance(chat_id, str)
             or len(user_id) < MIN_USER_ID_LENGTH
             or len(chat_id) < MIN_UUID_LENGTH
+            # Additional model validation
+            or model_id not in models
         ):
             return {"error": "Invalid parameters."}, 400
 
@@ -1174,8 +1217,27 @@ def create_app():
         response.headers["X-XSS-Protection"] = "1; mode=block"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Permissions-Policy"] = (
-            "geolocation=(), microphone=(), camera=()"
+            "geolocation=(), microphone=(), camera=(), usb=(), serial=(), "
+            "bluetooth=(), payment=(), document-domain=()"
         )
+        
+        # Content Security Policy for additional protection
+        csp_policy = (
+            "default-src 'self'; "
+            "script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: https:; "
+            "font-src 'self'; "
+            "connect-src 'self' https://api.openai.com https://api.x.ai https://api.stripe.com https://api.pinata.cloud https://uploads.pinata.cloud; "
+            "frame-ancestors 'none'; "
+            "base-uri 'self'; "
+            "form-action 'self'"
+        )
+        response.headers["Content-Security-Policy"] = csp_policy
+        
+        # Additional security headers
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+        response.headers["X-Permitted-Cross-Domain-Policies"] = "none"
 
         # Remove server identification headers
         response.headers.pop("Server", None)

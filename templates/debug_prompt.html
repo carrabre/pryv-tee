@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Debug Prompt Endpoint</title>
+    <style>
+        body { font-family: monospace; max-width: 800px; margin: 20px auto; padding: 20px; }
+        .form-group { margin: 10px 0; }
+        label { display: block; margin-bottom: 5px; font-weight: bold; }
+        input, select, textarea { width: 100%; padding: 8px; font-family: monospace; }
+        button { padding: 10px 20px; background: #007cba; color: white; border: none; cursor: pointer; }
+        button:hover { background: #005a87; }
+        .output { margin-top: 20px; padding: 10px; background: #f5f5f5; border: 1px solid #ddd; }
+        .error { background: #ffebee; border-color: #f44336; color: #c62828; }
+        .success { background: #e8f5e8; border-color: #4caf50; color: #2e7d32; }
+        .code { background: #f8f8f8; padding: 10px; margin: 10px 0; border-left: 4px solid #ccc; }
+    </style>
+</head>
+<body>
+    <h1>🔧 Debug Prompt Endpoint</h1>
+    
+    <div class="form-group">
+        <label for="prompt">Prompt (required):</label>
+        <textarea id="prompt" rows="3" placeholder="Enter your prompt here...">Hello world test</textarea>
+    </div>
+    
+    <div class="form-group">
+        <label for="modelId">Model ID (required):</label>
+        <select id="modelId">
+            <option value="grok-3">grok-3 (xAI - recommended)</option>
+            <option value="grok-3-mini">grok-3-mini (xAI - fast)</option>
+            <option value="gpt-4o">gpt-4o (OpenAI - may fail due to region)</option>
+            <option value="o3">o3 (OpenAI - may fail due to region)</option>
+            <option value="o3-mini">o3-mini (OpenAI - may fail due to region)</option>
+        </select>
+    </div>
+    
+    <div class="form-group">
+        <label for="userId">User ID (required, min 10 chars):</label>
+        <input type="text" id="userId" value="test_user_1234567890">
+    </div>
+    
+    <div class="form-group">
+        <label for="chatId">Chat ID (required, min 10 chars):</label>
+        <input type="text" id="chatId" value="test_chat_1234567890">
+    </div>
+    
+    <div class="form-group">
+        <label>
+            <input type="checkbox" id="noSave"> noSave (don't save to IPFS)
+        </label>
+    </div>
+    
+    <div class="form-group">
+        <label>
+            <input type="checkbox" id="noPiiRedaction"> noPiiRedaction (skip PII processing)
+        </label>
+    </div>
+    
+    <button onclick="sendPrompt()">📤 Send Prompt</button>
+    <button onclick="createTestSubscription()">🧪 Create Test Subscription</button>
+    <button onclick="checkSubscription()">🔍 Check Subscription Status</button>
+    
+    <div id="output" class="output" style="display: none;"></div>
+    
+    <div class="code">
+        <h3>📋 Expected Request Format:</h3>
+        <pre>{
+  "prompt": "string (required, max 4096 chars)",
+  "modelId": "string (required)",
+  "userId": "string (required, min 10 chars)", 
+  "chatId": "string (required, min 10 chars)",
+  "noSave": boolean (optional),
+  "noPiiRedaction": boolean (optional)
+}</pre>
+    </div>
+
+    <script>
+        function showOutput(message, isError = false) {
+            const output = document.getElementById('output');
+            output.style.display = 'block';
+            output.className = `output ${isError ? 'error' : 'success'}`;
+            output.innerHTML = message;
+        }
+
+        function getFormData() {
+            const data = {
+                prompt: document.getElementById('prompt').value,
+                modelId: document.getElementById('modelId').value,
+                userId: document.getElementById('userId').value,
+                chatId: document.getElementById('chatId').value,
+            };
+            
+            if (document.getElementById('noSave').checked) {
+                data.noSave = true;
+            }
+            if (document.getElementById('noPiiRedaction').checked) {
+                data.noPiiRedaction = true;
+            }
+            
+            return data;
+        }
+
+        async function sendPrompt() {
+            const data = getFormData();
+            
+            // Validation
+            if (!data.prompt.trim()) {
+                showOutput('❌ Prompt is required', true);
+                return;
+            }
+            if (data.userId.length < 10) {
+                showOutput('❌ User ID must be at least 10 characters', true);
+                return;
+            }
+            if (data.chatId.length < 10) {
+                showOutput('❌ Chat ID must be at least 10 characters', true);
+                return;
+            }
+            
+            showOutput('📤 Sending request...');
+            console.log('Sending data:', data);
+            
+            try {
+                const response = await fetch('/prompt', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                    },
+                    body: JSON.stringify(data)
+                });
+                
+                console.log('Response status:', response.status);
+                console.log('Response headers:', Object.fromEntries(response.headers.entries()));
+                
+                if (!response.ok) {
+                    const errorText = await response.text();
+                    console.error('Error response:', errorText);
+                    showOutput(`❌ Error ${response.status}: ${errorText}`, true);
+                    return;
+                }
+                
+                // Handle streaming response
+                const reader = response.body.getReader();
+                const decoder = new TextDecoder();
+                let fullMessage = '';
+                let streamOutput = '✅ Response received! Streaming...<br><br>';
+                
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    
+                    const chunk = decoder.decode(value, { stream: true });
+                    const lines = chunk.split('\\n').filter(line => line.trim());
+                    
+                    for (const line of lines) {
+                        try {
+                            const data = JSON.parse(line);
+                            if (data.analysis) {
+                                streamOutput += `📊 <strong>Analysis:</strong> ${JSON.stringify(data.analysis)}<br>`;
+                            } else if (data.w) {
+                                const words = data.w.join(' ');
+                                fullMessage += words;
+                                streamOutput += `📝 <strong>Words:</strong> ${words}<br>`;
+                            } else if (data.complete) {
+                                streamOutput += `<br>🎉 <strong>Complete!</strong><br><br>`;
+                                streamOutput += `💬 <strong>Full message:</strong> ${fullMessage}`;
+                            }
+                        } catch (e) {
+                            streamOutput += `⚠️ Parse error: ${line}<br>`;
+                        }
+                    }
+                }
+                
+                showOutput(streamOutput);
+                
+            } catch (error) {
+                console.error('Request failed:', error);
+                showOutput(`❌ Request failed: ${error.message}`, true);
+            }
+        }
+
+        async function createTestSubscription() {
+            const userId = document.getElementById('userId').value;
+            
+            try {
+                const response = await fetch('/stripe/webhook/test', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ userId })
+                });
+                
+                const result = await response.json();
+                
+                if (response.ok) {
+                    showOutput(`🧪 Test subscription created!<br>User: ${result.user_id}<br>Subscription ID: ${result.subscription_id}`);
+                } else {
+                    showOutput(`❌ Failed to create test subscription: ${result.error}`, true);
+                }
+            } catch (error) {
+                showOutput(`❌ Error: ${error.message}`, true);
+            }
+        }
+
+        async function checkSubscription() {
+            const userId = document.getElementById('userId').value;
+            
+            try {
+                const response = await fetch(`/subscription-status?userId=${encodeURIComponent(userId)}`);
+                const result = await response.json();
+                
+                if (response.ok) {
+                    showOutput(`🔍 Subscription Status:<br>Has subscription: ${result.has_subscription || result.hasActiveSubscription}<br>Status: ${result.status || 'N/A'}`);
+                } else {
+                    showOutput(`❌ Error checking subscription: ${result.error}`, true);
+                }
+            } catch (error) {
+                showOutput(`❌ Error: ${error.message}`, true);
+            }
+        }
+    </script>
+</body>
+</html> 
