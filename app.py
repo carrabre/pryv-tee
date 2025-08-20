@@ -32,6 +32,7 @@ from pinata import (
     get_subscription_from_stripe,
     get_user,
     get_user_subscription,
+    elog_on_pinata,
     remove_from_chat_history,
     remove_user_subscription,
     save_chat,
@@ -723,19 +724,55 @@ def create_app():
                             dbg_stripe(f"✅ IPFS save result: {result}")
                         else:
                             dbg_stripe(f"❌ Could not get subscription details")
+                            elog_on_pinata(
+                                request.path,
+                                {
+                                    "error": "missing subscription_details",
+                                    "user_id": user_id,
+                                    "subscription_id": subscription_id,
+                                    "session_id": session_id,
+                                },
+                            )
                     else:
                         dbg_stripe(
                             f"⚠️ Missing data - User: {bool(user_id)}, Sub: {bool(subscription_id)}"
                         )
+                        elog_on_pinata(
+                            request.path,
+                            {
+                                "error": "missing user_id or subscription_id",
+                                "user_id": user_id,
+                                "subscription_id": subscription_id,
+                                "session_id": session_id,
+                            },
+                        )
                 else:
                     dbg_stripe(f"❌ Session fetch failed: {response.status_code}")
+                    elog_on_pinata(
+                        request.path,
+                        {
+                            "error": "failed to fetch session",
+                            "session_id": session_id,
+                        },
+                    )
 
             except Exception as e:
                 dbg_stripe(f"❌ Auto-storage error: {str(e)}")
-                import traceback
 
-                dbg_stripe(f"🔍 Full traceback: {traceback.format_exc()}")
+                elog_on_pinata(
+                    request.path,
+                    {
+                        "error": str(e),
+                        "session_id": session_id,
+                    },
+                )
+
+                if DEBUG:
+                    import traceback
+
+                    dbg_stripe(f"🔍 Full traceback: {traceback.format_exc()}")
         else:
+            elog_on_pinata(request.path, {"error": "missing session_id"})
             dbg_stripe(f"⚠️ No session_id provided")
 
         return f"""
@@ -790,12 +827,16 @@ def create_app():
 
         if not signature:
             dbg_stripe("Webhook rejected: Missing Stripe signature")
-            return {"error": "Missing Stripe signature."}, 400
+            error_details = {"error": "Missing Stripe signature."}
+            elog_on_pinata(request.path, error_details)
+            return error_details, 400
 
         # Skip signature verification in development mode for testing
         if not DEBUG and not verify_webhook_signature(payload, signature):
             dbg_stripe("Webhook rejected: Invalid signature")
-            return {"error": "Invalid signature."}, 400
+            error_details = {"error": "Invalid signature."}
+            elog_on_pinata(request.path, error_details)
+            return error_details, 400
 
         try:
             event = json.loads(payload)
@@ -838,10 +879,33 @@ def create_app():
                                 },
                             )
                         except Exception as e:
+                            elog_on_pinata(
+                                request.path,
+                                {"error": str(e), "event_type": event_type},
+                            )
                             dbg_stripe(
                                 "⚠️ Failed to fetch subscription details, will save when subscription.created fires",
                                 str(e),
                             )
+                    else:
+                        elog_on_pinata(
+                            request.path,
+                            {
+                                "error": "missing subscription_id",
+                                "user_id": user_id,
+                                "event_type": event_type,
+                            },
+                        )
+                else:
+                    elog_on_pinata(
+                        request.path,
+                        {
+                            "error": "missing user_id or sessionmode",
+                            "user_id": user_id,
+                            'session["mode"]': session.get("mode"),
+                            "event_type": event_type,
+                        },
+                    )
 
             # Handle subscription creation - backup in case checkout.session.completed missed it
             elif event_type == "customer.subscription.created":
@@ -862,6 +926,16 @@ def create_app():
                     dbg_stripe(
                         "✅ Subscription creation saved to IPFS",
                         {"user_id": user_id, "subscription_id": subscription["id"]},
+                    )
+                else:
+                    elog_on_pinata(
+                        request.path,
+                        {
+                            "error": "missing user_id",
+                            "user_id": user_id,
+                            "subscription": subscription,
+                            "event_type": event_type,
+                        },
                     )
 
             # Handle subscription updates (status changes, renewals, etc.)
@@ -888,6 +962,16 @@ def create_app():
                         "✅ Subscription update saved to IPFS",
                         {"user_id": user_id, "status": subscription["status"]},
                     )
+                else:
+                    elog_on_pinata(
+                        request.path,
+                        {
+                            "error": "missing user_id",
+                            "user_id": user_id,
+                            "subscription": subscription,
+                            "event_type": event_type,
+                        },
+                    )
 
             # Handle subscription cancellation/deletion
             elif event_type == "customer.subscription.deleted":
@@ -902,6 +986,16 @@ def create_app():
                     remove_user_subscription(user_id)
                     dbg_stripe(
                         "✅ Subscription removed from IPFS", {"user_id": user_id}
+                    )
+                else:
+                    elog_on_pinata(
+                        request.path,
+                        {
+                            "error": "missing user_id",
+                            "user_id": user_id,
+                            "subscription": subscription,
+                            "event_type": event_type,
+                        },
                     )
 
             # Handle invoice payment events (for recurring payments)
@@ -935,8 +1029,34 @@ def create_app():
                                 "✅ Payment success updated in IPFS",
                                 {"user_id": user_id},
                             )
+                        else:
+                            elog_on_pinata(
+                                request.path,
+                                {
+                                    "error": "missing user_id",
+                                    "subscription_id": subscription_id,
+                                    "subscription_details": subscription_details,
+                                    "event_type": event_type,
+                                },
+                            )
                     except Exception as e:
+                        elog_on_pinata(
+                            request.path,
+                            {
+                                "error": str(e),
+                                "subscription_id": subscription_id,
+                                "event_type": event_type,
+                            },
+                        )
                         dbg_stripe("⚠️ Failed to process payment success", str(e))
+                else:
+                    elog_on_pinata(
+                        request.path,
+                        {
+                            "error": "missing subscription_id",
+                            "event_type": event_type,
+                        },
+                    )
 
             # Handle failed payments
             elif event_type == "invoice.payment_failed":
@@ -1093,15 +1213,27 @@ def create_app():
             subscription_id = provided_subscription_id
             if not subscription_id:
                 user_subscription = get_user_subscription(user_id)
+
                 if not user_subscription:
-                    return {"error": "No subscription found for user."}, 404
+                    error_details = {"error": "No subscription found for user."}
+
+                    log_details = {"user_id": user_id}
+                    elog_on_pinata(request.path, error_details | log_details)
+
+                    return error_details, 404
+
                 subscription_id = user_subscription.get("subscription_id")
 
             # Fetch subscription details to get the customer id
             stripe_subscription = get_subscription_from_stripe(subscription_id)
             customer_id = stripe_subscription.get("customer")
             if not customer_id:
-                return {"error": "Stripe subscription has no customer id."}, 400
+                error_details = {"error": "Stripe subscription has no customer id."}
+
+                log_details = {"user_id": user_id, "subscription_id": subscription_id}
+                elog_on_pinata(request.path, error_details | log_details)
+
+                return error_details, 400
 
             def try_create_session(configuration_id: str | None = None):
                 data = {
@@ -1145,10 +1277,12 @@ def create_app():
                     if create_res.status_code == 200:
                         configuration_id = create_res.json().get("id")
                     else:
-                        return {
+                        error_details = {
                             "error": "Failed to create portal configuration",
                             "details": create_res.text,
-                        }, 400
+                        }
+                        elog_on_pinata(request.path, error_details)
+                        return error_details, 400
 
                 # Retry session creation with the found/created configuration
                 resp = try_create_session(configuration_id)
@@ -1157,13 +1291,17 @@ def create_app():
                 portal = resp.json()
                 return {"url": portal.get("url")}, 200
             else:
-                return {
+                error_details = {
                     "error": "Failed to create portal session",
                     "details": resp.text,
-                }, 400
+                }
+                elog_on_pinata(request.path, error_details)
+                return error_details, 400
 
         except Exception as e:
-            return {"error": str(e)}, 400
+            error_details = {"error": str(e)}
+            elog_on_pinata(request.path, error_details)
+            return {}, 400
 
     # =========================================================================
     # region Dev
@@ -1177,6 +1315,16 @@ def create_app():
         data = None
         user_id = "0xa9sd80i2kd90w"
         chat_id = "ash98as-as9d0asj-asd9a0sn-asdsa"
+
+        # user_hash = salt_wallet_address("")
+        # (user, _) = get_user(user_hash)
+
+        # dbg("user_hash", user_hash)
+
+        # data = temp_pinata(user_hash)
+
+        # data = get_all_files()
+
         return data if data is not None else {}, 200
 
     @app.route("/stripe-test")

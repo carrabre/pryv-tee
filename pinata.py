@@ -36,6 +36,7 @@ PNT_CHAT_FILE_NAME = "chat.json"
 PNT_CHAT_HISTORY_FILE_NAME = "chat-history.json"
 PNT_STRIPE_SUB_FILE_NAME = "stripe-subscription.json"
 PNT_USER_FILE_NAME = "user.json"
+PNT_ERROR_LOG_FILE_NAME = "error-log.json"
 
 # Stripe configuration
 STRIPE_API_BASE = "https://api.stripe.com/v1"
@@ -88,6 +89,7 @@ def setup_pinata():
         "PNT_CHAT_HISTORIES_GROUP_ID": "chat_histories",
         "PNT_USER_SUBSCRIPTIONS_GROUP_ID": "user_subscriptions",
         "PNT_USERS": "users",
+        "PNT_ERROR_LOGS": "error_logs",
     }
 
     # Get existing groups
@@ -734,6 +736,31 @@ def delete_user(user_id: str):
 
     delete_res = pinata_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file["id"]}")
     dbg("Delete user", delete_res.status_code)
+
+
+# =============================================================================
+# region Logs
+# =============================================================================
+
+
+def elog_on_pinata(
+    endpoint: str,
+    data: dict[str, any],
+    keyvalues: dict[str, str] = None,
+):
+    data = data or {}
+    data = data | {"endpoint": endpoint}
+    keyvalues = keyvalues or {}
+    keyvalues = keyvalues | {"endpoint": endpoint}
+    save_json(
+        data,
+        form_data={
+            "network": PNT_NETWORK,
+            "group_id": current_app.config["PNT_ERROR_LOGS"],
+            "keyvalues": json.dumps(keyvalues),
+            "name": PNT_ERROR_LOG_FILE_NAME,
+        },
+    )
 
 
 # =============================================================================
