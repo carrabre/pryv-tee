@@ -26,7 +26,6 @@ from pinata import (
     check_user_has_active_subscription,
     delete_chat,
     delete_chat_history,
-    get_all_files,
     get_available_price_ids,
     get_chat,
     get_chat_history,
@@ -71,36 +70,45 @@ if DEBUG:
 
 def create_app():
     app = Flask(__name__)
-    
+
     # Validate critical environment variables
     required_env_vars = [
         "PNT_GATEWAY_HOST",
-        "PNT_JWT", 
+        "PNT_JWT",
         "OPENAI_API_KEY",
         "XAI_API_KEY",
         "PLAN_MAX_USD_SPENT_FREE",
-        "PLAN_MAX_USD_SPENT_BASIC", 
-        "PLAN_MAX_USD_SPENT_PRO"
+        "PLAN_MAX_USD_SPENT_BASIC",
+        "PLAN_MAX_USD_SPENT_PRO",
     ]
-    
+
     missing_vars = [var for var in required_env_vars if not os.environ.get(var)]
     if missing_vars:
-        print(f"ERROR: Missing required environment variables: {', '.join(missing_vars)}")
+        print(
+            f"ERROR: Missing required environment variables: {', '.join(missing_vars)}"
+        )
         print("Please check your .env file and ensure all required variables are set.")
         # Don't exit in production, but log the error
         if DEBUG:
-            raise EnvironmentError(f"Missing required environment variables: {missing_vars}")
-    
+            raise EnvironmentError(
+                f"Missing required environment variables: {missing_vars}"
+            )
+
     # Restrict CORS to trusted origins only
-    CORS(app, origins=[
-        "https://pryv.xyz",
-        "https://api.pryv.xyz",      # Custom API domain
-        "https://*.hostedapp.work",  # Allow Oyster subdomains
-        "http://localhost:3000",     # Local development
-        "http://localhost:5000",     # Local Flask development
-        "http://127.0.0.1:3000",     # Local development
-        "http://127.0.0.1:5000",     # Local Flask development
-    ])
+    CORS(
+        app,
+        origins=[
+            "https://pryv.xyz",
+            "https://api.pryv.xyz",  # Custom API domain
+            "https://*.hostedapp.work",  # Allow Oyster subdomains
+            "http://localhost:3000",  # Local development
+            "http://localhost:5000",  # Local Flask development
+            "http://127.0.0.1:3000",  # Local development
+            "http://127.0.0.1:5000",  # Local Flask development
+            "http://localhost:8743",  # Local development
+            "http://127.0.0.1:8743",  # Local development
+        ],
+    )
 
     with app.app_context():
         setup_pinata()
@@ -204,14 +212,14 @@ def create_app():
     @app.post("/prompt")
     def prompt():
         # Rate limiting check (basic implementation)
-        client_ip = request.environ.get('HTTP_X_FORWARDED_FOR', request.remote_addr)
-        if not client_ip or client_ip in ['127.0.0.1', 'localhost']:
-            client_ip = request.environ.get('HTTP_X_REAL_IP', request.remote_addr)
-        
+        client_ip = request.environ.get("HTTP_X_FORWARDED_FOR", request.remote_addr)
+        if not client_ip or client_ip in ["127.0.0.1", "localhost"]:
+            client_ip = request.environ.get("HTTP_X_REAL_IP", request.remote_addr)
+
         # Additional content-type validation
         if not request.is_json:
             return {"error": "Content-Type must be application/json"}, 400
-            
+
         json_data = snakeize_json(request.get_json(silent=True) or {})
 
         if (
@@ -284,7 +292,6 @@ def create_app():
 
         # Ensure user has not reached their spending limit
         current_time_in_period = now() - user["period_begin_time"]
-        current_time_in_period += 24.750 * 24 * 60 * 60 * 1000  # TEMP
         is_new_period = current_time_in_period > MONTH_MILLISECONDS
         if not is_new_period and user["usd_spent_in_period"] > limit:
             time_until_reset = MONTH_MILLISECONDS - current_time_in_period
@@ -458,9 +465,6 @@ def create_app():
                     user["usd_spent_in_period"] = total_price
                     user["spent_on_model"] = {model_id: total_price}
                     user["requests_by_model"] = {model_id: 1}
-
-                requests_left = calc_requests_left(user, model_id)
-                dbg("requests_left", requests_left)  # TEMP 🚧
 
                 save_user(user, user_id, old_user_file_id)
 
@@ -1220,7 +1224,7 @@ def create_app():
             "geolocation=(), microphone=(), camera=(), usb=(), serial=(), "
             "bluetooth=(), payment=(), document-domain=()"
         )
-        
+
         # Content Security Policy for additional protection
         csp_policy = (
             "default-src 'self'; "
@@ -1234,9 +1238,11 @@ def create_app():
             "form-action 'self'"
         )
         response.headers["Content-Security-Policy"] = csp_policy
-        
+
         # Additional security headers
-        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+        response.headers["Strict-Transport-Security"] = (
+            "max-age=31536000; includeSubDomains"
+        )
         response.headers["X-Permitted-Cross-Domain-Policies"] = "none"
 
         # Remove server identification headers
