@@ -577,12 +577,6 @@ def create_app():
             except Exception as e:
                 dbg_stripe(f"⚠️ Failed to write status log: {e}")
 
-        # Safe default in debug when Pinata groups not initialized
-        if DEBUG and "PNT_USER_SUBSCRIPTIONS_GROUP_ID" not in app.config:
-            status = {"has_subscription": False, "status": None}
-            log_status_line(user_id, status)
-            return status, 200
-
         try:
             status = check_user_has_active_subscription(user_id)
             dbg_stripe(f"✅ Status result: {status}")
@@ -599,10 +593,6 @@ def create_app():
 
         if not user_id:
             return {"error": "userId is required."}, 400
-
-        # If Pinata not initialized in debug, report no subscription
-        if DEBUG and "PNT_USER_SUBSCRIPTIONS_GROUP_ID" not in app.config:
-            return {"error": "No subscription found."}, 404
 
         try:
             user_subscription = get_user_subscription(user_id)
@@ -1102,12 +1092,6 @@ def create_app():
             # Determine subscription id
             subscription_id = provided_subscription_id
             if not subscription_id:
-                # If storage not initialized in debug, abort early with clear message
-                if DEBUG and "PNT_USER_SUBSCRIPTIONS_GROUP_ID" not in app.config:
-                    return {
-                        "error": "No stored subscription and IPFS storage not initialized. Provide subscriptionId or initialize Pinata."
-                    }, 404
-
                 user_subscription = get_user_subscription(user_id)
                 if not user_subscription:
                     return {"error": "No subscription found for user."}, 404
