@@ -95,22 +95,28 @@ def create_app():
                 f"Missing required environment variables: {missing_vars}"
             )
 
+    # DISABLE REASON:
+    # CORS is useful only in the context of browsers (which implement it),
+    # and currently this seems to be blocking even valid requests.
+    #
     # Restrict CORS to trusted origins only
-    CORS(
-        app,
-        origins=[
-            "https://pryv.xyz",
-            "https://*.pryv.xyz",
-            "https://*.vercel.app",
-            "https://*.hostedapp.work",  # Allow Oyster subdomains
-            "http://localhost:3000",  # Local development
-            "http://localhost:5000",  # Local Flask development
-            "http://127.0.0.1:3000",  # Local development
-            "http://127.0.0.1:5000",  # Local Flask development
-            "http://localhost:8743",  # Local development
-            "http://127.0.0.1:8743",  # Local development
-        ],
-    )
+    # CORS(
+    #     app,
+    #     origins=[
+    #         "https://pryv.xyz",
+    #         "https://*.pryv.xyz",
+    #         "https://*.vercel.app",
+    #         "https://*.hostedapp.work",  # Allow Oyster subdomains
+    #         "http://localhost:3000",  # Local development
+    #         "http://localhost:5000",  # Local Flask development
+    #         "http://127.0.0.1:3000",  # Local development
+    #         "http://127.0.0.1:5000",  # Local Flask development
+    #         "http://localhost:8743",  # Local development
+    #         "http://127.0.0.1:8743",  # Local development
+    #     ],
+    # )
+    #
+    CORS(app)
 
     with app.app_context():
         setup_pinata()
