@@ -432,12 +432,32 @@ def save_user_subscription(
             else None
         )
 
-        current_period_start = webhook_data.get("current_period_start")
+        current_period_start: int | None = (
+            webhook_data.get("items", {})
+            .get("data", [{}])[0]
+            .get("current_period_start")  # This is seconds timestamp
+        )
+        current_period_end: int | None = (
+            webhook_data.get("items", {})
+            .get("data", [{}])[0]
+            .get("current_period_end")  # This is seconds timestamp
+        )
+
+        # Transform to milliseconds
+        current_period_start = (
+            current_period_start * 1000 if current_period_start is not None else None
+        )
+        current_period_end = (
+            current_period_end * 1000 if current_period_end is not None else None
+        )
+
+        dbg("current_period_start", current_period_start)
+        dbg("current_period_end", current_period_end)
 
         subscription_record.update(
             {
                 "current_period_start": current_period_start,
-                "current_period_end": webhook_data.get("current_period_end"),
+                "current_period_end": current_period_end,
                 "plan_id": plan_id,
             }
         )
