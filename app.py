@@ -100,7 +100,8 @@ def create_app():
         app,
         origins=[
             "https://pryv.xyz",
-            "https://api.pryv.xyz",  # Custom API domain
+            "https://*.pryv.xyz",
+            "https://*.vercel.app",
             "https://*.hostedapp.work",  # Allow Oyster subdomains
             "http://localhost:3000",  # Local development
             "http://localhost:5000",  # Local Flask development
