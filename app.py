@@ -41,6 +41,7 @@ from pinata import (
     setup_pinata,
     update_chat_history,
     verify_webhook_signature,
+    purge_all_user_subscriptions,
 )
 from plans import plans
 from user_functions import calc_requests_left
@@ -566,6 +567,44 @@ def create_app():
         except Exception as e:
             return {"error": str(e)}, 400
 
+    @app.get("/stripe/price-details")
+    def get_price_details():
+        """Get detailed Stripe price info (amount, currency, interval) for configured plans."""
+        try:
+            from pinata import STRIPE_API_BASE, stripe_httpx
+
+            prices = get_available_price_ids()
+            details: dict[str, dict] = {}
+
+            for tier, price_id in prices.items():
+                resp = stripe_httpx.get(f"{STRIPE_API_BASE}/prices/{price_id}")
+                if resp.status_code != 200:
+                    return {
+                        "error": "Failed to fetch price details",
+                        "tier": tier,
+                        "price_id": price_id,
+                        "details": resp.text,
+                    }, 400
+
+                data = resp.json()
+                details[tier] = {
+                    "id": data.get("id"),
+                    "unit_amount": data.get("unit_amount"),  # minor units
+                    "currency": data.get("currency"),
+                    "recurring": {
+                        "interval": (data.get("recurring") or {}).get("interval"),
+                        "interval_count": (data.get("recurring") or {}).get(
+                            "interval_count"
+                        ),
+                    },
+                    "nickname": data.get("nickname"),
+                    "product": data.get("product"),
+                }
+
+            return {"prices": details}, 200
+        except Exception as e:
+            return {"error": str(e)}, 400
+
     @app.get("/subscription-status")
     def get_user_subscription_status():
         """Check if user has active subscription."""
@@ -856,7 +895,8 @@ def create_app():
             # Handle checkout completion - fires immediately when payment succeeds
             if event_type == "checkout.session.completed":
                 session = event["data"]["object"]
-                user_id = session["metadata"].get("user_id")
+                # Support both server-side checkout (metadata.user_id) and pricing table (client_reference_id)
+                user_id = session["metadata"].get("user_id") or session.get("client_reference_id")
 
                 if user_id and session["mode"] == "subscription":
                     dbg_stripe(
@@ -1309,6 +1349,25 @@ def create_app():
             error_details = {"error": str(e)}
             elog_on_pinata(request.path, error_details)
             return {}, 400
+
+    # =========================================================================
+    # region Admin
+    # =========================================================================
+
+    @app.post("/admin/purge-subscriptions")
+    def admin_purge_subscriptions():
+        # Simple protection: require ADMIN_TOKEN or allow in DEBUG
+        admin_token = request.headers.get("X-Admin-Token") or request.args.get("admin_token")
+        expected = os.environ.get("ADMIN_TOKEN")
+        if not (DEBUG or (expected and admin_token == expected)):
+            return {"error": "unauthorized"}, 401
+
+        try:
+            summary = purge_all_user_subscriptions()
+            return {"ok": True, **summary}, 200
+        except Exception as e:
+            elog_on_pinata(request.path, {"error": str(e)})
+            return {"ok": False, "error": str(e)}, 500
 
     # =========================================================================
     # region Dev

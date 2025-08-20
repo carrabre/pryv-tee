@@ -92,38 +92,47 @@ def setup_pinata():
         "PNT_ERROR_LOGS": "error_logs",
     }
 
-    # Get existing groups
-    res = pinata_httpx.get(f"{PNT_BASE_URL}/groups/{PNT_NETWORK}")
+    try:
+        # Get existing groups
+        res = pinata_httpx.get(f"{PNT_BASE_URL}/groups/{PNT_NETWORK}")
 
-    if res.status_code != 200:
-        print(
-            "Failed to fetch Pinata groups. Are PNT_BASE_URL and PNT_NETWORK properly set?"
-        )
+        if res.status_code != 200:
+            print(
+                "Failed to fetch Pinata groups. Are PNT_BASE_URL and PNT_NETWORK properly set?"
+            )
+            return
+    except Exception as e:
+        print(f"Failed to connect to Pinata: {e}")
+        print("Server will continue without Pinata setup. Pinata features may be limited.")
         return
 
-    data = res.json()["data"]
-    groups = data["groups"]
+    try:
+        data = res.json()["data"]
+        groups = data["groups"]
 
-    for var, group_name in groups_to_ensure.items():
-        group_id = None
-        for group in groups:
-            if group["name"] == group_name:
-                group_id = group["id"]
+        for var, group_name in groups_to_ensure.items():
+            group_id = None
+            for group in groups:
+                if group["name"] == group_name:
+                    group_id = group["id"]
 
-        # Create the necessary group
-        if group_id is None:
-            create_res = pinata_httpx.post(
-                f"{PNT_BASE_URL}/groups/{PNT_NETWORK}", json={"name": group_name}
-            )
-            if create_res.status_code == 200:
-                print(f"Created a new group on IPFS: {group_name}")
-                group_id = create_res.json()["data"]["id"]
+            # Create the necessary group
+            if group_id is None:
+                create_res = pinata_httpx.post(
+                    f"{PNT_BASE_URL}/groups/{PNT_NETWORK}", json={"name": group_name}
+                )
+                if create_res.status_code == 200:
+                    print(f"Created a new group on IPFS: {group_name}")
+                    group_id = create_res.json()["data"]["id"]
 
-        # Save group IDs in global variables
-        if group_id is None:
-            print(f"FAILED TO FIND OR CREATE GROUP {group_name} ON IPFS")
-        else:
-            current_app.config[var] = group_id
+            # Save group IDs in global variables
+            if group_id is None:
+                print(f"FAILED TO FIND OR CREATE GROUP {group_name} ON IPFS")
+            else:
+                current_app.config[var] = group_id
+    except Exception as e:
+        print(f"Error setting up Pinata groups: {e}")
+        print("Server will continue with limited Pinata functionality.")
 
 
 # ============================================================================
@@ -646,6 +655,75 @@ def remove_user_subscription(user_id: str):
 
     dbg_stripe("Saving updated user (stripping subscription)", user)
     save_user(user, user_hash, old_user_file_id)
+
+
+def purge_all_user_subscriptions() -> dict:
+    """Purge all subscription files in Pinata and reset associated users.
+
+    Returns a summary dict with counts of affected users and orphan files deleted.
+    """
+    try:
+        res = pinata_httpx.get(
+            f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+            params={
+                "limit": 999,
+                "group": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
+                "order": "DESC",
+            },
+        )
+        files = res.json().get("data", {}).get("files", [])
+    except Exception as e:
+        dbg_stripe(f"❌ Failed to list subscription files: {e}")
+        raise
+
+    seen_user_ids: set[str] = set()
+    orphan_deleted = 0
+
+    # First, gather unique user_ids from file keyvalues
+    for file in files:
+        keyvalues = file.get("keyvalues") or {}
+        user_id = keyvalues.get("user_id")
+        if user_id and isinstance(user_id, str) and len(user_id) >= MIN_USER_ID_LENGTH:
+            seen_user_ids.add(user_id)
+
+    # Reset each user's subscription (also deletes the subscription file if present)
+    for user_id in seen_user_ids:
+        try:
+            remove_user_subscription(user_id)
+        except Exception as e:
+            dbg_stripe(f"⚠️ Failed to remove subscription for {user_id}: {e}")
+
+    # Delete any remaining files (e.g., without keyvalues or duplicates)
+    try:
+        res = pinata_httpx.get(
+            f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+            params={
+                "limit": 999,
+                "group": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
+                "order": "DESC",
+            },
+        )
+        remaining_files = res.json().get("data", {}).get("files", [])
+    except Exception as e:
+        dbg_stripe(f"❌ Failed to re-list subscription files: {e}")
+        remaining_files = []
+
+    for file in remaining_files:
+        try:
+            delete_res = pinata_httpx.delete(
+                f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file['id']}"
+            )
+            dbg_stripe("Deleted orphan subscription file", delete_res.status_code)
+            orphan_deleted += 1
+        except Exception as e:
+            dbg_stripe(f"⚠️ Failed to delete orphan file {file.get('id')}: {e}")
+
+    summary = {
+        "users_reset": len(seen_user_ids),
+        "orphan_files_deleted": orphan_deleted,
+    }
+    dbg_stripe("✅ Purge subscriptions summary", summary)
+    return summary
 
 
 def verify_webhook_signature(payload: bytes, signature: str) -> bool:
