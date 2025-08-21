@@ -6,7 +6,6 @@ services:
     restart: unless-stopped
     env_file: "/init-params/.env.caddy"
     volumes:
-      - /app/ecdsa.sec:/app/ecdsa.sec
       - /init-params/Caddyfile:/etc/caddy/caddy_config/Caddyfile
 
   pryv-server:
