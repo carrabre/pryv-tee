@@ -6,10 +6,11 @@ services:
     restart: unless-stopped
     env_file: "/init-params/.env.caddy"
     volumes:
+      - /app/ecdsa.sec:/app/ecdsa.sec
       - /init-params/Caddyfile:/etc/caddy/caddy_config/Caddyfile
 
   pryv-server:
-    image: ${PRYV_IMAGE:-kd0010/pryv-dev-1:arm64}
+    image: acfinc/pryv-tee:a158065
     pull_policy: always
     network_mode: host
     restart: unless-stopped

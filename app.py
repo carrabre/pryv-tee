@@ -821,26 +821,53 @@ def create_app():
             elog_on_pinata(request.path, {"error": "missing session_id"})
             dbg_stripe(f"⚠️ No session_id provided")
 
-        return f"""
+        return (
+            """
             <html>
                 <head>
-                    <title>Payment Successful</title>
+                    <meta charset="utf-8">
+                    <meta name="viewport" content="width=device-width, initial-scale=1">
+                    <title>Payment Successful · Pryv</title>
+                    <style>
+                        :root { --brand:#87CEEE; --brand-dark:#6bb9df; --bg:#f8fbff; --text:#0f2137; --muted:#4f6b8a; }
+                        * { box-sizing: border-box; }
+                        body { margin:0; font-family: -apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif; color: var(--text); background: radial-gradient(1000px 600px at 50% -50%, rgba(135,206,238,.35), transparent), linear-gradient(180deg, #ffffff, var(--bg)); min-height:100vh; display:flex; align-items:center; justify-content:center; }
+                        .card { background:#fff; width:min(680px,92vw); border-radius:20px; padding:48px 40px; box-shadow: 0 20px 60px rgba(16,24,40,.12), 0 4px 12px rgba(16,24,40,.06); text-align:center; }
+                        .logo { width:84px; height:84px; margin:0 auto 16px; display:block; }
+                        h1 { font-size:32px; margin:10px 0 8px; }
+                        .lead { font-size:18px; color: var(--muted); margin:0 0 18px; }
+                        .badge { display:inline-flex; align-items:center; gap:8px; padding:8px 12px; background:rgba(135,206,238,.16); border:1px solid rgba(135,206,238,.35); color:#0f2137; border-radius:999px; font-weight:600; font-size:14px; margin-bottom:12px; }
+                        .cta { display:inline-block; margin-top:18px; background:var(--brand); color:#0b1f33; padding:12px 20px; border-radius:12px; font-weight:700; text-decoration:none; box-shadow: 0 8px 20px rgba(135,206,238,.45); transition: transform .06s ease, box-shadow .2s ease, background .2s ease; }
+                        .cta:hover { transform: translateY(-1px); background: var(--brand-dark); box-shadow: 0 10px 24px rgba(135,206,238,.55); }
+                        .meta { color:#6b7b93; font-size:12px; margin-top:16px; }
+                    </style>
                     <script>
-                        // Auto redirect to pryv.xyz after 3 seconds
-                        setTimeout(function() {{
-                            window.location.href = 'https://pryv.xyz/chat?payment=success&session_id={session_id}';
-                        }}, 3000);
+                        setTimeout(function() {
+                            window.location.href = 'https://pryv.xyz/chat?payment=success&session_id=__SESSION_ID__';
+                        }, 3000);
                     </script>
                 </head>
-                <body style='font-family: sans-serif; max-width: 600px; margin: 50px auto; text-align: center;'>
-                    <h1>✅ Payment Successful!</h1>
-                    <p>Your subscription has been activated.</p>
-                    <p><small>Session ID: {session_id}</small></p>
-                    <p>Redirecting to chat in 3 seconds...</p>
-                    <a href="https://pryv.xyz/chat?payment=success&session_id={session_id}">Continue to Chat →</a>
+                <body>
+                    <div class="card">
+                        <svg class="logo" viewBox="0 0 334 354" xmlns="http://www.w3.org/2000/svg" aria-label="Pryv">
+                            <path d="M31.1261 168.335H178.242V353.645H31.1261V168.335Z" fill="white"/>
+                            <path d="M0.000237099 167C0.000237099 145.069 4.31982 123.353 12.7123 103.092C21.1049 82.8304 33.406 64.4205 48.9134 48.9131C64.4207 33.4058 82.8307 21.1046 103.092 12.7121C123.353 4.31958 145.069 -9.58621e-07 167 0C188.931 9.58626e-07 210.647 4.31958 230.908 12.7121C251.17 21.1046 269.58 33.4058 285.087 48.9131C300.594 64.4205 312.895 82.8305 321.288 103.092C329.68 123.353 334 145.069 334 167H271.496C271.496 153.277 268.794 139.689 263.542 127.011C258.291 114.333 250.594 102.813 240.89 93.1098C231.187 83.4064 219.667 75.7093 206.989 70.4578C194.311 65.2064 180.723 62.5035 167 62.5035C153.277 62.5035 139.689 65.2064 127.011 70.4578C114.333 75.7093 102.813 83.4064 93.11 93.1098C83.4067 102.813 75.7095 114.333 70.4581 127.011C65.2066 139.689 62.5038 153.277 62.5038 167H0.000237099Z" fill="#87CEEE"/>
+                            <path d="M0.000237099 167L62.5133 167V353.647H0L0.000237099 167Z" fill="#87CEEE"/>
+                            <path d="M334 167L226.834 167L223.19 244.379L119.669 260.324V353.647H334V167Z" fill="#87CEEE"/>
+                            <path d="M272.384 167.446C272.384 225.399 225.404 272.379 167.451 272.379C109.498 272.379 62.5184 225.399 62.5184 167.446C62.5184 109.493 109.498 62.513 167.451 62.513C225.404 62.513 272.384 109.493 272.384 167.446Z" fill="white"/>
+                            <path d="M200.931 166.998C200.931 185.741 185.738 200.934 166.996 200.934C148.253 200.934 133.06 185.741 133.06 166.998C133.06 148.256 148.253 133.063 166.996 133.063C185.738 133.063 200.931 148.256 200.931 166.998Z" fill="#87CEEE"/>
+                        </svg>
+                        <div class="badge">✅ Payment successful</div>
+                        <h1>Welcome to Pryv</h1>
+                        <p class="lead">Your subscription is active. You now have priority access, higher limits, and faster responses in chat.</p>
+                        <a class="cta" href="https://pryv.xyz/chat?payment=success&session_id=__SESSION_ID__" aria-label="Continue to chat">Continue to chat →</a>
+                        <div class="meta">You’ll be redirected automatically in 3 seconds.</div>
+                        <div class="meta"><small>Session ID: __SESSION_ID__</small></div>
+                    </div>
                 </body>
             </html>
-        """
+            """
+        ).replace("__SESSION_ID__", session_id or "")
 
     @app.get("/cancel")
     def checkout_cancel():
