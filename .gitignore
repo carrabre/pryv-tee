@@ -5,3 +5,4 @@ venv/
 *.log
 
 .env
+deployment_info.txt
