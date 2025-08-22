@@ -133,6 +133,17 @@
             <div id="subscriptionResult" class="result" style="display: none;"></div>
         </div>
 
+        <!-- Manage Billing / Portal -->
+        <div class="section">
+            <h2>🧾 Manage Billing</h2>
+            <div class="form-group">
+                <label for="portalUserId">User ID:</label>
+                <input type="text" id="portalUserId" value="test-user-123" placeholder="Enter user ID">
+            </div>
+            <button onclick="openBillingPortal()">Open Customer Portal</button>
+            <div id="portalResult" class="result" style="display: none;"></div>
+        </div>
+
         <!-- Create Checkout Session -->
         <div class="section">
             <h2>🛒 Create Stripe Checkout</h2>
@@ -225,9 +236,41 @@
                 showResult('subscriptionResult', { error: 'Please enter a user ID' }, 'error');
                 return;
             }
-            
-            const result = await apiCall(`/subscription-status?userId=${encodeURIComponent(userId)}`);
-            showResult('subscriptionResult', result, result.success ? 'success' : 'error');
+
+            // Status summary for quick state flags
+            const statusResult = await apiCall(`/subscription-status?userId=${encodeURIComponent(userId)}`);
+
+            // Detailed subscription from Stripe (through server) if present
+            let detailsResult = null;
+            if (statusResult.success && statusResult.data && statusResult.data.subscription_id) {
+                detailsResult = await apiCall(`/subscription-details?userId=${encodeURIComponent(userId)}`);
+            }
+
+            const payload = {
+                statusSummary: statusResult,
+                subscriptionDetails: detailsResult
+            };
+            showResult('subscriptionResult', payload, statusResult.success ? 'success' : 'error');
+        }
+
+        async function openBillingPortal() {
+            const userId = document.getElementById('portalUserId').value;
+            if (!userId) {
+                showResult('portalResult', { error: 'Please enter a user ID' }, 'error');
+                return;
+            }
+            const result = await apiCall('/stripe/create-portal-session', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ userId, returnUrl: window.location.origin + '/stripe-test' })
+            });
+            if (result.success && result.data && result.data.url) {
+                // show and navigate
+                showResult('portalResult', { message: 'Redirecting to portal...', url: result.data.url }, 'success');
+                window.location.href = result.data.url;
+            } else {
+                showResult('portalResult', result, 'error');
+            }
         }
 
         async function createCheckout() {

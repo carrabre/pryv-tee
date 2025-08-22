@@ -42,6 +42,7 @@ from pinata import (
     update_chat_history,
     verify_webhook_signature,
     purge_all_user_subscriptions,
+    find_user_id_by_subscription_id,
 )
 from plans import plans
 from user_functions import calc_requests_left
@@ -280,6 +281,10 @@ def create_app():
         ):
             return {"error": "Invalid parameters."}, 400
 
+        # Normalize user_id: if an ETH address is provided, convert to our salted user hash
+        if isinstance(user_id, str) and user_id.startswith("0x") and len(user_id) == 42:
+            user_id = salt_wallet_address(user_id)
+
         # Optional variables
         context = json_data.get("context")
         #
@@ -302,7 +307,7 @@ def create_app():
         # Ensure user has not reached their spending limit
         current_time_in_period = now() - user["period_begin_time"]
         is_new_period = current_time_in_period > MONTH_MILLISECONDS
-        if not is_new_period and user["usd_spent_in_period"] > limit:
+        if not is_new_period and user["usd_spent_in_period"] >= limit:
             time_until_reset = MONTH_MILLISECONDS - current_time_in_period
             days_until_reset = round(time_until_reset / 1000 / 60 / 60 / 24, 1)
             return {
@@ -379,6 +384,18 @@ def create_app():
         # Calculate price for prompt
         input_price = calculate_price_for_text(clean_prompt, "input", model_id)
         dbg(f"input_price ${input_price:8f}")
+
+        # Preflight guard: block if adding input cost would exceed or meet limit
+        current_time_in_period = now() - user["period_begin_time"]
+        is_new_period = current_time_in_period > MONTH_MILLISECONDS
+        if not is_new_period and (user["usd_spent_in_period"] + input_price) >= limit:
+            time_until_reset = MONTH_MILLISECONDS - current_time_in_period
+            days_until_reset = round(time_until_reset / 1000 / 60 / 60 / 24, 1)
+            return {
+                "limit_reached": True,
+                "timeUntilReset": time_until_reset,
+                "daysUntilReset": days_until_reset,
+            }, 200
 
         def ndjson_response():
             assistant_message = {}
@@ -939,6 +956,20 @@ def create_app():
                             subscription_details = get_subscription_from_stripe(
                                 subscription_id
                             )
+
+                            # If metadata.user_id is missing on the subscription, set it for future webhooks
+                            metadata = (subscription_details or {}).get("metadata") or {}
+                            if not metadata.get("user_id") and user_id:
+                                try:
+                                    from pinata import STRIPE_API_BASE, stripe_httpx
+
+                                    stripe_httpx.post(
+                                        f"{STRIPE_API_BASE}/subscriptions/{subscription_id}",
+                                        data={"metadata[user_id]": user_id, "expand[]": "metadata"},
+                                    )
+                                except Exception as _:
+                                    pass
+
                             save_user_subscription(
                                 user_id=user_id,
                                 subscription_id=subscription_id,
@@ -984,22 +1015,38 @@ def create_app():
             # Handle subscription creation - backup in case checkout.session.completed missed it
             elif event_type == "customer.subscription.created":
                 subscription = event["data"]["object"]
-                user_id = subscription["metadata"].get("user_id")
+                user_id = (subscription.get("metadata") or {}).get("user_id")
+                subscription_id = subscription.get("id")
+
+                # Fallback: resolve user by sub id from IPFS if missing
+                if not user_id and subscription_id:
+                    try:
+                        from pinata import find_user_id_by_subscription_id
+
+                        user_id = find_user_id_by_subscription_id(subscription_id) or user_id
+                    except Exception:
+                        pass
 
                 if user_id:
                     dbg_stripe(
                         "📝 Processing subscription creation",
-                        {"user_id": user_id, "subscription_id": subscription["id"]},
+                        {"user_id": user_id, "subscription_id": subscription_id},
                     )
+                    # Attach event created timestamp (seconds)
+                    enriched = dict(subscription)
+                    try:
+                        enriched["event_created"] = event.get("created")
+                    except Exception:
+                        pass
                     save_user_subscription(
                         user_id=user_id,
-                        subscription_id=subscription["id"],
+                        subscription_id=subscription_id,
                         status=subscription["status"],
-                        webhook_data=subscription,
+                        webhook_data=enriched,
                     )
                     dbg_stripe(
                         "✅ Subscription creation saved to IPFS",
-                        {"user_id": user_id, "subscription_id": subscription["id"]},
+                        {"user_id": user_id, "subscription_id": subscription_id},
                     )
                 else:
                     elog_on_pinata(
@@ -1015,22 +1062,38 @@ def create_app():
             # Handle subscription updates (status changes, renewals, etc.)
             elif event_type == "customer.subscription.updated":
                 subscription = event["data"]["object"]
-                user_id = subscription["metadata"].get("user_id")
+                user_id = (subscription.get("metadata") or {}).get("user_id")
+                subscription_id = subscription.get("id")
+
+                # Fallback: resolve user by sub id from IPFS if missing
+                if not user_id and subscription_id:
+                    try:
+                        from pinata import find_user_id_by_subscription_id
+
+                        user_id = find_user_id_by_subscription_id(subscription_id) or user_id
+                    except Exception:
+                        pass
 
                 if user_id:
                     dbg_stripe(
                         "🔄 Processing subscription update",
                         {
                             "user_id": user_id,
-                            "subscription_id": subscription["id"],
+                            "subscription_id": subscription_id,
                             "status": subscription["status"],
                         },
                     )
+                    # Attach event created timestamp (seconds) so we can record exact change time
+                    enriched = dict(subscription)
+                    try:
+                        enriched["event_created"] = event.get("created")
+                    except Exception:
+                        pass
                     save_user_subscription(
                         user_id=user_id,
-                        subscription_id=subscription["id"],
+                        subscription_id=subscription_id,
                         status=subscription["status"],
-                        webhook_data=subscription,
+                        webhook_data=enriched,
                     )
                     dbg_stripe(
                         "✅ Subscription update saved to IPFS",
@@ -1050,12 +1113,21 @@ def create_app():
             # Handle subscription cancellation/deletion
             elif event_type == "customer.subscription.deleted":
                 subscription = event["data"]["object"]
-                user_id = subscription["metadata"].get("user_id")
+                user_id = (subscription.get("metadata") or {}).get("user_id")
+                subscription_id = subscription.get("id")
+
+                if not user_id and subscription_id:
+                    try:
+                        from pinata import find_user_id_by_subscription_id
+
+                        user_id = find_user_id_by_subscription_id(subscription_id) or user_id
+                    except Exception:
+                        pass
 
                 if user_id:
                     dbg_stripe(
                         "🗑️ Processing subscription deletion",
-                        {"user_id": user_id, "subscription_id": subscription["id"]},
+                        {"user_id": user_id, "subscription_id": subscription_id},
                     )
                     remove_user_subscription(user_id)
                     dbg_stripe(
@@ -1083,7 +1155,15 @@ def create_app():
                         subscription_details = get_subscription_from_stripe(
                             subscription_id
                         )
-                        user_id = subscription_details["metadata"].get("user_id")
+                        user_id = (subscription_details.get("metadata") or {}).get("user_id")
+
+                        if not user_id:
+                            try:
+                                from pinata import find_user_id_by_subscription_id
+
+                                user_id = find_user_id_by_subscription_id(subscription_id) or user_id
+                            except Exception:
+                                pass
 
                         if user_id:
                             dbg_stripe(
@@ -1142,7 +1222,15 @@ def create_app():
                         subscription_details = get_subscription_from_stripe(
                             subscription_id
                         )
-                        user_id = subscription_details["metadata"].get("user_id")
+                        user_id = (subscription_details.get("metadata") or {}).get("user_id")
+
+                        if not user_id:
+                            try:
+                                from pinata import find_user_id_by_subscription_id
+
+                                user_id = find_user_id_by_subscription_id(subscription_id) or user_id
+                            except Exception:
+                                pass
 
                         if user_id:
                             dbg_stripe(

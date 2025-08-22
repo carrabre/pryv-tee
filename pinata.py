@@ -26,6 +26,7 @@ from utils import (
     dbg_stripe,
     now,
 )
+from typing import Optional
 
 PNT_BASE_URL = "https://api.pinata.cloud/v3"
 PNT_UPLOADS_BASE_URL = "https://uploads.pinata.cloud/v3"
@@ -410,6 +411,40 @@ def delete_chat_history(user_id: str):
 # ============================================================================
 
 
+def find_user_id_by_subscription_id(subscription_id: str) -> Optional[str]:
+    """Try to locate the userId for a given Stripe subscription by scanning the subscription files group.
+    This is a fallback in case a webhook lacks metadata.user_id.
+    """
+    try:
+        res = pinata_httpx.get(
+            f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+            params={
+                "limit": 999,
+                "group": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
+                "order": "DESC",
+            },
+        )
+        files = res.json().get("data", {}).get("files", [])
+    except Exception:
+        files = []
+
+    for file in files:
+        try:
+            cid = file.get("cid")
+            if not cid:
+                continue
+            data = get_json_from_cid(cid)
+            if isinstance(data, dict) and data.get("subscription_id") == subscription_id:
+                # user_id is stored in keyvalues on the file
+                kv = file.get("keyvalues") or {}
+                uid = kv.get("user_id")
+                if uid and isinstance(uid, str) and len(uid) >= MIN_USER_ID_LENGTH:
+                    return uid
+        except Exception:
+            continue
+    return None
+
+
 def save_user_subscription(
     user_id: str,
     subscription_id: str,
@@ -423,11 +458,21 @@ def save_user_subscription(
     if not isinstance(subscription_id, str) or not subscription_id.startswith("sub_"):
         raise ValueError("Invalid subscription_id")
 
-    subscription_record = {
-        "subscription_id": subscription_id,
-        "status": status,
-        "updated_at": now(),
-    }
+    # Load existing subscription record first (so we can merge instead of dropping fields)
+    existing_file = get_user_subscription_file(user_id)
+    existing_data = (
+        get_json_from_cid(existing_file["cid"]) if existing_file else None
+    )
+
+    # Start from previous data to avoid zeroing-out fields when webhook omits them
+    subscription_record = dict(existing_data or {})
+    subscription_record.update(
+        {
+            "subscription_id": subscription_id,
+            "status": status,
+            "updated_at": now(),
+        }
+    )
 
     user_hash = salt_wallet_address(user_id)
     (user, old_user_file_id) = get_user(user_hash)
@@ -443,35 +488,101 @@ def save_user_subscription(
             else None
         )
 
-        current_period_start: int | None = (
-            webhook_data.get("items", {})
-            .get("data", [{}])[0]
-            .get("current_period_start")  # This is seconds timestamp
-        )
-        current_period_end: int | None = (
-            webhook_data.get("items", {})
-            .get("data", [{}])[0]
-            .get("current_period_end")  # This is seconds timestamp
-        )
+        # Prefer top-level period fields from Stripe subscription object (seconds)
+        has_cps = "current_period_start" in webhook_data
+        has_cpe = "current_period_end" in webhook_data
+        current_period_start: int | None = webhook_data.get("current_period_start")
+        current_period_end: int | None = webhook_data.get("current_period_end")
 
-        # Transform to milliseconds
-        current_period_start = (
-            current_period_start * 1000 if current_period_start is not None else None
-        )
-        current_period_end = (
-            current_period_end * 1000 if current_period_end is not None else None
-        )
+        # Cancellation / pending flags (seconds where applicable)
+        has_cap = "cancel_at_period_end" in webhook_data
+        cancel_at_period_end: bool = bool(webhook_data.get("cancel_at_period_end"))
+        has_ca = "cancel_at" in webhook_data
+        cancel_at: int | None = webhook_data.get("cancel_at")
+        has_canceled = "canceled_at" in webhook_data
+        canceled_at: int | None = webhook_data.get("canceled_at")
+        has_pause = "pause_collection" in webhook_data
+        pause_collection = webhook_data.get("pause_collection")
+        has_pending = "pending_update" in webhook_data
+        pending_update = webhook_data.get("pending_update")
 
-        dbg("current_period_start", current_period_start)
-        dbg("current_period_end", current_period_end)
+        # Customer id (useful for portal and reconciliation)
+        customer_id = webhook_data.get("customer")
 
-        subscription_record.update(
-            {
-                "current_period_start": current_period_start,
-                "current_period_end": current_period_end,
-                "plan_id": plan_id,
-            }
-        )
+        # Transform times to milliseconds (only if present)
+        if has_cps:
+            current_period_start = (
+                current_period_start * 1000 if current_period_start is not None else None
+            )
+        if has_cpe:
+            current_period_end = (
+                current_period_end * 1000 if current_period_end is not None else None
+            )
+        if has_ca:
+            cancel_at = cancel_at * 1000 if cancel_at is not None else None
+        if has_canceled:
+            canceled_at = canceled_at * 1000 if canceled_at is not None else None
+
+        dbg("current_period_start", current_period_start if has_cps else "<unchanged>")
+        dbg("current_period_end", current_period_end if has_cpe else "<unchanged>")
+
+        # Determine current tier from plan_id, and detect plan changes
+        current_plan = get_plan_by_id(plan_id) if plan_id else None
+        previous_plan_id = (existing_data or {}).get("plan_id")
+        previous_plan = get_plan_by_id(previous_plan_id) if previous_plan_id else None
+
+        if current_plan:
+            # Always include current tier for UI convenience
+            subscription_record["tier"] = current_plan["tier"]
+
+        # Detect plan change (upgrade/downgrade) and record metadata
+        if plan_id and previous_plan_id and plan_id != previous_plan_id:
+            tier_rank = {"free": 0, "basic": 1, "pro": 2}
+            prev_tier = (previous_plan or {}).get("tier")
+            curr_tier = (current_plan or {}).get("tier")
+            change_type = None
+            if prev_tier and curr_tier:
+                if tier_rank.get(curr_tier, -1) > tier_rank.get(prev_tier, -1):
+                    change_type = "upgrade"
+                elif tier_rank.get(curr_tier, -1) < tier_rank.get(prev_tier, -1):
+                    change_type = "downgrade"
+
+            # Use the Stripe event timestamp if provided, convert to ms
+            event_created = webhook_data.get("event_created")
+            plan_changed_at_ms = None
+            if isinstance(event_created, int):
+                plan_changed_at_ms = event_created * 1000
+            else:
+                plan_changed_at_ms = now()
+
+            subscription_record.update(
+                {
+                    "previous_plan_id": previous_plan_id,
+                    "previous_tier": prev_tier,
+                    "plan_change": change_type,
+                    "plan_changed_at": plan_changed_at_ms,
+                }
+            )
+
+        # Merge fields, only overwriting when webhook provided the value
+        if plan_id:
+            subscription_record["plan_id"] = plan_id
+        if has_cps:
+            subscription_record["current_period_start"] = current_period_start
+        if has_cpe:
+            subscription_record["current_period_end"] = current_period_end
+        if has_cap:
+            subscription_record["cancel_at_period_end"] = cancel_at_period_end
+        if has_ca:
+            subscription_record["cancel_at"] = cancel_at
+        if has_canceled:
+            subscription_record["canceled_at"] = canceled_at
+        if has_pause:
+            subscription_record["pause_collection"] = pause_collection
+        if has_pending:
+            subscription_record["pending_update"] = pending_update
+        if customer_id:
+            subscription_record["customer_id"] = customer_id
 
         plan = get_plan_by_id(plan_id)
         if plan:
@@ -480,8 +591,9 @@ def save_user_subscription(
 
             # Reassign defaults
             user["usd_spent_in_period"] = user_defaults["usd_spent_in_period"]
+            # Keep existing period_begin_time unless Stripe provides a new period start
             user["period_begin_time"] = (
-                current_period_start or user_defaults["period_begin_time"]
+                (subscription_record.get("current_period_start") or user_defaults["period_begin_time"])  # type: ignore
             )
             user["spent_on_model"] = user_defaults["spent_on_model"]
             user["requests_by_model"] = user_defaults["requests_by_model"]
@@ -489,7 +601,8 @@ def save_user_subscription(
 
             save_user(user, user_hash, old_user_file_id)
         else:
-            print(f"[ERROR] Did not find plan with plan_id: {plan_id}")
+            if plan_id:
+                print(f"[ERROR] Did not find plan with plan_id: {plan_id}")
 
     dbg_stripe(
         "Saving user subscription",
@@ -497,8 +610,7 @@ def save_user_subscription(
     )
 
     # Check if user already has a subscription record
-    existing_file = get_user_subscription_file(user_id)
-
+    # (existing_file was loaded earlier to compare plans)
     if existing_file:
         # Update existing record
         replace_json(
@@ -600,17 +712,64 @@ def check_user_has_active_subscription(user_id: str):
 
     if not user_subscription:
         dbg_stripe(f"📭 No subscription found, returning false")
-        return {"has_subscription": False, "status": None}
+        return {"has_subscription": False, "status": None, "tier": "free", "ui_state": "free"}
 
     # Check if status indicates active subscription
     status = user_subscription.get("status")
     is_active = status in ["active", "trialing"]
 
+    # Derive tier and UI state
+    plan_id = user_subscription.get("plan_id")
+    plan = get_plan_by_id(plan_id) if plan_id else None
+    tier = (plan or {}).get("tier") or user_subscription.get("tier")
+
+    cancel_at_period_end = bool(user_subscription.get("cancel_at_period_end"))
+    current_period_end = user_subscription.get("current_period_end")
+    cancel_at_val = user_subscription.get("cancel_at")
+
+    # Compute expires_at: prefer cancel_at when cancellation at period end is scheduled
+    expires_at = None
+    if cancel_at_period_end and cancel_at_val:
+        expires_at = cancel_at_val
+    elif current_period_end:
+        expires_at = current_period_end
+
+    plan_change = user_subscription.get("plan_change")
+    plan_changed_at = user_subscription.get("plan_changed_at")
+
+    if not is_active:
+        ui_state = "free"
+    else:
+        if cancel_at_period_end:
+            ui_state = "cancelled_ending_soon"
+        elif plan_change == "upgrade":
+            ui_state = "upgraded"
+        elif plan_change == "downgrade":
+            ui_state = "downgraded"
+        elif tier == "pro":
+            ui_state = "subscribed_pro"
+        elif tier == "basic":
+            ui_state = "subscribed_basic"
+        else:
+            ui_state = "subscribed"
+
     result = {
         "has_subscription": is_active,
         "status": status,
         "subscription_id": user_subscription.get("subscription_id"),
-        "expires_at": user_subscription.get("current_period_end"),
+        "expires_at": expires_at,
+        "plan_id": plan_id,
+        "tier": tier,
+        "cancel_at_period_end": cancel_at_period_end,
+        "cancel_at": cancel_at_val,
+        "has_pending_update": bool(user_subscription.get("pending_update")),
+        "ui_state": ui_state,
+        "previous_plan_id": user_subscription.get("previous_plan_id"),
+        "previous_tier": user_subscription.get("previous_tier"),
+        "plan_change": plan_change,
+        "plan_changed_at": plan_changed_at,
+        "current_period_end": current_period_end,
+        "current_period_start": user_subscription.get("current_period_start"),
     }
 
     dbg_stripe(f"✅ Final subscription check result: {result}")
