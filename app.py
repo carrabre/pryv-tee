@@ -63,6 +63,7 @@ from utils import (
     snakeize_json,
     split_pii_placeholder,
 )
+from background import enqueue
 
 if DEBUG:
     from dotenv import load_dotenv
@@ -218,6 +219,18 @@ def create_app():
     # region Chat
     # =========================================================================
 
+    @app.route("/prompt", methods=["OPTIONS"])
+    def prompt_options():
+        # Explicit CORS handling for preflight requests from http://localhost:8743
+        allow_origin = "http://localhost:8743"
+        resp = Response("", status=204)
+        resp.headers["Access-Control-Allow-Origin"] = allow_origin
+        resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Accept"
+        resp.headers["Vary"] = "Origin"
+        # If using cookies: resp.headers["Access-Control-Allow-Credentials"] = "true"
+        return resp
+
     @app.post("/prompt")
     def prompt():
         # Rate limiting check (basic implementation)
@@ -314,15 +327,17 @@ def create_app():
         # Get chat
         (chat, old_chat_file_id) = get_chat(user_id, chat_id)
 
-        # Save user message
+        # Save user message (do not block stream)
         if not no_save:
             chat["messages"].append(user_message)
-            old_chat_file_id = save_chat(
-                chat,
-                user_id,
-                chat_id,
-                old_chat_file_id,
-            )
+            def _save_user_msg():
+                save_chat(
+                    chat,
+                    user_id,
+                    chat_id,
+                    old_chat_file_id,
+                )
+            enqueue(_save_user_msg)
 
         pii_parameters: dict[str, str] = chat["pii_parameters"]
 
@@ -416,13 +431,6 @@ def create_app():
                 if len(clean_message) >= MIN_MESSAGE_LENGTH_FOR_SUMMARY:
                     clean_summary = generate_summary(clean_message)
 
-                # Probably never to put with PII, retain placeholders
-                # (it's an internally used variable anyways)
-                # summary_with_pii = multireplace(
-                #     text=summary,
-                #     rep=pii_parameters,
-                # )
-
                 assistant_message = {
                     "id": assistant_message_id,
                     "content": message_with_pii,
@@ -432,50 +440,43 @@ def create_app():
                     "created_at": now(),
                 }
 
-                # Save the new assistant message onto IPFS
+                # Persist in background
                 if not no_save:
-                    chat["messages"].append(assistant_message)
-                    save_chat(
-                        chat,
-                        user_id,
-                        chat_id,
-                        old_chat_file_id,
-                    )
+                    def _save_assistant():
+                        # append and replace chat
+                        chat["messages"].append(assistant_message)
+                        save_chat(
+                            chat,
+                            user_id,
+                            chat_id,
+                            old_chat_file_id,
+                        )
+                        # update history
+                        update_chat_history(
+                            user_id,
+                            chat_id,
+                            clean_context=clean_prompt,
+                            pii_parameters=pii_parameters,
+                        )
+                        # update user accounting
+                        output_price = calculate_price_for_text(
+                            message_with_pii, "output", model_id
+                        )
+                        total_price = input_price + output_price
+                        user["usd_spent_in_period"] += total_price
+                        spent_on_model = user["spent_on_model"].get(model_id, 0)
+                        user["spent_on_model"][model_id] = spent_on_model + total_price
+                        requests_made = user["requests_by_model"].get(model_id, 0)
+                        user["requests_by_model"][model_id] = requests_made + 1
+                        if is_new_period:
+                            # Override values, starting from this very prompt request
+                            user["period_begin_time"] = now()
+                            user["usd_spent_in_period"] = total_price
+                            user["spent_on_model"] = {model_id: total_price}
+                            user["requests_by_model"] = {model_id: 1}
 
-                # Make or update a chat history entry
-                update_chat_history(
-                    user_id,
-                    chat_id,
-                    clean_context=clean_prompt,
-                    pii_parameters=pii_parameters,
-                )
-
-                # Calculate price for assistant message
-                output_price = calculate_price_for_text(
-                    message_with_pii,
-                    "output",
-                    model_id,
-                )
-                dbg(f"output_price ${output_price:8f}")
-
-                total_price = input_price + output_price
-                dbg("total_price", f"{total_price:8f}")
-
-                # Update user
-                user["usd_spent_in_period"] += total_price
-                spent_on_model = user["spent_on_model"].get(model_id, 0)
-                user["spent_on_model"][model_id] = spent_on_model + total_price
-                requests_made = user["requests_by_model"].get(model_id, 0)
-                user["requests_by_model"][model_id] = requests_made + 1
-                #
-                if is_new_period:
-                    # Override values, starting from this very prompt request
-                    user["period_begin_time"] = now()
-                    user["usd_spent_in_period"] = total_price
-                    user["spent_on_model"] = {model_id: total_price}
-                    user["requests_by_model"] = {model_id: 1}
-
-                save_user(user, user_id, old_user_file_id)
+                        save_user(user, user_id, old_user_file_id)
+                    enqueue(_save_assistant)
 
             if not has_user_exited:
                 yield json.dumps(
@@ -485,10 +486,18 @@ def create_app():
                     }
                 ) + "\n"
 
-        return Response(
+        # Explicit CORS for POST response
+        allow_origin = "http://localhost:8743"
+        resp = Response(
             stream_with_context(ndjson_response()),
             mimetype="application/x-ndjson",
         )
+        resp.headers["Access-Control-Allow-Origin"] = allow_origin
+        resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Accept"
+        resp.headers["Vary"] = "Origin"
+        # If using cookies: resp.headers["Access-Control-Allow-Credentials"] = "true"
+        return resp
 
     @app.get("/chat")
     @proper_casings
@@ -497,6 +506,15 @@ def create_app():
         chat_id = request.args.get("chatId")
         (chat, _) = get_chat(user_id, chat_id)
         return chat
+
+    @app.get("/chat-with-history")
+    @proper_casings
+    def get_chat_with_history():
+        user_id = request.args.get("userId")
+        chat_id = request.args.get("chatId")
+        (chat, _) = get_chat(user_id, chat_id)
+        history = get_chat_history(user_id)
+        return {"chat": chat, "chat_history": history}, 200
 
     @app.delete("/chat")
     @proper_casings
@@ -650,7 +668,76 @@ def create_app():
             stripe_subscription = get_subscription_from_stripe(
                 user_subscription["subscription_id"]
             )
+            
+            # Also include user tier information for UI consistency
+            user_hash = salt_wallet_address(user_id)
+            (user, _) = get_user(user_hash)
+            
+            # Add user tier to the response
+            stripe_subscription["user_tier"] = user["tier"]
+            
             return stripe_subscription, 200
+        except Exception as e:
+            return {"error": str(e)}, 400
+
+    @app.get("/plan-status")
+    def get_plan_status():
+        """Get comprehensive plan status including user tier and subscription details."""
+        user_id = request.args.get("userId")
+
+        if not user_id:
+            return {"error": "userId is required."}, 400
+
+        try:
+            # Get user tier from user data
+            user_hash = salt_wallet_address(user_id)
+            (user, _) = get_user(user_hash)
+            
+            # Get subscription status
+            subscription_status = check_user_has_active_subscription(user_id)
+            
+            # Get subscription details if available
+            subscription_details = None
+            if subscription_status.get("has_subscription"):
+                try:
+                    user_subscription = get_user_subscription(user_id)
+                    if user_subscription:
+                        subscription_details = {
+                            "subscription_id": user_subscription.get("subscription_id"),
+                            "status": user_subscription.get("status"),
+                            "plan_id": user_subscription.get("plan_id"),
+                            "current_period_end": user_subscription.get("current_period_end"),
+                            "cancel_at_period_end": user_subscription.get("cancel_at_period_end", False),
+                            "canceled_at": user_subscription.get("canceled_at"),
+                        }
+                except Exception as e:
+                    dbg_stripe(f"Failed to get subscription details: {e}")
+            
+            # Calculate time remaining for ending subscriptions
+            time_remaining_info = None
+            if subscription_status.get("is_ending"):
+                expires_at = subscription_status.get("expires_at")
+                if expires_at:
+                    current_time = now()
+                    time_remaining_ms = expires_at - current_time
+                    days_remaining = max(0, int(time_remaining_ms / (24 * 60 * 60 * 1000)))
+                    hours_remaining = max(0, int((time_remaining_ms % (24 * 60 * 60 * 1000)) / (60 * 60 * 1000)))
+                    
+                    time_remaining_info = {
+                        "days_remaining": days_remaining,
+                        "hours_remaining": hours_remaining,
+                        "expires_at": expires_at,
+                        "expires_at_formatted": None,  # Frontend can format this
+                    }
+
+            return {
+                "user_tier": user["tier"],
+                "subscription_status": subscription_status,
+                "subscription_details": subscription_details,
+                "plan_limits": plans[user["tier"]],
+                "time_remaining": time_remaining_info,
+            }, 200
+            
         except Exception as e:
             return {"error": str(e)}, 400
 
@@ -709,6 +796,144 @@ def create_app():
     @app.post("/api/subscribe")
     def api_subscribe_alias():
         return create_checkout_session()
+
+    @app.get("/subscription-updated")
+    def subscription_update_success():
+        """Success page for subscription updates/changes."""
+        session_id = request.args.get("session_id", "")
+        user_id = request.args.get("user_id", "")
+        
+        # Get the updated user tier to show in the success message
+        tier_display = "Premium"
+        if user_id:
+            try:
+                user_hash = salt_wallet_address(user_id)
+                (user, _) = get_user(user_hash)
+                tier_name = user["tier"].capitalize()
+                if tier_name == "Pro":
+                    tier_display = "Pro"
+                elif tier_name == "Basic":
+                    tier_display = "Basic"
+                else:
+                    tier_display = "Premium"
+            except:
+                pass  # Use default if we can't get user tier
+
+        return (
+            f"""
+            <html>
+                <head>
+                    <meta charset="utf-8">
+                    <meta name="viewport" content="width=device-width, initial-scale=1">
+                    <title>Subscription Updated · Pryv</title>
+                    <style>
+                        :root {{ --brand:#87CEEE; --brand-dark:#6bb9df; --bg:#f8fbff; --text:#0f2137; --muted:#4f6b8a; }}
+                        * {{ box-sizing: border-box; }}
+                        body {{ margin:0; font-family: -apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif; color: var(--text); background: radial-gradient(1000px 600px at 50% -50%, rgba(135,206,238,.35), transparent), linear-gradient(180deg, #ffffff, var(--bg)); min-height:100vh; display:flex; align-items:center; justify-content:center; }}
+                        .card {{ background:#fff; width:min(680px,92vw); border-radius:20px; padding:48px 40px; box-shadow: 0 20px 60px rgba(16,24,40,.12), 0 4px 12px rgba(16,24,40,.06); text-align:center; }}
+                        .logo {{ width:84px; height:84px; margin:0 auto 16px; display:block; }}
+                        h1 {{ font-size:32px; margin:10px 0 8px; }}
+                        .lead {{ font-size:18px; color: var(--muted); margin:0 0 18px; }}
+                        .badge {{ display:inline-flex; align-items:center; gap:8px; padding:8px 12px; background:rgba(135,206,238,.16); border:1px solid rgba(135,206,238,.35); color:#0f2137; border-radius:999px; font-weight:600; font-size:14px; margin-bottom:12px; }}
+                        .cta {{ display:inline-block; margin-top:18px; background:var(--brand); color:#0b1f33; padding:12px 20px; border-radius:12px; font-weight:700; text-decoration:none; box-shadow: 0 8px 20px rgba(135,206,238,.45); transition: transform .06s ease, box-shadow .2s ease, background .2s ease; }}
+                        .cta:hover {{ transform: translateY(-1px); background: var(--brand-dark); box-shadow: 0 10px 24px rgba(135,206,238,.55); }}
+                        .meta {{ color:#6b7b93; font-size:12px; margin-top:16px; }}
+                    </style>
+                    <script>
+                        setTimeout(function() {{
+                            window.location.href = 'https://pryv.xyz/chat?subscription=updated&user_id={user_id}';
+                        }}, 3000);
+                    </script>
+                </head>
+                <body>
+                    <div class="card">
+                        <svg class="logo" viewBox="0 0 334 354" xmlns="http://www.w3.org/2000/svg" aria-label="Pryv">
+                            <path d="M31.1261 168.335H178.242V353.645H31.1261V168.335Z" fill="white"/>
+                            <path d="M0.000237099 167C0.000237099 145.069 4.31982 123.353 12.7123 103.092C21.1049 82.8304 33.406 64.4205 48.9134 48.9131C64.4207 33.4058 82.8307 21.1046 103.092 12.7121C123.353 4.31958 145.069 -9.58621e-07 167 0C188.931 9.58626e-07 210.647 4.31958 230.908 12.7121C251.17 21.1046 269.58 33.4058 285.087 48.9131C300.594 64.4205 312.895 82.8305 321.288 103.092C329.68 123.353 334 145.069 334 167H271.496C271.496 153.277 268.794 139.689 263.542 127.011C258.291 114.333 250.594 102.813 240.89 93.1098C231.187 83.4064 219.667 75.7093 206.989 70.4578C194.311 65.2064 180.723 62.5035 167 62.5035C153.277 62.5035 139.689 65.2064 127.011 70.4578C114.333 75.7093 102.813 83.4064 93.11 93.1098C83.4067 102.813 75.7095 114.333 70.4581 127.011C65.2066 139.689 62.5038 153.277 62.5038 167H0.000237099Z" fill="#87CEEE"/>
+                            <path d="M0.000237099 167L62.5133 167V353.647H0L0.000237099 167Z" fill="#87CEEE"/>
+                            <path d="M334 167L226.834 167L223.19 244.379L119.669 260.324V353.647H334V167Z" fill="#87CEEE"/>
+                            <path d="M272.384 167.446C272.384 225.399 225.404 272.379 167.451 272.379C109.498 272.379 62.5184 225.399 62.5184 167.446C62.5184 109.493 109.498 62.513 167.451 62.513C225.404 62.513 272.384 109.493 272.384 167.446Z" fill="white"/>
+                            <path d="M200.931 166.998C200.931 185.741 185.738 200.934 166.996 200.934C148.253 200.934 133.06 185.741 133.06 166.998C133.06 148.256 148.253 133.063 166.996 133.063C185.738 133.063 200.931 148.256 200.931 166.998Z" fill="#87CEEB"/>
+                        </svg>
+                        <div class="badge">✅ Subscription updated</div>
+                        <h1>Your plan is now {tier_display}</h1>
+                        <p class="lead">Your subscription changes have been applied successfully. Enjoy your updated plan benefits!</p>
+                        <a class="cta" href="https://pryv.xyz/chat?subscription=updated&user_id={user_id}" aria-label="Continue to chat">Continue to chat →</a>
+                        <div class="meta">You'll be redirected automatically in 3 seconds.</div>
+                    </div>
+                </body>
+            </html>
+            """
+        ).replace("__SESSION_ID__", session_id)
+
+    @app.get("/subscription-cancelled")
+    def subscription_cancellation_success():
+        """Success page for subscription cancellations."""
+        user_id = request.args.get("user_id", "")
+        
+        # Get cancellation details
+        days_remaining = 0
+        if user_id:
+            try:
+                subscription_status = check_user_has_active_subscription(user_id)
+                if subscription_status.get("is_ending"):
+                    expires_at = subscription_status.get("expires_at")
+                    if expires_at:
+                        current_time = now()
+                        time_remaining_ms = expires_at - current_time
+                        days_remaining = max(0, int(time_remaining_ms / (24 * 60 * 60 * 1000)))
+            except:
+                pass
+
+        return (
+            f"""
+            <html>
+                <head>
+                    <meta charset="utf-8">
+                    <meta name="viewport" content="width=device-width, initial-scale=1">
+                    <title>Subscription Cancelled · Pryv</title>
+                    <style>
+                        :root {{ --brand:#87CEEE; --brand-dark:#6bb9df; --bg:#f8fbff; --text:#0f2137; --muted:#4f6b8a; }}
+                        * {{ box-sizing: border-box; }}
+                        body {{ margin:0; font-family: -apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif; color: var(--text); background: radial-gradient(1000px 600px at 50% -50%, rgba(135,206,238,.35), transparent), linear-gradient(180deg, #ffffff, var(--bg)); min-height:100vh; display:flex; align-items:center; justify-content:center; }}
+                        .card {{ background:#fff; width:min(680px,92vw); border-radius:20px; padding:48px 40px; box-shadow: 0 20px 60px rgba(16,24,40,.12), 0 4px 12px rgba(16,24,40,.06); text-align:center; }}
+                        .logo {{ width:84px; height:84px; margin:0 auto 16px; display:block; }}
+                        h1 {{ font-size:32px; margin:10px 0 8px; }}
+                        .lead {{ font-size:18px; color: var(--muted); margin:0 0 18px; }}
+                        .badge {{ display:inline-flex; align-items:center; gap:8px; padding:8px 12px; background:rgba(255,193,7,.16); border:1px solid rgba(255,193,7,.35); color:#0f2137; border-radius:999px; font-weight:600; font-size:14px; margin-bottom:12px; }}
+                        .cta {{ display:inline-block; margin-top:18px; background:var(--brand); color:#0b1f33; padding:12px 20px; border-radius:12px; font-weight:700; text-decoration:none; box-shadow: 0 8px 20px rgba(135,206,238,.45); transition: transform .06s ease, box-shadow .2s ease, background .2s ease; }}
+                        .cta:hover {{ transform: translateY(-1px); background: var(--brand-dark); box-shadow: 0 10px 24px rgba(135,206,238,.55); }}
+                        .meta {{ color:#6b7b93; font-size:12px; margin-top:16px; }}
+                        .remaining {{ background:#f8f9fa; padding:16px; border-radius:8px; margin:16px 0; }}
+                    </style>
+                    <script>
+                        setTimeout(function() {{
+                            window.location.href = 'https://pryv.xyz/chat?subscription=cancelled&user_id={user_id}';
+                        }}, 4000);
+                    </script>
+                </head>
+                <body>
+                    <div class="card">
+                        <svg class="logo" viewBox="0 0 334 354" xmlns="http://www.w3.org/2000/svg" aria-label="Pryv">
+                            <path d="M31.1261 168.335H178.242V353.645H31.1261V168.335Z" fill="white"/>
+                            <path d="M0.000237099 167C0.000237099 145.069 4.31982 123.353 12.7123 103.092C21.1049 82.8304 33.406 64.4205 48.9134 48.9131C64.4207 33.4058 82.8307 21.1046 103.092 12.7121C123.353 4.31958 145.069 -9.58621e-07 167 0C188.931 9.58626e-07 210.647 4.31958 230.908 12.7121C251.17 21.1046 269.58 33.4058 285.087 48.9131C300.594 64.4205 312.895 82.8305 321.288 103.092C329.68 123.353 334 145.069 334 167H271.496C271.496 153.277 268.794 139.689 263.542 127.011C258.291 114.333 250.594 102.813 240.89 93.1098C231.187 83.4064 219.667 75.7093 206.989 70.4578C194.311 65.2064 180.723 62.5035 167 62.5035C153.277 62.5035 139.689 65.2064 127.011 70.4578C114.333 75.7093 102.813 83.4064 93.11 93.1098C83.4067 102.813 75.7095 114.333 70.4581 127.011C65.2066 139.689 62.5038 153.277 62.5038 167H0.000237099Z" fill="#87CEEE"/>
+                            <path d="M0.000237099 167L62.5133 167V353.647H0L0.000237099 167Z" fill="#87CEEE"/>
+                            <path d="M334 167L226.834 167L223.19 244.379L119.669 260.324V353.647H334V167Z" fill="#87CEEE"/>
+                            <path d="M272.384 167.446C272.384 225.399 225.404 272.379 167.451 272.379C109.498 272.379 62.5184 225.399 62.5184 167.446C62.5184 109.493 109.498 62.513 167.451 62.513C225.404 62.513 272.384 109.493 272.384 167.446Z" fill="white"/>
+                            <path d="M200.931 166.998C200.931 185.741 185.738 200.934 166.996 200.934C148.253 200.934 133.06 185.741 133.60 166.998C133.060 148.256 148.253 133.063 166.996 133.063C185.738 133.063 200.931 148.256 200.931 166.998Z" fill="#87CEEB"/>
+                        </svg>
+                        <div class="badge">⚠️ Subscription cancelled</div>
+                        <h1>Your subscription has been cancelled</h1>
+                        <p class="lead">Your subscription will remain active until the end of your current billing period.</p>
+                        {f'<div class="remaining"><strong>You have {days_remaining} days remaining</strong> of premium access.</div>' if days_remaining > 0 else ''}
+                        <a class="cta" href="https://pryv.xyz/chat?subscription=cancelled&user_id={user_id}" aria-label="Continue to chat">Continue to chat →</a>
+                        <div class="meta">You'll be redirected automatically in 4 seconds.</div>
+                        <div class="meta"><small>You can reactivate anytime before your plan expires.</small></div>
+                    </div>
+                </body>
+            </html>
+            """
+        )
 
     @app.get("/success")
     def checkout_success():
@@ -801,7 +1026,6 @@ def create_app():
                             "session_id": session_id,
                         },
                     )
-
             except Exception as e:
                 dbg_stripe(f"❌ Auto-storage error: {str(e)}")
 
@@ -858,10 +1082,10 @@ def create_app():
                             <path d="M200.931 166.998C200.931 185.741 185.738 200.934 166.996 200.934C148.253 200.934 133.06 185.741 133.06 166.998C133.06 148.256 148.253 133.063 166.996 133.063C185.738 133.063 200.931 148.256 200.931 166.998Z" fill="#87CEEE"/>
                         </svg>
                         <div class="badge">✅ Payment successful</div>
-                        <h1>Welcome to Pryv</h1>
+                        <h1>Welcome to Pryv Premium</h1>
                         <p class="lead">Your subscription is active. You now have priority access, higher limits, and faster responses in chat.</p>
                         <a class="cta" href="https://pryv.xyz/chat?payment=success&session_id=__SESSION_ID__" aria-label="Continue to chat">Continue to chat →</a>
-                        <div class="meta">You’ll be redirected automatically in 3 seconds.</div>
+                        <div class="meta">You'll be redirected automatically in 3 seconds.</div>
                         <div class="meta"><small>Session ID: __SESSION_ID__</small></div>
                     </div>
                 </body>
@@ -1277,7 +1501,13 @@ def create_app():
         json_data = request.get_json(silent=True) or {}
         user_id = json_data.get("userId")
         provided_subscription_id = json_data.get("subscriptionId")
-        return_url = json_data.get("returnUrl") or "https://pryv.xyz/chat"
+        # Use custom success page for subscription updates, include user_id for personalization
+        action = json_data.get("action", "update")  # "update" or "cancel"
+        if action == "cancel":
+            default_return_url = f"{request.host_url}subscription-cancelled?user_id={user_id}" if user_id else f"{request.host_url}subscription-cancelled"
+        else:
+            default_return_url = f"{request.host_url}subscription-updated?user_id={user_id}" if user_id else f"{request.host_url}subscription-updated"
+        return_url = json_data.get("returnUrl") or default_return_url
 
         if not (user_id or provided_subscription_id):
             return {"error": "userId or subscriptionId is required."}, 400
@@ -1341,11 +1571,19 @@ def create_app():
                     create_res = stripe_httpx.post(
                         f"{STRIPE_API_BASE}/billing_portal/configurations",
                         data={
-                            # Enable safe minimal features
+                            # Enable comprehensive subscription management features
                             "features[invoice_history][enabled]": "true",
                             "features[payment_method_update][enabled]": "true",
                             "features[subscription_cancel][enabled]": "true",
                             "features[subscription_cancel][mode]": "at_period_end",
+                            "features[subscription_update][enabled]": "true",
+                            "features[subscription_update][default_allowed_updates][]": "price",
+                            "features[subscription_update][proration_behavior]": "create_prorations",
+                            # Include available products for upgrades/downgrades
+                            "features[subscription_update][products][0][product]": os.environ.get("STRIPE_PRODUCT_ID_BASIC", ""),
+                            "features[subscription_update][products][0][prices][]": os.environ.get("STRIPE_PRICE_ID_BASIC", ""),
+                            "features[subscription_update][products][1][product]": os.environ.get("STRIPE_PRODUCT_ID_PRO", ""),
+                            "features[subscription_update][products][1][prices][]": os.environ.get("STRIPE_PRICE_ID_PRO", ""),
                         },
                     )
                     if create_res.status_code == 200:
@@ -1376,6 +1614,58 @@ def create_app():
             error_details = {"error": str(e)}
             elog_on_pinata(request.path, error_details)
             return {}, 400
+
+    @app.post("/stripe/manage-subscription")
+    def manage_subscription():
+        """Simplified endpoint to manage subscription with automatic redirect setup."""
+        json_data = request.get_json(silent=True) or {}
+        user_id = json_data.get("userId")
+
+        if not user_id:
+            return {"error": "userId is required."}, 400
+
+        try:
+            from pinata import STRIPE_API_BASE, stripe_httpx
+            
+            # Get user subscription
+            user_subscription = get_user_subscription(user_id)
+            if not user_subscription:
+                return {"error": "No subscription found for user."}, 404
+
+            subscription_id = user_subscription.get("subscription_id")
+            
+            # Fetch subscription details to get the customer id
+            stripe_subscription = get_subscription_from_stripe(subscription_id)
+            customer_id = stripe_subscription.get("customer")
+            
+            if not customer_id:
+                return {"error": "Stripe subscription has no customer id."}, 400
+
+            # Create portal session with custom return URL
+            return_url = f"{request.host_url}subscription-updated?user_id={user_id}"
+            
+            data = {
+                "customer": customer_id,
+                "return_url": return_url,
+            }
+            
+            response = stripe_httpx.post(f"{STRIPE_API_BASE}/billing_portal/sessions", data=data)
+            
+            if response.status_code == 200:
+                portal = response.json()
+                return {
+                    "success": True,
+                    "portal_url": portal.get("url"),
+                    "message": "Portal session created successfully"
+                }, 200
+            else:
+                return {
+                    "error": "Failed to create portal session",
+                    "details": response.text,
+                }, 400
+                
+        except Exception as e:
+            return {"error": str(e)}, 400
 
     # =========================================================================
     # region Admin
