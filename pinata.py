@@ -48,16 +48,16 @@ STRIPE_PRICE_ID_PRO = os.environ.get("STRIPE_PRICE_ID_PRO")
 
 # Validate Stripe configuration
 if not STRIPE_SECRET_KEY:
-    print(
-        "WARNING: STRIPE_SECRET_KEY not configured - Stripe functionality will be disabled"
+    dbg(
+        "STRIPE_SECRET_KEY not configured - Stripe functionality will be disabled"
     )
 if not STRIPE_PRICE_ID_BASIC:
-    print(
-        "WARNING: STRIPE_PRICE_ID_BASIC not configured - Basic pricing will be unavailable"
+    dbg(
+        "STRIPE_PRICE_ID_BASIC not configured - Basic pricing will be unavailable"
     )
 if not STRIPE_PRICE_ID_PRO:
-    print(
-        "WARNING: STRIPE_PRICE_ID_PRO not configured - Pro pricing will be unavailable"
+    dbg(
+        "STRIPE_PRICE_ID_PRO not configured - Pro pricing will be unavailable"
     )
 
 pinata_httpx = SecureHTTPXClient(
@@ -98,13 +98,13 @@ def setup_pinata():
         res = pinata_httpx.get(f"{PNT_BASE_URL}/groups/{PNT_NETWORK}")
 
         if res.status_code != 200:
-            print(
+            dbg(
                 "Failed to fetch Pinata groups. Are PNT_BASE_URL and PNT_NETWORK properly set?"
             )
             return
     except Exception as e:
-        print(f"Failed to connect to Pinata: {e}")
-        print("Server will continue without Pinata setup. Pinata features may be limited.")
+        dbg(f"Failed to connect to Pinata: {e}")
+        dbg("Server will continue without Pinata setup. Pinata features may be limited.")
         return
 
     try:
@@ -123,17 +123,17 @@ def setup_pinata():
                     f"{PNT_BASE_URL}/groups/{PNT_NETWORK}", json={"name": group_name}
                 )
                 if create_res.status_code == 200:
-                    print(f"Created a new group on IPFS: {group_name}")
+                    dbg(f"Created a new group on IPFS: {group_name}")
                     group_id = create_res.json()["data"]["id"]
 
             # Save group IDs in global variables
             if group_id is None:
-                print(f"FAILED TO FIND OR CREATE GROUP {group_name} ON IPFS")
+                dbg(f"FAILED TO FIND OR CREATE GROUP {group_name} ON IPFS")
             else:
                 current_app.config[var] = group_id
     except Exception as e:
-        print(f"Error setting up Pinata groups: {e}")
-        print("Server will continue with limited Pinata functionality.")
+        dbg(f"Error setting up Pinata groups: {e}")
+        dbg("Server will continue with limited Pinata functionality.")
 
 
 # ============================================================================

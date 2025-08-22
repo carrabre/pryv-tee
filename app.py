@@ -2,6 +2,7 @@ import json
 import os
 import time
 from functools import wraps
+import logging
 
 from flask import (
     Flask,
@@ -73,6 +74,11 @@ if DEBUG:
 
 def create_app():
     app = Flask(__name__)
+    # Silence Werkzeug/Flask request logs in non-DEBUG environments
+    if not DEBUG:
+        logging.getLogger("werkzeug").setLevel(logging.ERROR)
+        app.logger.setLevel(logging.ERROR)
+        app.logger.propagate = False
 
     # Validate critical environment variables
     required_env_vars = [
@@ -87,10 +93,10 @@ def create_app():
 
     missing_vars = [var for var in required_env_vars if not os.environ.get(var)]
     if missing_vars:
-        print(
-            f"ERROR: Missing required environment variables: {', '.join(missing_vars)}"
+        dbg(
+            f"Missing required environment variables: {', '.join(missing_vars)}"
         )
-        print("Please check your .env file and ensure all required variables are set.")
+        dbg("Please check your .env file and ensure all required variables are set.")
         # Don't exit in production, but log the error
         if DEBUG:
             raise EnvironmentError(
