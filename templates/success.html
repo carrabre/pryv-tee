@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Payment Successful · Pryv</title>
+    <style>
+        :root { --brand:#87CEEE; --brand-dark:#6bb9df; --bg:#f8fbff; --text:#0f2137; --muted:#4f6b8a; }
+        * { box-sizing: border-box; }
+        body { margin:0; font-family: -apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif; color: var(--text); background: radial-gradient(1000px 600px at 50% -50%, rgba(135,206,238,.35), transparent), linear-gradient(180deg, #ffffff, var(--bg)); min-height:100vh; display:flex; align-items:center; justify-content:center; }
+        .card { background:#fff; width:min(680px,92vw); border-radius:20px; padding:48px 40px; box-shadow: 0 20px 60px rgba(16,24,40,.12), 0 4px 12px rgba(16,24,40,.06); text-align:center; }
+        .logo { width:84px; height:84px; margin:0 auto 16px; display:block; }
+        h1 { font-size:32px; margin:10px 0 8px; }
+        .lead { font-size:18px; color: var(--muted); margin:0 0 18px; }
+        .badge { display:inline-flex; align-items:center; gap:8px; padding:8px 12px; background:rgba(135,206,238,.16); border:1px solid rgba(135,206,238,.35); color:#0f2137; border-radius:999px; font-weight:600; font-size:14px; margin-bottom:12px; }
+        .cta { display:inline-block; margin-top:18px; background:var(--brand); color:#0b1f33; padding:12px 20px; border-radius:12px; font-weight:700; text-decoration:none; box-shadow: 0 8px 20px rgba(135,206,238,.45); transition: transform .06s ease, box-shadow .2s ease, background .2s ease; }
+        .cta:hover { transform: translateY(-1px); background: var(--brand-dark); box-shadow: 0 10px 24px rgba(135,206,238,.55); }
+        .meta { color:#6b7b93; font-size:12px; margin-top:16px; }
+    </style>
+    <script>
+        // sessionId is injected via the server when rendering
+        setTimeout(function() {
+            var sid = document.getElementById('sessionId').textContent;
+            var url = 'https://pryv.xyz/chat?payment=success' + (sid ? ('&session_id=' + encodeURIComponent(sid)) : '');
+            window.location.href = url;
+        }, 3000);
+    </script>
+</head>
+<body>
+    <div class="card" role="status" aria-live="polite">
+        <img class="logo" src="{{ url_for('static', filename='pryv-logo-blue.svg') }}" alt="Pryv" width="84" height="84" />
+        <div class="badge">✅ Payment successful</div>
+        <h1>Welcome to Pryv</h1>
+        <p class="lead">Your subscription is active. You now have priority access, higher limits, and faster responses in chat.</p>
+        <a class="cta" id="continueLink" href="#">Continue to chat →</a>
+        <div class="meta">You’ll be redirected automatically in 3 seconds.</div>
+        <div class="meta"><small>Session ID: <span id="sessionId">{{ session_id or '' }}</span></small></div>
+    </div>
+    <script>
+        (function(){
+            var sid = document.getElementById('sessionId').textContent;
+            var link = document.getElementById('continueLink');
+            link.href = 'https://pryv.xyz/chat?payment=success' + (sid ? ('&session_id=' + encodeURIComponent(sid)) : '');
+        })();
+    </script>
+</body>
+</html> 
