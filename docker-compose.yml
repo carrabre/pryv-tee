@@ -10,7 +10,7 @@ services:
       - /init-params/Caddyfile:/etc/caddy/caddy_config/Caddyfile
 
   pryv-server:
-    image: acfinc/pryv-tee:a158065
+    image: acfinc/pryv-tee:arm64
     pull_policy: always
     network_mode: host
     restart: unless-stopped

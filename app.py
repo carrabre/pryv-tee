@@ -157,7 +157,8 @@ def create_app():
     @app.errorhandler(Exception)
     def all_other_errors(err):
         if DEBUG:
-            return  # Returns details about the error onto page in browser
+            # Re-raise so Flask's debugger renders the error page properly in development
+            raise err
 
         code = getattr(err, "code", 500)
         return (
@@ -209,6 +210,20 @@ def create_app():
         public_user = {}
         public_user["tier"] = user["tier"]
         public_user["requestsLeft"] = {}
+
+        # Add spending info for the current period
+        plan_limit = plans[user["tier"]]["max_usd_spent"]
+        usd_spent = user["usd_spent_in_period"]
+        usd_left = max(plan_limit - usd_spent, 0)
+        current_time_in_period = now() - user["period_begin_time"]
+        time_until_reset = max(MONTH_MILLISECONDS - current_time_in_period, 0)
+        days_until_reset = round(time_until_reset / 1000 / 60 / 60 / 24, 1)
+
+        public_user["usdSpentInPeriod"] = usd_spent
+        public_user["maxUsdSpent"] = plan_limit
+        public_user["usdLeftInPeriod"] = usd_left
+        public_user["timeUntilReset"] = time_until_reset
+        public_user["daysUntilReset"] = days_until_reset
 
         # Calculate requests left for each model with at least one request made
         for model_id in user["requests_by_model"]:
@@ -408,6 +423,10 @@ def create_app():
             assistant_message_id = generate_uuid()
             assistant_message_parts = []
             has_user_exited = False
+            stream_error = None
+            # Track incremental output pricing for mid-stream enforcement
+            output_price_so_far = 0.0
+            limit_reached_midstream = False
 
             try:
                 yield json.dumps(
@@ -419,15 +438,65 @@ def create_app():
 
                 # Stream AI response using secure client (implements network hardening)
                 for words in stream_ai_response(clean_prompt, model_id, context):
+                    # Calculate cost for this chunk before sending to avoid overspend
+                    try:
+                        chunk_text = " ".join(words)
+                        chunk_price = calculate_price_for_text(
+                            chunk_text,
+                            "output",
+                            model_id,
+                        )
+                    except Exception:
+                        # If pricing fails, be safe and treat as zero to avoid false positives
+                        chunk_price = 0.0
+
+                    projected_total_spend = (
+                        user["usd_spent_in_period"]
+                        + input_price
+                        + output_price_so_far
+                        + chunk_price
+                    )
+
+                    # Enforce budget only if still in the same billing period
+                    if (not is_new_period) and projected_total_spend >= limit:
+                        # Inform client and stop streaming further content
+                        yield json.dumps({"limitReached": True}) + "\n"
+                        limit_reached_midstream = True
+                        break
+
+                    # Otherwise, stream the chunk and accumulate its price
                     assistant_message_parts.extend(words)
+                    output_price_so_far += chunk_price
                     yield json.dumps({"w": words}) + "\n"
             except GeneratorExit:
                 # Client disconnected mid-stream
                 dbg("Client disconnected mid-stream")
                 has_user_exited = True
             except Exception as e:
-                raise e
+                stream_error = e
+                try:
+                    elog_on_pinata(request.path, {"error": str(e), "stage": "stream"})
+                except Exception:
+                    dbg("elog_on_pinata failed during stream error")
             finally:
+                # If client disconnected or streaming failed, persist usage (input only) and skip heavy post-stream work
+                if has_user_exited or stream_error is not None:
+                    try:
+                        user["usd_spent_in_period"] += input_price
+                        spent_on_model = user["spent_on_model"].get(model_id, 0)
+                        user["spent_on_model"][model_id] = spent_on_model + input_price
+                        requests_made = user["requests_by_model"].get(model_id, 0)
+                        user["requests_by_model"][model_id] = requests_made + 1
+                        if is_new_period:
+                            user["period_begin_time"] = now()
+                            user["usd_spent_in_period"] = input_price
+                            user["spent_on_model"] = {model_id: input_price}
+                            user["requests_by_model"] = {model_id: 1}
+                        save_user(user, user_id, old_user_file_id)
+                    except Exception as e:
+                        dbg("save_user failed after early termination", e)
+                    return
+
                 # Make the complete message with PII
                 clean_message = " ".join(assistant_message_parts)
                 message_with_pii = multireplace(
@@ -437,14 +506,10 @@ def create_app():
 
                 clean_summary = clean_message
                 if len(clean_message) >= MIN_MESSAGE_LENGTH_FOR_SUMMARY:
-                    clean_summary = generate_summary(clean_message)
-
-                # Probably never to put with PII, retain placeholders
-                # (it's an internally used variable anyways)
-                # summary_with_pii = multireplace(
-                #     text=summary,
-                #     rep=pii_parameters,
-                # )
+                    try:
+                        clean_summary = generate_summary(clean_message)
+                    except Exception as e:
+                        dbg("generate_summary failed", e)
 
                 assistant_message = {
                     "id": assistant_message_id,
@@ -457,54 +522,69 @@ def create_app():
 
                 # Save the new assistant message onto IPFS
                 if not no_save:
-                    chat["messages"].append(assistant_message)
-                    save_chat(
-                        chat,
-                        user_id,
-                        chat_id,
-                        old_chat_file_id,
-                    )
+                    try:
+                        chat["messages"].append(assistant_message)
+                        save_chat(
+                            chat,
+                            user_id,
+                            chat_id,
+                            old_chat_file_id,
+                        )
+                    except Exception as e:
+                        dbg("save_chat failed", e)
 
                 # Make or update a chat history entry
-                update_chat_history(
-                    user_id,
-                    chat_id,
-                    clean_context=clean_prompt,
-                    pii_parameters=pii_parameters,
-                )
+                try:
+                    update_chat_history(
+                        user_id,
+                        chat_id,
+                        clean_context=clean_prompt,
+                        pii_parameters=pii_parameters,
+                    )
+                except Exception as e:
+                    dbg("update_chat_history failed", e)
 
                 # Calculate price for assistant message
-                output_price = calculate_price_for_text(
-                    message_with_pii,
-                    "output",
-                    model_id,
-                )
+                try:
+                    if limit_reached_midstream:
+                        output_price = output_price_so_far
+                    else:
+                        output_price = calculate_price_for_text(
+                            message_with_pii,
+                            "output",
+                            model_id,
+                        )
+                except Exception as e:
+                    dbg("output_price calculation failed, defaulting to 0", e)
+                    output_price = 0.0
                 dbg(f"output_price ${output_price:8f}")
 
                 total_price = input_price + output_price
                 dbg("total_price", f"{total_price:8f}")
 
                 # Update user
-                user["usd_spent_in_period"] += total_price
-                spent_on_model = user["spent_on_model"].get(model_id, 0)
-                user["spent_on_model"][model_id] = spent_on_model + total_price
-                requests_made = user["requests_by_model"].get(model_id, 0)
-                user["requests_by_model"][model_id] = requests_made + 1
-                #
-                if is_new_period:
-                    # Override values, starting from this very prompt request
-                    user["period_begin_time"] = now()
-                    user["usd_spent_in_period"] = total_price
-                    user["spent_on_model"] = {model_id: total_price}
-                    user["requests_by_model"] = {model_id: 1}
+                try:
+                    user["usd_spent_in_period"] += total_price
+                    spent_on_model = user["spent_on_model"].get(model_id, 0)
+                    user["spent_on_model"][model_id] = spent_on_model + total_price
+                    requests_made = user["requests_by_model"].get(model_id, 0)
+                    user["requests_by_model"][model_id] = requests_made + 1
+                    if is_new_period:
+                        user["period_begin_time"] = now()
+                        user["usd_spent_in_period"] = total_price
+                        user["spent_on_model"] = {model_id: total_price}
+                        user["requests_by_model"] = {model_id: 1}
 
-                save_user(user, user_id, old_user_file_id)
+                    save_user(user, user_id, old_user_file_id)
+                except Exception as e:
+                    dbg("save_user failed", e)
 
-            if not has_user_exited:
+            if not has_user_exited and stream_error is None:
                 yield json.dumps(
                     {
                         "complete": True,
                         "assistantMessage": assistant_message,
+                        "limitReached": limit_reached_midstream,
                     }
                 ) + "\n"
 
@@ -641,6 +721,8 @@ def create_app():
 
         def log_status_line(uid: str, status_obj: dict):
             try:
+                if not DEBUG:
+                    return
                 line = f"{int(time.time()*1000)},{uid},{status_obj.get('has_subscription')},{status_obj.get('status')}\n"
                 with open("subscription_status.log", "a") as f:
                     f.write(line)
@@ -689,15 +771,39 @@ def create_app():
             f"🛒 Creating checkout session for user: {json_data.get('userId')}, price: {json_data.get('priceId')}"
         )
 
-        if "userId" not in json_data or "priceId" not in json_data:
+        # Accept either explicit priceId or tier to resolve server-side
+        if "userId" not in json_data or not ("priceId" in json_data or "tier" in json_data):
             dbg_stripe(f"❌ Missing required fields: {json_data}")
-            return {"error": "userId and priceId are required."}, 400
+            return {"error": "userId and (priceId or tier) are required."}, 400
 
         try:
+            # Resolve/validate price id against server-configured plans
+            prices = get_available_price_ids()
+            requested_tier = json_data.get("tier")
+            requested_price = json_data.get("priceId")
+
+            if not requested_price and requested_tier:
+                resolved = prices.get(requested_tier)
+                if not resolved:
+                    dbg_stripe(f"❌ Unknown tier or missing price for tier: {requested_tier}")
+                    return {"error": "Unknown tier", "valid_tiers": list(prices.keys())}, 400
+                requested_price = resolved
+                dbg_stripe(f"↪️ Resolved tier '{requested_tier}' to price: {requested_price}")
+
+            if requested_price not in prices.values():
+                dbg_stripe(
+                    f"❌ Invalid priceId received: {requested_price}; valid: {prices}"
+                )
+                return {
+                    "error": "Invalid priceId",
+                    "received": requested_price,
+                    "valid_price_ids": prices,
+                }, 400
+
             # Create checkout session with Stripe - LOCALHOST SUCCESS FIRST
             session_data = {
                 "payment_method_types[0]": "card",
-                "line_items[0][price]": json_data["priceId"],
+                "line_items[0][price]": requested_price,
                 "line_items[0][quantity]": "1",
                 "mode": "subscription",
                 "success_url": f"{request.host_url}success?session_id={{CHECKOUT_SESSION_ID}}",
@@ -746,7 +852,7 @@ def create_app():
         )
 
         # Auto-store subscription for localhost testing
-        if session_id:
+        if DEBUG and session_id:
             dbg_stripe(f"🔄 Attempting auto-storage for session: {session_id}")
             try:
                 from pinata import (
@@ -996,6 +1102,7 @@ def create_app():
                     enriched = dict(subscription)
                     try:
                         enriched["event_created"] = event.get("created")
+                        enriched["event_id"] = event.get("id")
                     except Exception:
                         pass
                     save_user_subscription(
@@ -1047,6 +1154,7 @@ def create_app():
                     enriched = dict(subscription)
                     try:
                         enriched["event_created"] = event.get("created")
+                        enriched["event_id"] = event.get("id")
                     except Exception:
                         pass
                     save_user_subscription(
@@ -1434,7 +1542,7 @@ def create_app():
         # Simple protection: require ADMIN_TOKEN or allow in DEBUG
         admin_token = request.headers.get("X-Admin-Token") or request.args.get("admin_token")
         expected = os.environ.get("ADMIN_TOKEN")
-        if not (DEBUG or (expected and admin_token == expected)):
+        if not (expected and admin_token == expected):
             return {"error": "unauthorized"}, 401
 
         try:

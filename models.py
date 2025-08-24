@@ -1,9 +1,9 @@
 import os
 from typing import Literal, TypedDict
 
-# Make environment variables optional for testing
-OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
-XAI_API_KEY = os.environ["XAI_API_KEY"]
+# Make environment variables optional for testing and to avoid import-time crashes
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
+XAI_API_KEY = os.environ.get("XAI_API_KEY")
 
 ModelId = Literal[
     "gpt-5",
@@ -26,7 +26,7 @@ class Model(TypedDict):
     description: str
     provider: Provider
     base_url: str
-    api_key: str
+    api_key: str | None
     input_price: int
     output_price: int
 

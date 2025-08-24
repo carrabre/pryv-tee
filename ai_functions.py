@@ -138,7 +138,7 @@ def stream_ai_response(clean_prompt: str, model_id: ModelId, context: str | None
     )
 
     buffer = ""
-    min_buffer_length_for_manip = 33
+    min_buffer_length_for_manip = 256
 
     messages: Iterable[ChatCompletionMessageParam] = [
         {
@@ -261,12 +261,17 @@ def count_tokens(text: str, model_id: ModelId):
 
     # xAI provides a way to count tokens via API
     if model["provider"] == "xai":
-        res = ai_httpx.post(
-            "https://api.x.ai/v1/tokenize-text",
-            headers={"Authorization": f"Bearer {XAI_API_KEY}"},
-            json={"text": text, "model": model_id},
-        )
-        return len(res.json()["token_ids"])
+        try:
+            res = ai_httpx.post(
+                "https://api.x.ai/v1/tokenize-text",
+                headers={"Authorization": f"Bearer {XAI_API_KEY}"},
+                json={"text": text, "model": model_id},
+            )
+            return len(res.json()["token_ids"])
+        except Exception as e:
+            dbg("xAI tokenization failed, using heuristic", e)
+            # Heuristic: ~4 chars per token
+            return max(1, int(len(text) / 4))
 
     raise ValueError(f"No corresponding model found for model_id: {model_id}")
 

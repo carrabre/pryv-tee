@@ -27,11 +27,49 @@ from utils import (
     now,
 )
 from typing import Optional
+import threading
+from collections import defaultdict, deque
+
+# In-process guards for write serialization and idempotency
+_subscription_write_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
+# Track recent processed events or saves to avoid duplicates (in-memory TTL)
+_recent_subscription_events: dict[str, deque[tuple[int, str]]] = defaultdict(deque)  # key: user_id, value: deque of (ts_ms, event_key)
+_RECENT_EVENT_TTL_MS = 5 * 60 * 1000  # 5 minutes
+_MAX_RECENT_EVENTS = 200
+
+
+def _make_event_key(subscription_id: str | None, status: str | None, current_period_end: int | None, event_id: str | None) -> str:
+    try:
+        sub = subscription_id or ""
+        st = status or ""
+        cpe = str(current_period_end or "")
+        evid = event_id or ""
+        return "|".join([sub, st, cpe, evid])
+    except Exception:
+        return f"{subscription_id}|{status}|{current_period_end}|{event_id}"
+
+
+def _recent_event_seen(user_id: str, event_key: str, now_ms: int) -> bool:
+    dq = _recent_subscription_events[user_id]
+    # purge old
+    while dq and (now_ms - dq[0][0]) > _RECENT_EVENT_TTL_MS:
+        dq.popleft()
+    # check
+    for (_, ek) in dq:
+        if ek == event_key:
+            return True
+    # append
+    dq.append((now_ms, event_key))
+    # cap size
+    while len(dq) > _MAX_RECENT_EVENTS:
+        dq.popleft()
+    return False
+
 
 PNT_BASE_URL = "https://api.pinata.cloud/v3"
 PNT_UPLOADS_BASE_URL = "https://uploads.pinata.cloud/v3"
-PNT_GATEWAY_HOST = os.environ["PNT_GATEWAY_HOST"]
-PNT_JWT = os.environ["PNT_JWT"]
+PNT_GATEWAY_HOST = os.environ.get("PNT_GATEWAY_HOST")
+PNT_JWT = os.environ.get("PNT_JWT")
 PNT_NETWORK = "private"  # "private" or "public"
 PNT_CHAT_FILE_NAME = "chat.json"
 PNT_CHAT_HISTORY_FILE_NAME = "chat-history.json"
@@ -64,15 +102,24 @@ pinata_httpx = SecureHTTPXClient(
     timeout=30.0,
     verify=True,  # Always verify SSL certificates
     follow_redirects=False,  # Don't follow redirects automatically
+    http2=False,
+    retries=3,
+    backoff_factor=0.25,
 )
 
-pinata_httpx.headers.update({"Authorization": f"Bearer {PNT_JWT}"})
+if PNT_JWT:
+    pinata_httpx.headers.update({"Authorization": f"Bearer {PNT_JWT}"})
+else:
+    dbg("PNT_JWT not set - Pinata features will be limited")
 
 # Separate Stripe HTTP client
 stripe_httpx = SecureHTTPXClient(
     timeout=30.0,
     verify=True,
     follow_redirects=False,
+    http2=False,
+    retries=3,
+    backoff_factor=0.25,
 )
 
 if STRIPE_SECRET_KEY:
@@ -136,6 +183,26 @@ def setup_pinata():
         dbg("Server will continue with limited Pinata functionality.")
 
 
+def ensure_pinata_groups_initialized() -> bool:
+    try:
+        required = [
+            "PNT_CHATS_GROUP_ID",
+            "PNT_CHAT_HISTORIES_GROUP_ID",
+            "PNT_USER_SUBSCRIPTIONS_GROUP_ID",
+            "PNT_USERS",
+            "PNT_ERROR_LOGS",
+        ]
+        missing = [k for k in required if not current_app.config.get(k)]
+        if not missing:
+            return True
+        dbg(f"Pinata groups missing: {missing}; attempting setup")
+        setup_pinata()
+        missing_after = [k for k in required if not current_app.config.get(k)]
+        return len(missing_after) == 0
+    except Exception as e:
+        dbg("ensure_pinata_groups_initialized failed", e)
+        return False
+
 # ============================================================================
 # region Chat
 # ============================================================================
@@ -163,7 +230,12 @@ def save_chat(chat: Chat, user_id: str, chat_id: str, old_file_id: str = None):
         ):
             raise ValueError("Invalid chat structure.")
 
-    dbg(f"Replacing chat (has {len(chat["messages"])} messages) file on IPFS")
+    if not current_app.config.get("PNT_CHATS_GROUP_ID"):
+        if not ensure_pinata_groups_initialized():
+            dbg("Pinata not configured; skipping save_chat")
+            return old_file_id
+
+    dbg(f"Replacing chat (has {len(chat["messages"]) } messages) file on IPFS")
 
     return replace_json(
         json_data=chat,
@@ -260,6 +332,11 @@ def update_chat_history(
     ):
         raise ValueError("Invalid parameters.")
 
+    if not current_app.config.get("PNT_CHAT_HISTORIES_GROUP_ID"):
+        if not ensure_pinata_groups_initialized():
+            dbg("Pinata not configured; skipping update_chat_history")
+            return
+
     current_time = now()
 
     # Get existing history
@@ -336,14 +413,18 @@ def get_chat_history(user_id: str):
 def get_chat_history_file(user_id: str):
     validate_user_id(user_id)
 
-    res = pinata_httpx.get(
-        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
-        params={
-            "group": current_app.config["PNT_CHAT_HISTORIES_GROUP_ID"],
-            "keyvalues[user_id]": user_id,
-            "order": "DESC",
-        },
-    )
+    try:
+        res = pinata_httpx.get(
+            f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+            params={
+                "group": current_app.config["PNT_CHAT_HISTORIES_GROUP_ID"],
+                "keyvalues[user_id]": user_id,
+                "order": "DESC",
+            },
+        )
+    except Exception as e:
+        dbg(f"get_chat_history_file transport error: {e}")
+        return None
 
     files = res.json()["data"]["files"]
 
@@ -451,191 +532,277 @@ def save_user_subscription(
     status: str,
     webhook_data: dict | None = None,
 ):
-    """Save/update user subscription mapping on IPFS."""
+    """Save/update user subscription mapping on IPFS with per-user locking and idempotency."""
     if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
         raise ValueError("Invalid user_id")
 
     if not isinstance(subscription_id, str) or not subscription_id.startswith("sub_"):
         raise ValueError("Invalid subscription_id")
 
-    # Load existing subscription record first (so we can merge instead of dropping fields)
-    existing_file = get_user_subscription_file(user_id)
-    existing_data = (
-        get_json_from_cid(existing_file["cid"]) if existing_file else None
-    )
+    now_ms = now()
 
-    # Start from previous data to avoid zeroing-out fields when webhook omits them
-    subscription_record = dict(existing_data or {})
-    subscription_record.update(
-        {
-            "subscription_id": subscription_id,
-            "status": status,
-            "updated_at": now(),
-        }
-    )
+    # Build idempotency key from webhook_data details or minimal tuple
+    event_id = None
+    current_period_end = None
+    try:
+        if isinstance(webhook_data, dict):
+            # Prefer true Stripe event id if provided by webhook handler
+            event_id = webhook_data.get("event_id") or webhook_data.get("id") or webhook_data.get("eventId")
+            # Stripe sends seconds; our stored uses ms
+            cpe = webhook_data.get("current_period_end")
+            # If seconds, convert to ms for the key so it de-dupes correctly against stored ms
+            current_period_end = (cpe * 1000) if (isinstance(cpe, int) and cpe < 10_000_000_000) else cpe
+    except Exception:
+        pass
+    idem_key = _make_event_key(subscription_id, status, current_period_end, event_id)
 
-    user_hash = salt_wallet_address(user_id)
-    (user, old_user_file_id) = get_user(user_hash)
+    # Take lock, then dedupe to ensure first write is not skipped
+    lock = _subscription_write_locks[user_id]
+    with lock:
+        if _recent_event_seen(user_id, idem_key, now_ms):
+            dbg_stripe(f"⏭️ Skipping duplicate (inside lock) for {user_id}: {idem_key}")
+            return get_user_subscription(user_id) or {
+                "subscription_id": subscription_id,
+                "status": status,
+            }
 
-    # Add webhook data if provided
-    if webhook_data:
-        plan_id = (
-            webhook_data.get("items", {})
-            .get("data", [{}])[0]
-            .get("price", {})
-            .get("id")
-            if webhook_data.get("items", {}).get("data")
-            else None
+        # Load existing subscription record first (so we can merge instead of dropping fields)
+        existing_file = get_user_subscription_file(user_id)
+        existing_data = (
+            get_json_from_cid(existing_file["cid"]) if existing_file else None
         )
 
-        # Prefer top-level period fields from Stripe subscription object (seconds)
-        has_cps = "current_period_start" in webhook_data
-        has_cpe = "current_period_end" in webhook_data
-        current_period_start: int | None = webhook_data.get("current_period_start")
-        current_period_end: int | None = webhook_data.get("current_period_end")
+        # Start from previous data to avoid zeroing-out fields when webhook omits them
+        subscription_record = dict(existing_data or {})
+        subscription_record.update(
+            {
+                "subscription_id": subscription_id,
+                "status": status,
+                "updated_at": now_ms,
+            }
+        )
 
-        # Cancellation / pending flags (seconds where applicable)
-        has_cap = "cancel_at_period_end" in webhook_data
-        cancel_at_period_end: bool = bool(webhook_data.get("cancel_at_period_end"))
-        has_ca = "cancel_at" in webhook_data
-        cancel_at: int | None = webhook_data.get("cancel_at")
-        has_canceled = "canceled_at" in webhook_data
-        canceled_at: int | None = webhook_data.get("canceled_at")
-        has_pause = "pause_collection" in webhook_data
-        pause_collection = webhook_data.get("pause_collection")
-        has_pending = "pending_update" in webhook_data
-        pending_update = webhook_data.get("pending_update")
+        user_hash = salt_wallet_address(user_id)
+        (user, old_user_file_id) = get_user(user_hash)
 
-        # Customer id (useful for portal and reconciliation)
-        customer_id = webhook_data.get("customer")
-
-        # Transform times to milliseconds (only if present)
-        if has_cps:
-            current_period_start = (
-                current_period_start * 1000 if current_period_start is not None else None
-            )
-        if has_cpe:
-            current_period_end = (
-                current_period_end * 1000 if current_period_end is not None else None
-            )
-        if has_ca:
-            cancel_at = cancel_at * 1000 if cancel_at is not None else None
-        if has_canceled:
-            canceled_at = canceled_at * 1000 if canceled_at is not None else None
-
-        dbg("current_period_start", current_period_start if has_cps else "<unchanged>")
-        dbg("current_period_end", current_period_end if has_cpe else "<unchanged>")
-
-        # Determine current tier from plan_id, and detect plan changes
-        current_plan = get_plan_by_id(plan_id) if plan_id else None
-        previous_plan_id = (existing_data or {}).get("plan_id")
-        previous_plan = get_plan_by_id(previous_plan_id) if previous_plan_id else None
-
-        if current_plan:
-            # Always include current tier for UI convenience
-            subscription_record["tier"] = current_plan["tier"]
-
-        # Detect plan change (upgrade/downgrade) and record metadata
-        if plan_id and previous_plan_id and plan_id != previous_plan_id:
-            tier_rank = {"free": 0, "basic": 1, "pro": 2}
-            prev_tier = (previous_plan or {}).get("tier")
-            curr_tier = (current_plan or {}).get("tier")
-            change_type = None
-            if prev_tier and curr_tier:
-                if tier_rank.get(curr_tier, -1) > tier_rank.get(prev_tier, -1):
-                    change_type = "upgrade"
-                elif tier_rank.get(curr_tier, -1) < tier_rank.get(prev_tier, -1):
-                    change_type = "downgrade"
-
-            # Use the Stripe event timestamp if provided, convert to ms
-            event_created = webhook_data.get("event_created")
-            plan_changed_at_ms = None
-            if isinstance(event_created, int):
-                plan_changed_at_ms = event_created * 1000
-            else:
-                plan_changed_at_ms = now()
-
-            subscription_record.update(
-                {
-                    "previous_plan_id": previous_plan_id,
-                    "previous_tier": prev_tier,
-                    "plan_change": change_type,
-                    "plan_changed_at": plan_changed_at_ms,
-                }
+        # Add webhook data if provided
+        if webhook_data:
+            plan_id = (
+                webhook_data.get("items", {})
+                .get("data", [{}])[0]
+                .get("price", {})
+                .get("id")
+                if webhook_data.get("items", {}).get("data")
+                else None
             )
 
-        # Merge fields, only overwriting when webhook provided the value
-        if plan_id:
-            subscription_record["plan_id"] = plan_id
-        if has_cps:
-            subscription_record["current_period_start"] = current_period_start
-        if has_cpe:
-            subscription_record["current_period_end"] = current_period_end
-        if has_cap:
-            subscription_record["cancel_at_period_end"] = cancel_at_period_end
-        if has_ca:
-            subscription_record["cancel_at"] = cancel_at
-        if has_canceled:
-            subscription_record["canceled_at"] = canceled_at
-        if has_pause:
-            subscription_record["pause_collection"] = pause_collection
-        if has_pending:
-            subscription_record["pending_update"] = pending_update
-        if customer_id:
-            subscription_record["customer_id"] = customer_id
+            # Prefer top-level period fields from Stripe subscription object (seconds)
+            has_cps = "current_period_start" in webhook_data
+            has_cpe = "current_period_end" in webhook_data
+            current_period_start: int | None = webhook_data.get("current_period_start")
+            current_period_end: int | None = webhook_data.get("current_period_end")
 
-        plan = get_plan_by_id(plan_id)
-        if plan:
-            user_defaults = create_new_user()
-            user["tier"] = plan["tier"]  # Assign new tier
+            # Cancellation / pending flags (seconds where applicable)
+            has_cap = "cancel_at_period_end" in webhook_data
+            cancel_at_period_end: bool = bool(webhook_data.get("cancel_at_period_end"))
+            has_ca = "cancel_at" in webhook_data
+            cancel_at: int | None = webhook_data.get("cancel_at")
+            has_canceled = "canceled_at" in webhook_data
+            canceled_at: int | None = webhook_data.get("canceled_at")
+            has_pause = "pause_collection" in webhook_data
+            pause_collection = webhook_data.get("pause_collection")
+            has_pending = "pending_update" in webhook_data
+            pending_update = webhook_data.get("pending_update")
 
-            # Reassign defaults
-            user["usd_spent_in_period"] = user_defaults["usd_spent_in_period"]
-            # Keep existing period_begin_time unless Stripe provides a new period start
-            user["period_begin_time"] = (
-                (subscription_record.get("current_period_start") or user_defaults["period_begin_time"])  # type: ignore
-            )
-            user["spent_on_model"] = user_defaults["spent_on_model"]
-            user["requests_by_model"] = user_defaults["requests_by_model"]
-            dbg_stripe(f"Saving updated user", user)
+            # Customer id (useful for portal and reconciliation)
+            customer_id = webhook_data.get("customer")
 
-            save_user(user, user_hash, old_user_file_id)
-        else:
+            # Transform times to milliseconds (only if present)
+            if has_cps:
+                current_period_start = (
+                    current_period_start * 1000 if current_period_start is not None else None
+                )
+            if has_cpe:
+                current_period_end = (
+                    current_period_end * 1000 if current_period_end is not None else None
+                )
+            if has_ca:
+                cancel_at = cancel_at * 1000 if cancel_at is not None else None
+            if has_canceled:
+                canceled_at = canceled_at * 1000 if canceled_at is not None else None
+
+            dbg("current_period_start", current_period_start if has_cps else "<unchanged>")
+            dbg("current_period_end", current_period_end if has_cpe else "<unchanged>")
+
+            # Determine current tier from plan_id, and detect plan changes
+            current_plan = get_plan_by_id(plan_id) if plan_id else None
+            previous_plan_id = (existing_data or {}).get("plan_id")
+            previous_plan = get_plan_by_id(previous_plan_id) if previous_plan_id else None
+
+            if current_plan:
+                # Always include current tier for UI convenience
+                subscription_record["tier"] = current_plan["tier"]
+
+            # Detect plan change (upgrade/downgrade) and record metadata
+            if plan_id and previous_plan_id and plan_id != previous_plan_id:
+                tier_rank = {"free": 0, "basic": 1, "pro": 2}
+                prev_tier = (previous_plan or {}).get("tier")
+                curr_tier = (current_plan or {}).get("tier")
+                change_type = None
+                if prev_tier and curr_tier:
+                    if tier_rank.get(curr_tier, -1) > tier_rank.get(prev_tier, -1):
+                        change_type = "upgrade"
+                    elif tier_rank.get(curr_tier, -1) < tier_rank.get(prev_tier, -1):
+                        change_type = "downgrade"
+
+                # Use the Stripe event timestamp if provided, convert to ms
+                event_created = webhook_data.get("event_created")
+                plan_changed_at_ms = None
+                if isinstance(event_created, int):
+                    plan_changed_at_ms = event_created * 1000
+                else:
+                    plan_changed_at_ms = now_ms
+
+                subscription_record.update(
+                    {
+                        "previous_plan_id": previous_plan_id,
+                        "previous_tier": prev_tier,
+                        "plan_change": change_type,
+                        "plan_changed_at": plan_changed_at_ms,
+                    }
+                )
+
+            # Merge fields, only overwriting when webhook provided the value
             if plan_id:
-                print(f"[ERROR] Did not find plan with plan_id: {plan_id}")
+                subscription_record["plan_id"] = plan_id
+            if has_cps:
+                subscription_record["current_period_start"] = current_period_start
+            if has_cpe:
+                subscription_record["current_period_end"] = current_period_end
+            if has_cap:
+                subscription_record["cancel_at_period_end"] = cancel_at_period_end
+            if has_ca:
+                subscription_record["cancel_at"] = cancel_at
+            if has_canceled:
+                subscription_record["canceled_at"] = canceled_at
+            if has_pause:
+                subscription_record["pause_collection"] = pause_collection
+            if has_pending:
+                subscription_record["pending_update"] = pending_update
+            if customer_id:
+                subscription_record["customer_id"] = customer_id
 
-    dbg_stripe(
-        "Saving user subscription",
-        {"user_id": user_id, "subscription_id": subscription_id},
-    )
+            plan = get_plan_by_id(plan_id)
+            if plan:
+                # Update tier only; preserve monthly usage so prior consumption counts post-upgrade
+                user["tier"] = plan["tier"]
+                # Preserve existing period start; if missing, initialize from Stripe period start when available
+                if not user.get("period_begin_time") and subscription_record.get("current_period_start"):
+                    user["period_begin_time"] = subscription_record.get("current_period_start")  # type: ignore
+                dbg_stripe(f"Saving updated user (plan change, preserving usage)", user)
 
-    # Check if user already has a subscription record
-    # (existing_file was loaded earlier to compare plans)
-    if existing_file:
-        # Update existing record
-        replace_json(
-            subscription_record,
-            form_data={
-                "network": PNT_NETWORK,
-                "group_id": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
-                "keyvalues": json.dumps({"user_id": user_id}),
-                "name": PNT_STRIPE_SUB_FILE_NAME,
-            },
-            old_file_id=existing_file["id"],
+                save_user(user, user_hash, old_user_file_id)
+            else:
+                if plan_id:
+                    dbg_stripe(f"[ERROR] Did not find plan with plan_id: {plan_id}")
+
+        # Fallback: if critical timeline fields are missing, fetch fresh from Stripe once
+        try:
+            need_periods = not subscription_record.get("current_period_end") or not subscription_record.get("current_period_start")
+            need_tier = not subscription_record.get("plan_id") and not subscription_record.get("tier")
+            if (need_periods or need_tier) and STRIPE_SECRET_KEY:
+                fresh = get_subscription_from_stripe(subscription_id)
+                if isinstance(fresh, dict):
+                    # Re-run minimal merge with fresh data without clobbering existing
+                    fresh_items = (fresh.get("items") or {}).get("data") or []
+                    fresh_plan_id = None
+                    if fresh_items:
+                        fresh_plan_id = ((fresh_items[0] or {}).get("price") or {}).get("id")
+                    if fresh_plan_id and not subscription_record.get("plan_id"):
+                        subscription_record["plan_id"] = fresh_plan_id
+                        fresh_plan = get_plan_by_id(fresh_plan_id)
+                        if fresh_plan:
+                            subscription_record["tier"] = fresh_plan["tier"]
+                    if not subscription_record.get("current_period_start") and fresh.get("current_period_start"):
+                        subscription_record["current_period_start"] = int(fresh["current_period_start"]) * 1000
+                    if not subscription_record.get("current_period_end") and fresh.get("current_period_end"):
+                        subscription_record["current_period_end"] = int(fresh["current_period_end"]) * 1000
+        except Exception as _:
+            pass
+
+        # If no meaningful changes vs existing_data, skip write
+        try:
+            def _meaningful(d: dict | None) -> dict:
+                d = d or {}
+                return {
+                    k: d.get(k)
+                    for k in [
+                        "subscription_id",
+                        "status",
+                        "plan_id",
+                        "current_period_start",
+                        "current_period_end",
+                        "cancel_at_period_end",
+                        "cancel_at",
+                        "canceled_at",
+                        "pause_collection",
+                        "pending_update",
+                        "tier",
+                        "customer_id",
+                    ]
+                }
+
+            if _meaningful(existing_data) == _meaningful(subscription_record):
+                dbg_stripe(f"🛑 No changes detected for {user_id}, skipping save")
+                # Still perform cleanup to reduce duplicates if any
+                if existing_file:
+                    remove_older_subscription_files(user_id, keep_file_id=existing_file.get("id"))
+                return subscription_record
+        except Exception:
+            pass
+
+        dbg_stripe(
+            "Saving user subscription",
+            {"user_id": user_id, "subscription_id": subscription_id},
         )
-    else:
-        # Create new record
-        save_json(
-            subscription_record,
-            form_data={
-                "network": PNT_NETWORK,
-                "group_id": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
-                "keyvalues": json.dumps({"user_id": user_id}),
-                "name": PNT_STRIPE_SUB_FILE_NAME,
-            },
-        )
 
-    return subscription_record
+        saved_file_id = None
+        if existing_file:
+            # Update existing record
+            saved_file_id = replace_json(
+                subscription_record,
+                form_data={
+                    "network": PNT_NETWORK,
+                    "group_id": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
+                    "keyvalues": json.dumps({"user_id": user_id}),
+                    "name": PNT_STRIPE_SUB_FILE_NAME,
+                },
+                old_file_id=existing_file["id"],
+            )
+        else:
+            # Create new record
+            res_id = save_json(
+                subscription_record,
+                form_data={
+                    "network": PNT_NETWORK,
+                    "group_id": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
+                    "keyvalues": json.dumps({"user_id": user_id}),
+                    "name": PNT_STRIPE_SUB_FILE_NAME,
+                },
+            )
+            try:
+                # save_json returns response; extract id if possible for cleanup
+                saved_file_id = res_id.json()["data"]["id"]
+            except Exception:
+                saved_file_id = None
+
+        # Best-effort cleanup of older duplicates
+        try:
+            remove_older_subscription_files(user_id, keep_file_id=saved_file_id)
+        except Exception:
+            pass
+
+        return subscription_record
 
 
 def get_user_subscription(user_id: str):
@@ -916,7 +1083,12 @@ def get_user(user_id: str) -> tuple[User, str | None]:
         dbg("No previous user data found, returning new user.")
         return (create_new_user(), None)
 
-    user: User = get_json_from_cid(file["cid"])
+    try:
+        user: User = get_json_from_cid(file["cid"])
+    except Exception as e:
+        dbg(f"get_user transport error: {e}")
+        # Gracefully fall back to a new user to avoid 500s on transient errors
+        return (create_new_user(), None)
 
     return (user, file["id"])
 
@@ -924,14 +1096,18 @@ def get_user(user_id: str) -> tuple[User, str | None]:
 def get_user_file(user_id: str):
     validate_user_id(user_id)
 
-    res = pinata_httpx.get(
-        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
-        params={
-            "group": current_app.config["PNT_USERS"],
-            "keyvalues[user_id]": user_id,
-            "order": "DESC",
-        },
-    )
+    try:
+        res = pinata_httpx.get(
+            f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+            params={
+                "group": current_app.config["PNT_USERS"],
+                "keyvalues[user_id]": user_id,
+                "order": "DESC",
+            },
+        )
+    except Exception as e:
+        dbg(f"get_user_file transport error: {e}")
+        return None
 
     files = res.json()["data"]["files"]
 
@@ -948,6 +1124,11 @@ def get_user_file(user_id: str):
 def save_user(user: User, user_id: str, old_file_id: str = None):
     validate_user(user)
     validate_user_id(user_id)
+
+    if not current_app.config.get("PNT_USERS"):
+        if not ensure_pinata_groups_initialized():
+            dbg("Pinata not configured; skipping save_user")
+            return old_file_id
 
     dbg(f"Replacing user file on IPFS")
 
@@ -989,15 +1170,22 @@ def elog_on_pinata(
     data = data | {"endpoint": endpoint}
     keyvalues = keyvalues or {}
     keyvalues = keyvalues | {"endpoint": endpoint}
-    save_json(
-        data,
-        form_data={
-            "network": PNT_NETWORK,
-            "group_id": current_app.config["PNT_ERROR_LOGS"],
-            "keyvalues": json.dumps(keyvalues),
-            "name": PNT_ERROR_LOG_FILE_NAME,
-        },
-    )
+    try:
+        group_id = current_app.config.get("PNT_ERROR_LOGS")
+        if not group_id:
+            dbg("Skipping elog_on_pinata: PNT_ERROR_LOGS not set", data)
+            return
+        save_json(
+            data,
+            form_data={
+                "network": PNT_NETWORK,
+                "group_id": group_id,
+                "keyvalues": json.dumps(keyvalues),
+                "name": PNT_ERROR_LOG_FILE_NAME,
+            },
+        )
+    except Exception as e:
+        dbg("elog_on_pinata failed", e)
 
 
 # =============================================================================
@@ -1066,6 +1254,35 @@ def replace_json(json_data: dict, form_data: dict, old_file_id: str = None):
         dbg(f"Delete old json", delete_res.status_code)
 
     return save_file_id
+
+
+def remove_older_subscription_files(user_id: str, keep_file_id: str | None = None):
+    """Delete older subscription files for user, keeping the newest/keep_file_id."""
+    try:
+        res = pinata_httpx.get(
+            f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+            params={
+                "group": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
+                "keyvalues[user_id]": user_id,
+                "order": "DESC",
+            },
+        )
+        files = res.json().get("data", {}).get("files", [])
+        # Keep the first (newest) and optionally the explicitly provided keep_file_id
+        keep_ids = set()
+        if files:
+            keep_ids.add(files[0].get("id"))
+        if keep_file_id:
+            keep_ids.add(keep_file_id)
+        for f in files:
+            fid = f.get("id")
+            if fid and fid not in keep_ids:
+                try:
+                    pinata_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{fid}")
+                except Exception:
+                    continue
+    except Exception:
+        pass
 
 
 # ============================================================================
