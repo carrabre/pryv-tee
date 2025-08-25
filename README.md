@@ -85,13 +85,13 @@ The image should be built for ARM, not AMD. Otherwise, in `oyster-cvm deploy` pr
 * **For a set amount of time**
 
     ```bash
-    oyster-cvm deploy --instance-type r6g.xlarge --wallet-private-key <wallet_private_key> --duration-in-minutes <minutes> --docker-compose docker-compose.yml --init-params "Caddyfile:0:0:file:./Caddyfile" --init-params ".env.caddy:0:0:file:./.env.caddy" --init-params ".env:1:1:file:./.env"
+    oyster-cvm deploy --instance-type r6g.xlarge --region us-east-1 --wallet-private-key <wallet_private_key> --duration-in-minutes <minutes> --docker-compose docker-compose.yml --init-params "Caddyfile:0:0:file:./Caddyfile" --init-params ".env.caddy:0:0:file:./.env.caddy" --init-params ".env:1:1:file:./.env"
     ```
 
 * **Debug mode** *⚠️ .env file contents do not get encrypted*
 
     ```bash
-    oyster-cvm deploy --instance-type r6g.xlarge --wallet-private-key <wallet_private_key> --duration-in-minutes <minutes> --docker-compose docker-compose.yml --init-params "Caddyfile:0:0:file:./Caddyfile" --init-params ".env.caddy:0:0:file:./.env.caddy" --init-params ".env:1:0:file:./.env" --debug
+    oyster-cvm deploy --instance-type r6g.xlarge --region us-east-1 --wallet-private-key <wallet_private_key> --duration-in-minutes <minutes> --docker-compose docker-compose.yml --init-params "Caddyfile:0:0:file:./Caddyfile" --init-params ".env.caddy:0:0:file:./.env.caddy" --init-params ".env:1:0:file:./.env" --debug
     ```
 
 Check active deployments:
