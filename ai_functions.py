@@ -158,22 +158,47 @@ def stream_ai_response(clean_prompt: str, model_id: ModelId, context: str | None
         messages.insert(1, {"role": "assistant", "content": context})
 
     # Configure streaming with secure client
-    with ai.chat.completions.stream(
-        model=model["id"],
-        messages=messages,
-    ) as stream:
-        for event in stream:
-            if event.type == "content.delta":
-                buffer += event.delta
+    if model["provider"] == "openai":
+        # Responses API streaming
+        with ai.responses.stream(
+            model=model["id"],
+            input=messages,
+        ) as stream:
+            for event in stream:
+                # The Responses API emits semantic events. We accumulate text deltas.
+                if getattr(event, "type", None) in ("response.output_text.delta", "output_text.delta"):
+                    delta_text = getattr(event, "delta", "") or getattr(event, "output_text", "") or ""
+                    buffer += delta_text
 
-                # Let buffer fill up till we get some potential words
-                if len(buffer) >= min_buffer_length_for_manip:
-                    words = buffer.split(" ")
-                    # Hold onto last word; it could be incomplete.
-                    last_word = words.pop() or ""
-                    buffer = last_word
-                    if words:
-                        yield words
+                    if len(buffer) >= min_buffer_length_for_manip:
+                        words = buffer.split(" ")
+                        last_word = words.pop() or ""
+                        buffer = last_word
+                        if words:
+                            yield words
+            # Ensure we read to completion for responses.stream
+            try:
+                stream.until_done()
+            except Exception:
+                pass
+    else:
+        # x.ai or other Chat Completions-compatible providers
+        with ai.chat.completions.stream(
+            model=model["id"],
+            messages=messages,
+        ) as stream:
+            for event in stream:
+                if event.type == "content.delta":
+                    buffer += event.delta
+
+                    # Let buffer fill up till we get some potential words
+                    if len(buffer) >= min_buffer_length_for_manip:
+                        words = buffer.split(" ")
+                        # Hold onto last word; it could be incomplete.
+                        last_word = words.pop() or ""
+                        buffer = last_word
+                        if words:
+                            yield words
 
     # Consume last of buffer
     words = buffer.split(" ")
@@ -192,12 +217,37 @@ def get_ai_response(
         base_url=model["base_url"],
     )
 
-    completion = ai.chat.completions.create(
-        model=model["id"],
-        messages=messages,
-    )
-
-    response_text = completion.choices[0].message.content
+    # Prefer Responses API for OpenAI provider; x.ai currently uses Chat Completions-compatible API
+    if model["provider"] == "openai":
+        # Convert messages to Responses API `input`
+        # The Responses API accepts either a string or a list of messages/items.
+        # We forward the messages array directly for compatibility.
+        response = ai.responses.create(
+            model=model["id"],
+            input=list(messages),
+        )
+        # SDK helper to extract concatenated text
+        response_text = getattr(response, "output_text", None) or ""
+        if not response_text:
+            # Fallback: try to read first output message text
+            try:
+                for item in getattr(response, "output", []) or []:
+                    if getattr(item, "type", None) == "message":
+                        for content in getattr(item, "content", []) or []:
+                            if getattr(content, "type", None) == "output_text":
+                                response_text = getattr(content, "text", "")
+                                if response_text:
+                                    break
+                        if response_text:
+                            break
+            except Exception:
+                pass
+    else:
+        completion = ai.chat.completions.create(
+            model=model["id"],
+            messages=messages,
+        )
+        response_text = completion.choices[0].message.content
 
     return response_text
 

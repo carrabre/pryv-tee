@@ -5,8 +5,8 @@ Local development server for testing Stripe subscriptions
 
 import os
 
-# Ensure debug mode is off by default for stability (no auto-reloader)
-os.environ.setdefault("FLASK_DEBUG", "1")
+# Start in debug mode for local development
+os.environ["FLASK_DEBUG"] = "1"
 
 from dotenv import load_dotenv
 
@@ -24,4 +24,4 @@ if __name__ == "__main__":
     app = create_app()
 
     # Run without debug and without reloader to avoid restarts on file changes
-    app.run(host="0.0.0.0", port=8000, debug=True, use_reloader=False)
+    app.run(host="0.0.0.0", port=8000, debug=False, use_reloader=False)

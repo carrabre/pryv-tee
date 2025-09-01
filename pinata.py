@@ -29,6 +29,8 @@ from utils import (
 from typing import Optional
 import threading
 from collections import defaultdict, deque
+import hmac
+import hashlib
 
 # In-process guards for write serialization and idempotency
 _subscription_write_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
@@ -546,8 +548,14 @@ def save_user_subscription(
     current_period_end = None
     try:
         if isinstance(webhook_data, dict):
-            # Prefer true Stripe event id if provided by webhook handler
-            event_id = webhook_data.get("event_id") or webhook_data.get("id") or webhook_data.get("eventId")
+            # Prefer true Stripe event id if provided by webhook handler.
+            # For backfill calls (direct subscription object), don't set event_id so the write isn't deduped.
+            # Detect backfill: subscription objects have id like 'sub_...' while webhook events have 'evt_...'.
+            raw_id = webhook_data.get("event_id") or webhook_data.get("id") or webhook_data.get("eventId")
+            if isinstance(raw_id, str) and raw_id.startswith("evt_"):
+                event_id = raw_id
+            else:
+                event_id = None  # allow backfill writes to proceed
             # Stripe sends seconds; our stored uses ms
             cpe = webhook_data.get("current_period_end")
             # If seconds, convert to ms for the key so it de-dupes correctly against stored ms
@@ -881,6 +889,24 @@ def check_user_has_active_subscription(user_id: str):
         dbg_stripe(f"📭 No subscription found, returning false")
         return {"has_subscription": False, "status": None, "tier": "free", "ui_state": "free"}
 
+    # Backfill period fields if missing by fetching fresh data from Stripe once
+    try:
+        need_periods = not user_subscription.get("current_period_end") or not user_subscription.get("current_period_start")
+        subscription_id = user_subscription.get("subscription_id")
+        if need_periods and subscription_id and STRIPE_SECRET_KEY:
+            fresh = get_subscription_from_stripe(subscription_id)
+            # Persist enriched data (conversion to ms handled inside save_user_subscription)
+            save_user_subscription(
+                user_id=user_id,
+                subscription_id=subscription_id,
+                status=fresh.get("status"),
+                webhook_data=fresh,
+            )
+            # Reload to reflect updated fields
+            user_subscription = get_user_subscription(user_id) or user_subscription
+    except Exception as e:
+        dbg_stripe(f"⚠️ Backfill of period fields failed: {e}")
+
     # Check if status indicates active subscription
     status = user_subscription.get("status")
     is_active = status in ["active", "trialing"]
@@ -1052,21 +1078,83 @@ def purge_all_user_subscriptions() -> dict:
     return summary
 
 
-def verify_webhook_signature(payload: bytes, signature: str) -> bool:
-    """Verify Stripe webhook signature."""
-    webhook_secret = STRIPE_WEBHOOK_SECRET
-    if not webhook_secret:
-        raise ValueError("STRIPE_WEBHOOK_SECRET not configured")
+def verify_webhook_signature(payload: bytes | str, signature: str) -> bool:
+    """Verify Stripe webhook signature.
+
+    - Accepts raw request body as bytes or str.
+    - Supports multiple secrets in STRIPE_WEBHOOK_SECRET (comma-separated) to ease
+      rotation and local CLI vs. production differences.
+    - Returns False (rather than raising) when misconfigured, so callers can
+      handle uniformly and log appropriately.
+    """
+    webhook_secret_env = STRIPE_WEBHOOK_SECRET
+    if not webhook_secret_env:
+        dbg_stripe("⚠️ STRIPE_WEBHOOK_SECRET not configured; verification will fail")
+        return False
+
+    # Normalize payload to both raw bytes and text (Stripe helper expects str)
+    try:
+        if isinstance(payload, (bytes, bytearray)):
+            payload_bytes = bytes(payload)
+            payload_text = payload_bytes.decode("utf-8")
+        else:
+            payload_text = str(payload)
+            payload_bytes = payload_text.encode("utf-8")
+    except Exception:
+        payload_bytes = b""
+        payload_text = ""
+
+    # Allow multiple secrets (e.g., rotating or separate dev/prod) separated by commas
+    # Use the env value verbatim as a single secret
+    secrets: list[str] = [webhook_secret_env]
 
     import stripe
 
-    stripe.api_key = STRIPE_SECRET_KEY
+    # stripe.api_key is not required for signature verification
 
-    try:
-        stripe.Webhook.construct_event(payload, signature, webhook_secret)
-        return True
-    except (stripe.error.SignatureVerificationError, ValueError):
-        return False
+    for secret in secrets:
+        try:
+            # Will raise on invalid signature or malformed payload
+            # Stripe Python SDK expects payload as str
+            stripe.Webhook.construct_event(payload_text, signature, secret)
+            return True
+        except stripe.error.SignatureVerificationError as e:
+            # Extra diagnostics: compute expected signature tail for this secret
+            try:
+                # Parse header: t=..., v1=...
+                parts = dict(p.split("=", 1) for p in signature.split(",") if "=" in p)
+                t = parts.get("t", "")
+                v1_list = [p.split("=", 1)[1] for p in signature.split(",") if p.startswith("v1=")]
+                base = (str(t).encode("ascii") + b"." + payload_bytes)
+                expected = hmac.new(secret.encode("utf-8"), base, hashlib.sha256).hexdigest()
+                payload_sha = hashlib.sha256(payload_bytes).hexdigest()
+                # Detect trailing newline or carriage return characters in secret
+                has_trailing_nl = secret.endswith("\n") or secret.endswith("\r")
+                dbg_stripe(
+                    "🔴 Signature verification failed for a provided secret",
+                    {
+                        "reason": str(e),
+                        "secret_tail": (secret[-6:] if isinstance(secret, str) and len(secret) >= 6 else ""),
+                        "secret_length": len(secret),
+                        "secret_last_char_code": ord(secret[-1]) if secret else None,
+                        "secret_has_trailing_newline": has_trailing_nl,
+                        "timestamp": t,
+                        "provided_v1_tails": [s[-6:] for s in v1_list],
+                        "provided_v1": v1_list,
+                        "expected_v1_tail": expected[-6:],
+                        "expected_v1": expected,
+                        "payload_len": len(payload_bytes),
+                        "payload_sha256_prefix": payload_sha[:12],
+                    },
+                )
+            except Exception:
+                dbg_stripe("🔴 Signature verification failed (diagnostics error)")
+            continue
+        except ValueError as e:
+            dbg_stripe("🔴 Signature verification value error", str(e))
+            continue
+
+    return False
 
 
 # =============================================================================

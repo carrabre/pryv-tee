@@ -42,7 +42,6 @@ from pinata import (
     setup_pinata,
     update_chat_history,
     verify_webhook_signature,
-    purge_all_user_subscriptions,
     find_user_id_by_subscription_id,
 )
 from plans import plans
@@ -128,6 +127,32 @@ def create_app():
 
     with app.app_context():
         setup_pinata()
+
+    # Log loaded Stripe signing secret(s) and verification mode at startup (masked)
+    try:
+        from pinata import STRIPE_WEBHOOK_SECRET
+
+        secret_env = STRIPE_WEBHOOK_SECRET or ""
+        parts = [p.strip() for p in secret_env.split(",") if p and p.strip()]
+        def _mask_tail(s: str) -> str:
+            return ("…" + s[-6:]) if isinstance(s, str) and len(s) > 6 else "…"
+        masked = ",".join([_mask_tail(p) for p in parts]) if parts else None
+        enforce_verification = not DEBUG
+        secret_len = len(secret_env)
+        last_char_code = ord(secret_env[-1]) if secret_env else None
+        dbg_stripe(
+            "🔐 Stripe webhook startup config",
+            {
+                "debug": DEBUG,
+                "enforce_verification": enforce_verification,
+                "secret_present": bool(secret_env),
+                "secret_masked": masked,
+                "secret_length": secret_len,
+                "secret_last_char_code": last_char_code,
+            },
+        )
+    except Exception:
+        pass
 
     # =========================================================================
     # region HTML
@@ -978,8 +1003,38 @@ def create_app():
     @app.post("/stripe/webhook")
     def stripe_webhook():
         """Enhanced webhook handler for immediate IPFS storage of subscription data."""
-        payload = request.get_data()
+        # Get the raw body exactly as received for signature verification
+        raw_body = request.get_data(cache=False, as_text=False)
         signature = request.headers.get("Stripe-Signature")
+        try:
+            # Log raw signature header for exact comparison (contains no secrets)
+            dbg_stripe("🧾 Stripe-Signature header", signature)
+        except Exception:
+            pass
+        try:
+            from pinata import STRIPE_WEBHOOK_SECRET
+
+            secret_present = bool(STRIPE_WEBHOOK_SECRET)
+            # Mask all but last 6 characters; support multiple secrets
+            masked = None
+            if secret_present:
+                parts = [p.strip() for p in STRIPE_WEBHOOK_SECRET.split(",") if p and p.strip()]
+                def _mask(s: str) -> str:
+                    return ("…" + s[-6:]) if len(s) > 6 else "…"
+                masked = ",".join([_mask(p) for p in parts]) if parts else "…"
+            enforce_verification = os.environ.get("STRIPE_VERIFY_WEBHOOKS", "1") == "1"
+            dbg_stripe(
+                "🔐 Webhook verification context",
+                {
+                    "debug": DEBUG,
+                    "sig_header_present": bool(signature),
+                    "secret_present": secret_present,
+                    "secret_masked": masked,
+                    "enforce_verification": enforce_verification,
+                },
+            )
+        except Exception:
+            pass
 
         if not signature:
             dbg_stripe("Webhook rejected: Missing Stripe signature")
@@ -987,15 +1042,17 @@ def create_app():
             elog_on_pinata(request.path, error_details)
             return error_details, 400
 
-        # Skip signature verification in development mode for testing
-        if not DEBUG and not verify_webhook_signature(payload, signature):
+        # Verify signature only when not in DEBUG (mirror production behavior locally)
+        enforce_verification = not DEBUG
+        if enforce_verification and not verify_webhook_signature(raw_body, signature):
             dbg_stripe("Webhook rejected: Invalid signature")
             error_details = {"error": "Invalid signature."}
             elog_on_pinata(request.path, error_details)
             return error_details, 400
 
         try:
-            event = json.loads(payload)
+            # Parse JSON from the same raw body we verified
+            event = json.loads(raw_body.decode("utf-8"))
             event_type = event["type"]
             dbg_stripe(
                 "🔔 Received Stripe webhook",
@@ -1105,6 +1162,23 @@ def create_app():
                         enriched["event_id"] = event.get("id")
                     except Exception:
                         pass
+                    # Ensure period boundaries and core fields present; fetch fresh if missing
+                    try:
+                        needs_periods = (not enriched.get("current_period_start") or not enriched.get("current_period_end"))
+                        if needs_periods and subscription_id:
+                            fresh = get_subscription_from_stripe(subscription_id)
+                            for key in (
+                                "current_period_start",
+                                "current_period_end",
+                                "items",
+                                "customer",
+                                "status",
+                            ):
+                                val = fresh.get(key)
+                                if val is not None:
+                                    enriched[key] = val
+                    except Exception:
+                        pass
                     save_user_subscription(
                         user_id=user_id,
                         subscription_id=subscription_id,
@@ -1155,6 +1229,23 @@ def create_app():
                     try:
                         enriched["event_created"] = event.get("created")
                         enriched["event_id"] = event.get("id")
+                    except Exception:
+                        pass
+                    # Ensure period boundaries and core fields present; fetch fresh if missing
+                    try:
+                        needs_periods = (not enriched.get("current_period_start") or not enriched.get("current_period_end"))
+                        if needs_periods and subscription_id:
+                            fresh = get_subscription_from_stripe(subscription_id)
+                            for key in (
+                                "current_period_start",
+                                "current_period_end",
+                                "items",
+                                "customer",
+                                "status",
+                            ):
+                                val = fresh.get(key)
+                                if val is not None:
+                                    enriched[key] = val
                     except Exception:
                         pass
                     save_user_subscription(
@@ -1532,25 +1623,6 @@ def create_app():
             error_details = {"error": str(e)}
             elog_on_pinata(request.path, error_details)
             return {}, 400
-
-    # =========================================================================
-    # region Admin
-    # =========================================================================
-
-    @app.post("/admin/purge-subscriptions")
-    def admin_purge_subscriptions():
-        # Simple protection: require ADMIN_TOKEN or allow in DEBUG
-        admin_token = request.headers.get("X-Admin-Token") or request.args.get("admin_token")
-        expected = os.environ.get("ADMIN_TOKEN")
-        if not (expected and admin_token == expected):
-            return {"error": "unauthorized"}, 401
-
-        try:
-            summary = purge_all_user_subscriptions()
-            return {"ok": True, **summary}, 200
-        except Exception as e:
-            elog_on_pinata(request.path, {"error": str(e)})
-            return {"ok": False, "error": str(e)}, 500
 
     # =========================================================================
     # region Dev
