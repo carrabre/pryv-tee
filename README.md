@@ -1,163 +1,193 @@
 # 🐍 Pryv TEE Enclave
 
-A Gunicorn-wrapped Flask application.
+Secure Flask + Gunicorn application designed to run inside a Trusted Execution Environment (TEE) while brokering chat requests between a front-end client, Pinata IPFS storage, Stripe subscriptions, and multiple AI providers.
 
-## 📁 Project Structure
+## 🧭 Repository Layout
+- `app.py` – primary Flask app: chat streaming (`POST /prompt`), chat/state CRUD, Stripe webhooks, and network-hardening aware responses.
+- `ai_functions.py` – PII-aware prompt handling, streaming helpers, pricing calculations, and provider-specific logic for OpenAI and xAI (Grok).
+- `models.py` – canonical model catalog with provider metadata, base URLs, and plan pricing.
+- `pinata.py` – Pinata Cloud adapters for chats, histories, subscriptions, Stripe interaction, and controlled retries via `SecureHTTPXClient`.
+- `secure_openai_client.py` / `secure_http.py` – network-hardening compliant HTTP clients wrapping `openai` and generic HTTP/S requests.
+- `plans.py`, `user_functions.py`, `utils.py`, `data_structures.py` – plan limits, request accounting, helpers, and validation utilities.
+- `templates/` – success & debug HTML helpers (e.g., `templates/debug_prompt.html` for manual prompt exercises).
+- `Dockerfile`, `docker-compose.yml`, `run_local.py` – deployment and local bootstrap assets.
+- `network-hardening-playbook.md` – reference checklist the HTTP client wrappers implement.
 
+## 🤖 AI Provider Integration
+All AI calls share a hardened transport layer created by `create_secure_openai_client` using a customized `httpx` client that strips tracking headers, enforces TLS verification, and retries idempotent requests.
+
+### OpenAI (Responses API)
+- **Base URL**: `https://api.openai.com/v1` (default SDK target)
+- **Endpoints used**:
+  - `POST /responses` via `OpenAI.responses.create` for non-streaming tasks (summaries, titles).
+  - `POST /responses` + server-sent events via `OpenAI.responses.stream` for streaming assistant replies in `stream_ai_response`.
+- **Models**: `gpt-5`, `gpt-5-pro` – defined in `models.py` with per-model pricing and plan metadata.
+- **Token accounting**: uses local `tiktoken` encoders for OpenAI models; pricing is derived from model metadata in `calculate_price_for_text`.
+
+### Usage examples (Node.js)
+
+```javascript
+import OpenAI from "openai";
+const client = new OpenAI();
+
+// 1) Web search with GPT-5
+const resp1 = await client.responses.create({
+  model: "gpt-5",
+  tools: [{ type: "web_search" }],
+  input: "What was a positive news story from today?",
+});
+console.log(resp1.output_text);
+
+// 2) Add image for context (vision) using GPT-5
+const resp2 = await client.responses.create({
+  model: "gpt-5",
+  input: [
+    {
+      role: "user",
+      content: [
+        { type: "input_text", text: "what is in this image?" },
+        {
+          type: "input_image",
+          image_url: "https://upload.wikimedia.org/wikipedia/commons/thumb/d/dd/Gfp-wisconsin-madison-the-nature-boardwalk.jpg/2560px-Gfp-wisconsin-madison-the-nature-boardwalk.jpg",
+          detail: "auto",
+        },
+      ],
+    },
+  ],
+});
+console.log(resp2.output_text ?? resp2);
+
+// 3) Streaming
+const response = await client.responses.create({
+  model: "gpt-5",
+  instructions: "You are a helpful assistant.",
+  input: "Hello!",
+  stream: true,
+});
+for await (const event of response) {
+  console.log(event);
+}
 ```
 
-project/
-│
-├── app.py                # ...
-├── requirements.txt      # ...
-└── README.md             # ...
+### xAI / Grok (Chat Completions API)
+- **Base URL**: `https://api.x.ai/v1` (configured per-model in `models.py`).
+- **Endpoints used**:
+  - `POST /chat/completions` via `OpenAI.chat.completions.create` and `.stream` for Grok chat responses when `provider == "xai"`.
+  - `POST /tokenize-text` for server-side token counting when calculating usage costs.
+- **Models**: `grok-3`, `grok-4-fast-reasoning` – defined in `models.py` with per-model pricing and plan metadata.
+- **Streaming behaviour**: chunks are converted into word arrays before being sent to the client to support incremental billing and budget enforcement inside `stream_ai_response`.
 
-```
+### Prompt Preparation & PII Controls
+- Prompts are scrubbed with Microsoft Presidio (`AnalyzerEngine`) before dispatch to either provider.
+- Placeholders are merged and tracked per chat, allowing deterministic reinsertion of PII after responses.
+- Title (`generate_title`) and summary (`generate_summary`) helpers reuse the same provider abstraction but swap model IDs for best latency/cost trade-offs.
 
-## 🛠️ Local setup
+## 🧪 Local Development
+1. **Python environment**
+   ```bash
+   python -m venv venv
+   source venv/bin/activate  # Windows: venv\Scripts\activate
+   pip install --upgrade pip
+   pip install -r requirements.txt
+   ```
+2. **Environment variables**: copy `.env` from your secrets store (see list below).
+3. **Run the server**
+   - Simplest: `python run_local.py` (loads `.env`, binds to `0.0.0.0:8000`, disables Flask reloader).
+   - Alternatively: `FLASK_APP=app:create_app flask run --debug`.
+4. **Manual testing**: open `http://localhost:8000/stripe-test` or `http://localhost:8000/debug-prompt` (DEBUG only) to exercise integrations.
 
-### 1. Create a Virtual Environment
+## ⚙️ Configuration & Secrets
+| Variable | Purpose |
+| --- | --- |
+| `OPENAI_API_KEY` | Server-side key for OpenAI Responses API. |
+| `XAI_API_KEY` | Key for xAI Grok endpoints (`chat/completions`, `tokenize-text`). |
+| `PNT_GATEWAY_HOST`, `PNT_JWT` | Pinata gateway hostname and JWT for authenticated API access. |
+| `PLAN_MAX_USD_SPENT_FREE/BASIC/PRO` | Monthly USD caps per tier, used during request pre-flight checks. |
+| `STRIPE_SECRET_KEY` | Server-side Stripe API key for subscription management. |
+| `STRIPE_WEBHOOK_SECRET` | Signature verification for incoming webhook events. |
+| `STRIPE_PRICE_ID_BASIC/PRO`, `STRIPE_PRODUCT_ID_BASIC/PRO` | Plan metadata surfaced to the front-end. |
+| `PNT_CHATS_GROUP_ID`, `PNT_CHAT_HISTORIES_GROUP_ID`, `PNT_USER_SUBSCRIPTIONS_GROUP_ID`, `PNT_USERS`, `PNT_ERROR_LOGS` | Optional overrides for existing Pinata group IDs (autocreated when absent). |
+| `SYSTEM_PROMPT`, `TITLE_SYSTEM_PROMPT`, `SUMMARY_SYSTEM_PROMPT` | Optional overrides for default system prompts. |
+| `CONTEXT_TOKEN_BUDGET` | Max tokens preserved from conversation context when sending follow-up prompts. |
+| `DISABLE_STRIPE_LOGS` | Suppresses verbose Stripe debug logs when set to `1`. |
 
-```bash
-python -m venv venv
-```
+> Tip: `app.py` enforces that missing critical variables raise during DEBUG sessions, making misconfiguration obvious while developing locally.
 
-### 2. Activate the Virtual Environment
+## 🛠️ Core Request Flow (`POST /prompt`)
+1. Validate payload shape, enforce UUID/string length, rate-limit basics.
+2. Normalize wallet-based `user_id`s through `salt_wallet_address`.
+3. Retrieve or create user/chat documents via Pinata and append user messages unless `no_save` is requested.
+4. Redact PII with Presidio, merge placeholders, optionally bypass redaction in debug scenarios.
+5. Estimate cost (`calculate_price_for_text`) and stop immediately if the projected spend exceeds the user’s plan limit.
+6. Stream provider output chunk-by-chunk, recomputing spend for each chunk before emitting to the client. Limits are enforced mid-stream to prevent overspend.
+7. Persist assistant message, update usage counters, generate summaries if the message is long, and sync updated documents back to Pinata.
 
-* **macOS/Linux**
+## 📡 API Reference
 
-  ```bash
-  source venv/bin/activate
-  ```
+- User
+  - `GET /user-hash?walletAddress=<addr>&message=<msg>&signature=<sig>` → `{ user_hash }` after on-chain style signature verification.
+  - `GET /user?userHash=<id>` → `{ user: { tier, requestsLeft, usdSpentInPeriod, maxUsdSpent, usdLeftInPeriod, timeUntilReset, daysUntilReset } }`.
 
-* **Windows (CMD)**
+- Chat
+  - `POST /prompt` (Content-Type: application/json)
+    - Request body (camelCase on wire; server normalizes to snake_case internally):
+      - `message`: `{ id: string, content: string, role: "user"|"assistant", createdAt: number }`
+      - `modelId`: string (must exist in `models.py`)
+      - `userId`: string (≥10 chars; ETH addresses are salted to user hash)
+      - `chatId`: string (≥10 chars)
+      - Optional: `context`: string; `tools`: `[{ type: string }]` or `[string]`; `images`: `[{ url: string, detail?: "low"|"high"|"auto" }]`; `noSave`: boolean; `noPiiRedaction`: boolean
+    - Streaming response: `application/x-ndjson` lines
+      - First line: `{ piiParameters, assistantMessageId, requestId }`
+      - Stream lines: `{ w: ["array", "of", "words"], requestId }`
+      - Mid-stream budget stop: `{ limitReached: true }`
+      - Slow TTFT hint (rare): `{ status: "stillWorking", ttftMs, requestId }`
+      - Final line: `{ complete: true, assistantMessage, limitReached, requestId }` or `{ error: { code, message }, requestId }`
+    - Vision/image input rules:
+      - Up to 5 images; each item must be `{ url, detail? }`
+      - `data:` URIs allowed up to ~1.5 MiB (decoded payload)
+      - Only `https://` URLs; max URL length 8192; `detail` must be one of `low|high|auto`
+      - Vision is supported for OpenAI and xAI providers; others are rejected
+  - `GET /chat?userId=<id>&chatId=<id>` → returns chat document
+  - `DELETE /chat` (JSON body: `{ userId, chatId }`) → 204
+  - `GET /chat-history?userId=<id>` → `[{ id, title, createdAt, updatedAt }]`
+  - `DELETE /chat-history` (JSON body: `{ userId }`) → 204
 
-  ```cmd
-  venv\Scripts\activate
-  ```
+- Stripe
+  - `GET /stripe/prices` → `{ prices: { tier: priceId } }`
+  - `GET /stripe/price-details` → details for configured price IDs (amount, currency, interval)
+  - `GET /subscription-status?userId=<id>` → `{ has_subscription, status, tier, ui_state, expires_at, ... }`
+  - `GET /subscription-details?userId=<id>` → latest subscription object from Stripe
+  - `POST /stripe/create-checkout-session` → JSON `{ userId, priceId? , tier? }` returns `{ sessionId, url }`
+  - `POST /api/subscribe` → alias to checkout-session
+  - `GET /stripe/user-data/<user_id>` → consolidated subscription snapshot from IPFS
+  - `POST /stripe/create-portal-session` → JSON `{ userId? , subscriptionId? , returnUrl? }` returns `{ url }`
+  - `POST /stripe/webhook` → Stripe webhooks handler (signature verification enforced when not in DEBUG)
+  - `POST /stripe/webhook/test` → DEV-only; seeds a mock active subscription
+  - `GET /success` and `GET /cancel` → post-checkout flows (in DEBUG, success auto-stores subscription)
 
-* **Windows (PowerShell)**
+### 🔐 Security & Headers
+- CORS is enabled, and security headers are set on all responses: `X-Content-Type-Options`, `X-Frame-Options`, `X-XSS-Protection`, `Referrer-Policy`, `Permissions-Policy`, `Content-Security-Policy`, `Strict-Transport-Security`, and `X-Permitted-Cross-Domain-Policies`. Server identification headers are stripped.
+- The network hardening rationale is documented at `/network-hardening-playbook.md`.
 
-  ```powershell
-  .\venv\Scripts\Activate.ps1
-  ```
+### 🧩 PII Redaction & Titles/Summaries
+- Prompts are analyzed with Microsoft Presidio and placeholders like `<EMAIL_ADDRESS_1>` are inserted. Placeholders are deterministically merged across the chat and reinserted into outputs.
+- Title and summary generation use dedicated models (`grok-3` for titles, `gpt-5` for summaries) with swappable prompts via environment variables.
 
-### 3. Install Dependencies
+## 📦 Deployment Notes
+- **Gunicorn**: `Dockerfile` installs model dependencies (SpaCy `en_core_web_lg`) and serves via `gunicorn wsgi:app` with threaded workers.
+- **Docker image**: build/push script `build_push_arm64.sh` targets ARM to line up with Oyster CVM requirements.
+- **Oyster CVM**: `docker-compose.yml` runs two services inside the enclave (Caddy reverse proxy + `pryv-server`), with `.env` and Caddy config injected through enclave init parameters (see existing CLI commands in `README` history or `deployment_info.txt`).
 
-```bash
-pip install -r requirements.txt
-```
+## 🔧 Utilities & Maintenance
+- `cleanup_chats.py`, `cleanup_subscriptions_and_duplicates.py` – maintenance scripts for Pinata storage.
+- `secure_http.py` – generic hardened HTTP client used by helper scripts.
+- `cost_calculator.py`, `simple_limit_checker.py`, `check_user_limits.py` – offline tooling for spend estimation and guardrails.
+- `monitor_and_refuel.sh`, `refuel.sh` – helper scripts for Oyster enclave lifecycle.
 
-### 4. Run the Application
+## 📚 Further Reading
+- `network-hardening-playbook.md` – detailed rationale for the secure client configuration.
+- `FRONTEND_INTEGRATION.md` – how to call server endpoints from the UI (NDJSON streaming, retries, headers).
+- `RESPONSES_API_IMPLEMENTATION_GUIDE.md` – guidance for using OpenAI Responses API and streaming.
+- `IMAGE_VISION_TROUBLESHOOTING.md` – diagnosing image URL/data URI issues and limits.
+- `templates/debug_prompt.html` & `templates/stripe_test.html` – manual QA utilities for development.
 
-```bash
-flask run --debug
-```
-
-Visit [http://127.0.0.1:5000](http://127.0.0.1:5000) in your browser.
-
-### 🛑 Deactivate the Virtual Environment
-
-```bash
-deactivate
-```
-
-## 🦪 Deploying to Oyster CVM
-
-### 1. Build the Docker image
-
-The image should be built for ARM, not AMD. Otherwise, in `oyster-cvm deploy` provide argument for AMD (`--arch amd64`) and choose AWS instance with correct architecture (`--instance-type <aws_instance>`).
-
-* **macOS/Linux (on ARM-based machines)**
-
-  ```bash
-  docker build -t <docker_user>/<repository>:arm64 --push .
-  ```
-
-* **Windows (on AMD-based machines)**
-
-  ```cmd
-  docker buildx build --platform linux/arm64 -t <docker_user>/<repository>:arm64 --push .
-  ```
-
-### 2. Deploy via Oyster CVM CLI Tool
-
-* **For a set amount of time**
-
-    ```bash
-    oyster-cvm deploy --instance-type r6g.xlarge --wallet-private-key <wallet_private_key> --duration-in-minutes <minutes> --docker-compose docker-compose.yml --init-params "Caddyfile:0:0:file:./Caddyfile" --init-params ".env.caddy:0:0:file:./.env.caddy" --init-params ".env:1:1:file:./.env"
-    ```
-
-* **Debug mode** *⚠️ .env file contents do not get encrypted*
-
-    ```bash
-    oyster-cvm deploy --instance-type r6g.xlarge --wallet-private-key <wallet_private_key> --duration-in-minutes <minutes> --docker-compose docker-compose.yml --init-params "Caddyfile:0:0:file:./Caddyfile" --init-params ".env.caddy:0:0:file:./.env.caddy" --init-params ".env:1:0:file:./.env" --debug
-    ```
-
-Check active deployments:
-
-```bash
-oyster-cvm list --address <wallet_address>
-```
-
-ℹ️ Deployment usually takes 15 minutes: initial stage, docker image building stage, IP acquire stage. May take even longer if there are any network issues while downloading python packages. It may be wise to deploy with debug mode enabled for transparency, however, then the .env contents are unencrypted.
-
-### 3. Get HTTPS Link
-
-Get subdomain:
-
-```bash
-curl -X GET https://getmysubdomain.hostedapp.work/subdomain/<ip>
-```
-
-Complete link: `https://<subdomain>.hostedapp.work`
-
-### 4. Update Environment Variables
-
-* **Vercel**
-  * Update `NEXT_PUBLIC_TEE_ENCLAVE_URL` (production variable)
-  * Redeploy latest production deployment for environment variables to be applied (opt in using build cache)
-
-* **Stripe**
-  * Update production webhook URL
-
-### 5. Top Up Deployed Instance
-
-See: https://docs.marlin.org/oyster/build-cvm/tutorials/deposit#deposit-funds
-
-## 🚧 Development CLI Commands
-
-### Run the image locally
-```bash
-docker run --rm --init -p 5000:5000 --env-file .env <user>/<repository>:<tag>
-```
-
-### Enable debug mode
-```bash
-oyster-cvm update --wallet-private-key <wallet_private_key> --debug true --job-id <job_id>
-```
-
-### Stream logs (requires debug mode to be enabled)
-```bash
-oyster-cvm logs --start-from 0 --ip <ip>
-```
-
-### Verify enclave image
-```bash
-oyster-cvm verify --enclave-ip <ip> --image-id <image_id>
-```
-
-### Shutdown enclave
-```bash
-oyster-cvm stop --wallet-private-key <wallet_private_key> --job-id <job_id>
-```
-
-### Available AWS Regions
-+ `us-east-1` – US East (N. Virginia)
-+ `us-east-2` – US East (Ohio)
-+ `us-west-1` – US West (N. California)
-+ `us-west-2` – US West (Oregon)
-+ `ca-central-1` – Canada (Central)
-
-### Info
-For more information follow the guide: https://docs.marlin.org/oyster/build-cvm/tutorials/setup
