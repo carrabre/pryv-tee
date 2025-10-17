@@ -1,4 +1,5 @@
 from typing import Iterable, Literal
+import time
 
 import tiktoken
 from openai.types.chat import ChatCompletionMessageParam
@@ -13,10 +14,11 @@ from utils import (
     dbg,
     multireplace,
     swap_dict_keys_values,
+    CONTEXT_TOKEN_BUDGET,
 )
 
-TITLE_MODEL_ID: ModelId = "grok-2-1212"  # Must be defined in models.py
-SUMMARY_MODEL_ID: ModelId = "gpt-4.1-mini"  # Must be defined in models.py
+TITLE_MODEL_ID: ModelId = "grok-3"  # Restricted set
+SUMMARY_MODEL_ID: ModelId = "gpt-5"  # Restricted set
 
 # Set up the engine, loads the NLP module (spaCy model by default)
 # and other PII recognizers
@@ -128,7 +130,12 @@ def anonymize_prompt(prompt: str):
     }
 
 
-def stream_ai_response(clean_prompt: str, model_id: ModelId, context: str | None):
+def stream_ai_response(
+    clean_prompt: str | list,
+    model_id: ModelId,
+    context: str | None,
+    tools: list[dict] | None = None,
+):
     model = models[model_id]
 
     # Use secure OpenAI client that implements network hardening playbook
@@ -138,44 +145,124 @@ def stream_ai_response(clean_prompt: str, model_id: ModelId, context: str | None
     )
 
     buffer = ""
-    min_buffer_length_for_manip = 256
+    # Smaller buffer to flush words more frequently and avoid idle periods
+    min_buffer_length_for_manip = 32
 
-    messages: Iterable[ChatCompletionMessageParam] = [
-        {
-            "role": "system",
-            "content": SYSTEM_PROMPT,
-        },
-        {
-            "role": "user",
-            "content": clean_prompt,
-        },
-    ]
+    # Determine if this is a multimodal input (parts) or plain text
+    is_multimodal = isinstance(clean_prompt, list)
 
+    # Normalize any legacy image_url objects when multimodal
+    try:
+        if is_multimodal:
+            normalized_parts = []
+            for part in clean_prompt:  # type: ignore[assignment]
+                if isinstance(part, dict) and part.get("type") == "input_image":
+                    iu = part.get("image_url")
+                    if isinstance(iu, dict):
+                        url = iu.get("url")
+                        if isinstance(url, str) and url:
+                            detail = part.get("detail") or iu.get("detail") or "auto"
+                            part = {**part, "image_url": url, "detail": detail}
+                normalized_parts.append(part)
+            clean_prompt = normalized_parts  # type: ignore[assignment]
+    except Exception:
+        pass
+
+    # Token-based trimming for context string
     if context:
-        # Make sure context isn't too big
-        context = context[-600:]  # Rough cutting it, last 600
-        # Insert in between what was talked about before
-        messages.insert(1, {"role": "assistant", "content": context})
+        target_tokens = max(1, CONTEXT_TOKEN_BUDGET - 2000)
+        try:
+            if models[model_id]["provider"] == "openai":
+                enc = tiktoken.encoding_for_model("gpt-4o" if model_id in ("gpt-5", "gpt-5-pro") else model_id)
+                tokens = enc.encode(context)
+                if len(tokens) > target_tokens:
+                    tokens = tokens[-target_tokens:]
+                    context = enc.decode(tokens)
+            else:
+                approx_tokens = int(len(context) / 4)
+                if approx_tokens > target_tokens:
+                    approx_chars = target_tokens * 4
+                    context = context[-approx_chars:]
+        except Exception as e:
+            dbg("token-based context trim failed; using original context size", e)
 
     # Configure streaming with secure client
+    stream_start_ts = time.time()
+    ttft_logged = False
+    # Pre-stream diagnostics: report multimodal usage
+    try:
+        has_input_images = False
+        total_parts = 0
+        if is_multimodal and isinstance(clean_prompt, list):
+            total_parts = len(clean_prompt)
+            for part in clean_prompt:
+                if isinstance(part, dict) and part.get("type") == "input_image":
+                    has_input_images = True
+                    break
+        dbg(
+            "vision_stream",
+            {
+                "provider": model.get("provider"),
+                "model_id": model.get("id"),
+                "has_input_images": has_input_images,
+                "total_parts": total_parts,
+            },
+        )
+    except Exception:
+        pass
+
     if model["provider"] == "openai":
         # Responses API streaming
-        with ai.responses.stream(
-            model=model["id"],
-            input=messages,
-        ) as stream:
+        stream_kwargs = {
+            "model": model["id"],
+        }
+
+        if is_multimodal:
+            # Build messages: system/context as plain strings, user content as parts
+            msgs: list[ChatCompletionMessageParam] = [
+                {"role": "system", "content": SYSTEM_PROMPT},
+            ]
+            if context:
+                msgs.insert(1, {"role": "assistant", "content": context})
+            msgs.append({"role": "user", "content": clean_prompt})  # type: ignore[arg-type]
+            stream_kwargs["input"] = msgs
+        else:
+            # Text-only: send simple string input and use instructions for system prompt
+            final_input = f"{context}\n\n{clean_prompt}" if context else clean_prompt  # type: ignore[str-bytes-safe]
+            stream_kwargs["input"] = final_input
+            stream_kwargs["instructions"] = SYSTEM_PROMPT
+        # Pass tools when supported and provided
+        try:
+            if tools and models[model_id].get("supports_web_search"):
+                stream_kwargs["tools"] = tools
+        except Exception:
+            pass
+
+        with ai.responses.stream(**stream_kwargs) as stream:
             for event in stream:
                 # The Responses API emits semantic events. We accumulate text deltas.
-                if getattr(event, "type", None) in ("response.output_text.delta", "output_text.delta"):
+                evt_type = getattr(event, "type", None)
+                if evt_type in ("response.output_text.delta", "output_text.delta", "response.delta", "message.delta"):
                     delta_text = getattr(event, "delta", "") or getattr(event, "output_text", "") or ""
                     buffer += delta_text
+
+                    if not ttft_logged and delta_text:
+                        ttft_ms = int((time.time() - stream_start_ts) * 1000)
+                        dbg("TTFT (Responses)", f"{ttft_ms}ms")
+                        ttft_logged = True
 
                     if len(buffer) >= min_buffer_length_for_manip:
                         words = buffer.split(" ")
                         last_word = words.pop() or ""
                         buffer = last_word
-                        if words:
+                        if words and any(w.strip() for w in words):
                             yield words
+                elif evt_type in ("response.error", "error"):
+                    # Bubble up errors gracefully by raising after loop ends
+                    raise RuntimeError(getattr(event, "error", "stream error"))
+                elif evt_type in ("response.completed", "completed"):
+                    # Completion marker; we'll flush remaining buffer after loop
+                    pass
             # Ensure we read to completion for responses.stream
             try:
                 stream.until_done()
@@ -183,13 +270,66 @@ def stream_ai_response(clean_prompt: str, model_id: ModelId, context: str | None
                 pass
     else:
         # x.ai or other Chat Completions-compatible providers
-        with ai.chat.completions.stream(
-            model=model["id"],
-            messages=messages,
-        ) as stream:
+        # Build xAI-compatible content parts when multimodal
+        xai_user_content = None
+        if is_multimodal and isinstance(clean_prompt, list):
+            try:
+                converted_parts = []
+                for part in clean_prompt:  # type: ignore[assignment]
+                    if not isinstance(part, dict):
+                        continue
+                    ptype = part.get("type")
+                    if ptype == "input_text":
+                        converted_parts.append({"type": "text", "text": part.get("text", "")})
+                    elif ptype == "input_image":
+                        image_url = part.get("image_url")
+                        url = image_url.get("url") if isinstance(image_url, dict) else image_url
+                        if isinstance(url, str) and url:
+                            detail = part.get("detail") or (image_url.get("detail") if isinstance(image_url, dict) else None) or "auto"
+                            converted_parts.append({
+                                "type": "image_url",
+                                "image_url": {"url": url, "detail": detail},
+                            })
+                # Fallback to text-only if no valid parts
+                xai_user_content = converted_parts if converted_parts else [{"type": "text", "text": ""}]
+            except Exception:
+                # Safe fallback to empty text part on conversion errors
+                xai_user_content = [{"type": "text", "text": ""}]
+        else:
+            # Text-only path
+            xai_user_content = clean_prompt if isinstance(clean_prompt, str) else ""
+
+        # Determine if we should enable xAI Live Search based on tools
+        enable_live_search = False
+        try:
+            if tools:
+                for t in tools:
+                    if (isinstance(t, dict) and t.get("type") == "web_search") or (isinstance(t, str) and t == "web_search"):
+                        enable_live_search = True
+                        break
+        except Exception:
+            enable_live_search = False
+
+        stream_kwargs = {
+            "model": model["id"],
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                *([{ "role": "assistant", "content": context }] if context else []),
+                {"role": "user", "content": xai_user_content},
+            ],
+        }
+        if enable_live_search:
+            stream_kwargs["search_parameters"] = {"mode": "auto"}
+
+        with ai.chat.completions.stream(**stream_kwargs) as stream:
             for event in stream:
                 if event.type == "content.delta":
                     buffer += event.delta
+
+                    if not ttft_logged and event.delta:
+                        ttft_ms = int((time.time() - stream_start_ts) * 1000)
+                        dbg("TTFT (ChatCompletions)", f"{ttft_ms}ms")
+                        ttft_logged = True
 
                     # Let buffer fill up till we get some potential words
                     if len(buffer) >= min_buffer_length_for_manip:
@@ -199,6 +339,8 @@ def stream_ai_response(clean_prompt: str, model_id: ModelId, context: str | None
                         buffer = last_word
                         if words:
                             yield words
+                elif event.type in ("error", "response.error"):
+                    raise RuntimeError(getattr(event, "error", "stream error"))
 
     # Consume last of buffer
     words = buffer.split(" ")
@@ -208,6 +350,7 @@ def stream_ai_response(clean_prompt: str, model_id: ModelId, context: str | None
 def get_ai_response(
     model_id: ModelId,
     messages: Iterable[ChatCompletionMessageParam],
+    tools: list[dict] | None = None,
 ):
     model = models[model_id]
 
@@ -219,13 +362,50 @@ def get_ai_response(
 
     # Prefer Responses API for OpenAI provider; x.ai currently uses Chat Completions-compatible API
     if model["provider"] == "openai":
-        # Convert messages to Responses API `input`
-        # The Responses API accepts either a string or a list of messages/items.
-        # We forward the messages array directly for compatibility.
-        response = ai.responses.create(
-            model=model["id"],
-            input=list(messages),
-        )
+        # Convert to string input + instructions when all contents are plain text
+        msgs = list(messages)
+        can_flatten = True
+        system_text = None
+        context_text = None
+        user_chunks: list[str] = []
+        for m in msgs:
+            role = m.get("role")  # type: ignore[assignment]
+            content = m.get("content")  # type: ignore[assignment]
+            if isinstance(content, str):
+                if role == "system":
+                    system_text = content
+                elif role == "assistant":
+                    context_text = content
+                elif role == "user":
+                    user_chunks.append(content)
+                else:
+                    user_chunks.append(content)
+            else:
+                can_flatten = False
+                break
+
+        if can_flatten and user_chunks:
+            combined_user = "\n\n".join(user_chunks)
+            final_input = f"{context_text}\n\n{combined_user}" if context_text else combined_user
+            create_kwargs = {
+                "model": model["id"],
+                "input": final_input,
+            }
+            if system_text:
+                create_kwargs["instructions"] = system_text
+        else:
+            # Fallback: forward messages array directly (e.g., multimodal parts)
+            create_kwargs = {
+                "model": model["id"],
+                "input": msgs,
+            }
+        try:
+            if tools and models[model_id].get("supports_web_search"):
+                create_kwargs["tools"] = tools
+        except Exception:
+            pass
+
+        response = ai.responses.create(**create_kwargs)
         # SDK helper to extract concatenated text
         response_text = getattr(response, "output_text", None) or ""
         if not response_text:
@@ -243,10 +423,21 @@ def get_ai_response(
             except Exception:
                 pass
     else:
-        completion = ai.chat.completions.create(
-            model=model["id"],
-            messages=messages,
-        )
+        # xAI Chat Completions (non-streaming)
+        xai_kwargs = {
+            "model": model["id"],
+            "messages": messages,
+        }
+        try:
+            if tools:
+                for t in tools:
+                    if (isinstance(t, dict) and t.get("type") == "web_search") or (isinstance(t, str) and t == "web_search"):
+                        xai_kwargs["search_parameters"] = {"mode": "auto"}
+                        break
+        except Exception:
+            pass
+
+        completion = ai.chat.completions.create(**xai_kwargs)
         response_text = completion.choices[0].message.content
 
     return response_text
@@ -296,17 +487,18 @@ def generate_summary(clean_context: str):
 
 
 def count_tokens(text: str, model_id: ModelId):
-    if model_id == "gpt-5":
-        dbg(
-            "[count_tokens] Because of how new GPT-5 is, defaulting tokenizer to that of GPT-4o"
-        )
-        model_id = "gpt-4o"
-
     model = models[model_id]
 
     # OpenAI model tokens can be counted locally
     if model["provider"] == "openai":
-        enc = tiktoken.encoding_for_model(model_id)
+        # Prefer specific model encoding; gracefully fall back to modern base encodings
+        try:
+            enc = tiktoken.encoding_for_model(model_id)
+        except Exception:
+            try:
+                enc = tiktoken.get_encoding("o200k_base")
+            except Exception:
+                enc = tiktoken.get_encoding("cl100k_base")
         return len(enc.encode(text))
 
     # xAI provides a way to count tokens via API

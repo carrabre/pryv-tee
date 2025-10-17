@@ -3,6 +3,7 @@ import re
 import pydash
 import uuid
 import time
+import urllib.parse
 
 DEBUG = os.environ.get("FLASK_DEBUG", "0") == "1"
 DISABLE_STRIPE_LOGS = os.environ.get("DISABLE_STRIPE_LOGS", "0") == "1"
@@ -14,6 +15,7 @@ MIN_UUID_LENGTH = 10
 MIN_CREATION_TIME = 1753700000000  # Jul 28 2025
 MIN_CID_LENGTH = 20
 MIN_MESSAGE_LENGTH_FOR_SUMMARY = 400
+CONTEXT_TOKEN_BUDGET = int(os.environ.get("CONTEXT_TOKEN_BUDGET", "240000"))
 
 DEFAULT_SYSTEM_PROMPT = "PII placeholders are not sensetive information but rather representations of it; keep these placeholders intact! Do NOT make up your own placeholders; you are allowed to use only the ones that the user has mentioned."
 DEFAULT_TITLE_SYSTEM_PROMPT = "Summarize the provided context into a tiny title. Your response must be solely the title. Do not use quotes or colons."
@@ -107,3 +109,35 @@ def split_pii_placeholder(pii_placehoder: str):
 
 def make_pii_placeholder(ph_type: str, nr: int):
     return f"<{ph_type}_{nr}>"
+
+
+def estimate_data_uri_bytes(data_uri: str) -> int:
+    """
+    Estimate decoded byte length of a data: URL.
+    Handles base64 and non-base64 payloads. Returns 0 on parse failure.
+    """
+    try:
+        if not isinstance(data_uri, str) or not data_uri.startswith("data:"):
+            return 0
+        comma_idx = data_uri.find(",")
+        if comma_idx < 0:
+            return 0
+        header = data_uri[5:comma_idx]
+        payload = data_uri[comma_idx + 1 :]
+        if ";base64" in header.lower():
+            # Strip whitespace just in case
+            b64 = re.sub(r"\s+", "", payload)
+            # Base64 => each 4 chars encode 3 bytes, minus padding
+            pad = 0
+            if b64.endswith("=="):
+                pad = 2
+            elif b64.endswith("="):
+                pad = 1
+            return max(0, (len(b64) * 3) // 4 - pad)
+        # Percent-encoded form; unquote to bytes to get length
+        try:
+            return len(urllib.parse.unquote_to_bytes(payload))
+        except Exception:
+            return len(urllib.parse.unquote(payload).encode("utf-8", errors="ignore"))
+    except Exception:
+        return 0

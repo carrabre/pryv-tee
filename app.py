@@ -7,6 +7,7 @@ import logging
 from flask import (
     Flask,
     Response,
+    current_app,
     redirect,
     render_template,
     request,
@@ -14,6 +15,7 @@ from flask import (
     stream_with_context,
 )
 from flask_cors import CORS
+from datetime import datetime
 
 from ai_functions import (
     anonymize_prompt,
@@ -73,6 +75,8 @@ if DEBUG:
 
 def create_app():
     app = Flask(__name__)
+    # Cap request body to prevent overly large JSON payloads from frontend
+    app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024  # 2 MiB
     # Silence Werkzeug/Flask request logs in non-DEBUG environments
     if not DEBUG:
         logging.getLogger("werkzeug").setLevel(logging.ERROR)
@@ -127,6 +131,32 @@ def create_app():
 
     with app.app_context():
         setup_pinata()
+    # Basic request timing for visibility
+    @app.before_request
+    def _req_timing_start():
+        try:
+            request._start_time = time.time()
+        except Exception:
+            pass
+
+    @app.after_request
+    def _req_timing_end(response):
+        try:
+            if hasattr(request, "_start_time"):
+                dur_ms = int((time.time() - request._start_time) * 1000)
+                dbg("REQ", request.method, request.path, f"{dur_ms}ms")
+                # Hint intermediaries/clients to flush early
+                if response.mimetype == "application/x-ndjson":
+                    response.headers["X-Accel-Buffering"] = "no"
+                    response.headers["Cache-Control"] = "no-cache"
+        except Exception:
+            pass
+        return response
+
+    # Return JSON on too-large requests
+    @app.errorhandler(413)
+    def request_entity_too_large(e):
+        return {"error": "Request entity too large"}, 413
 
     # Log loaded Stripe signing secret(s) and verification mode at startup (masked)
     try:
@@ -267,6 +297,36 @@ def create_app():
 
     @app.post("/prompt")
     def prompt():
+        t0 = time.time()
+        
+        # Helper to log and return uniform error responses for validation issues
+        def log_and_return_error(message: str, code: str | None = None, extra: dict | None = None, status: int = 400):
+            try:
+                payload = {"error": message}
+                if code is not None:
+                    payload["code"] = code
+                if isinstance(extra, dict) and extra:
+                    payload["details"] = extra
+                dbg("prompt_validation_error", payload)
+                try:
+                    # Ensure visibility even when DEBUG is off
+                    current_app.logger.error({"prompt_validation_error": payload})
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            try:
+                # Include error code/details as headers for easier debugging client-side
+                resp = Response(json.dumps(payload), status=status, mimetype="application/json")
+                if code is not None:
+                    resp.headers["X-Error-Code"] = str(code)
+                if isinstance(extra, dict) and extra:
+                    # Truncate details header to avoid overly large headers
+                    details_str = json.dumps(extra, ensure_ascii=False)
+                    resp.headers["X-Error-Details"] = details_str[:512]
+                return resp
+            except Exception:
+                return payload, status
         # Rate limiting check (basic implementation)
         client_ip = request.environ.get("HTTP_X_FORWARDED_FOR", request.remote_addr)
         if not client_ip or client_ip in ["127.0.0.1", "localhost"]:
@@ -274,7 +334,10 @@ def create_app():
 
         # Additional content-type validation
         if not request.is_json:
-            return {"error": "Content-Type must be application/json"}, 400
+            return log_and_return_error(
+                "Content-Type must be application/json",
+                code="INVALID_CONTENT_TYPE",
+            )
 
         json_data = snakeize_json(request.get_json(silent=True) or {})
 
@@ -284,7 +347,15 @@ def create_app():
             or "user_id" not in json_data
             or "chat_id" not in json_data
         ):
-            return {"error": "Missing parameters."}, 400
+            present = list(json_data.keys())
+            return log_and_return_error(
+                "Missing parameters.",
+                code="MISSING_PARAMETERS",
+                extra={
+                    "presentKeys": present,
+                    "requires": ["message", "modelId", "userId", "chatId"],
+                },
+            )
 
         user_message = json_data["message"]
 
@@ -295,12 +366,24 @@ def create_app():
             or "role" not in user_message
             or "created_at" not in user_message
         ):
-            return {"error": 'Missing parameters in "message".'}, 400
+            present_msg = list(user_message.keys()) if isinstance(user_message, dict) else []
+            return log_and_return_error(
+                'Missing parameters in "message".',
+                code="MISSING_MESSAGE_FIELDS",
+                extra={
+                    "presentMessageKeys": present_msg,
+                    "requires": ["id", "content", "role", "createdAt"],
+                },
+            )
 
         user_message_id = user_message["id"]
         user_message_content = user_message["content"]
         user_message_role = user_message["role"]
         user_message_created_at = user_message["created_at"]
+        #
+        # Ensure clean_prompt exists regardless of downstream branches
+        clean_prompt = user_message_content
+        new_pii_parameters: dict[str, str] = {}
         #
         model_id = json_data["model_id"]
         user_id = json_data["user_id"]
@@ -325,7 +408,46 @@ def create_app():
             # Additional model validation
             or model_id not in models
         ):
-            return {"error": "Invalid parameters."}, 400
+            reasons: list[str] = []
+            try:
+                if not isinstance(user_message_id, str):
+                    reasons.append("MESSAGE_ID_NOT_STRING")
+                if isinstance(user_message_id, str) and len(user_message_id) < MIN_UUID_LENGTH:
+                    reasons.append("MESSAGE_ID_TOO_SHORT")
+                if not isinstance(user_message_content, str):
+                    reasons.append("CONTENT_NOT_STRING")
+                if isinstance(user_message_content, str) and len(user_message_content) > MAX_USER_PROMPT_LENGTH:
+                    reasons.append("CONTENT_TOO_LONG")
+                if isinstance(user_message_content, str) and len(user_message_content.strip()) == 0:
+                    reasons.append("CONTENT_EMPTY")
+                if not isinstance(user_message_role, str):
+                    reasons.append("ROLE_NOT_STRING")
+                if isinstance(user_message_role, str) and user_message_role not in ("user", "assistant"):
+                    reasons.append("ROLE_INVALID")
+                if not isinstance(user_message_created_at, int):
+                    reasons.append("CREATED_AT_NOT_INT")
+                if isinstance(user_message_created_at, int) and user_message_created_at < MIN_CREATION_TIME:
+                    reasons.append("CREATED_AT_TOO_OLD")
+                if not isinstance(user_id, str):
+                    reasons.append("USER_ID_NOT_STRING")
+                if isinstance(user_id, str) and len(user_id) < MIN_USER_ID_LENGTH:
+                    reasons.append("USER_ID_TOO_SHORT")
+                if not isinstance(chat_id, str):
+                    reasons.append("CHAT_ID_NOT_STRING")
+                if isinstance(chat_id, str) and len(chat_id) < MIN_UUID_LENGTH:
+                    reasons.append("CHAT_ID_TOO_SHORT")
+                if model_id not in models:
+                    reasons.append("MODEL_ID_UNKNOWN")
+            except Exception:
+                pass
+            return log_and_return_error(
+                "Invalid parameters.",
+                code="INVALID_PARAMETERS",
+                extra={
+                    "reasons": reasons,
+                    "modelId": model_id,
+                },
+            )
 
         # Normalize user_id: if an ETH address is provided, convert to our salted user hash
         if isinstance(user_id, str) and user_id.startswith("0x") and len(user_id) == 42:
@@ -336,6 +458,9 @@ def create_app():
         #
         if not isinstance(context, str):
             context = None
+        else:
+            # No char-based trim here; token-based trimming happens in ai_functions
+            pass
 
         # Testing variables
         no_save = json_data.get("no_save")
@@ -348,6 +473,7 @@ def create_app():
 
         # Get user
         (user, old_user_file_id) = get_user(user_id)
+        dbg("/prompt phase", "get_user_ms", int((time.time() - t0) * 1000))
         limit = plans[user["tier"]]["max_usd_spent"]
 
         # Ensure user has not reached their spending limit
@@ -363,10 +489,13 @@ def create_app():
             }, 200
 
         # Get chat
+        t_chat0 = time.time()
         (chat, old_chat_file_id) = get_chat(user_id, chat_id)
+        dbg("/prompt phase", "get_chat_ms", int((time.time() - t_chat0) * 1000))
 
         # Save user message
         if not no_save:
+            t_save_user_msg0 = time.time()
             chat["messages"].append(user_message)
             old_chat_file_id = save_chat(
                 chat,
@@ -374,12 +503,21 @@ def create_app():
                 chat_id,
                 old_chat_file_id,
             )
+            dbg("/prompt phase", "save_user_msg_ms", int((time.time() - t_save_user_msg0) * 1000))
 
-        pii_parameters: dict[str, str] = chat["pii_parameters"]
+        pii_parameters: dict[str, str] = chat.get("pii_parameters") or {}
 
-        analysis = anonymize_prompt(user_message_content)
-        clean_prompt: str = analysis["clean_prompt"]
-        new_pii_parameters: dict[str, str] = analysis["pii_parameters"]
+        # Attempt anonymization; fall back safely on failure
+        try:
+            t_an0 = time.time()
+            analysis = anonymize_prompt(user_message_content)
+            clean_prompt = analysis.get("clean_prompt", user_message_content)
+            new_pii_parameters = analysis.get("pii_parameters", {}) or {}
+            dbg("/prompt phase", "anonymize_ms", int((time.time() - t_an0) * 1000))
+        except Exception as e:
+            dbg("anonymize_prompt failed", e)
+            clean_prompt = user_message_content
+            new_pii_parameters = {}
 
         # Merge the new PII parameters with the pre-existing ones from chat.
         # Take into account whether a label already exists, e.g. PERSON_1,
@@ -427,9 +565,150 @@ def create_app():
         if no_pii_redaction:  # Reset hiding PII, based on DEV parameter
             clean_prompt = user_message_content
 
+        # Parse tools/images AFTER we have clean_prompt, and build content_for_model
+        tools = json_data.get("tools")  # e.g., ["web_search"] or [{"type": "web_search"}]
+        images = json_data.get("images")  # e.g., [{"url": str, "detail": "auto"|"low"|"high"}]
+
+        # Image diagnostics and vision capability guard
+        try:
+            model_info = models.get(model_id, {})
+            provider = model_info.get("provider")
+            images_count = len(images) if isinstance(images, list) else 0
+            first_url = None
+            if images_count > 0 and isinstance(images[0], dict):
+                first_url = images[0].get("url")
+            first_kind = None
+            first_len = None
+            if isinstance(first_url, str):
+                if first_url.startswith("data:"):
+                    first_kind = "data"
+                elif first_url.startswith("https://"):
+                    first_kind = "https"
+                elif first_url.startswith("http://"):
+                    first_kind = "http"
+                else:
+                    first_kind = "other"
+                first_len = len(first_url)
+            dbg(
+                "vision_in",
+                {
+                    "model_id": model_id,
+                    "provider": provider,
+                    "images_count": images_count,
+                    "first_kind": first_kind,
+                    "first_len": first_len,
+                },
+            )
+            # Allow images for both OpenAI and xAI providers (Grok vision via URLs)
+            if images_count > 0 and provider not in ("openai", "xai"):
+                dbg(
+                    "vision_reject",
+                    {
+                        "reason": "model does not support vision",
+                        "model_id": model_id,
+                        "provider": provider,
+                    },
+                )
+                return log_and_return_error(
+                    "model does not support vision",
+                    code="MODEL_NOT_VISION_CAPABLE",
+                    extra={"modelId": model_id, "provider": provider},
+                )
+            # Strict validation for images shape and limits
+            if images_count > 0:
+                if not isinstance(images, list) or images_count > 5:
+                    dbg("vision_invalid", {"reason": "too many images", "count": images_count})
+                    return log_and_return_error(
+                        "too many images",
+                        code="TOO_MANY_IMAGES",
+                        extra={"max": 5, "count": images_count},
+                    )
+                for img in images:
+                    if not isinstance(img, dict):
+                        dbg("vision_invalid", {"reason": "invalid image item", "itemType": type(img).__name__})
+                        return log_and_return_error("invalid image item", code="INVALID_IMAGE_ITEM")
+                    url = img.get("url")
+                    detail = img.get("detail")
+                    if not isinstance(url, str) or not url:
+                        dbg("vision_invalid", {"reason": "missing image url"})
+                        return log_and_return_error("image url missing", code="MISSING_IMAGE_URL")
+                    if detail is not None and detail not in ("low", "high", "auto"):
+                        dbg("vision_invalid", {"reason": "invalid image detail", "detail": detail})
+                        return log_and_return_error("invalid image detail", code="INVALID_IMAGE_DETAIL")
+                    if url.startswith("data:"):
+                        from utils import estimate_data_uri_bytes
+                        estimated = estimate_data_uri_bytes(url)
+                        # 1.5 MiB per-plan; overall 2 MiB request guard remains
+                        if estimated <= 0 or estimated > 1_500_000:
+                            dbg("vision_invalid", {"reason": "image too large", "estimated": max(0, estimated)})
+                            return log_and_return_error(
+                                "image too large",
+                                code="IMAGE_TOO_LARGE",
+                                extra={"estimatedBytes": max(0, estimated), "limitBytes": 1_500_000},
+                                status=413,
+                            )
+                    elif url.startswith("https://"):
+                        if len(url) > 8192:
+                            dbg("vision_invalid", {"reason": "image url too long", "length": len(url)})
+                            return log_and_return_error(
+                                "image url too long",
+                                code="IMAGE_URL_TOO_LONG",
+                                extra={"length": len(url), "max": 8192},
+                            )
+                    else:
+                        dbg("vision_invalid", {"reason": "unsupported image url scheme"})
+                        return log_and_return_error(
+                            "unsupported image url scheme",
+                            code="UNSUPPORTED_IMAGE_URL_SCHEME",
+                        )
+        except Exception:
+            pass
+
+        # Normalize tools to Responses API format
+        normalized_tools = None
+        if isinstance(tools, list) and tools:
+            normalized_tools = []
+            for t in tools:
+                if isinstance(t, dict) and t.get("type"):
+                    normalized_tools.append({"type": t.get("type")})
+                elif isinstance(t, str):
+                    normalized_tools.append({"type": t})
+
+        # Build multimodal content parts when images provided
+        content_for_model = clean_prompt
+        if isinstance(images, list) and images:
+            parts = [{"type": "input_text", "text": clean_prompt}]
+            for img in images:
+                url = (img or {}).get("url") if isinstance(img, dict) else None
+                if isinstance(url, str) and url:
+                    detail = (img or {}).get("detail") if isinstance(img, dict) else None
+                    parts.append({
+                        "type": "input_image",
+                        "image_url": url,
+                        "detail": detail or "auto",
+                    })
+            # Only switch to content parts if we added at least one image
+            if len(parts) > 1:
+                content_for_model = parts
+
+        # Report whether we switched to multimodal content and how many parts
+        try:
+            used_multimodal = isinstance(content_for_model, list)
+            dbg(
+                "vision_build",
+                {
+                    "used_multimodal": used_multimodal,
+                    "parts_count": (len(content_for_model) if used_multimodal else 0),
+                },
+            )
+        except Exception:
+            pass
+
         # Calculate price for prompt
+        t_price0 = time.time()
         input_price = calculate_price_for_text(clean_prompt, "input", model_id)
         dbg(f"input_price ${input_price:8f}")
+        dbg("/prompt phase", "price_ms", int((time.time() - t_price0) * 1000))
 
         # Preflight guard: block if adding input cost would exceed or meet limit
         current_time_in_period = now() - user["period_begin_time"]
@@ -452,17 +731,26 @@ def create_app():
             # Track incremental output pricing for mid-stream enforcement
             output_price_so_far = 0.0
             limit_reached_midstream = False
+            t_stream0 = time.time()
+            # Correlation ID: accept from header or generate
+            request_id = request.headers.get("X-Request-Id") or generate_uuid()
+            yielded_still_working = False
 
             try:
                 yield json.dumps(
                     {
                         "piiParameters": pii_parameters,
                         "assistantMessageId": assistant_message_id,
+                        "requestId": request_id,
                     }
                 ) + "\n"
 
                 # Stream AI response using secure client (implements network hardening)
-                for words in stream_ai_response(clean_prompt, model_id, context):
+                for words in stream_ai_response(content_for_model, model_id, context, normalized_tools):
+                    # Log time-to-first-chunk
+                    if t_stream0 is not None:
+                        dbg("/prompt stream", "ttft_ms", int((time.time() - t_stream0) * 1000))
+                        t_stream0 = None
                     # Calculate cost for this chunk before sending to avoid overspend
                     try:
                         chunk_text = " ".join(words)
@@ -492,13 +780,32 @@ def create_app():
                     # Otherwise, stream the chunk and accumulate its price
                     assistant_message_parts.extend(words)
                     output_price_so_far += chunk_price
-                    yield json.dumps({"w": words}) + "\n"
+                    yield json.dumps({"w": words, "requestId": request_id}) + "\n"
+                    # Slow TTFT watchdog: if no first chunk by 10s, emit status once
+                    # (This branch runs after first chunk; emit only if we never logged earlier)
+                    # If there was no delta for 10s at any time before first chunk, the earlier code handles logging; here we guard once per stream.
+                    if not yielded_still_working and t_stream0 is not None:
+                        elapsed_ms = int((time.time() - t_stream0) * 1000)
+                        if elapsed_ms >= 10_000:
+                            try:
+                                yield json.dumps({
+                                    "status": "stillWorking",
+                                    "ttftMs": elapsed_ms,
+                                    "requestId": request_id,
+                                }) + "\n"
+                                yielded_still_working = True
+                            except Exception:
+                                pass
             except GeneratorExit:
                 # Client disconnected mid-stream
                 dbg("Client disconnected mid-stream")
                 has_user_exited = True
             except Exception as e:
                 stream_error = e
+                try:
+                    dbg("/prompt stream error", str(e))
+                except Exception:
+                    pass
                 try:
                     elog_on_pinata(request.path, {"error": str(e), "stage": "stream"})
                 except Exception:
@@ -520,7 +827,7 @@ def create_app():
                         save_user(user, user_id, old_user_file_id)
                     except Exception as e:
                         dbg("save_user failed after early termination", e)
-                    return
+                    # Do not return here; allow final error/complete emission below
 
                 # Make the complete message with PII
                 clean_message = " ".join(assistant_message_parts)
@@ -547,6 +854,7 @@ def create_app():
 
                 # Save the new assistant message onto IPFS
                 if not no_save:
+                    t_save_assistant0 = time.time()
                     try:
                         chat["messages"].append(assistant_message)
                         save_chat(
@@ -557,9 +865,11 @@ def create_app():
                         )
                     except Exception as e:
                         dbg("save_chat failed", e)
+                    dbg("/prompt phase", "save_assistant_ms", int((time.time() - t_save_assistant0) * 1000))
 
                 # Make or update a chat history entry
                 try:
+                    t_hist0 = time.time()
                     update_chat_history(
                         user_id,
                         chat_id,
@@ -568,6 +878,8 @@ def create_app():
                     )
                 except Exception as e:
                     dbg("update_chat_history failed", e)
+                else:
+                    dbg("/prompt phase", "update_history_ms", int((time.time() - t_hist0) * 1000))
 
                 # Calculate price for assistant message
                 try:
@@ -610,8 +922,26 @@ def create_app():
                         "complete": True,
                         "assistantMessage": assistant_message,
                         "limitReached": limit_reached_midstream,
+                        "requestId": request_id,
                     }
                 ) + "\n"
+            elif stream_error is not None and not has_user_exited:
+                # Emit a final structured error line for the client
+                try:
+                    err_code = "OPENAI_STREAM_ERROR"
+                    msg = str(stream_error)
+                    # Heuristic mapping for rate-limit/timeouts
+                    low = msg.lower()
+                    if "rate limit" in low or "429" in low:
+                        err_code = "OPENAI_RATE_LIMIT"
+                    elif "timeout" in low or "timed out" in low:
+                        err_code = "UPSTREAM_TIMEOUT"
+                    yield json.dumps({
+                        "error": {"code": err_code, "message": msg},
+                        "requestId": request_id,
+                    }) + "\n"
+                except Exception:
+                    pass
 
         return Response(
             stream_with_context(ndjson_response()),

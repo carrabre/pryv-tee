@@ -4,6 +4,7 @@ import os
 import time
 
 from flask import current_app
+import time
 
 from ai_functions import generate_title
 from crypto_functions import salt_wallet_address
@@ -1303,20 +1304,35 @@ def create_file_access_link(cid: str, expires=1800):
 
 
 def get_json_from_cid(cid: str):
+    t0 = time.time()
     dl_url = create_file_access_link(cid)
-    return pinata_httpx.get(dl_url).json()
+    t1 = time.time()
+    res = pinata_httpx.get(dl_url)
+    t2 = time.time()
+    try:
+        dbg("pinata.get_link_ms", int((t1 - t0) * 1000))
+        dbg("pinata.get_json_ms", int((t2 - t1) * 1000))
+    except Exception:
+        pass
+    return res.json()
 
 
 def save_json(json_data: dict, form_data: dict):
     file_name = form_data["name"] or "data.json"
     json_bytes = json.dumps(json_data).encode("utf-8")
     files = {"file": (file_name, io.BytesIO(json_bytes), "application/json")}
-
-    return pinata_httpx.post(
+    t0 = time.time()
+    res = pinata_httpx.post(
         f"{PNT_UPLOADS_BASE_URL}/files",
         data=form_data,
         files=files,
     )
+    t1 = time.time()
+    try:
+        dbg("pinata.save_json_ms", int((t1 - t0) * 1000))
+    except Exception:
+        pass
+    return res
 
 
 def replace_json(json_data: dict, form_data: dict, old_file_id: str = None):
@@ -1324,9 +1340,14 @@ def replace_json(json_data: dict, form_data: dict, old_file_id: str = None):
 
     # Upload the new JSON
     if json_data:  # Upload only non-empty JSONs
+        t0 = time.time()
         save_res = save_json(json_data=json_data, form_data=form_data)
         save_file_id: str = save_res.json()["data"]["id"]
         dbg(f"Save new json", save_res.status_code)
+        try:
+            dbg("pinata.replace_upload_ms", int((time.time() - t0) * 1000))
+        except Exception:
+            pass
 
     # If the following were to be true, then that means new file and old file
     # contents are completely same, therefore do not proceed with deletion
@@ -1336,10 +1357,15 @@ def replace_json(json_data: dict, form_data: dict, old_file_id: str = None):
 
     # Delete the old JSON
     if (not json_data or save_res.status_code == 200) and old_file_id:
+        tdel0 = time.time()
         delete_res = pinata_httpx.delete(
             f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{old_file_id}"
         )
         dbg(f"Delete old json", delete_res.status_code)
+        try:
+            dbg("pinata.replace_delete_ms", int((time.time() - tdel0) * 1000))
+        except Exception:
+            pass
 
     return save_file_id
 
