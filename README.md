@@ -5,9 +5,10 @@ Secure Flask + Gunicorn application designed to run inside a Trusted Execution E
 ## 🧭 Repository Layout
 - `app.py` – primary Flask app: chat streaming (`POST /prompt`), chat/state CRUD, Stripe webhooks, and network-hardening aware responses.
 - `ai_functions.py` – PII-aware prompt handling, streaming helpers, pricing calculations, and provider-specific logic for OpenAI and xAI (Grok).
+ - `ai_functions.py` – PII-aware prompt handling, streaming helpers, pricing calculations, and provider-specific logic for OpenAI, xAI (Grok), and Anthropic.
 - `models.py` – canonical model catalog with provider metadata, base URLs, and plan pricing.
 - `pinata.py` – Pinata Cloud adapters for chats, histories, subscriptions, Stripe interaction, and controlled retries via `SecureHTTPXClient`.
-- `secure_openai_client.py` / `secure_http.py` – network-hardening compliant HTTP clients wrapping `openai` and generic HTTP/S requests.
+- `secure_openai_client.py` / `secure_anthropic_client.py` / `secure_http.py` – network-hardening compliant HTTP clients wrapping `openai`, `anthropic`, and generic HTTP/S requests.
 - `plans.py`, `user_functions.py`, `utils.py`, `data_structures.py` – plan limits, request accounting, helpers, and validation utilities.
 - `templates/` – success & debug HTML helpers (e.g., `templates/debug_prompt.html` for manual prompt exercises).
 - `Dockerfile`, `docker-compose.yml`, `run_local.py` – deployment and local bootstrap assets.
@@ -77,6 +78,14 @@ for await (const event of response) {
 - **Models**: `grok-3`, `grok-4-fast-reasoning` – defined in `models.py` with per-model pricing and plan metadata.
 - **Streaming behaviour**: chunks are converted into word arrays before being sent to the client to support incremental billing and budget enforcement inside `stream_ai_response`.
 
+### Anthropic (Messages API)
+- **Base URL**: `https://api.anthropic.com`
+- **Endpoints used**:
+  - Streaming via `Anthropic.messages.stream` for assistant replies in `stream_ai_response`.
+- **Models**: `claude-sonnet-4-5` – defined in `models.py` with pricing and web search support.
+- **Vision**: the backend converts `images` into base64 blocks for Anthropic when using `data:` URLs or fetches `https:` images and encodes them server-side.
+- **Tools**: when `tools` includes `web_search`, the server maps it to Anthropic's `web_search_20250305` tool.
+
 ### Prompt Preparation & PII Controls
 - Prompts are scrubbed with Microsoft Presidio (`AnalyzerEngine`) before dispatch to either provider.
 - Placeholders are merged and tracked per chat, allowing deterministic reinsertion of PII after responses.
@@ -101,6 +110,7 @@ for await (const event of response) {
 | --- | --- |
 | `OPENAI_API_KEY` | Server-side key for OpenAI Responses API. |
 | `XAI_API_KEY` | Key for xAI Grok endpoints (`chat/completions`, `tokenize-text`). |
+| `CLAUDE_API_KEY` | Server-side key for Anthropic Messages API. |
 | `PNT_GATEWAY_HOST`, `PNT_JWT` | Pinata gateway hostname and JWT for authenticated API access. |
 | `PLAN_MAX_USD_SPENT_FREE/BASIC/PRO` | Monthly USD caps per tier, used during request pre-flight checks. |
 | `STRIPE_SECRET_KEY` | Server-side Stripe API key for subscription management. |
@@ -146,7 +156,7 @@ for await (const event of response) {
       - Up to 5 images; each item must be `{ url, detail? }`
       - `data:` URIs allowed up to ~1.5 MiB (decoded payload)
       - Only `https://` URLs; max URL length 8192; `detail` must be one of `low|high|auto`
-      - Vision is supported for OpenAI and xAI providers; others are rejected
+      - Vision is supported for OpenAI, xAI, and Anthropic providers; others are rejected
   - `GET /chat?userId=<id>&chatId=<id>` → returns chat document
   - `DELETE /chat` (JSON body: `{ userId, chatId }`) → 204
   - `GET /chat-history?userId=<id>` → `[{ id, title, createdAt, updatedAt }]`
@@ -186,6 +196,7 @@ for await (const event of response) {
 
 ## 📚 Further Reading
 - `network-hardening-playbook.md` – detailed rationale for the secure client configuration.
+- `FRONTEND_ANTHROPIC_README.md` – how to call `/prompt` with provider=anthropic (web search, images).
 - `FRONTEND_INTEGRATION.md` – how to call server endpoints from the UI (NDJSON streaming, retries, headers).
 - `RESPONSES_API_IMPLEMENTATION_GUIDE.md` – guidance for using OpenAI Responses API and streaming.
 - `IMAGE_VISION_TROUBLESHOOTING.md` – diagnosing image URL/data URI issues and limits.

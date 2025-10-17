@@ -9,7 +9,13 @@ It also explains privacy implications for text, images, and tool usage.
 
 
 ### Models
-Use one of the `modelId` values from the server's `models.py` (e.g., `gpt-5`, `gpt-5-pro`, `grok-3`). Some models support `tools` (web search). Vision input is supported by OpenAI models that accept multimodal content; this server forwards images as content parts when you provide `images` in the request.
+Use one of the `modelId` values from the server's `models.py`:
+
+- `gpt-5`, `gpt-5-pro` (OpenAI)
+- `grok-3`, `grok-4`, `grok-4-fast-reasoning` (xAI)
+- `claude-sonnet-4-5` (Anthropic)
+
+Some models support `tools` (web search). Vision input is supported by models that accept multimodal content; this server forwards images as content parts when you provide `images` in the request.
 
 ---
 
@@ -37,6 +43,10 @@ Request shape (camelCase in the frontend; server normalizes to snake_case):
   "noPiiRedaction": false
 }
 ```
+
+Note on CORS during local development:
+- Allowed origins: `http://localhost:8743`, `http://127.0.0.1:8743`.
+- Use `http://127.0.0.1:8000` or `http://localhost:8000` as your `baseUrl`.
 
 Response is NDJSON (one JSON object per line). Possible events:
 
@@ -126,7 +136,7 @@ await streamPrompt('http://localhost:8000', {
     role: 'user',
     createdAt: Date.now(),
   },
-  modelId: 'gpt-4o',
+  modelId: 'gpt-5',
   userId,
   chatId,
   images: [
@@ -136,6 +146,8 @@ await streamPrompt('http://localhost:8000', {
 ```
 
 The backend will convert `images` into multimodal content parts for supported models. If a model does not support vision, the server will reject the request.
+
+For Anthropic-specific tips and examples, see `FRONTEND_ANTHROPIC_README.md`.
 
 ---
 

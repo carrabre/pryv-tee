@@ -4,6 +4,7 @@ import pydash
 import uuid
 import time
 import urllib.parse
+import httpx
 
 DEBUG = os.environ.get("FLASK_DEBUG", "0") == "1"
 DISABLE_STRIPE_LOGS = os.environ.get("DISABLE_STRIPE_LOGS", "0") == "1"
@@ -141,3 +142,44 @@ def estimate_data_uri_bytes(data_uri: str) -> int:
             return len(urllib.parse.unquote(payload).encode("utf-8", errors="ignore"))
     except Exception:
         return 0
+
+
+def data_url_to_base64(data_url: str) -> tuple[str, str] | tuple[None, None]:
+    """
+    Parse a data: URL and return (base64_data, media_type).
+    Returns (None, None) on failure or if not base64.
+    """
+    try:
+        if not isinstance(data_url, str) or not data_url.startswith("data:"):
+            return (None, None)
+        comma_idx = data_url.find(",")
+        if comma_idx < 0:
+            return (None, None)
+        header = data_url[5:comma_idx]
+        payload = data_url[comma_idx + 1 :]
+        media_type = "application/octet-stream"
+        if ";" in header:
+            media_type = header.split(";")[0] or media_type
+        elif header:
+            media_type = header
+        if ";base64" not in header.lower():
+            return (None, None)
+        b64 = re.sub(r"\s+", "", payload)
+        return (b64, media_type)
+    except Exception:
+        return (None, None)
+
+
+def fetch_image_to_base64(url: str, timeout_s: float = 10.0) -> tuple[str, str]:
+    """
+    Fetch an HTTPS image and return (base64_data, media_type).
+    Raises on HTTP errors.
+    """
+    with httpx.Client(timeout=timeout_s, follow_redirects=True) as http:
+        r = http.get(url)
+        r.raise_for_status()
+        media_type = r.headers.get("content-type", "application/octet-stream").split(";")[0]
+        import base64 as _b64
+
+        data_b64 = _b64.b64encode(r.content).decode("utf-8")
+        return data_b64, media_type

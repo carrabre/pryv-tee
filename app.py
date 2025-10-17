@@ -89,6 +89,7 @@ def create_app():
         "PNT_JWT",
         "OPENAI_API_KEY",
         "XAI_API_KEY",
+        "CLAUDE_API_KEY",
         "PLAN_MAX_USD_SPENT_FREE",
         "PLAN_MAX_USD_SPENT_BASIC",
         "PLAN_MAX_USD_SPENT_PRO",
@@ -106,28 +107,21 @@ def create_app():
                 f"Missing required environment variables: {missing_vars}"
             )
 
-    # DISABLE REASON:
-    # CORS is useful only in the context of browsers (which implement it),
-    # and currently this seems to be blocking even valid requests.
-    #
-    # Restrict CORS to trusted origins only
-    # CORS(
-    #     app,
-    #     origins=[
-    #         "https://pryv.xyz",
-    #         "https://*.pryv.xyz",
-    #         "https://*.vercel.app",
-    #         "https://*.hostedapp.work",  # Allow Oyster subdomains
-    #         "http://localhost:3000",  # Local development
-    #         "http://localhost:5000",  # Local Flask development
-    #         "http://127.0.0.1:3000",  # Local development
-    #         "http://127.0.0.1:5000",  # Local Flask development
-    #         "http://localhost:8743",  # Local development
-    #         "http://127.0.0.1:8743",  # Local development
-    #     ],
-    # )
-    #
-    CORS(app)
+    # Restrict CORS to trusted origins only and ensure preflight works for /prompt
+    allowed_origins = [
+        "http://localhost:8743",
+        "http://127.0.0.1:8743",
+    ]
+    CORS(
+        app,
+        origins=allowed_origins,
+        methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Content-Type", "Authorization", "X-Request-Id"],
+        expose_headers=["X-Accel-Buffering", "Cache-Control", "X-Error-Code", "X-Error-Details"],
+        supports_credentials=False,
+        send_wildcard=False,
+        vary_header=True,
+    )
 
     with app.app_context():
         setup_pinata()
@@ -294,6 +288,20 @@ def create_app():
     # =========================================================================
     # region Chat
     # =========================================================================
+
+    @app.route("/prompt", methods=["OPTIONS"])
+    def prompt_preflight():
+        # Explicit preflight handler for browsers
+        origin = request.headers.get("Origin")
+        resp = Response("", status=204)
+        if origin in allowed_origins:
+            resp.headers["Access-Control-Allow-Origin"] = origin
+            resp.headers["Vary"] = "Origin"
+        resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
+        req_headers = request.headers.get("Access-Control-Request-Headers", "Content-Type, Authorization, X-Request-Id")
+        resp.headers["Access-Control-Allow-Headers"] = req_headers
+        resp.headers["Access-Control-Max-Age"] = "600"
+        return resp
 
     @app.post("/prompt")
     def prompt():
@@ -599,8 +607,8 @@ def create_app():
                     "first_len": first_len,
                 },
             )
-            # Allow images for both OpenAI and xAI providers (Grok vision via URLs)
-            if images_count > 0 and provider not in ("openai", "xai"):
+            # Allow images for OpenAI, xAI, and Anthropic providers
+            if images_count > 0 and provider not in ("openai", "xai", "anthropic"):
                 dbg(
                     "vision_reject",
                     {
@@ -943,10 +951,19 @@ def create_app():
                 except Exception:
                     pass
 
-        return Response(
+        resp = Response(
             stream_with_context(ndjson_response()),
             mimetype="application/x-ndjson",
         )
+        try:
+            origin = request.headers.get("Origin")
+            if origin in allowed_origins:
+                resp.headers["Access-Control-Allow-Origin"] = origin
+                resp.headers["Vary"] = "Origin"
+                resp.headers["Access-Control-Expose-Headers"] = "X-Accel-Buffering, Cache-Control, X-Error-Code, X-Error-Details"
+        except Exception:
+            pass
+        return resp
 
     @app.get("/chat")
     @proper_casings
@@ -2015,7 +2032,7 @@ def create_app():
             "style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data: https:; "
             "font-src 'self'; "
-            "connect-src 'self' https://api.openai.com https://api.x.ai https://api.stripe.com https://api.pinata.cloud https://uploads.pinata.cloud; "
+            "connect-src 'self' https://api.openai.com https://api.x.ai https://api.anthropic.com https://api.stripe.com https://api.pinata.cloud https://uploads.pinata.cloud; "
             "frame-ancestors 'none'; "
             "base-uri 'self'; "
             "form-action 'self'"

@@ -4,6 +4,7 @@ from typing import Literal, TypedDict
 # Make environment variables optional for testing and to avoid import-time crashes
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
 XAI_API_KEY = os.environ.get("XAI_API_KEY")
+CLAUDE_API_KEY = os.environ.get("CLAUDE_API_KEY")
 
 ModelId = Literal[
     "gpt-5",
@@ -11,9 +12,11 @@ ModelId = Literal[
     "grok-3",
     "grok-4",
     "grok-4-fast-reasoning",
+    # Anthropic identifier (single supported model)
+    "claude-sonnet-4-5",
 ]
 
-Provider = Literal["openai", "xai"]
+Provider = Literal["openai", "xai", "anthropic"]
 
 
 class Model(TypedDict):
@@ -84,6 +87,17 @@ models: dict[ModelId, Model] = {
         "api_key": XAI_API_KEY,
         "input_price": 3,
         "output_price": 15,
+        "supports_web_search": True,
+    },
+    "claude-sonnet-4-5": {
+        "id": "claude-sonnet-4-5",
+        "name": "Claude Sonnet 4.5",
+        "description": "Anthropic Sonnet 4.5 (web search + vision)",
+        "provider": "anthropic",
+        "base_url": None,
+        "api_key": CLAUDE_API_KEY,
+        "input_price": 3,   # $3 per 1M input tokens
+        "output_price": 15, # $15 per 1M output tokens
         "supports_web_search": True,
     },
 }

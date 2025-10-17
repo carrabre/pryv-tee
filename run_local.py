@@ -4,6 +4,7 @@ Local development server for testing Stripe subscriptions
 """
 
 import os
+import socket
 
 # Start in debug mode for local development
 os.environ["FLASK_DEBUG"] = "1"
@@ -23,5 +24,36 @@ print(f"DEBUG: FLASK_DEBUG set to: {os.environ.get('FLASK_DEBUG')}")
 if __name__ == "__main__":
     app = create_app()
 
-    # Run without debug and without reloader to avoid restarts on file changes
-    app.run(host="0.0.0.0", port=8000, debug=False, use_reloader=False)
+    # Resolve host/port with env override and free-port fallback
+    host = os.environ.get("HOST", "0.0.0.0")
+    try:
+        base_port = int(
+            os.environ.get("PORT")
+            or os.environ.get("FLASK_RUN_PORT")
+            or 8000
+        )
+    except ValueError:
+        base_port = 8000
+
+    def pick_available_port(bind_host: str, preferred_port: int) -> int:
+        port_candidate = int(preferred_port)
+        # Try a bounded range before falling back to an ephemeral port
+        for _ in range(50):
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    s.bind((bind_host, port_candidate))
+                    return port_candidate
+                except OSError:
+                    port_candidate += 1
+        # Ephemeral fallback
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind((bind_host, 0))
+            return s.getsockname()[1]
+
+    port = pick_available_port(host, base_port)
+    if port != base_port:
+        print(f"Port {base_port} is busy; using {port} instead")
+
+    # Enable Flask debugger; keep reloader off to avoid restarts on file changes
+    app.run(host=host, port=port, debug=True, use_reloader=False)

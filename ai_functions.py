@@ -7,6 +7,8 @@ from presidio_analyzer import AnalyzerEngine
 
 from models import XAI_API_KEY, ModelId, models
 from secure_openai_client import SecureHTTPXClient, create_secure_openai_client
+from secure_anthropic_client import create_secure_anthropic_client
+from utils import data_url_to_base64, fetch_image_to_base64
 from utils import (
     SUMMARY_SYSTEM_PROMPT,
     SYSTEM_PROMPT,
@@ -268,6 +270,77 @@ def stream_ai_response(
                 stream.until_done()
             except Exception:
                 pass
+    elif model["provider"] == "anthropic":
+        # Build Anthropic content blocks
+        content_blocks: list[dict] = []
+        if isinstance(clean_prompt, list):
+            # multimodal parts
+            if isinstance(context, str) and context:
+                content_blocks.append({"type": "text", "text": context})
+            for part in clean_prompt:  # type: ignore[assignment]
+                if not isinstance(part, dict):
+                    continue
+                ptype = part.get("type")
+                if ptype == "input_text":
+                    content_blocks.append({"type": "text", "text": part.get("text", "")})
+                elif ptype == "input_image":
+                    image_url = part.get("image_url")
+                    url = image_url.get("url") if isinstance(image_url, dict) else image_url
+                    detail = part.get("detail") or (image_url.get("detail") if isinstance(image_url, dict) else None) or "auto"
+                    media_type = None
+                    b64 = None
+                    if isinstance(url, str) and url.startswith("data:"):
+                        b64, media_type = data_url_to_base64(url)
+                    elif isinstance(url, str) and url.startswith("https://"):
+                        b64, media_type = fetch_image_to_base64(url)
+                    if b64 and media_type:
+                        content_blocks.append({
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": media_type, "data": b64},
+                            "detail": detail,
+                        })
+        else:
+            # text only
+            final_text = f"{context}\n\n{clean_prompt}" if context else clean_prompt  # type: ignore[str-bytes-safe]
+            content_blocks.append({"type": "text", "text": final_text})
+
+        # Enable web search tool if requested by the caller
+        tools_param = None
+        try:
+            if tools and models[model_id].get("supports_web_search"):
+                for t in tools:
+                    if (isinstance(t, dict) and t.get("type") == "web_search") or (isinstance(t, str) and t == "web_search"):
+                        tools_param = [{"type": "web_search_20250305", "name": "web_search", "max_uses": 5}]
+                        break
+        except Exception:
+            tools_param = None
+
+        ai = create_secure_anthropic_client(api_key=model["api_key"])  # type: ignore[arg-type]
+        # True streaming with Anthropic
+        stream_kwargs = {
+            "model": model["id"],
+            "max_tokens": 1024,
+            "messages": [{"role": "user", "content": content_blocks}],
+        }
+        # Only include tools when it is a non-empty list; Anthropic rejects tools: null/None
+        if isinstance(tools_param, list) and tools_param:
+            stream_kwargs["tools"] = tools_param
+
+        with ai.messages.stream(**stream_kwargs) as stream:
+            # Stream textual deltas as they arrive
+            for delta in stream.text_stream:
+                buffer += delta
+                if not ttft_logged and delta:
+                    ttft_ms = int((time.time() - stream_start_ts) * 1000)
+                    dbg("TTFT (Anthropic)", f"{ttft_ms}ms")
+                    ttft_logged = True
+                if len(buffer) >= min_buffer_length_for_manip:
+                    words = buffer.split(" ")
+                    last_word = words.pop() or ""
+                    buffer = last_word
+                    if words and any(w.strip() for w in words):
+                        yield words
+
     else:
         # x.ai or other Chat Completions-compatible providers
         # Build xAI-compatible content parts when multimodal
@@ -514,6 +587,11 @@ def count_tokens(text: str, model_id: ModelId):
             dbg("xAI tokenization failed, using heuristic", e)
             # Heuristic: ~4 chars per token
             return max(1, int(len(text) / 4))
+
+    # Anthropic: use heuristic for token estimation (similar to non-OpenAI fallback)
+    if model["provider"] == "anthropic":
+        # Heuristic: ~4 characters per token
+        return max(1, int(len(text) / 4))
 
     raise ValueError(f"No corresponding model found for model_id: {model_id}")
 
