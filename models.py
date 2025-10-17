@@ -7,14 +7,10 @@ XAI_API_KEY = os.environ.get("XAI_API_KEY")
 
 ModelId = Literal[
     "gpt-5",
-    "gpt-4o",
-    "gpt-4.1-mini",
-    "gpt-4.1-nano",
-    "o3",
-    "o3-mini",
-    "grok-2-1212",
+    "gpt-5-pro",
     "grok-3",
-    "grok-3-mini",
+    "grok-4",
+    "grok-4-fast-reasoning",
 ]
 
 Provider = Literal["openai", "xai"]
@@ -29,6 +25,7 @@ class Model(TypedDict):
     api_key: str | None
     input_price: int
     output_price: int
+    supports_web_search: bool
 
 
 # Should always be kept in-sync with `models.ts` in `pryv-chat-ui`,
@@ -43,66 +40,18 @@ models: dict[ModelId, Model] = {
         "api_key": OPENAI_API_KEY,
         "input_price": 1.25,
         "output_price": 10,
+        "supports_web_search": True,
     },
-    "gpt-4o": {
-        "id": "gpt-4o",
-        "name": "GPT 4o",
-        "description": "OpenAI's flagship model",
+    "gpt-5-pro": {
+        "id": "gpt-5-pro",
+        "name": "GPT 5 Pro",
+        "description": "OpenAI's flagship pro model",
         "provider": "openai",
         "base_url": None,
         "api_key": OPENAI_API_KEY,
-        "input_price": 2.50,
-        "output_price": 10,
-    },
-    "gpt-4.1-mini": {
-        "id": "gpt-4.1-mini",
-        "name": "GPT-4.1-mini",
-        "description": "Fast model for dev purposes.",
-        "provider": "openai",
-        "base_url": None,
-        "api_key": OPENAI_API_KEY,
-        "input_price": 0.40,
-        "output_price": 1.60,
-    },
-    "gpt-4.1-nano": {
-        "id": "gpt-4.1-nano",
-        "name": "GPT-4.1-nano",
-        "description": "Fast model for dev purposes.",
-        "provider": "openai",
-        "base_url": None,
-        "api_key": OPENAI_API_KEY,
-        "input_price": 0.10,
-        "output_price": 0.40,
-    },
-    "o3": {
-        "id": "o3",
-        "name": "o3",
-        "description": "Advanced reasoning model",
-        "provider": "openai",
-        "base_url": None,
-        "api_key": OPENAI_API_KEY,
-        "input_price": 2.00,
-        "output_price": 8.00,
-    },
-    "o3-mini": {
-        "id": "o3-mini",
-        "name": "o3 mini",
-        "description": "Fast reasoning model",
-        "provider": "openai",
-        "base_url": None,
-        "api_key": OPENAI_API_KEY,
-        "input_price": 1.10,
-        "output_price": 4.40,
-    },
-    "grok-2-1212": {
-        "id": "grok-2-1212",
-        "name": "Grok 2 1212",
-        "description": "Title model.",
-        "provider": "xai",
-        "base_url": "https://api.x.ai/v1",
-        "api_key": XAI_API_KEY,
-        "input_price": 2,
-        "output_price": 10,
+        "input_price": 5.00,
+        "output_price": 15.00,
+        "supports_web_search": True,
     },
     "grok-3": {
         "id": "grok-3",
@@ -113,15 +62,28 @@ models: dict[ModelId, Model] = {
         "api_key": XAI_API_KEY,
         "input_price": 3,
         "output_price": 15,
+        "supports_web_search": False,
     },
-    "grok-3-mini": {
-        "id": "grok-3-mini",
-        "name": "Grok 3 mini",
-        "description": "Fast model for dev purposes.",
+    "grok-4": {
+        "id": "grok-4",
+        "name": "Grok 4",
+        "description": "Reasoning model from xAI",
         "provider": "xai",
         "base_url": "https://api.x.ai/v1",
         "api_key": XAI_API_KEY,
-        "input_price": 0.30,
-        "output_price": 0.50,
+        "input_price": 3,
+        "output_price": 15,
+        "supports_web_search": True,
+    },
+    "grok-4-fast-reasoning": {
+        "id": "grok-4-fast-reasoning",
+        "name": "Grok 4 Fast Reasoning",
+        "description": "Fast reasoning model from xAI",
+        "provider": "xai",
+        "base_url": "https://api.x.ai/v1",
+        "api_key": XAI_API_KEY,
+        "input_price": 3,
+        "output_price": 15,
+        "supports_web_search": True,
     },
 }

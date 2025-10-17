@@ -15,6 +15,7 @@ from typing import Literal
 # Model pricing (per 1M tokens) - same as models.py
 MODEL_PRICES = {
     "gpt-5": {"input": 1.25, "output": 10.00, "provider": "openai"},
+    "gpt-5-pro": {"input": 5.00, "output": 15.00, "provider": "openai"},
     "gpt-4o": {"input": 2.50, "output": 10.00, "provider": "openai"},
     "gpt-4.1-mini": {"input": 0.40, "output": 1.60, "provider": "openai"},
     "gpt-4.1-nano": {"input": 0.10, "output": 0.40, "provider": "openai"},
@@ -23,6 +24,8 @@ MODEL_PRICES = {
     "grok-2-1212": {"input": 2.00, "output": 10.00, "provider": "xai"},
     "grok-3": {"input": 3.00, "output": 15.00, "provider": "xai"},
     "grok-3-mini": {"input": 0.30, "output": 0.50, "provider": "xai"},
+    "grok-4": {"input": 3.00, "output": 15.00, "provider": "xai"},
+    "grok-4-fast-reasoning": {"input": 3.00, "output": 15.00, "provider": "xai"},
 }
 
 def estimate_tokens(text: str) -> int:

@@ -106,7 +106,7 @@ def create_secure_openai_client(api_key: str, base_url: str = None):
     """
     # Create secure HTTPX client
     http_client = SecureHTTPXClient(
-        timeout=30.0,
+        timeout=httpx.Timeout(connect=10.0, read=300.0, write=120.0, pool=60.0),
         verify=True,  # Always verify SSL certificates
         follow_redirects=False,  # Don't follow redirects automatically
     )
