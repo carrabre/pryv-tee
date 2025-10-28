@@ -1,4 +1,5 @@
 from typing import Iterable, Literal
+import json
 import time
 
 import tiktoken
@@ -8,7 +9,7 @@ from presidio_analyzer import AnalyzerEngine
 from models import XAI_API_KEY, ModelId, models
 from secure_openai_client import SecureHTTPXClient, create_secure_openai_client
 from secure_anthropic_client import create_secure_anthropic_client
-from utils import data_url_to_base64, fetch_image_to_base64
+from utils import data_url_to_base64, fetch_image_to_base64, decode_base64_to_bytes, pdf_bytes_to_page_images_jpeg_b64
 from utils import (
     SUMMARY_SYSTEM_PROMPT,
     SYSTEM_PROMPT,
@@ -132,11 +133,52 @@ def anonymize_prompt(prompt: str):
     }
 
 
+GEMINI_METADATA_CACHE: dict[str, dict] = {}
+
+
+def set_gemini_metadata(request_id: str, data: dict):
+    try:
+        GEMINI_METADATA_CACHE[request_id] = {
+            "created": int(time.time() * 1000),
+            "data": data,
+        }
+        try:
+            dbg("gemini_metadata_set", {"request_id": request_id, "keys": list(data.keys())})
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+def get_gemini_metadata(request_id: str) -> dict | None:
+    try:
+        item = GEMINI_METADATA_CACHE.get(request_id)
+        if not item:
+            return None
+        # 10 min TTL
+        if (int(time.time() * 1000) - int(item.get("created", 0))) > 10 * 60 * 1000:
+            try:
+                GEMINI_METADATA_CACHE.pop(request_id, None)
+            except Exception:
+                pass
+            try:
+                dbg("gemini_metadata_evicted", {"request_id": request_id})
+            except Exception:
+                pass
+            return None
+        return item.get("data")
+    except Exception:
+        return None
+
+
 def stream_ai_response(
     clean_prompt: str | list,
     model_id: ModelId,
     context: str | None,
     tools: list[dict] | None = None,
+    attachments: list[str] | None = None,
+    urls: list[str] | None = None,
+    request_id: str | None = None,
 ):
     model = models[model_id]
 
@@ -240,6 +282,15 @@ def stream_ai_response(
         except Exception:
             pass
 
+        # Attach files when provided (OpenAI only)
+        try:
+            if isinstance(attachments, list) and attachments:
+                att = [{"file_id": fid} for fid in attachments if isinstance(fid, str) and fid]
+                dbg("openai_attachments", {"count": len(att)})
+                stream_kwargs["attachments"] = att
+        except Exception:
+            pass
+
         with ai.responses.stream(**stream_kwargs) as stream:
             for event in stream:
                 # The Responses API emits semantic events. We accumulate text deltas.
@@ -277,6 +328,7 @@ def stream_ai_response(
             # multimodal parts
             if isinstance(context, str) and context:
                 content_blocks.append({"type": "text", "text": context})
+            appended_pdfs = 0
             for part in clean_prompt:  # type: ignore[assignment]
                 if not isinstance(part, dict):
                     continue
@@ -299,6 +351,19 @@ def stream_ai_response(
                             "source": {"type": "base64", "media_type": media_type, "data": b64},
                             "detail": detail,
                         })
+                elif ptype == "input_pdf":
+                    # Inline PDF for Anthropic => map to document block with base64
+                    b64 = part.get("base64")
+                    if isinstance(b64, str) and b64:
+                        content_blocks.append({
+                            "type": "document",
+                            "source": {"type": "base64", "media_type": "application/pdf", "data": b64},
+                        })
+                        appended_pdfs += 1
+            try:
+                dbg("anthropic_pdf_blocks", {"count": appended_pdfs})
+            except Exception:
+                pass
         else:
             # text only
             final_text = f"{context}\n\n{clean_prompt}" if context else clean_prompt  # type: ignore[str-bytes-safe]
@@ -341,6 +406,171 @@ def stream_ai_response(
                     if words and any(w.strip() for w in words):
                         yield words
 
+    elif model["provider"] == "google":
+        # Google Gemini (REST) via SSE streaming
+        # Text-only first pass; images/PDFs are not forwarded here.
+        try:
+            dbg("gemini_build_request_start", {"model": model.get("id"), "has_context": bool(context), "has_tools": bool(tools), "has_urls": bool(urls), "request_id": request_id})
+        except Exception:
+            pass
+        try:
+            final_text = f"{context}\n\n{clean_prompt}" if (context and isinstance(clean_prompt, str)) else (clean_prompt if isinstance(clean_prompt, str) else "")
+        except Exception:
+            final_text = clean_prompt if isinstance(clean_prompt, str) else ""
+
+        # Append URL list to guide the UrlContext tool
+        try:
+            if isinstance(urls, list) and urls:
+                safe_urls = [u for u in urls if isinstance(u, str) and u.startswith("http")]
+                if safe_urls:
+                    joined = ", ".join(safe_urls[:20])
+                    suffix = f"\n\nAlso consider these URLs: {joined}"
+                    final_text = (final_text or "") + suffix
+        except Exception:
+            pass
+
+        body = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{"text": final_text or ""}],
+                }
+            ]
+        }
+
+        # Tools mapping: web_search => googleSearch; urls present => urlContext
+        tools_payload: list[dict] = []
+        try:
+            if tools and models[model_id].get("supports_web_search"):
+                for t in tools:
+                    if (isinstance(t, dict) and t.get("type") == "web_search") or (isinstance(t, str) and t == "web_search"):
+                        tools_payload.append({"googleSearch": {}})
+                        break
+        except Exception:
+            pass
+        try:
+            if isinstance(urls, list) and urls:
+                tools_payload.append({"urlContext": {}})
+        except Exception:
+            pass
+        if tools_payload:
+            body["tools"] = tools_payload
+
+        # SSE endpoint
+        base_url = model.get("base_url") or "https://generativelanguage.googleapis.com"
+        sse_url = f"{base_url}/v1beta/models/{model['id']}:streamGenerateContent?alt=sse&key={model.get('api_key') or ''}"
+
+        total_text = ""
+        gm: dict | None = None
+        url_meta: dict | None = None
+        usage_meta: dict | None = None
+        sse_lines = 0
+        delta_events = 0
+
+        headers = {"Accept": "text/event-stream"}
+        try:
+            dbg("gemini_stream_begin", {"model": model.get("id"), "tools": bool(tools_payload), "urls": (len(urls) if isinstance(urls, list) else 0), "request_id": request_id})
+        except Exception:
+            pass
+        try:
+            with ai_httpx.stream("POST", sse_url, json=body, headers=headers, timeout=60.0) as resp:
+                try:
+                    resp.raise_for_status()
+                except Exception as e:
+                    try:
+                        dbg("gemini_stream_http_error", {"status": getattr(resp, "status_code", None), "text": getattr(resp, "text", "")[:512]})
+                    except Exception:
+                        pass
+                    raise e
+                for raw_line in resp.iter_lines():
+                    if not raw_line:
+                        continue
+                    try:
+                        line = raw_line.decode("utf-8") if isinstance(raw_line, (bytes, bytearray)) else str(raw_line)
+                    except Exception:
+                        continue
+                    line = line.strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    sse_lines += 1
+                    data_str = line[5:].strip()
+                    if not data_str or data_str == "[DONE]":
+                        continue
+                    try:
+                        chunk = json.loads(data_str)
+                    except Exception:
+                        try:
+                            dbg("gemini_stream_json_parse_error", data_str[:256])
+                        except Exception:
+                            pass
+                        continue
+
+                    # Extract incremental text
+                    try:
+                        cand = (chunk.get("candidates") or [None])[0] or {}
+                        # usage
+                        usage_meta = chunk.get("usageMetadata") or usage_meta
+                        # grounding metadata
+                        gm = cand.get("groundingMetadata") or cand.get("grounding_metadata") or gm
+                        url_meta = cand.get("url_context_metadata") or chunk.get("url_context_metadata") or url_meta
+                        content = cand.get("content") or {}
+                        parts = content.get("parts") or []
+                        agg = "".join([p.get("text", "") for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str)])
+                        if agg:
+                            delta_text = agg[len(total_text):] if agg.startswith(total_text) else agg
+                            total_text = agg if len(agg) >= len(total_text) else total_text
+                            if delta_text:
+                                delta_events += 1
+                                buffer += delta_text
+                                if not ttft_logged and delta_text:
+                                    ttft_ms = int((time.time() - stream_start_ts) * 1000)
+                                    dbg("TTFT (Gemini)", f"{ttft_ms}ms")
+                                    ttft_logged = True
+                                if len(buffer) >= min_buffer_length_for_manip:
+                                    words = buffer.split(" ")
+                                    last_word = words.pop() or ""
+                                    buffer = last_word
+                                    if words and any(w.strip() for w in words):
+                                        yield words
+                    except Exception as e:
+                        try:
+                            dbg("gemini_stream_chunk_error", str(e))
+                        except Exception:
+                            pass
+                        continue
+        except Exception as e:
+            try:
+                dbg("gemini_stream_exception", str(e))
+            except Exception:
+                pass
+            raise e
+        try:
+            dbg("gemini_stream_end", {"sse_lines": sse_lines, "delta_events": delta_events, "total_text_len": len(total_text), "has_grounding": bool(gm), "has_url_meta": bool(url_meta), "has_usage": bool(usage_meta), "request_id": request_id})
+        except Exception:
+            pass
+
+        # Save metadata for follow-up fetch by requestId
+        try:
+            if request_id and (gm or url_meta or usage_meta):
+                data: dict = {}
+                if gm:
+                    data["groundingMetadata"] = gm
+                    try:
+                        if isinstance(gm, dict) and gm.get("webSearchQueries"):
+                            data["webSearchQueries"] = gm.get("webSearchQueries")
+                    except Exception:
+                        pass
+                if url_meta:
+                    data["urlContextMetadata"] = url_meta
+                if usage_meta:
+                    data["usageMetadata"] = usage_meta
+                set_gemini_metadata(request_id, data)
+        except Exception as e:
+            try:
+                dbg("gemini_metadata_store_error", str(e))
+            except Exception:
+                pass
+
     else:
         # x.ai or other Chat Completions-compatible providers
         # Build xAI-compatible content parts when multimodal
@@ -348,6 +578,7 @@ def stream_ai_response(
         if is_multimodal and isinstance(clean_prompt, list):
             try:
                 converted_parts = []
+                appended_images_from_pdf = 0
                 for part in clean_prompt:  # type: ignore[assignment]
                     if not isinstance(part, dict):
                         continue
@@ -363,8 +594,28 @@ def stream_ai_response(
                                 "type": "image_url",
                                 "image_url": {"url": url, "detail": detail},
                             })
+                    elif ptype == "input_pdf":
+                        # Convert PDF pages to inline JPEG data URLs for xAI
+                        b64 = part.get("base64")
+                        if isinstance(b64, str) and b64:
+                            try:
+                                pdf_bytes = decode_base64_to_bytes(b64)
+                                page_images = pdf_bytes_to_page_images_jpeg_b64(pdf_bytes, max_pages=8, dpi=144)
+                                for pb in page_images:
+                                    converted_parts.append({
+                                        "type": "image_url",
+                                        "image_url": {"url": f"data:image/jpeg;base64,{pb}", "detail": part.get("detail") or "auto"},
+                                    })
+                                    appended_images_from_pdf += 1
+                            except Exception:
+                                # If conversion fails, skip PDF for xAI to avoid hard failure
+                                pass
                 # Fallback to text-only if no valid parts
                 xai_user_content = converted_parts if converted_parts else [{"type": "text", "text": ""}]
+                try:
+                    dbg("xai_pdf_converted_images", {"count": appended_images_from_pdf})
+                except Exception:
+                    pass
             except Exception:
                 # Safe fallback to empty text part on conversion errors
                 xai_user_content = [{"type": "text", "text": ""}]
@@ -495,7 +746,7 @@ def get_ai_response(
                             break
             except Exception:
                 pass
-    else:
+    elif model["provider"] == "xai":
         # xAI Chat Completions (non-streaming)
         xai_kwargs = {
             "model": model["id"],
@@ -512,6 +763,57 @@ def get_ai_response(
 
         completion = ai.chat.completions.create(**xai_kwargs)
         response_text = completion.choices[0].message.content
+    elif model["provider"] == "google":
+        # Google Gemini non-streaming via REST generateContent
+        try:
+            # Flatten messages to a single user turn with optional system/context text
+            system_text = None
+            context_text = None
+            user_chunks: list[str] = []
+            for m in messages:
+                role = m.get("role")
+                content = m.get("content")
+                if isinstance(content, str):
+                    if role == "system":
+                        system_text = content
+                    elif role == "assistant":
+                        context_text = content
+                    elif role == "user":
+                        user_chunks.append(content)
+                    else:
+                        user_chunks.append(content)
+            final_input = "\n\n".join([t for t in [(system_text or None), (context_text or None), ("\n\n".join(user_chunks) if user_chunks else None)] if t])
+        except Exception:
+            final_input = ""
+
+        base_url = model.get("base_url") or "https://generativelanguage.googleapis.com"
+        url = f"{base_url}/v1beta/models/{model['id']}:generateContent?key={model.get('api_key') or ''}"
+        body = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{"text": final_input}],
+                }
+            ]
+        }
+        try:
+            dbg("gemini_nonstream_begin", {"model": model.get("id"), "body_chars": len(final_input)})
+        except Exception:
+            pass
+        try:
+            res = ai_httpx.post(url, json=body, timeout=60.0)
+            res.raise_for_status()
+            data = res.json()
+            cand = (data.get("candidates") or [None])[0] or {}
+            content = cand.get("content") or {}
+            parts = content.get("parts") or []
+            response_text = "".join([p.get("text", "") for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str)])
+            try:
+                dbg("gemini_nonstream_end", {"status": res.status_code, "text_len": len(response_text)})
+            except Exception:
+                pass
+        except Exception:
+            response_text = ""
 
     return response_text
 
@@ -591,6 +893,10 @@ def count_tokens(text: str, model_id: ModelId):
     # Anthropic: use heuristic for token estimation (similar to non-OpenAI fallback)
     if model["provider"] == "anthropic":
         # Heuristic: ~4 characters per token
+        return max(1, int(len(text) / 4))
+
+    # Google Gemini: heuristic if local tokenizer not available
+    if model["provider"] == "google":
         return max(1, int(len(text) / 4))
 
     raise ValueError(f"No corresponding model found for model_id: {model_id}")

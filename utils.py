@@ -5,6 +5,8 @@ import uuid
 import time
 import urllib.parse
 import httpx
+import base64
+from typing import List, Tuple
 
 DEBUG = os.environ.get("FLASK_DEBUG", "0") == "1"
 DISABLE_STRIPE_LOGS = os.environ.get("DISABLE_STRIPE_LOGS", "0") == "1"
@@ -183,3 +185,64 @@ def fetch_image_to_base64(url: str, timeout_s: float = 10.0) -> tuple[str, str]:
 
         data_b64 = _b64.b64encode(r.content).decode("utf-8")
         return data_b64, media_type
+
+
+def estimate_pdf_pages_from_bytes(pdf_bytes: bytes) -> int:
+    """
+    Fast heuristic: count '/Type /Page' occurrences. Not guaranteed accurate but avoids heavy libs
+    when we only need a guardrail before full processing.
+    """
+    try:
+        text = pdf_bytes[:2_000_000].decode("latin1", errors="ignore")
+        pages = max(1, text.count("/Type /Page"))
+        try:
+            dbg("pdf_estimate_pages", {"bytes": len(pdf_bytes), "estimated": pages})
+        except Exception:
+            pass
+        return pages
+    except Exception as e:
+        try:
+            dbg("pdf_estimate_pages_error", str(e))
+        except Exception:
+            pass
+        return 1
+
+
+def decode_base64_to_bytes(b64: str) -> bytes:
+    try:
+        return base64.b64decode(b64, validate=True)
+    except Exception:
+        # Fallback tolerant decode
+        return base64.b64decode(b64)
+
+
+def pdf_bytes_to_page_images_jpeg_b64(pdf_bytes: bytes, max_pages: int = 10, dpi: int = 144) -> List[str]:
+    """
+    Convert a PDF byte stream into a list of JPEG base64 images (one per page) using PyMuPDF.
+    Caps pages for cost and latency. Raises if PyMuPDF not installed.
+    """
+    try:
+        import fitz  # PyMuPDF
+    except Exception as e:
+        dbg("pdf_convert_import_error", str(e))
+        raise RuntimeError("PyMuPDF not installed; cannot convert PDF to images") from e
+
+    try:
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    except Exception as e:
+        dbg("pdf_open_error", str(e))
+        raise
+    images_b64: List[str] = []
+    try:
+        page_count = min(len(doc), max_pages)
+        dbg("pdf_convert_begin", {"total_pages": len(doc), "render_pages": page_count, "dpi": dpi})
+        for i in range(page_count):
+            page = doc.load_page(i)
+            mat = fitz.Matrix(dpi / 72.0, dpi / 72.0)
+            pix = page.get_pixmap(matrix=mat, alpha=False)
+            img_bytes = pix.tobytes("jpg")
+            images_b64.append(base64.b64encode(img_bytes).decode("utf-8"))
+        dbg("pdf_convert_complete", {"rendered": len(images_b64)})
+    finally:
+        doc.close()
+    return images_b64

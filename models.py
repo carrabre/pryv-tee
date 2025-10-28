@@ -5,6 +5,7 @@ from typing import Literal, TypedDict
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
 XAI_API_KEY = os.environ.get("XAI_API_KEY")
 CLAUDE_API_KEY = os.environ.get("CLAUDE_API_KEY")
+GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY")
 
 ModelId = Literal[
     "gpt-5",
@@ -14,9 +15,12 @@ ModelId = Literal[
     "grok-4-fast-reasoning",
     # Anthropic identifier (single supported model)
     "claude-sonnet-4-5",
+    # Google Gemini models
+    "gemini-2.5-pro",
+    "gemini-2.5-flash",
 ]
 
-Provider = Literal["openai", "xai", "anthropic"]
+Provider = Literal["openai", "xai", "anthropic", "google"]
 
 
 class Model(TypedDict):
@@ -98,6 +102,29 @@ models: dict[ModelId, Model] = {
         "api_key": CLAUDE_API_KEY,
         "input_price": 3,   # $3 per 1M input tokens
         "output_price": 15, # $15 per 1M output tokens
+        "supports_web_search": True,
+    },
+    # Google Gemini models (prices are per 1M tokens; adjust to your plan)
+    "gemini-2.5-pro": {
+        "id": "gemini-2.5-pro",
+        "name": "Gemini 2.5 Pro",
+        "description": "Google Gemini 2.5 Pro (grounding + URL Context)",
+        "provider": "google",
+        "base_url": "https://generativelanguage.googleapis.com",
+        "api_key": GOOGLE_API_KEY,
+        "input_price": 2,   # placeholder; update per Google pricing
+        "output_price": 10, # placeholder; update per Google pricing
+        "supports_web_search": True,
+    },
+    "gemini-2.5-flash": {
+        "id": "gemini-2.5-flash",
+        "name": "Gemini 2.5 Flash",
+        "description": "Google Gemini 2.5 Flash (fast)",
+        "provider": "google",
+        "base_url": "https://generativelanguage.googleapis.com",
+        "api_key": GOOGLE_API_KEY,
+        "input_price": 1,   # placeholder; update per Google pricing
+        "output_price": 5,  # placeholder; update per Google pricing
         "supports_web_search": True,
     },
 }
