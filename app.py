@@ -22,6 +22,7 @@ from ai_functions import (
     calculate_price_for_text,
     generate_summary,
     stream_ai_response,
+    get_gemini_metadata,
 )
 from crypto_functions import salt_wallet_address, verify_signature
 from models import models
@@ -76,7 +77,8 @@ if DEBUG:
 def create_app():
     app = Flask(__name__)
     # Cap request body to prevent overly large JSON payloads from frontend
-    app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024  # 2 MiB
+    # Increased to allow small inline PDFs as base64 for Claude/Grok flows
+    app.config["MAX_CONTENT_LENGTH"] = 40 * 1024 * 1024  # 40 MiB
     # Silence Werkzeug/Flask request logs in non-DEBUG environments
     if not DEBUG:
         logging.getLogger("werkzeug").setLevel(logging.ERROR)
@@ -90,6 +92,7 @@ def create_app():
         "OPENAI_API_KEY",
         "XAI_API_KEY",
         "CLAUDE_API_KEY",
+        "GOOGLE_API_KEY",
         "PLAN_MAX_USD_SPENT_FREE",
         "PLAN_MAX_USD_SPENT_BASIC",
         "PLAN_MAX_USD_SPENT_PRO",
@@ -463,12 +466,15 @@ def create_app():
 
         # Optional variables
         context = json_data.get("context")
+        urls = json_data.get("urls")  # optional list of URLs for Gemini URL Context
         #
         if not isinstance(context, str):
             context = None
         else:
             # No char-based trim here; token-based trimming happens in ai_functions
             pass
+        if not isinstance(urls, list):
+            urls = None
 
         # Testing variables
         no_save = json_data.get("no_save")
@@ -573,9 +579,11 @@ def create_app():
         if no_pii_redaction:  # Reset hiding PII, based on DEV parameter
             clean_prompt = user_message_content
 
-        # Parse tools/images AFTER we have clean_prompt, and build content_for_model
+        # Parse tools/images/pdfs AFTER we have clean_prompt, and build content_for_model
         tools = json_data.get("tools")  # e.g., ["web_search"] or [{"type": "web_search"}]
         images = json_data.get("images")  # e.g., [{"url": str, "detail": "auto"|"low"|"high"}]
+        pdfs = json_data.get("pdfs")  # e.g., [{"base64": str, "file_name"?: str}]
+        attachment_ids = json_data.get("attachment_ids")  # OpenAI Files flow
 
         # Image diagnostics and vision capability guard
         try:
@@ -682,7 +690,7 @@ def create_app():
                 elif isinstance(t, str):
                     normalized_tools.append({"type": t})
 
-        # Build multimodal content parts when images provided
+        # Build multimodal content parts when images provided; will augment with PDFs below
         content_for_model = clean_prompt
         if isinstance(images, list) and images:
             parts = [{"type": "input_text", "text": clean_prompt}]
@@ -699,6 +707,153 @@ def create_app():
             if len(parts) > 1:
                 content_for_model = parts
 
+        # Validate and normalize PDFs
+        try:
+            model_info = models.get(model_id, {})
+            provider = model_info.get("provider")
+            dbg("pdfs_inbound", {
+                "present": isinstance(pdfs, list),
+                "count": (len(pdfs) if isinstance(pdfs, list) else 0),
+                "provider": provider,
+            })
+            # Early guard: OpenAI does not accept inline PDFs in this code path
+            if pdfs is not None and isinstance(pdfs, list) and len(pdfs) > 0 and provider == "openai":
+                return log_and_return_error(
+                    "OpenAI requires attachmentIds via /files/upload; switch to claude-sonnet-4-5 or grok-4",
+                    code="MODEL_NOT_PDF_CAPABLE",
+                )
+            if pdfs is not None and provider not in ("anthropic", "xai", "openai"):
+                return log_and_return_error(
+                    "model does not support pdfs",
+                    code="MODEL_NOT_PDF_CAPABLE",
+                    extra={"modelId": model_id, "provider": provider},
+                )
+
+            # Retain legacy guard for completeness (should be caught by early guard)
+            if pdfs is not None and provider == "openai" and isinstance(pdfs, list) and len(pdfs) > 0:
+                dbg("pdfs_rejected_openai_inline", {"count": len(pdfs)})
+                return log_and_return_error(
+                    "OpenAI requires attachmentIds via /files/upload; switch to claude-sonnet-4-5 or grok-4",
+                    code="MODEL_NOT_PDF_CAPABLE",
+                )
+
+            # Basic shape validation
+            if pdfs is not None:
+                if not isinstance(pdfs, list):
+                    return log_and_return_error("pdfs must be an array", code="PDFS_NOT_ARRAY")
+                if len(pdfs) > 3:
+                    return log_and_return_error("too many pdfs", code="TOO_MANY_PDFS", extra={"max": 3})
+                from utils import decode_base64_to_bytes, estimate_pdf_pages_from_bytes
+                total_bytes = 0
+                items_meta = []
+                pdfs_diag: list[dict] = []
+                for item in pdfs:
+                    is_dict = isinstance(item, dict)
+                    base64_val = (item or {}).get("base64") if is_dict else None
+                    # Accept snakeized key as fallback (compat with snakeize_json)
+                    if base64_val is None and is_dict:
+                        base64_val = item.get("base_64")
+                    is_str = isinstance(base64_val, str)
+                    # Quick heuristics to aid debugging, without logging content
+                    looks_like_data_url = False
+                    b64_len = 0
+                    try:
+                        if is_str and isinstance(base64_val, str):
+                            s = base64_val.strip()
+                            looks_like_data_url = s.lower().startswith("data:") or ("base64," in s[:128])
+                            b64_len = len(s)
+                    except Exception:
+                        pass
+                    if not is_dict or not is_str:
+                        try:
+                            pdfs_diag.append({
+                                "isDict": is_dict,
+                                "hasBase64": bool(base64_val is not None),
+                                "isString": is_str,
+                                "dataUrlPrefix": looks_like_data_url,
+                                "base64Len": b64_len,
+                            })
+                        except Exception:
+                            pass
+                        return log_and_return_error(
+                            "invalid pdf item",
+                            code="INVALID_PDF_ITEM",
+                            extra={"pdfsDiag": pdfs_diag[:3]},
+                        )
+                    b = decode_base64_to_bytes(base64_val)  # may raise
+                    size_b = len(b)
+                    total_bytes += size_b
+                    est_pages = estimate_pdf_pages_from_bytes(b)
+                    items_meta.append({"sizeBytes": size_b, "estimatedPages": est_pages})
+                    try:
+                        pdfs_diag.append({
+                            "isDict": True,
+                            "hasBase64": True,
+                            "isString": True,
+                            "dataUrlPrefix": looks_like_data_url,
+                            "base64Len": b64_len,
+                            "decodedBytes": size_b,
+                            "estimatedPages": est_pages,
+                        })
+                    except Exception:
+                        pass
+                    if provider == "anthropic":
+                        # Guardrails per Anthropic limits
+                        if size_b > 32 * 1024 * 1024:
+                            dbg("pdfs_anthropic_too_large", {"sizeBytes": size_b})
+                            return log_and_return_error(
+                                "pdf too large for anthropic",
+                                code="PDF_TOO_LARGE",
+                                extra={"limitBytes": 32 * 1024 * 1024},
+                                status=413,
+                            )
+                        if est_pages > 100:
+                            dbg("pdfs_anthropic_too_many_pages", {"estimatedPages": est_pages})
+                            return log_and_return_error(
+                                "too many pdf pages for anthropic",
+                                code="PDF_TOO_MANY_PAGES",
+                                extra={"max": 100, "estimated": est_pages},
+                            )
+                # Also respect request cap (app MAX_CONTENT_LENGTH is higher now)
+                if total_bytes > 35 * 1024 * 1024:
+                    dbg("pdfs_combined_too_large", {"totalBytes": total_bytes})
+                    return log_and_return_error(
+                        "combined pdfs too large",
+                        code="PDFS_TOO_LARGE",
+                        extra={"limitBytes": 35 * 1024 * 1024},
+                        status=413,
+                    )
+                dbg("pdfs_validated", {"count": len(pdfs), "totalBytes": total_bytes, "items": items_meta})
+                try:
+                    dbg("pdfs_diag", pdfs_diag)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        # Append PDFs into content_for_model for supported providers
+        try:
+            model_info = models.get(model_id, {})
+            provider = model_info.get("provider")
+            if isinstance(pdfs, list) and pdfs:
+                if provider in ("anthropic", "xai"):
+                    # Ensure we are in multimodal parts form
+                    if not isinstance(content_for_model, list):
+                        content_for_model = [{"type": "input_text", "text": clean_prompt}]
+                    appended = 0
+                    for item in pdfs:
+                        b64 = (item or {}).get("base64") if isinstance(item, dict) else None
+                        if not b64 and isinstance(item, dict):
+                            b64 = item.get("base_64")
+                        if isinstance(b64, str) and b64:
+                            # Add as provider-agnostic pdf part; downstream mapper will translate
+                            content_for_model.append({"type": "input_pdf", "base64": b64})
+                            appended += 1
+                    dbg("pdfs_appended_parts", {"appended": appended, "provider": provider})
+                # OpenAI path handled via attachmentIds only
+        except Exception:
+            pass
+
         # Report whether we switched to multimodal content and how many parts
         try:
             used_multimodal = isinstance(content_for_model, list)
@@ -712,7 +867,7 @@ def create_app():
         except Exception:
             pass
 
-        # Calculate price for prompt
+        # Calculate price for prompt (text-only). Vision/PDFs may add provider-side cost, but we conservatively price based on text here.
         t_price0 = time.time()
         input_price = calculate_price_for_text(clean_prompt, "input", model_id)
         dbg(f"input_price ${input_price:8f}")
@@ -754,7 +909,15 @@ def create_app():
                 ) + "\n"
 
                 # Stream AI response using secure client (implements network hardening)
-                for words in stream_ai_response(content_for_model, model_id, context, normalized_tools):
+                for words in stream_ai_response(
+                    content_for_model,
+                    model_id,
+                    context,
+                    normalized_tools,
+                    attachment_ids if isinstance(attachment_ids, list) else None,
+                    urls,
+                    request_id,
+                ):
                     # Log time-to-first-chunk
                     if t_stream0 is not None:
                         dbg("/prompt stream", "ttft_ms", int((time.time() - t_stream0) * 1000))
@@ -925,13 +1088,23 @@ def create_app():
                     dbg("save_user failed", e)
 
             if not has_user_exited and stream_error is None:
+                complete_payload = {
+                    "complete": True,
+                    "assistantMessage": assistant_message,
+                    "limitReached": limit_reached_midstream,
+                    "requestId": request_id,
+                }
+                # Attach Gemini metadata on final line when present
+                try:
+                    model_info = models.get(model_id, {})
+                    if model_info.get("provider") == "google":
+                        gm = get_gemini_metadata(request_id)
+                        if gm:
+                            complete_payload["geminiMetadata"] = gm
+                except Exception:
+                    pass
                 yield json.dumps(
-                    {
-                        "complete": True,
-                        "assistantMessage": assistant_message,
-                        "limitReached": limit_reached_midstream,
-                        "requestId": request_id,
-                    }
+                    complete_payload
                 ) + "\n"
             elif stream_error is not None and not has_user_exited:
                 # Emit a final structured error line for the client
@@ -964,6 +1137,28 @@ def create_app():
         except Exception:
             pass
         return resp
+
+    @app.get("/prompt/metadata")
+    def prompt_metadata():
+        request_id = request.args.get("requestId")
+        if not isinstance(request_id, str) or not request_id:
+            return {"error": "requestId is required"}, 400
+        try:
+            dbg("prompt_metadata_fetch", {"request_id": request_id})
+        except Exception:
+            pass
+        data = get_gemini_metadata(request_id)
+        if not data:
+            try:
+                dbg("prompt_metadata_miss", {"request_id": request_id})
+            except Exception:
+                pass
+            return {"error": "not found"}, 404
+        try:
+            dbg("prompt_metadata_hit", {"request_id": request_id, "keys": list(data.keys())})
+        except Exception:
+            pass
+        return data, 200
 
     @app.get("/chat")
     @proper_casings
@@ -2032,7 +2227,7 @@ def create_app():
             "style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data: https:; "
             "font-src 'self'; "
-            "connect-src 'self' https://api.openai.com https://api.x.ai https://api.anthropic.com https://api.stripe.com https://api.pinata.cloud https://uploads.pinata.cloud; "
+            "connect-src 'self' https://api.openai.com https://api.x.ai https://api.anthropic.com https://generativelanguage.googleapis.com https://api.stripe.com https://api.pinata.cloud https://uploads.pinata.cloud; "
             "frame-ancestors 'none'; "
             "base-uri 'self'; "
             "form-action 'self'"

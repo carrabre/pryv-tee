@@ -86,6 +86,15 @@ for await (const event of response) {
 - **Vision**: the backend converts `images` into base64 blocks for Anthropic when using `data:` URLs or fetches `https:` images and encodes them server-side.
 - **Tools**: when `tools` includes `web_search`, the server maps it to Anthropic's `web_search_20250305` tool.
 
+### Google Gemini (REST)
+- **Base URL**: `https://generativelanguage.googleapis.com`
+- **Endpoints used**:
+  - Streaming via `models/{id}:streamGenerateContent?alt=sse&key=...` using server-side SSE in `stream_ai_response`.
+  - Non-streaming via `models/{id}:generateContent`.
+- **Models**: `gemini-2.5-pro`, `gemini-2.5-flash` – defined in `models.py`.
+- **Grounding & URL Context**: when `tools` includes `web_search`, the server enables Google Search grounding. When `urls` are provided, the server hints Gemini's UrlContext tool.
+- **Metadata**: final NDJSON line may include `geminiMetadata` (grounding/url context/usage). It can also be fetched via `GET /prompt/metadata?requestId=...` shortly after the stream.
+
 ### Prompt Preparation & PII Controls
 - Prompts are scrubbed with Microsoft Presidio (`AnalyzerEngine`) before dispatch to either provider.
 - Placeholders are merged and tracked per chat, allowing deterministic reinsertion of PII after responses.
@@ -145,22 +154,28 @@ for await (const event of response) {
       - `modelId`: string (must exist in `models.py`)
       - `userId`: string (≥10 chars; ETH addresses are salted to user hash)
       - `chatId`: string (≥10 chars)
-      - Optional: `context`: string; `tools`: `[{ type: string }]` or `[string]`; `images`: `[{ url: string, detail?: "low"|"high"|"auto" }]`; `noSave`: boolean; `noPiiRedaction`: boolean
+      - Optional: `context`: string; `tools`: `[{ type: string }]` or `[string]`; `images`: `[{ url: string, detail?: "low"|"high"|"auto" }]`; `urls`: `string[]` (Gemini URL Context); `pdfs`: `[{ base64: string, fileName?: string }]` (Anthropic/xAI only); `attachmentIds`: `string[]` (OpenAI Files); `noSave`: boolean; `noPiiRedaction`: boolean
     - Streaming response: `application/x-ndjson` lines
       - First line: `{ piiParameters, assistantMessageId, requestId }`
       - Stream lines: `{ w: ["array", "of", "words"], requestId }`
       - Mid-stream budget stop: `{ limitReached: true }`
       - Slow TTFT hint (rare): `{ status: "stillWorking", ttftMs, requestId }`
-      - Final line: `{ complete: true, assistantMessage, limitReached, requestId }` or `{ error: { code, message }, requestId }`
+      - Final line: `{ complete: true, assistantMessage, limitReached, requestId, geminiMetadata? }` or `{ error: { code, message }, requestId }`
     - Vision/image input rules:
       - Up to 5 images; each item must be `{ url, detail? }`
       - `data:` URIs allowed up to ~1.5 MiB (decoded payload)
       - Only `https://` URLs; max URL length 8192; `detail` must be one of `low|high|auto`
       - Vision is supported for OpenAI, xAI, and Anthropic providers; others are rejected
+    - PDF input rules:
+      - Anthropic: inline `pdfs` supported; ≤32 MiB per file and ≤100 pages each; combined `pdfs` payload ≤35 MiB.
+      - xAI: inline `pdfs` accepted; server converts pages to inline JPEG data URLs before sending.
+      - OpenAI: use `attachmentIds` (upload flow planned); inline `pdfs` are rejected.
+      - Note: for each `pdfs` item the server accepts either `base64` or `base_64` as the key for backward-compatibility with request key normalization.
   - `GET /chat?userId=<id>&chatId=<id>` → returns chat document
   - `DELETE /chat` (JSON body: `{ userId, chatId }`) → 204
   - `GET /chat-history?userId=<id>` → `[{ id, title, createdAt, updatedAt }]`
   - `DELETE /chat-history` (JSON body: `{ userId }`) → 204
+  - `GET /prompt/metadata?requestId=<id>` → returns `geminiMetadata` for recent Gemini requests (ephemeral)
 
 - Stripe
   - `GET /stripe/prices` → `{ prices: { tier: priceId } }`
@@ -196,9 +211,94 @@ for await (const event of response) {
 
 ## 📚 Further Reading
 - `network-hardening-playbook.md` – detailed rationale for the secure client configuration.
-- `FRONTEND_ANTHROPIC_README.md` – how to call `/prompt` with provider=anthropic (web search, images).
-- `FRONTEND_INTEGRATION.md` – how to call server endpoints from the UI (NDJSON streaming, retries, headers).
 - `RESPONSES_API_IMPLEMENTATION_GUIDE.md` – guidance for using OpenAI Responses API and streaming.
 - `IMAGE_VISION_TROUBLESHOOTING.md` – diagnosing image URL/data URI issues and limits.
 - `templates/debug_prompt.html` & `templates/stripe_test.html` – manual QA utilities for development.
+
+## 💻 Frontend Integration
+
+### Streaming chat from TypeScript (NDJSON)
+
+```ts
+type StreamEvent =
+  | { piiParameters: Record<string, string>; assistantMessageId: string; requestId: string }
+  | { w: string[]; requestId: string }
+  | { limitReached: true; requestId: string }
+  | { status: 'stillWorking'; ttftMs: number; requestId: string }
+  | { complete: true; assistantMessage: any; limitReached?: boolean; requestId: string };
+
+export async function streamPrompt(baseUrl: string, body: any, onChunk: (text: string) => void) {
+  const res = await fetch(`${baseUrl}/prompt`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 1);
+        if (!line) continue;
+        const evt = JSON.parse(line) as StreamEvent;
+        if ('w' in evt) onChunk(evt.w.join(' '));
+        if ('limitReached' in evt || 'complete' in evt) return;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+```
+
+Examples:
+- Web search: include `tools: [{ type: 'web_search' }]` for models with `supports_web_search`.
+- Images (vision): include `images: [{ url, detail?: 'auto'|'low'|'high' }]`.
+- Gemini URL context: include `urls: string[]`; final line may include `geminiMetadata`. You can also GET `/prompt/metadata?requestId=...`.
+
+Local dev CORS: allowed origins are `http://localhost:8743` and `http://127.0.0.1:8743`. Use `http://127.0.0.1:8000` as base URL.
+
+### Minimal request builder
+
+```ts
+export function buildPromptBody(params: {
+  content: string; modelId: string; userId: string; chatId: string; context?: string;
+  webSearch?: boolean; images?: Array<{ url: string; detail?: 'low' | 'high' | 'auto' }>;
+  urls?: string[]; pdfs?: Array<{ base64: string; fileName?: string }>;
+}) {
+  return {
+    message: { id: crypto.randomUUID(), content: params.content, role: 'user' as const, createdAt: Date.now() },
+    modelId: params.modelId, userId: params.userId, chatId: params.chatId,
+    context: params.context,
+    tools: params.webSearch ? [{ type: 'web_search' }] : undefined,
+    images: params.images && params.images.length > 0 ? params.images : undefined,
+    urls: params.urls && params.urls.length > 0 ? params.urls : undefined,
+    pdfs: params.pdfs && params.pdfs.length > 0 ? params.pdfs : undefined,
+  };
+}
+```
+
+### Media inputs (images and PDFs)
+- Images: supported for OpenAI, xAI, Anthropic. Use small `data:` URLs (≤~1.5 MiB decoded) or `https:` URLs (≤8192 chars). Up to 5 images.
+- PDFs:
+  - Anthropic: inline base64 `pdfs` supported (≤32 MiB/file, ≤100 pages). Combined ≤35 MiB.
+  - xAI: inline `pdfs` accepted; server converts to JPEG data URLs before sending.
+  - OpenAI: use `attachmentIds` (upload endpoint planned); inline `pdfs` not supported.
+  - Note: for each `pdfs` item, the server accepts either `base64` or `base_64` as the key to accommodate snake_case normalization on the wire.
+
+### Error cases to handle in UI
+- 400 invalid parameters (unsupported model/tools/vision, image/PDF constraints)
+- Mid-stream `{ "limitReached": true }`
+- Transient network interruptions during NDJSON
+
+## 🗺️ Planned
+- File uploads and attachments for OpenAI via `POST /files/upload` + `attachmentIds`
+- File management endpoints: list and delete user files
+- Image generation endpoints
+- Structured output endpoint
 
