@@ -261,6 +261,8 @@ def get_chat(user_id: str, chat_id: str) -> tuple[Chat, str | None]:
     ):
         raise ValueError("Invalid parameters.")
 
+    dbg(f"💬 get_chat: Looking up chat for user_id={user_id}, chat_id={chat_id}")
+
     res = pinata_httpx.get(
         f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
         params={
@@ -272,19 +274,22 @@ def get_chat(user_id: str, chat_id: str) -> tuple[Chat, str | None]:
     )
 
     files = res.json()["data"]["files"]
+    dbg(f"💬 get_chat: Found {len(files)} files for user_id={user_id}, chat_id={chat_id}")
 
     main_file_count = 1
     if len(files) > main_file_count:
         dbg(
-            f"Found more than 1 file for single chat ({len(files)} files); user_id={user_id}, chat_id={chat_id}"
+            f"⚠️ Found more than 1 file for single chat ({len(files)} files); user_id={user_id}, chat_id={chat_id}"
         )
 
     if len(files) < main_file_count:
-        dbg(f"Did not find chat messages; chat_id={chat_id}")
+        dbg(f"📭 Did not find chat messages; user_id={user_id}, chat_id={chat_id}")
         return ({"messages": [], "pii_parameters": {}}, None)
 
     file = files[0]
     chat: Chat = get_json_from_cid(file["cid"])
+    message_count = len(chat.get("messages", [])) if isinstance(chat, dict) else 0
+    dbg(f"💬 get_chat: Retrieved chat with {message_count} messages for user_id={user_id}, chat_id={chat_id}")
 
     return (chat, file["id"])
 
@@ -340,6 +345,8 @@ def update_chat_history(
             dbg("Pinata not configured; skipping update_chat_history")
             return
 
+    dbg(f"📝 update_chat_history: Updating history for user_id={user_id}, chat_id={chat_id}")
+
     current_time = now()
 
     # Get existing history
@@ -365,10 +372,11 @@ def update_chat_history(
             [chat_history_item],
             form_data=form_data,
         )
-        dbg("Create new chat history", save_res.status_code)
+        dbg(f"✨ update_chat_history: Created new chat history for user_id={user_id} with 1 chat, status={save_res.status_code}")
     else:
         # Get complete chat history from existent file
         chat_history: ChatHistory = get_json_from_cid(file["cid"])
+        existing_count = len(chat_history) if isinstance(chat_history, list) else 0
 
         # Look if entry already exists
         chat_history_item = next(
@@ -383,6 +391,7 @@ def update_chat_history(
                 form_data=form_data,
                 old_file_id=file["id"],
             )
+            dbg(f"🔄 update_chat_history: Updated existing chat in history for user_id={user_id}, total chats={existing_count}")
         # Otherwise, add a whole new entry
         if not chat_history_item:
             chat_history_item = {
@@ -397,24 +406,31 @@ def update_chat_history(
                 form_data=form_data,
                 old_file_id=file["id"],
             )
+            dbg(f"➕ update_chat_history: Added new chat to history for user_id={user_id}, total chats now={existing_count + 1}")
 
 
 def get_chat_history(user_id: str):
     validate_user_id(user_id)
+    
+    dbg(f"📚 get_chat_history: Looking up history for user_id={user_id}")
 
     file = get_chat_history_file(user_id)
 
     if file is None:
-        dbg("No chat history found, returning empty.")
+        dbg(f"📚 get_chat_history: No chat history file found for user_id={user_id}, returning empty.")
         return []
 
     chat_history: ChatHistory = get_json_from_cid(file["cid"])
+    chat_count = len(chat_history) if isinstance(chat_history, list) else 0
+    dbg(f"📚 get_chat_history: Found {chat_count} chats for user_id={user_id}")
 
     return chat_history
 
 
 def get_chat_history_file(user_id: str):
     validate_user_id(user_id)
+    
+    dbg(f"📁 get_chat_history_file: Querying IPFS for user_id={user_id}")
 
     try:
         res = pinata_httpx.get(
@@ -426,17 +442,18 @@ def get_chat_history_file(user_id: str):
             },
         )
     except Exception as e:
-        dbg(f"get_chat_history_file transport error: {e}")
+        dbg(f"❌ get_chat_history_file transport error for user_id={user_id}: {e}")
         return None
 
     files = res.json()["data"]["files"]
+    dbg(f"📁 get_chat_history_file: Found {len(files)} files for user_id={user_id}")
 
     if len(files) == 0:
         return None
 
     if len(files) > 1:
         dbg(
-            f"There should not be more than one file for chat history, found {len(files)}"
+            f"⚠️ There should not be more than one file for chat history, found {len(files)} for user_id={user_id}"
         )
 
     file = files[0]

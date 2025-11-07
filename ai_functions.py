@@ -36,6 +36,17 @@ ai_httpx = SecureHTTPXClient(
 
 
 def anonymize_prompt(prompt: str):
+    t0 = time.time()
+    try:
+        dbg(
+            "privacy_step",
+            {
+                "step": "anonymize_prompt_start",
+                "prompt_length": len(prompt or ""),
+            },
+        )
+    except Exception:
+        pass
     results = analyzer.analyze(
         text=prompt,
         entities=[
@@ -127,6 +138,20 @@ def anonymize_prompt(prompt: str):
 
     pii_replacements = swap_dict_keys_values(text_replacements)
 
+    try:
+        elapsed_ms = int((time.time() - t0) * 1000)
+        dbg(
+            "privacy_step",
+            {
+                "step": "anonymize_prompt_complete",
+                "elapsed_ms": elapsed_ms,
+                "detected": {k: v for k, v in entity_counts.items() if k},
+                "placeholders_created": len(pii_replacements),
+            },
+        )
+    except Exception:
+        pass
+
     return {
         "clean_prompt": clean_prompt,
         "pii_parameters": pii_replacements,
@@ -212,6 +237,29 @@ def stream_ai_response(
     except Exception:
         pass
 
+    # Prefer data: URLs for images by default (convert https:// to inline base64)
+    try:
+        if is_multimodal and isinstance(clean_prompt, list):
+            converted_parts = []
+            for part in clean_prompt:  # type: ignore[assignment]
+                if isinstance(part, dict) and part.get("type") == "input_image":
+                    iu = part.get("image_url")
+                    url = iu.get("url") if isinstance(iu, dict) else iu
+                    if isinstance(url, str) and url.startswith("https://"):
+                        try:
+                            b64, media_type = fetch_image_to_base64(url)
+                            if b64 and media_type:
+                                data_url = f"data:{media_type};base64,{b64}"
+                                detail = part.get("detail") or (iu.get("detail") if isinstance(iu, dict) else None) or "auto"
+                                part = {"type": "input_image", "image_url": data_url, "detail": detail}
+                        except Exception:
+                            # If fetch/convert fails, keep original URL
+                            pass
+                converted_parts.append(part)
+            clean_prompt = converted_parts  # type: ignore[assignment]
+    except Exception:
+        pass
+
     # Token-based trimming for context string
     if context:
         target_tokens = max(1, CONTEXT_TOKEN_BUDGET - 2000)
@@ -262,14 +310,110 @@ def stream_ai_response(
         }
 
         if is_multimodal:
+            # Convert input_pdf parts to input_file format for OpenAI
+            openai_content = []
+            pdf_count = 0
+            pdf_skipped = 0
+            try:
+                for part in clean_prompt:  # type: ignore[assignment]
+                    if not isinstance(part, dict):
+                        openai_content.append(part)
+                        continue
+                    ptype = part.get("type")
+                    if ptype == "input_pdf":
+                        # Convert to OpenAI input_file format with data URL
+                        b64 = part.get("base64")
+                        if isinstance(b64, str) and b64:
+                            data_url = f"data:application/pdf;base64,{b64}"
+                            file_part = {
+                                "type": "input_file",
+                                "file_data": data_url
+                            }
+                            file_name = part.get("file_name")
+                            if file_name:
+                                file_part["filename"] = file_name
+                            else:
+                                file_part["filename"] = "document.pdf"  # default fallback
+                            openai_content.append(file_part)
+                            pdf_count += 1
+                        else:
+                            # PDF part has invalid/empty base64 data - log and skip to prevent malformed content array
+                            dbg("openai_pdf_skipped_invalid_base64", {"base64_type": type(b64).__name__, "is_empty": not b64})
+                            pdf_skipped += 1
+                    else:
+                        openai_content.append(part)
+                if pdf_count > 0:
+                    dbg("openai_pdf_conversion", {"count": pdf_count})
+                if pdf_skipped > 0:
+                    dbg("openai_pdf_conversion_skipped", {"skipped": pdf_skipped})
+                # Debug: log the structure of openai_content
+                try:
+                    content_summary = []
+                    for i, item in enumerate(openai_content):
+                        if isinstance(item, dict):
+                            item_type = item.get("type", "unknown")
+                            if item_type == "input_file":
+                                file_len = len(item.get("file", ""))
+                                content_summary.append(f"[{i}]: input_file (file_len={file_len})")
+                            else:
+                                content_summary.append(f"[{i}]: {item_type}")
+                        else:
+                            content_summary.append(f"[{i}]: {type(item).__name__}")
+                    dbg("openai_content_structure", {"parts": len(openai_content), "structure": content_summary})
+                except Exception:
+                    pass
+            except Exception as e:
+                dbg("openai_pdf_conversion_error", str(e))
+                openai_content = clean_prompt  # type: ignore[assignment]
+            
             # Build messages: system/context as plain strings, user content as parts
             msgs: list[ChatCompletionMessageParam] = [
                 {"role": "system", "content": SYSTEM_PROMPT},
             ]
             if context:
                 msgs.insert(1, {"role": "assistant", "content": context})
-            msgs.append({"role": "user", "content": clean_prompt})  # type: ignore[arg-type]
+            msgs.append({"role": "user", "content": openai_content})  # type: ignore[arg-type]
             stream_kwargs["input"] = msgs
+            
+            # Enhanced debug logging: show exact request structure being sent to OpenAI
+            try:
+                import json
+                # Log the user message content structure in detail
+                user_msg = msgs[-1] if msgs else None
+                if user_msg:
+                    user_content = user_msg.get("content")
+                    if isinstance(user_content, list):
+                        content_detail = []
+                        for idx, item in enumerate(user_content):
+                            if isinstance(item, dict):
+                                item_keys = list(item.keys())
+                                item_types = {k: type(v).__name__ for k, v in item.items()}
+                                # For file types, show first 100 chars of data URL
+                                if item.get("type") == "input_file" and "file_url" in item:
+                                    file_url = item["file_url"]
+                                    preview = file_url[:100] + "..." if len(file_url) > 100 else file_url
+                                    content_detail.append({
+                                        "index": idx,
+                                        "type": item.get("type"),
+                                        "keys": item_keys,
+                                        "value_types": item_types,
+                                        "file_url_preview": preview
+                                    })
+                                else:
+                                    content_detail.append({
+                                        "index": idx,
+                                        "type": item.get("type"),
+                                        "keys": item_keys,
+                                        "value_types": item_types
+                                    })
+                        dbg("openai_request_detail", {
+                            "total_messages": len(msgs),
+                            "user_content_type": "list",
+                            "user_content_items": len(user_content),
+                            "content_detail": content_detail
+                        })
+            except Exception as e:
+                dbg("openai_request_logging_error", str(e))
         else:
             # Text-only: send simple string input and use instructions for system prompt
             final_input = f"{context}\n\n{clean_prompt}" if context else clean_prompt  # type: ignore[str-bytes-safe]
@@ -338,7 +482,6 @@ def stream_ai_response(
                 elif ptype == "input_image":
                     image_url = part.get("image_url")
                     url = image_url.get("url") if isinstance(image_url, dict) else image_url
-                    detail = part.get("detail") or (image_url.get("detail") if isinstance(image_url, dict) else None) or "auto"
                     media_type = None
                     b64 = None
                     if isinstance(url, str) and url.startswith("data:"):
@@ -349,7 +492,6 @@ def stream_ai_response(
                         content_blocks.append({
                             "type": "image",
                             "source": {"type": "base64", "media_type": media_type, "data": b64},
-                            "detail": detail,
                         })
                 elif ptype == "input_pdf":
                     # Inline PDF for Anthropic => map to document block with base64
@@ -407,44 +549,165 @@ def stream_ai_response(
                         yield words
 
     elif model["provider"] == "google":
-        # Google Gemini (REST) via SSE streaming
-        # Text-only first pass; images/PDFs are not forwarded here.
+        # Google Gemini (REST) via SSE streaming with multimodal support
+        is_multimodal_gemini = isinstance(clean_prompt, list)
+        
         try:
-            dbg("gemini_build_request_start", {"model": model.get("id"), "has_context": bool(context), "has_tools": bool(tools), "has_urls": bool(urls), "request_id": request_id})
+            dbg("gemini_build_request_start", {
+                "model": model.get("id"),
+                "has_context": bool(context),
+                "has_tools": bool(tools),
+                "has_urls": bool(urls),
+                "is_multimodal": is_multimodal_gemini,
+                "request_id": request_id
+            })
         except Exception:
             pass
-        try:
-            final_text = f"{context}\n\n{clean_prompt}" if (context and isinstance(clean_prompt, str)) else (clean_prompt if isinstance(clean_prompt, str) else "")
-        except Exception:
-            final_text = clean_prompt if isinstance(clean_prompt, str) else ""
 
-        # Append URL list to guide the UrlContext tool
-        try:
-            if isinstance(urls, list) and urls:
-                safe_urls = [u for u in urls if isinstance(u, str) and u.startswith("http")]
-                if safe_urls:
-                    joined = ", ".join(safe_urls[:20])
-                    suffix = f"\n\nAlso consider these URLs: {joined}"
-                    final_text = (final_text or "") + suffix
-        except Exception:
-            pass
+        # Build parts array for Gemini API
+        parts: list[dict] = []
+        
+        if is_multimodal_gemini:
+            # Process multimodal content (text + images + PDFs)
+            image_count = 0
+            pdf_count = 0
+            text_parts = []
+            
+            try:
+                for part in clean_prompt:  # type: ignore[assignment]
+                    if not isinstance(part, dict):
+                        continue
+                    
+                    ptype = part.get("type")
+                    
+                    if ptype == "input_text":
+                        text_content = part.get("text", "")
+                        if text_content:
+                            text_parts.append(text_content)
+                    
+                    elif ptype == "input_image":
+                        # Convert to Gemini inline_data format
+                        image_url = part.get("image_url")
+                        url = image_url.get("url") if isinstance(image_url, dict) else image_url
+                        
+                        if isinstance(url, str) and url:
+                            try:
+                                # Extract base64 and media type from data URL
+                                if url.startswith("data:"):
+                                    b64, media_type = data_url_to_base64(url)
+                                    if b64 and media_type:
+                                        parts.append({
+                                            "inline_data": {
+                                                "mime_type": media_type,
+                                                "data": b64
+                                            }
+                                        })
+                                        image_count += 1
+                                elif url.startswith("https://"):
+                                    # Fetch and convert HTTPS URLs
+                                    b64, media_type = fetch_image_to_base64(url)
+                                    if b64 and media_type:
+                                        parts.append({
+                                            "inline_data": {
+                                                "mime_type": media_type,
+                                                "data": b64
+                                            }
+                                        })
+                                        image_count += 1
+                            except Exception as e:
+                                try:
+                                    dbg("gemini_image_conversion_error", {"error": str(e)})
+                                except Exception:
+                                    pass
+                    
+                    elif ptype == "input_pdf":
+                        # Inline PDF for Gemini => map to inline_data with application/pdf
+                        b64 = part.get("base64")
+                        if isinstance(b64, str) and b64:
+                            parts.append({
+                                "inline_data": {
+                                    "mime_type": "application/pdf",
+                                    "data": b64
+                                }
+                            })
+                            pdf_count += 1
+                            try:
+                                dbg("gemini_pdf_added", {"base64_length": len(b64)})
+                            except Exception:
+                                pass
+                
+                # Prepend context and text parts as a single text part
+                final_text_parts = []
+                if context:
+                    final_text_parts.append(context)
+                final_text_parts.extend(text_parts)
+                
+                if final_text_parts:
+                    combined_text = "\n\n".join(final_text_parts)
+                    # Append URL list to guide the UrlContext tool
+                    try:
+                        if isinstance(urls, list) and urls:
+                            safe_urls = [u for u in urls if isinstance(u, str) and u.startswith("http")]
+                            if safe_urls:
+                                joined = ", ".join(safe_urls[:20])
+                                combined_text += f"\n\nAlso consider these URLs: {joined}"
+                    except Exception:
+                        pass
+                    # Insert text at the beginning
+                    parts.insert(0, {"text": combined_text})
+                
+                try:
+                    dbg("gemini_multimodal_built", {
+                        "total_parts": len(parts),
+                        "images": image_count,
+                        "pdfs": pdf_count,
+                        "has_text": len(final_text_parts) > 0
+                    })
+                except Exception:
+                    pass
+            except Exception as e:
+                try:
+                    dbg("gemini_multimodal_error", {"error": str(e)})
+                except Exception:
+                    pass
+                # Fallback to empty text
+                parts = [{"text": ""}]
+        else:
+            # Text-only mode
+            try:
+                final_text = f"{context}\n\n{clean_prompt}" if (context and isinstance(clean_prompt, str)) else (clean_prompt if isinstance(clean_prompt, str) else "")
+            except Exception:
+                final_text = clean_prompt if isinstance(clean_prompt, str) else ""
+
+            # Append URL list to guide the UrlContext tool
+            try:
+                if isinstance(urls, list) and urls:
+                    safe_urls = [u for u in urls if isinstance(u, str) and u.startswith("http")]
+                    if safe_urls:
+                        joined = ", ".join(safe_urls[:20])
+                        suffix = f"\n\nAlso consider these URLs: {joined}"
+                        final_text = (final_text or "") + suffix
+            except Exception:
+                pass
+            
+            parts = [{"text": final_text or ""}]
 
         body = {
             "contents": [
                 {
                     "role": "user",
-                    "parts": [{"text": final_text or ""}],
+                    "parts": parts,
                 }
             ]
         }
 
-        # Tools mapping: web_search => googleSearch; urls present => urlContext
+        # Tools mapping: web_search => google_search; urls present => urlContext
         tools_payload: list[dict] = []
         try:
             if tools and models[model_id].get("supports_web_search"):
                 for t in tools:
                     if (isinstance(t, dict) and t.get("type") == "web_search") or (isinstance(t, str) and t == "web_search"):
-                        tools_payload.append({"googleSearch": {}})
+                        tools_payload.append({"google_search": {}})
                         break
         except Exception:
             pass
@@ -572,99 +835,106 @@ def stream_ai_response(
                 pass
 
     else:
-        # x.ai or other Chat Completions-compatible providers
-        # Build xAI-compatible content parts when multimodal
-        xai_user_content = None
+        # xAI using Responses API
+        # Build messages array for Responses API
         if is_multimodal and isinstance(clean_prompt, list):
+            # Build messages: system/context as plain strings, user content as parts
+            msgs: list[ChatCompletionMessageParam] = [
+                {"role": "system", "content": SYSTEM_PROMPT},
+            ]
+            if context:
+                msgs.insert(1, {"role": "assistant", "content": context})
+            
+            # Convert input_pdf parts to JPEG images for xAI (xAI doesn't support native PDF)
+            xai_content = []
+            pdf_count = 0
             try:
-                converted_parts = []
-                appended_images_from_pdf = 0
                 for part in clean_prompt:  # type: ignore[assignment]
                     if not isinstance(part, dict):
+                        xai_content.append(part)
                         continue
                     ptype = part.get("type")
-                    if ptype == "input_text":
-                        converted_parts.append({"type": "text", "text": part.get("text", "")})
-                    elif ptype == "input_image":
-                        image_url = part.get("image_url")
-                        url = image_url.get("url") if isinstance(image_url, dict) else image_url
-                        if isinstance(url, str) and url:
-                            detail = part.get("detail") or (image_url.get("detail") if isinstance(image_url, dict) else None) or "auto"
-                            converted_parts.append({
-                                "type": "image_url",
-                                "image_url": {"url": url, "detail": detail},
-                            })
-                    elif ptype == "input_pdf":
-                        # Convert PDF pages to inline JPEG data URLs for xAI
+                    if ptype == "input_pdf":
+                        # Convert PDF to JPEG images (one per page, max 8 pages at 144 DPI)
                         b64 = part.get("base64")
                         if isinstance(b64, str) and b64:
                             try:
                                 pdf_bytes = decode_base64_to_bytes(b64)
-                                page_images = pdf_bytes_to_page_images_jpeg_b64(pdf_bytes, max_pages=8, dpi=144)
-                                for pb in page_images:
-                                    converted_parts.append({
-                                        "type": "image_url",
-                                        "image_url": {"url": f"data:image/jpeg;base64,{pb}", "detail": part.get("detail") or "auto"},
+                                # Convert first 8 pages to JPEG at 144 DPI
+                                jpeg_images_b64 = pdf_bytes_to_page_images_jpeg_b64(pdf_bytes, max_pages=8, dpi=144)
+                                # Append each page as an image_url part
+                                for img_b64 in jpeg_images_b64:
+                                    xai_content.append({
+                                        "type": "input_image",
+                                        "image_url": f"data:image/jpeg;base64,{img_b64}"
                                     })
-                                    appended_images_from_pdf += 1
-                            except Exception:
-                                # If conversion fails, skip PDF for xAI to avoid hard failure
-                                pass
-                # Fallback to text-only if no valid parts
-                xai_user_content = converted_parts if converted_parts else [{"type": "text", "text": ""}]
-                try:
-                    dbg("xai_pdf_converted_images", {"count": appended_images_from_pdf})
-                except Exception:
-                    pass
-            except Exception:
-                # Safe fallback to empty text part on conversion errors
-                xai_user_content = [{"type": "text", "text": ""}]
+                                pdf_count += 1
+                                dbg("xai_pdf_to_images", {"pages_converted": len(jpeg_images_b64)})
+                            except Exception as e:
+                                dbg("xai_pdf_conversion_error", str(e))
+                    else:
+                        xai_content.append(part)
+                if pdf_count > 0:
+                    dbg("xai_pdf_conversion", {"count": pdf_count})
+            except Exception as e:
+                dbg("xai_pdf_conversion_error", str(e))
+                xai_content = clean_prompt  # type: ignore[assignment]
+            
+            msgs.append({"role": "user", "content": xai_content})  # type: ignore[arg-type]
+            stream_kwargs = {
+                "model": model["id"],
+                "input": msgs,
+            }
         else:
-            # Text-only path
-            xai_user_content = clean_prompt if isinstance(clean_prompt, str) else ""
-
-        # Determine if we should enable xAI Live Search based on tools
-        enable_live_search = False
+            # Text-only: send simple string input and use instructions for system prompt
+            final_input = f"{context}\n\n{clean_prompt}" if context else clean_prompt  # type: ignore[str-bytes-safe]
+            stream_kwargs = {
+                "model": model["id"],
+                "input": final_input,
+                "instructions": SYSTEM_PROMPT,
+            }
+        
+        # Enable xAI search tools (web_search + x_search) for Responses API
         try:
-            if tools:
+            if tools and models[model_id].get("supports_web_search"):
                 for t in tools:
                     if (isinstance(t, dict) and t.get("type") == "web_search") or (isinstance(t, str) and t == "web_search"):
-                        enable_live_search = True
+                        stream_kwargs["tools"] = [{"type": "web_search"}, {"type": "x_search"}]
                         break
         except Exception:
-            enable_live_search = False
+            pass
 
-        stream_kwargs = {
-            "model": model["id"],
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                *([{ "role": "assistant", "content": context }] if context else []),
-                {"role": "user", "content": xai_user_content},
-            ],
-        }
-        if enable_live_search:
-            stream_kwargs["search_parameters"] = {"mode": "auto"}
-
-        with ai.chat.completions.stream(**stream_kwargs) as stream:
+        # Use Responses API for xAI (same as OpenAI)
+        with ai.responses.stream(**stream_kwargs) as stream:
             for event in stream:
-                if event.type == "content.delta":
-                    buffer += event.delta
+                # The Responses API emits semantic events. We accumulate text deltas.
+                evt_type = getattr(event, "type", None)
+                if evt_type in ("response.output_text.delta", "output_text.delta", "response.delta", "message.delta"):
+                    delta_text = getattr(event, "delta", "") or getattr(event, "output_text", "") or ""
+                    buffer += delta_text
 
-                    if not ttft_logged and event.delta:
+                    if not ttft_logged and delta_text:
                         ttft_ms = int((time.time() - stream_start_ts) * 1000)
-                        dbg("TTFT (ChatCompletions)", f"{ttft_ms}ms")
+                        dbg("TTFT (xAI Responses)", f"{ttft_ms}ms")
                         ttft_logged = True
 
-                    # Let buffer fill up till we get some potential words
                     if len(buffer) >= min_buffer_length_for_manip:
                         words = buffer.split(" ")
-                        # Hold onto last word; it could be incomplete.
                         last_word = words.pop() or ""
                         buffer = last_word
-                        if words:
+                        if words and any(w.strip() for w in words):
                             yield words
-                elif event.type in ("error", "response.error"):
+                elif evt_type in ("response.error", "error"):
+                    # Bubble up errors gracefully by raising after loop ends
                     raise RuntimeError(getattr(event, "error", "stream error"))
+                elif evt_type in ("response.completed", "completed"):
+                    # Completion marker; we'll flush remaining buffer after loop
+                    pass
+            # Ensure we read to completion for responses.stream
+            try:
+                stream.until_done()
+            except Exception:
+                pass
 
     # Consume last of buffer
     words = buffer.split(" ")
@@ -719,9 +989,42 @@ def get_ai_response(
                 create_kwargs["instructions"] = system_text
         else:
             # Fallback: forward messages array directly (e.g., multimodal parts)
+            # Convert input_pdf to input_file for any multimodal content
+            converted_msgs = []
+            try:
+                for msg in msgs:
+                    if not isinstance(msg, dict):
+                        converted_msgs.append(msg)
+                        continue
+                    content = msg.get("content")
+                    if isinstance(content, list):
+                        # Convert PDF parts in content array
+                        converted_content = []
+                        for part in content:
+                            if isinstance(part, dict) and part.get("type") == "input_pdf":
+                                b64 = part.get("base64")
+                                if isinstance(b64, str) and b64:
+                                    data_url = f"data:application/pdf;base64,{b64}"
+                                    file_part = {"type": "input_file", "file_data": data_url}
+                                    file_name = part.get("file_name")
+                                    if file_name:
+                                        file_part["filename"] = file_name
+                                    else:
+                                        file_part["filename"] = "document.pdf"
+                                    converted_content.append(file_part)
+                                else:
+                                    converted_content.append(part)
+                            else:
+                                converted_content.append(part)
+                        converted_msgs.append({**msg, "content": converted_content})
+                    else:
+                        converted_msgs.append(msg)
+            except Exception:
+                converted_msgs = msgs
+            
             create_kwargs = {
                 "model": model["id"],
-                "input": msgs,
+                "input": converted_msgs,
             }
         try:
             if tools and models[model_id].get("supports_web_search"):
@@ -747,22 +1050,109 @@ def get_ai_response(
             except Exception:
                 pass
     elif model["provider"] == "xai":
-        # xAI Chat Completions (non-streaming)
-        xai_kwargs = {
-            "model": model["id"],
-            "messages": messages,
-        }
+        # xAI Responses API (same as OpenAI provider)
+        # Convert to string input + instructions when all contents are plain text
+        msgs = list(messages)
+        can_flatten = True
+        system_text = None
+        context_text = None
+        user_chunks: list[str] = []
+        for m in msgs:
+            role = m.get("role")  # type: ignore[assignment]
+            content = m.get("content")  # type: ignore[assignment]
+            if isinstance(content, str):
+                if role == "system":
+                    system_text = content
+                elif role == "assistant":
+                    context_text = content
+                elif role == "user":
+                    user_chunks.append(content)
+                else:
+                    user_chunks.append(content)
+            else:
+                can_flatten = False
+                break
+
+        if can_flatten and user_chunks:
+            combined_user = "\n\n".join(user_chunks)
+            final_input = f"{context_text}\n\n{combined_user}" if context_text else combined_user
+            create_kwargs = {
+                "model": model["id"],
+                "input": final_input,
+            }
+            if system_text:
+                create_kwargs["instructions"] = system_text
+        else:
+            # Fallback: forward messages array directly (e.g., multimodal parts)
+            # Convert input_pdf parts to JPEG images for xAI
+            converted_msgs = []
+            try:
+                for msg in msgs:
+                    if not isinstance(msg, dict):
+                        converted_msgs.append(msg)
+                        continue
+                    content = msg.get("content")
+                    if isinstance(content, list):
+                        # Convert PDF parts in content array
+                        converted_content = []
+                        for part in content:
+                            if isinstance(part, dict) and part.get("type") == "input_pdf":
+                                b64 = part.get("base64")
+                                if isinstance(b64, str) and b64:
+                                    try:
+                                        pdf_bytes = decode_base64_to_bytes(b64)
+                                        # Convert first 8 pages to JPEG at 144 DPI
+                                        jpeg_images_b64 = pdf_bytes_to_page_images_jpeg_b64(pdf_bytes, max_pages=8, dpi=144)
+                                        # Append each page as an input_image part
+                                        for img_b64 in jpeg_images_b64:
+                                            converted_content.append({
+                                                "type": "input_image",
+                                                "image_url": f"data:image/jpeg;base64,{img_b64}"
+                                            })
+                                        dbg("xai_pdf_to_images_nonstream", {"pages_converted": len(jpeg_images_b64)})
+                                    except Exception as e:
+                                        dbg("xai_pdf_conversion_error_nonstream", str(e))
+                                else:
+                                    converted_content.append(part)
+                            else:
+                                converted_content.append(part)
+                        converted_msgs.append({**msg, "content": converted_content})
+                    else:
+                        converted_msgs.append(msg)
+            except Exception:
+                converted_msgs = msgs
+            
+            create_kwargs = {
+                "model": model["id"],
+                "input": converted_msgs,
+            }
+        # Enable xAI search tools (web_search + x_search) for Responses API
         try:
-            if tools:
+            if tools and models[model_id].get("supports_web_search"):
                 for t in tools:
                     if (isinstance(t, dict) and t.get("type") == "web_search") or (isinstance(t, str) and t == "web_search"):
-                        xai_kwargs["search_parameters"] = {"mode": "auto"}
+                        create_kwargs["tools"] = [{"type": "web_search"}, {"type": "x_search"}]
                         break
         except Exception:
             pass
 
-        completion = ai.chat.completions.create(**xai_kwargs)
-        response_text = completion.choices[0].message.content
+        response = ai.responses.create(**create_kwargs)
+        # SDK helper to extract concatenated text
+        response_text = getattr(response, "output_text", None) or ""
+        if not response_text:
+            # Fallback: try to read first output message text
+            try:
+                for item in getattr(response, "output", []) or []:
+                    if getattr(item, "type", None) == "message":
+                        for content in getattr(item, "content", []) or []:
+                            if getattr(content, "type", None) == "output_text":
+                                response_text = getattr(content, "text", "")
+                                if response_text:
+                                    break
+                        if response_text:
+                            break
+            except Exception:
+                pass
     elif model["provider"] == "google":
         # Google Gemini non-streaming via REST generateContent
         try:

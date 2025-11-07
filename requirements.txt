@@ -3,6 +3,8 @@ flask-cors==6.0.1
 Gunicorn==23.0.0
 openai==1.99.9
 presidio_analyzer==2.2.359
+presidio_anonymizer==2.2.359
+presidio_image_redactor==0.0.66
 httpx==0.25.2
 requests==2.31.0
 stripe==11.1.0
@@ -11,4 +13,7 @@ python-dotenv==1.1.1
 web3==7.13.0
 tiktoken==0.11.0
 anthropic==0.37.0
-pymupdf==1.24.10
+pymupdf==1.26.5
+Pillow==10.4.0
+spacy==3.7.6
+pytesseract==0.3.13

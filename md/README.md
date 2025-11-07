@@ -100,6 +100,25 @@ for await (const event of response) {
 - Placeholders are merged and tracked per chat, allowing deterministic reinsertion of PII after responses.
 - Title (`generate_title`) and summary (`generate_summary`) helpers reuse the same provider abstraction but swap model IDs for best latency/cost trade-offs.
 
+#### Presidio configuration
+- Install extras:
+  - `pip install presidio-anonymizer presidio-image-redactor pillow`
+  - spaCy model: `python -m spacy download en_core_web_lg`
+- Env flags:
+  - `PII_SCORE_THRESHOLD` (default `0.35`; range `0.0–1.0`; lower = more aggressive, higher = stricter)
+  - `PII_ENTITIES` (comma-separated allowlist to restrict detection, e.g. `PERSON,EMAIL_ADDRESS,PHONE_NUMBER`)
+  - `PII_IMAGE_REDACTION` (`1` = ON, `0`/unset = OFF; enables OCR-based redaction for images)
+  - `PII_JSON_MODE` (`1` = ON; anonymize only string values inside JSON while preserving structure)
+  - `PII_STYLE` (`placeholders` | `labels`): text style for anonymization; media is masked (overlay reserved for future)
+
+Notes:
+- PDF redaction is always enforced server-side using the same Presidio pipeline (text layer first, raster fallback). Use the variables above to tune detection sensitivity and output style.
+- Ensure spaCy model and OCR are available: `en_core_web_lg` for Presidio (spaCy), and Tesseract for OCR-based image redaction when enabled.
+- Image redaction applies to both `data:` and `https:` URLs; `https:` images are fetched server-side and converted to `data:` after redaction.
+- PDF redaction attempts text-layer redactions first; on failure, it rasterizes pages, redacts images, and rebuilds a PDF.
+- If a redaction step fails, the original media is passed through to avoid blocking requests.
+
+
 ## 🧪 Local Development
 1. **Python environment**
    ```bash

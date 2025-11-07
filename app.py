@@ -2,6 +2,7 @@ import json
 import os
 import time
 from functools import wraps
+import shutil
 import logging
 
 from flask import (
@@ -119,7 +120,7 @@ def create_app():
         app,
         origins=allowed_origins,
         methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["Content-Type", "Authorization", "X-Request-Id"],
+        allow_headers=["Content-Type", "Authorization", "X-Request-Id", "Cache-Control"],
         expose_headers=["X-Accel-Buffering", "Cache-Control", "X-Error-Code", "X-Error-Details"],
         supports_credentials=False,
         send_wildcard=False,
@@ -128,6 +129,28 @@ def create_app():
 
     with app.app_context():
         setup_pinata()
+    # Presidio dependency checks (spaCy model and Tesseract OCR)
+    try:
+        pres_deps = {
+            "spacy_model": False,
+            "tesseract": False,
+        }
+        # spaCy model
+        try:
+            import spacy  # type: ignore
+            try:
+                spacy.load("en_core_web_lg")
+                pres_deps["spacy_model"] = True
+            except Exception:
+                pres_deps["spacy_model"] = False
+        except Exception:
+            pres_deps["spacy_model"] = False
+        # Tesseract available on PATH
+        pres_deps["tesseract"] = bool(shutil.which("tesseract"))
+        dbg("presidio_deps", pres_deps)
+        app.config["PRESIDIO_DEPS"] = pres_deps
+    except Exception:
+        app.config["PRESIDIO_DEPS"] = {"spacy_model": False, "tesseract": False}
     # Basic request timing for visibility
     @app.before_request
     def _req_timing_start():
@@ -227,13 +250,25 @@ def create_app():
         """Serve the network hardening playbook documentation"""
         return send_file("network-hardening-playbook.md", mimetype="text/markdown")
 
+    @app.get("/health/presidio")
+    def health_presidio():
+        """Report availability of spaCy model and Tesseract for PII redaction."""
+        try:
+            deps = app.config.get("PRESIDIO_DEPS") or {"spacy_model": False, "tesseract": False}
+            return {
+                "spacyModel": bool(deps.get("spacy_model")),
+                "tesseract": bool(deps.get("tesseract")),
+            }, 200
+        except Exception:
+            return {"spacyModel": False, "tesseract": False}, 200
+
     # =========================================================================
     # region User
     # =========================================================================
 
     @app.get("/user-hash")
     @proper_casings
-    def get_uh():
+    def get_uh(*args, **kwargs):
         wallet_address = request.args.get("walletAddress")
         message = request.args.get("message")
         signature = request.args.get("signature")
@@ -245,9 +280,22 @@ def create_app():
         ):
             return {"error": "Missing or invalid parameters."}, 400
 
+        # Debug logging
+        dbg("[AUTH] Verifying signature", {
+            "wallet": wallet_address,
+            "message": message,
+            "sig_length": len(signature),
+            "sig_preview": signature[:66] + "..." if len(signature) > 66 else signature,
+            "sig_ending": "..." + signature[-66:] if len(signature) > 66 else signature
+        })
+
         is_verified = verify_signature(message, signature, wallet_address)
 
         if not is_verified:
+            dbg("[AUTH] ❌ Verification failed", {
+                "wallet": wallet_address,
+                "sig_length": len(signature)
+            })
             return {"error": "Failed to verify."}, 403
 
         user_hash = salt_wallet_address(wallet_address)
@@ -286,7 +334,15 @@ def create_app():
                     model_id,
                 )
 
-        return {"user": public_user}, 200
+        resp = Response(
+            json.dumps({"user": public_user}),
+            mimetype="application/json"
+        )
+        # Prevent caching of sensitive user data
+        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private, max-age=0"
+        resp.headers["Pragma"] = "no-cache"
+        resp.headers["Expires"] = "0"
+        return resp, 200
 
     # =========================================================================
     # region Chat
@@ -521,13 +577,71 @@ def create_app():
 
         pii_parameters: dict[str, str] = chat.get("pii_parameters") or {}
 
-        # Attempt anonymization; fall back safely on failure
+        # Attempt anonymization; JSON-preserving mode (optional) or classic placeholder mode
+        clean_prompt = user_message_content
+        new_pii_parameters: dict[str, str] = {}
+        used_json_presidio = False
+        t_an0 = time.time()
         try:
-            t_an0 = time.time()
-            analysis = anonymize_prompt(user_message_content)
-            clean_prompt = analysis.get("clean_prompt", user_message_content)
-            new_pii_parameters = analysis.get("pii_parameters", {}) or {}
-            dbg("/prompt phase", "anonymize_ms", int((time.time() - t_an0) * 1000))
+            dbg(
+                "privacy_step",
+                {
+                    "step": "prompt_privacy_begin",
+                    "json_mode_enabled": os.environ.get("PII_JSON_MODE", "0") == "1",
+                    "no_pii_redaction": no_pii_redaction,
+                },
+            )
+        except Exception:
+            pass
+        try:
+            if not no_pii_redaction and os.environ.get("PII_JSON_MODE", "0") == "1":
+                try:
+                    obj = json.loads(user_message_content)
+                except Exception:
+                    obj = None
+                if obj is not None:
+                    try:
+                        from utils import anonymize_json_strings
+                        ents_env = os.environ.get("PII_ENTITIES")
+                        entities = [e.strip() for e in ents_env.split(",")] if isinstance(ents_env, str) and ents_env.strip() else None
+                        try:
+                            st_env = os.environ.get("PII_SCORE_THRESHOLD")
+                            st_val = float(st_env) if st_env is not None else None
+                        except Exception:
+                            st_val = None
+                        red = anonymize_json_strings(obj, entities=entities, score_threshold=st_val)
+                        clean_prompt = json.dumps(red, ensure_ascii=False)
+                        new_pii_parameters = {}
+                        used_json_presidio = True
+                        try:
+                            dbg(
+                                "privacy_step",
+                                {
+                                    "step": "prompt_privacy_json_mode_complete",
+                                    "elapsed_ms": int((time.time() - t_an0) * 1000),
+                                },
+                            )
+                        except Exception:
+                            pass
+                    except Exception as e:
+                        dbg("anonymize_json_strings failed", e)
+                        used_json_presidio = False
+            if not used_json_presidio and not no_pii_redaction:
+                t_an_text = time.time()
+                analysis = anonymize_prompt(user_message_content)
+                clean_prompt = analysis.get("clean_prompt", user_message_content)
+                new_pii_parameters = analysis.get("pii_parameters", {}) or {}
+                try:
+                    dbg(
+                        "privacy_step",
+                        {
+                            "step": "prompt_privacy_placeholder_mode_complete",
+                            "elapsed_ms": int((time.time() - t_an_text) * 1000),
+                            "placeholders_created": len(new_pii_parameters),
+                        },
+                    )
+                except Exception:
+                    pass
         except Exception as e:
             dbg("anonymize_prompt failed", e)
             clean_prompt = user_message_content
@@ -690,6 +804,40 @@ def create_app():
                 elif isinstance(t, str):
                     normalized_tools.append({"type": t})
 
+        # Optionally redact PII inside data: images if enabled
+        try:
+            PII_IMAGE_REDACTION = os.environ.get("PII_IMAGE_REDACTION", "0") == "1"
+            PII_STYLE = os.environ.get("PII_STYLE", "placeholders")
+            if PII_IMAGE_REDACTION and isinstance(images, list) and images:
+                from utils import data_url_to_base64, parts_to_data_url, redact_image_with_style, fetch_image_to_base64
+                redacted_images = []
+                for img in images:
+                    if not isinstance(img, dict):
+                        redacted_images.append(img)
+                        continue
+                    url = img.get("url")
+                    if isinstance(url, str):
+                        if url.startswith("data:"):
+                            b64, media_type = data_url_to_base64(url)
+                            if b64 and media_type and media_type in ("image/png", "image/jpeg", "image/jpg"):
+                                try:
+                                    rb64 = redact_image_with_style(b64, style=PII_STYLE)
+                                    img = {**img, "url": parts_to_data_url(media_type, rb64)}
+                                except Exception:
+                                    pass
+                        elif url.startswith("https://"):
+                            try:
+                                b64, media_type = fetch_image_to_base64(url)
+                                if b64 and media_type and media_type in ("image/png", "image/jpeg", "image/jpg"):
+                                    rb64 = redact_image_with_style(b64, style=PII_STYLE)
+                                    img = {**img, "url": parts_to_data_url(media_type, rb64)}
+                            except Exception:
+                                pass
+                    redacted_images.append(img)
+                images = redacted_images
+        except Exception:
+            pass
+
         # Build multimodal content parts when images provided; will augment with PDFs below
         content_for_model = clean_prompt
         if isinstance(images, list) and images:
@@ -716,26 +864,14 @@ def create_app():
                 "count": (len(pdfs) if isinstance(pdfs, list) else 0),
                 "provider": provider,
             })
-            # Early guard: OpenAI does not accept inline PDFs in this code path
-            if pdfs is not None and isinstance(pdfs, list) and len(pdfs) > 0 and provider == "openai":
-                return log_and_return_error(
-                    "OpenAI requires attachmentIds via /files/upload; switch to claude-sonnet-4-5 or grok-4",
-                    code="MODEL_NOT_PDF_CAPABLE",
-                )
-            if pdfs is not None and provider not in ("anthropic", "xai", "openai"):
+            # OpenAI now supports inline PDFs via input_file format (converted in ai_functions.py)
+            if pdfs is not None and provider not in ("anthropic", "xai", "openai", "google"):
                 return log_and_return_error(
                     "model does not support pdfs",
                     code="MODEL_NOT_PDF_CAPABLE",
                     extra={"modelId": model_id, "provider": provider},
                 )
 
-            # Retain legacy guard for completeness (should be caught by early guard)
-            if pdfs is not None and provider == "openai" and isinstance(pdfs, list) and len(pdfs) > 0:
-                dbg("pdfs_rejected_openai_inline", {"count": len(pdfs)})
-                return log_and_return_error(
-                    "OpenAI requires attachmentIds via /files/upload; switch to claude-sonnet-4-5 or grok-4",
-                    code="MODEL_NOT_PDF_CAPABLE",
-                )
 
             # Basic shape validation
             if pdfs is not None:
@@ -814,6 +950,17 @@ def create_app():
                                 code="PDF_TOO_MANY_PAGES",
                                 extra={"max": 100, "estimated": est_pages},
                             )
+                    if provider == "google":
+                        # Gemini has a 20MB total request limit; base64 adds ~33% overhead
+                        # Enforce ~15MB raw PDF limit to stay within bounds
+                        if size_b > 15 * 1024 * 1024:
+                            dbg("pdfs_gemini_too_large", {"sizeBytes": size_b})
+                            return log_and_return_error(
+                                "pdf too large for gemini",
+                                code="PDF_TOO_LARGE",
+                                extra={"limitBytes": 15 * 1024 * 1024},
+                                status=413,
+                            )
                 # Also respect request cap (app MAX_CONTENT_LENGTH is higher now)
                 if total_bytes > 35 * 1024 * 1024:
                     dbg("pdfs_combined_too_large", {"totalBytes": total_bytes})
@@ -828,6 +975,32 @@ def create_app():
                     dbg("pdfs_diag", pdfs_diag)
                 except Exception:
                     pass
+
+                # Always apply PDF redaction before use
+                try:
+                    PII_STYLE = os.environ.get("PII_STYLE", "placeholders")
+                    if isinstance(pdfs, list) and pdfs:
+                        from utils import redact_pdf_base64
+                        redacted_list = []
+                        for item in pdfs:
+                            if not isinstance(item, dict):
+                                redacted_list.append(item)
+                                continue
+                            b64v = item.get("base64") or item.get("base_64")
+                            if isinstance(b64v, str) and b64v:
+                                try:
+                                    rb = redact_pdf_base64(b64v, style=PII_STYLE)
+                                    # Preserve original key casing if present
+                                    if "base64" in item:
+                                        item = {**item, "base64": rb}
+                                    else:
+                                        item = {**item, "base_64": rb}
+                                except Exception:
+                                    pass
+                            redacted_list.append(item)
+                        pdfs = redacted_list
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -836,7 +1009,7 @@ def create_app():
             model_info = models.get(model_id, {})
             provider = model_info.get("provider")
             if isinstance(pdfs, list) and pdfs:
-                if provider in ("anthropic", "xai"):
+                if provider in ("anthropic", "xai", "openai", "google"):
                     # Ensure we are in multimodal parts form
                     if not isinstance(content_for_model, list):
                         content_for_model = [{"type": "input_text", "text": clean_prompt}]
@@ -847,10 +1020,17 @@ def create_app():
                             b64 = item.get("base_64")
                         if isinstance(b64, str) and b64:
                             # Add as provider-agnostic pdf part; downstream mapper will translate
-                            content_for_model.append({"type": "input_pdf", "base64": b64})
+                            # OpenAI: converted to input_file in ai_functions.py
+                            # Anthropic: converted to document block in ai_functions.py
+                            # xAI: converted to JPEG images in ai_functions.py
+                            # Google: converted to inline_data in ai_functions.py
+                            pdf_part = {"type": "input_pdf", "base64": b64}
+                            file_name = item.get("file_name")
+                            if file_name:
+                                pdf_part["file_name"] = file_name
+                            content_for_model.append(pdf_part)
                             appended += 1
                     dbg("pdfs_appended_parts", {"appended": appended, "provider": provider})
-                # OpenAI path handled via attachmentIds only
         except Exception:
             pass
 
@@ -1162,11 +1342,26 @@ def create_app():
 
     @app.get("/chat")
     @proper_casings
-    def get_c():
+    def get_c(*args, **kwargs):
         user_id = request.args.get("userId")
         chat_id = request.args.get("chatId")
-        (chat, _) = get_chat(user_id, chat_id)
-        return chat
+        dbg(f"💬 GET /chat called for user_id={user_id}, chat_id={chat_id}")
+        try:
+            (chat, _) = get_chat(user_id, chat_id)
+            message_count = len(chat.get("messages", [])) if isinstance(chat, dict) else 0
+            dbg(f"💬 GET /chat returning chat with {message_count} messages for user_id={user_id}, chat_id={chat_id}")
+            resp = Response(
+                json.dumps(chat),
+                mimetype="application/json"
+            )
+            # Prevent caching of sensitive chat data
+            resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private, max-age=0"
+            resp.headers["Pragma"] = "no-cache"
+            resp.headers["Expires"] = "0"
+            return resp
+        except Exception as e:
+            dbg(f"❌ GET /chat failed for user_id={user_id}, chat_id={chat_id}: {e}")
+            raise
 
     @app.delete("/chat")
     @proper_casings
@@ -1188,10 +1383,25 @@ def create_app():
         return "", 204
 
     @app.get("/chat-history")
-    @proper_casings
     def get_ch():
         user_id = request.args.get("userId")
-        return get_chat_history(user_id)
+        dbg(f"📚 GET /chat-history called for user_id={user_id}")
+        try:
+            chat_history = get_chat_history(user_id)
+            chat_count = len(chat_history) if isinstance(chat_history, list) else 0
+            dbg(f"📚 GET /chat-history returning {chat_count} chats for user_id={user_id}")
+            resp = Response(
+                json.dumps(chat_history),
+                mimetype="application/json"
+            )
+            # Prevent caching of sensitive chat history data
+            resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private, max-age=0"
+            resp.headers["Pragma"] = "no-cache"
+            resp.headers["Expires"] = "0"
+            return resp
+        except Exception as e:
+            dbg(f"❌ GET /chat-history failed for user_id={user_id}: {e}")
+            raise
 
     # @app.patch("/chat-history")
     # def patch_ch():
@@ -1326,6 +1536,23 @@ def create_app():
         except Exception as e:
             return {"error": str(e)}, 400
 
+    def validate_redirect_url(url: str) -> bool:
+        """Validate redirect URL for security (prevent open redirect vulnerabilities)"""
+        if not url or not isinstance(url, str):
+            return False
+        
+        # Allow these URL schemes/patterns
+        allowed_patterns = [
+            "pryvapp://",
+            "pryv://",
+            "https://pryv.xyz",
+            "https://app.pryv.xyz",
+            "http://127.0.0.1",  # localhost for testing
+            "http://localhost",
+        ]
+        
+        return any(url.startswith(pattern) for pattern in allowed_patterns)
+
     @app.post("/stripe/create-checkout-session")
     def create_checkout_session():
         """Create a Stripe checkout session securely on the server"""
@@ -1367,18 +1594,35 @@ def create_app():
                     "valid_price_ids": prices,
                 }, 400
 
-            # Create checkout session with Stripe - LOCALHOST SUCCESS FIRST
+            # Handle custom redirect URLs (for mobile deep linking)
+            custom_success_url = json_data.get("successRedirect")
+            custom_cancel_url = json_data.get("cancelRedirect")
+            
+            # Validate custom URLs if provided
+            if custom_success_url and not validate_redirect_url(custom_success_url):
+                dbg_stripe(f"❌ Invalid success redirect URL: {custom_success_url}")
+                return {"error": "Invalid successRedirect URL"}, 400
+            
+            if custom_cancel_url and not validate_redirect_url(custom_cancel_url):
+                dbg_stripe(f"❌ Invalid cancel redirect URL: {custom_cancel_url}")
+                return {"error": "Invalid cancelRedirect URL"}, 400
+            
+            # Use custom URLs if provided, otherwise use defaults
+            success_url = custom_success_url or f"{request.host_url}success?session_id={{CHECKOUT_SESSION_ID}}"
+            cancel_url = custom_cancel_url or "https://pryv.xyz/chat?payment=cancelled"
+            
+            # Create checkout session with Stripe
             session_data = {
                 "payment_method_types[0]": "card",
                 "line_items[0][price]": requested_price,
                 "line_items[0][quantity]": "1",
                 "mode": "subscription",
-                "success_url": f"{request.host_url}success?session_id={{CHECKOUT_SESSION_ID}}",
-                "cancel_url": "https://pryv.xyz/chat?payment=cancelled",
+                "success_url": success_url,
+                "cancel_url": cancel_url,
                 "metadata[user_id]": json_data["userId"],
             }
 
-            dbg_stripe(f"📤 Sending request to Stripe with redirects to pryv.xyz")
+            dbg_stripe(f"📤 Sending request to Stripe (success: {success_url[:50]}...)")
 
             response = stripe_httpx.post(
                 f"{STRIPE_API_BASE}/checkout/sessions", data=session_data
@@ -1405,6 +1649,82 @@ def create_app():
     @app.post("/api/subscribe")
     def api_subscribe_alias():
         return create_checkout_session()
+
+    # Mobile app endpoints - accept walletAddress instead of userId
+    @app.get("/api/mobile/subscription-status")
+    def mobile_subscription_status():
+        """Mobile-friendly subscription status check (accepts walletAddress)"""
+        wallet_address = request.args.get("walletAddress")
+        
+        if not wallet_address:
+            return {"error": "walletAddress is required."}, 400
+        
+        # Normalize and convert to hashed user ID (same as desktop)
+        wallet_address = wallet_address.lower()
+        user_id = salt_wallet_address(wallet_address)
+        
+        dbg_stripe(f"🔍 Mobile subscription status check for wallet: {wallet_address} -> user_id: {user_id[:16]}...")
+        
+        try:
+            status = check_user_has_active_subscription(user_id)
+            dbg_stripe(f"✅ Mobile status result: {status}")
+            return status, 200
+        except Exception as e:
+            dbg_stripe(f"❌ Mobile status check error: {str(e)}")
+            return {"error": str(e)}, 400
+
+    @app.post("/api/mobile/subscribe-simple")
+    def mobile_subscribe_simple():
+        """Mobile-friendly checkout session creation (accepts walletAddress)
+        
+        Accepts optional successRedirect and cancelRedirect for deep linking to mobile app.
+        Example: {"walletAddress": "0x...", "tier": "basic", 
+                  "successRedirect": "pryvapp://payment/success?session_id={CHECKOUT_SESSION_ID}",
+                  "cancelRedirect": "pryvapp://chat"}
+        """
+        json_data = request.get_json(silent=True) or {}
+        wallet_address = json_data.get("walletAddress")
+        tier = json_data.get("tier", "basic")  # Default to basic tier
+        
+        dbg_stripe(f"🛒 Mobile checkout for wallet: {wallet_address}, tier: {tier}")
+        
+        if not wallet_address:
+            return {"error": "walletAddress is required."}, 400
+        
+        # Normalize and convert to hashed user ID (same as desktop)
+        wallet_address = wallet_address.lower()
+        user_id = salt_wallet_address(wallet_address)
+        
+        dbg_stripe(f"🔑 Converted wallet to user_id: {user_id[:16]}...")
+        
+        # Convert mobile format to server format
+        server_request = {
+            "userId": user_id,  # Use hashed user ID, not raw wallet
+            "tier": tier
+        }
+        
+        # If priceId provided, use it directly
+        if "priceId" in json_data:
+            server_request["priceId"] = json_data["priceId"]
+        
+        # Pass through custom redirect URLs for mobile deep linking
+        if "successRedirect" in json_data:
+            server_request["successRedirect"] = json_data["successRedirect"]
+            dbg_stripe(f"📱 Using custom success redirect: {json_data['successRedirect'][:50]}...")
+        
+        if "cancelRedirect" in json_data:
+            server_request["cancelRedirect"] = json_data["cancelRedirect"]
+            dbg_stripe(f"📱 Using custom cancel redirect: {json_data['cancelRedirect'][:50]}...")
+        
+        # Temporarily replace request data
+        original_json = request.get_json
+        request.get_json = lambda silent=True: server_request
+        
+        try:
+            result = create_checkout_session()
+            return result
+        finally:
+            request.get_json = original_json
 
     @app.get("/success")
     def checkout_success():
@@ -2262,14 +2582,14 @@ def proper_casings(func):
     """
 
     @wraps(func)
-    def wrapper():
+    def wrapper(*args, **kwargs):
         json_data = None
         if request.content_type == "application/json":
             json_data = request.get_json(silent=True) or {}
             json_data = snakeize_json(json_data)
-            result = func(json_data)
+            result = func(json_data, *args, **kwargs)
         else:
-            result = func()
+            result = func(*args, **kwargs)
 
         if isinstance(result, tuple):
             (data, status_code) = result

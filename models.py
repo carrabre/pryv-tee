@@ -69,6 +69,8 @@ models: dict[ModelId, Model] = {
         "api_key": XAI_API_KEY,
         "input_price": 3,
         "output_price": 15,
+        # NOTE: grok-3 does not support Responses API search tools
+        # Only reasoning models (grok-4, grok-4-fast-reasoning) support search tools
         "supports_web_search": False,
     },
     "grok-4": {
@@ -80,6 +82,7 @@ models: dict[ModelId, Model] = {
         "api_key": XAI_API_KEY,
         "input_price": 3,
         "output_price": 15,
+        # Search tools enabled via Responses API: [{"type": "web_search"}, {"type": "x_search"}]
         "supports_web_search": True,
     },
     "grok-4-fast-reasoning": {
@@ -91,10 +94,14 @@ models: dict[ModelId, Model] = {
         "api_key": XAI_API_KEY,
         "input_price": 3,
         "output_price": 15,
+        # Search tools enabled via Responses API: [{"type": "web_search"}, {"type": "x_search"}]
         "supports_web_search": True,
     },
     "claude-sonnet-4-5": {
-        "id": "claude-sonnet-4-5",
+        # NOTE: Update this ID to match Anthropic's latest model
+        # Check https://docs.anthropic.com/en/docs/about-claude/models
+        # Common IDs: claude-3-7-sonnet-20250219, claude-3-5-sonnet-20241022
+        "id": "claude-3-7-sonnet-20250219",
         "name": "Claude Sonnet 4.5",
         "description": "Anthropic Sonnet 4.5 (web search + vision)",
         "provider": "anthropic",

@@ -1,0 +1,962 @@
+# Frontend API Guide
+
+> **Audience**: Frontend developers integrating with the Pryv TEE server  
+> **Last Updated**: November 2025
+
+This guide explains how to pass images, PDFs, and trigger web search for each AI model through the `/prompt` API endpoint.
+
+---
+
+## 📋 Table of Contents
+
+1. [Quick Reference](#quick-reference)
+2. [Images API](#images-api)
+3. [PDFs API](#pdfs-api)
+4. [Web Search API](#web-search-api)
+5. [Complete Examples](#complete-examples)
+6. [Error Handling](#error-handling)
+
+---
+
+## Quick Reference
+
+### Model Capabilities Matrix
+
+| Model ID | Provider | Images | PDFs | Web Search | Notes |
+|----------|----------|--------|------|------------|-------|
+| `gpt-5` | OpenAI | ✅ | ❌* | ✅ | *Use `attachmentIds` for PDFs (not yet available) |
+| `gpt-5-pro` | OpenAI | ✅ | ❌* | ✅ | *Use `attachmentIds` for PDFs (not yet available) |
+| `grok-3` | xAI | ✅ | ✅** | ❌ | **Converts PDFs to images (8 pages max) |
+| `grok-4` | xAI | ✅ | ✅** | ✅ | **Converts PDFs to images (8 pages max) |
+| `grok-4-fast-reasoning` | xAI | ✅ | ✅** | ✅ | **Converts PDFs to images (8 pages max) |
+| `claude-sonnet-4-5` | Anthropic | ✅ | ✅ | ✅ | Native PDF support (best for PDFs) |
+| `gemini-2.5-pro` | Google | ✅ | ❌ | ✅ | Supports URL grounding |
+| `gemini-2.5-flash` | Google | ✅ | ❌ | ✅ | Supports URL grounding |
+
+### Base API Endpoint
+
+```
+POST /prompt
+Content-Type: application/json
+```
+
+All requests use **camelCase** in JSON. The server automatically normalizes to snake_case internally.
+
+---
+
+## Images API
+
+### Supported Models
+
+✅ **All models support images**: OpenAI, xAI, Anthropic, and Google Gemini
+
+### Request Format
+
+```typescript
+interface ImageRequest {
+  message: {
+    id: string;
+    content: string;
+    role: "user";
+    createdAt: number;
+  };
+  modelId: string;
+  userId: string;
+  chatId: string;
+  images?: Array<{
+    url: string;        // data: or https: URLs
+    detail?: "low" | "high" | "auto";  // Default: "auto"
+  }>;
+  context?: string;     // Optional chat history
+  noSave?: boolean;     // Optional: don't persist to IPFS
+}
+```
+
+### Image Constraints
+
+| Constraint | Limit | Notes |
+|------------|-------|-------|
+| **Max images per request** | 5 | Server enforces this limit |
+| **URL schemes** | `data:` or `https:` | No `http:`, `file:`, or `blob:` URLs |
+| **Data URI size** | ~1.5 MiB decoded | Per image |
+| **HTTPS URL length** | 8,192 characters | Per URL |
+| **Overall request size** | < 2 MiB | Total payload including all data |
+
+### Detail Levels
+
+- `"auto"` (default) - Model chooses based on image complexity
+- `"low"` - Faster, cheaper, less detailed analysis (~512px)
+- `"high"` - Slower, more expensive, detailed analysis (~2048px)
+
+### Example: Single Image
+
+```typescript
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    message: {
+      id: crypto.randomUUID(),
+      content: "What's in this image?",
+      role: "user",
+      createdAt: Date.now()
+    },
+    modelId: "gpt-5",
+    userId: userHash,
+    chatId: chatId,
+    images: [
+      {
+        url: "data:image/jpeg;base64,/9j/4AAQSkZJRg...",
+        detail: "auto"
+      }
+    ]
+  })
+});
+```
+
+### Example: Multiple Images
+
+```typescript
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    message: {
+      id: crypto.randomUUID(),
+      content: "Compare these screenshots and tell me what changed",
+      role: "user",
+      createdAt: Date.now()
+    },
+    modelId: "claude-sonnet-4-5",
+    userId: userHash,
+    chatId: chatId,
+    images: [
+      { url: "data:image/png;base64,iVBORw0KGgo...", detail: "high" },
+      { url: "data:image/png;base64,iVBORw0KGgo...", detail: "high" }
+    ]
+  })
+});
+```
+
+### Example: HTTPS Image URLs
+
+```typescript
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    message: {
+      id: crypto.randomUUID(),
+      content: "Describe this product",
+      role: "user",
+      createdAt: Date.now()
+    },
+    modelId: "gemini-2.5-pro",
+    userId: userHash,
+    chatId: chatId,
+    images: [
+      {
+        url: "https://example.com/product-image.jpg",
+        detail: "auto"
+      }
+    ]
+  })
+});
+```
+
+### Processing Details by Provider
+
+| Provider | URL Handling |
+|----------|-------------|
+| **OpenAI** | HTTPS URLs converted to base64 data URLs server-side |
+| **xAI** | Accepts both data URLs and HTTPS URLs |
+| **Anthropic** | Extracts base64 from data URLs or fetches from HTTPS |
+| **Google** | Converts to `inline_data` format with base64 |
+
+---
+
+## PDFs API
+
+### Supported Models
+
+| Model | Support | Method | Best For |
+|-------|---------|--------|----------|
+| `claude-sonnet-4-5` | ✅ **Native** | Inline base64 | **Recommended for PDFs** |
+| `gemini-2.5-pro` | ✅ **Native** | Inline base64 | Full PDF analysis (15MB limit) |
+| `gemini-2.5-flash` | ✅ **Native** | Inline base64 | Fast PDF analysis (15MB limit) |
+| `grok-3` | ✅ Converted | Pages → JPEG images | Quick previews (8 pages) |
+| `grok-4` | ✅ Converted | Pages → JPEG images | Quick previews (8 pages) |
+| `grok-4-fast-reasoning` | ✅ Converted | Pages → JPEG images | Quick previews (8 pages) |
+| `gpt-5` / `gpt-5-pro` | ✅ **Native** | Inline base64 | Full PDF analysis |
+
+### Request Format
+
+```typescript
+interface PDFRequest {
+  message: {
+    id: string;
+    content: string;
+    role: "user";
+    createdAt: number;
+  };
+  modelId: "claude-sonnet-4-5" | "gemini-2.5-pro" | "gemini-2.5-flash" | "grok-3" | "grok-4" | "grok-4-fast-reasoning" | "gpt-5" | "gpt-5-pro";
+  userId: string;
+  chatId: string;
+  pdfs?: Array<{
+    base64: string;      // PDF file as base64 string
+    fileName?: string;   // Optional filename for reference
+  }>;
+}
+```
+
+### PDF Constraints
+
+| Constraint | Limit | Applies To |
+|------------|-------|------------|
+| **Max PDFs per request** | 3 | All providers |
+| **Max file size** | 32 MiB | Anthropic only |
+| **Max file size** | 15 MiB | Google Gemini only |
+| **Max pages per file** | 100 | Anthropic only |
+| **Combined size** | 35 MiB | All PDFs together |
+| **Pages converted** | 8 pages @ 144 DPI | xAI only |
+
+### Important Notes
+
+⚠️ **Automatic PII Redaction**: The server automatically redacts personally identifiable information (PII) from PDFs using Presidio before sending to AI models. This is enforced server-side for security.
+
+📄 **xAI PDF Handling**: When sending PDFs to Grok models, the server converts the first 8 pages to JPEG images. This means:
+- Only the first 8 pages are analyzed
+- Text layer is rasterized (may affect OCR quality)
+- Recommended for quick previews, not detailed analysis
+
+🔷 **Google Gemini PDF Handling**: Gemini models support native PDF understanding via base64 inline_data format:
+- 15 MiB per file limit (due to 20 MiB total request size limit)
+- Full document processing with text extraction
+- Works with `gemini-2.5-pro` and `gemini-2.5-flash`
+
+🤖 **OpenAI PDF Handling**: GPT-5 models support native PDF understanding via inline base64 format:
+- Full document processing with text and image extraction
+- PDFs are converted to OpenAI's file format on the server
+- Works with `gpt-5` and `gpt-5-pro`
+
+✅ **Claude Recommendation**: For full PDF analysis with native document understanding, use `claude-sonnet-4-5`, Gemini models, or GPT-5 models.
+
+### Example: Single PDF with Claude
+
+```typescript
+// Read PDF file as base64
+const pdfBase64 = await fileToBase64(pdfFile);
+
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    message: {
+      id: crypto.randomUUID(),
+      content: "Summarize this document and extract key findings",
+      role: "user",
+      createdAt: Date.now()
+    },
+    modelId: "claude-sonnet-4-5",
+    userId: userHash,
+    chatId: chatId,
+    pdfs: [
+      {
+        base64: pdfBase64,
+        fileName: "quarterly-report.pdf"
+      }
+    ]
+  })
+});
+
+// Helper function
+async function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = reader.result as string;
+      // Extract base64 part (after "data:application/pdf;base64,")
+      const base64 = dataUrl.split(',')[1];
+      resolve(base64);
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+```
+
+### Example: Multiple PDFs
+
+```typescript
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    message: {
+      id: crypto.randomUUID(),
+      content: "Compare these contracts and identify differences",
+      role: "user",
+      createdAt: Date.now()
+    },
+    modelId: "claude-sonnet-4-5",
+    userId: userHash,
+    chatId: chatId,
+    pdfs: [
+      { base64: contract1Base64, fileName: "contract-v1.pdf" },
+      { base64: contract2Base64, fileName: "contract-v2.pdf" }
+    ]
+  })
+});
+```
+
+### Example: PDF with Grok (Image Conversion)
+
+```typescript
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    message: {
+      id: crypto.randomUUID(),
+      content: "What's shown in the first few pages of this PDF?",
+      role: "user",
+      createdAt: Date.now()
+    },
+    modelId: "grok-4",
+    userId: userHash,
+    chatId: chatId,
+    pdfs: [
+      {
+        base64: pdfBase64,
+        fileName: "presentation.pdf"
+      }
+    ]
+  })
+});
+// Note: Only first 8 pages converted to images
+```
+
+---
+
+## Web Search API
+
+### Supported Models
+
+| Model | Web Search | Implementation |
+|-------|------------|----------------|
+| `gpt-5` | ✅ | OpenAI Responses API tools |
+| `gpt-5-pro` | ✅ | OpenAI Responses API tools |
+| `grok-3` | ❌ | Not supported |
+| `grok-4` | ✅ | `web_search` + `x_search` (Twitter/X) |
+| `grok-4-fast-reasoning` | ✅ | `web_search` + `x_search` (Twitter/X) |
+| `claude-sonnet-4-5` | ✅ | Native `web_search_20250305` (max 5 uses) |
+| `gemini-2.5-pro` | ✅ | Google Search grounding + optional URL context |
+| `gemini-2.5-flash` | ✅ | Google Search grounding + optional URL context |
+
+### Request Format
+
+```typescript
+interface WebSearchRequest {
+  message: {
+    id: string;
+    content: string;
+    role: "user";
+    createdAt: number;
+  };
+  modelId: string;
+  userId: string;
+  chatId: string;
+  tools?: Array<"web_search" | { type: "web_search" }>;  // Either format works
+  urls?: string[];  // Gemini only: specific URLs to ground on
+}
+```
+
+### Basic Web Search
+
+```typescript
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    message: {
+      id: crypto.randomUUID(),
+      content: "What are the latest developments in quantum computing?",
+      role: "user",
+      createdAt: Date.now()
+    },
+    modelId: "claude-sonnet-4-5",
+    userId: userHash,
+    chatId: chatId,
+    tools: ["web_search"]  // Enable web search
+  })
+});
+```
+
+### Web Search with Alternative Format
+
+```typescript
+// Both formats are equivalent:
+tools: ["web_search"]
+// or
+tools: [{ type: "web_search" }]
+```
+
+### Provider-Specific Behavior
+
+#### OpenAI (gpt-5, gpt-5-pro)
+
+```typescript
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    message: {
+      id: crypto.randomUUID(),
+      content: "What's the current price of Bitcoin?",
+      role: "user",
+      createdAt: Date.now()
+    },
+    modelId: "gpt-5",
+    userId: userHash,
+    chatId: chatId,
+    tools: ["web_search"]
+  })
+});
+```
+
+**How it works:**
+- Uses OpenAI's Responses API tools
+- Server passes tools directly to OpenAI
+- Model autonomously decides when to search
+
+---
+
+#### xAI Grok (grok-4, grok-4-fast-reasoning)
+
+```typescript
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    message: {
+      id: crypto.randomUUID(),
+      content: "What are the latest posts from @elonmusk about xAI?",
+      role: "user",
+      createdAt: Date.now()
+    },
+    modelId: "grok-4",
+    userId: userHash,
+    chatId: chatId,
+    tools: ["web_search"]
+  })
+});
+```
+
+**How it works:**
+- Server enables both `web_search` AND `x_search` tools
+- `web_search`: Searches the general web
+- `x_search`: Searches X/Twitter (keyword search, semantic search, user search, thread retrieval)
+- Model autonomously chooses which tool(s) to use
+
+⚠️ **Note**: `grok-3` does NOT support server-side search tools. Only reasoning models (grok-4, grok-4-fast-reasoning) support web search.
+
+---
+
+#### Anthropic Claude (claude-sonnet-4-5)
+
+```typescript
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    message: {
+      id: crypto.randomUUID(),
+      content: "What are the latest AI safety research papers?",
+      role: "user",
+      createdAt: Date.now()
+    },
+    modelId: "claude-sonnet-4-5",
+    userId: userHash,
+    chatId: chatId,
+    tools: ["web_search"]
+  })
+});
+```
+
+**How it works:**
+- Uses Anthropic's native `web_search_20250305` tool
+- No additional API keys required
+- Limited to 5 search uses per request
+- Seamlessly integrated into response
+
+---
+
+#### Google Gemini (gemini-2.5-pro, gemini-2.5-flash)
+
+**Basic Web Search:**
+
+```typescript
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    message: {
+      id: crypto.randomUUID(),
+      content: "What's the latest news about SpaceX launches?",
+      role: "user",
+      createdAt: Date.now()
+    },
+    modelId: "gemini-2.5-pro",
+    userId: userHash,
+    chatId: chatId,
+    tools: ["web_search"]
+  })
+});
+```
+
+**URL Grounding (Gemini-specific feature):**
+
+```typescript
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    message: {
+      id: crypto.randomUUID(),
+      content: "Analyze the main points from these articles",
+      role: "user",
+      createdAt: Date.now()
+    },
+    modelId: "gemini-2.5-pro",
+    userId: userHash,
+    chatId: chatId,
+    urls: [
+      "https://example.com/article1",
+      "https://example.com/article2"
+    ],
+    tools: ["web_search"]  // Optional: can use both URL grounding + web search
+  })
+});
+```
+
+**How it works:**
+- `tools: ["web_search"]` → Enables `google_search` grounding
+- `urls: [...]` → Enables `urlContext` tool (Gemini reads from specific URLs)
+- Both can be used together or independently
+- Grounding metadata available via `/prompt-metadata?requestId=...` endpoint
+
+**Accessing Grounding Metadata:**
+
+```typescript
+// After receiving the streaming response with requestId
+const metadataResponse = await fetch(
+  `/prompt-metadata?requestId=${requestId}`,
+  { method: 'GET' }
+);
+const metadata = await metadataResponse.json();
+
+// metadata may contain:
+// - groundingMetadata: { webSearchQueries: [...], ... }
+// - urlContextMetadata: { ... }
+// - usageMetadata: { promptTokenCount, candidatesTokenCount, totalTokenCount }
+```
+
+---
+
+## Complete Examples
+
+### Example 1: Image Analysis with Web Search
+
+```typescript
+// Ask GPT-5 to analyze an image and search for context
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    message: {
+      id: crypto.randomUUID(),
+      content: "What building is this? Search for its history.",
+      role: "user",
+      createdAt: Date.now()
+    },
+    modelId: "gpt-5",
+    userId: userHash,
+    chatId: chatId,
+    images: [
+      { url: "data:image/jpeg;base64,...", detail: "high" }
+    ],
+    tools: ["web_search"]
+  })
+});
+```
+
+### Example 2: PDF Analysis with Claude
+
+```typescript
+// Analyze a PDF document with Claude
+const pdfBase64 = await fileToBase64(pdfFile);
+
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    message: {
+      id: crypto.randomUUID(),
+      content: "Review this contract and highlight any unusual clauses",
+      role: "user",
+      createdAt: Date.now()
+    },
+    modelId: "claude-sonnet-4-5",
+    userId: userHash,
+    chatId: chatId,
+    pdfs: [
+      { base64: pdfBase64, fileName: "contract.pdf" }
+    ]
+  })
+});
+```
+
+### Example 3: Multi-Image Comparison with Grok
+
+```typescript
+// Compare multiple images with Grok-4 and web search
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    message: {
+      id: crypto.randomUUID(),
+      content: "Compare these product designs and search for similar products",
+      role: "user",
+      createdAt: Date.now()
+    },
+    modelId: "grok-4",
+    userId: userHash,
+    chatId: chatId,
+    images: [
+      { url: "data:image/png;base64,...", detail: "auto" },
+      { url: "data:image/png;base64,...", detail: "auto" },
+      { url: "data:image/png;base64,...", detail: "auto" }
+    ],
+    tools: ["web_search"]
+  })
+});
+```
+
+### Example 4: Gemini with URL Grounding
+
+```typescript
+// Use Gemini with specific URLs and web search
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    message: {
+      id: crypto.randomUUID(),
+      content: "Summarize the key points from these research papers and find related work",
+      role: "user",
+      createdAt: Date.now()
+    },
+    modelId: "gemini-2.5-pro",
+    userId: userHash,
+    chatId: chatId,
+    urls: [
+      "https://arxiv.org/abs/2301.00001",
+      "https://arxiv.org/abs/2302.00002"
+    ],
+    tools: ["web_search"]
+  })
+});
+```
+
+### Example 5: Handling Streaming Response
+
+```typescript
+async function streamPrompt(requestBody: any) {
+  const response = await fetch('/prompt', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(requestBody)
+  });
+
+  if (!response.ok) {
+    const error = await response.json();
+    throw new Error(error.error || 'Request failed');
+  }
+
+  const reader = response.body?.getReader();
+  const decoder = new TextDecoder();
+  
+  let piiParameters = {};
+  let assistantMessageId = '';
+  let requestId = '';
+  let fullText = '';
+  
+  while (true) {
+    const { done, value } = await reader!.read();
+    if (done) break;
+    
+    const chunk = decoder.decode(value);
+    const lines = chunk.split('\n').filter(line => line.trim());
+    
+    for (const line of lines) {
+      try {
+        const data = JSON.parse(line);
+        
+        // First line: metadata
+        if (data.piiParameters) {
+          piiParameters = data.piiParameters;
+          assistantMessageId = data.assistantMessageId;
+          requestId = data.requestId;
+          console.log('Stream started:', { assistantMessageId, requestId });
+        }
+        
+        // Text chunks
+        if (data.w) {
+          const words = data.w.join(' ');
+          fullText += words;
+          console.log('Received:', words);
+        }
+        
+        // Budget limit reached
+        if (data.limitReached) {
+          console.warn('Budget limit reached');
+          break;
+        }
+        
+        // Still working notification
+        if (data.status === 'stillWorking') {
+          console.log(`Still working... TTFT: ${data.ttftMs}ms`);
+        }
+        
+        // Completion
+        if (data.complete) {
+          console.log('Stream complete');
+          console.log('Full message:', data.assistantMessage);
+          
+          // For Gemini: fetch grounding metadata
+          if (requestId && requestBody.modelId.startsWith('gemini')) {
+            const metadataRes = await fetch(`/prompt-metadata?requestId=${requestId}`);
+            const metadata = await metadataRes.json();
+            console.log('Grounding metadata:', metadata);
+          }
+        }
+        
+        // Error
+        if (data.error) {
+          console.error('Stream error:', data.error);
+          throw new Error(data.error.message);
+        }
+      } catch (e) {
+        console.error('Failed to parse NDJSON line:', e);
+      }
+    }
+  }
+  
+  return fullText;
+}
+```
+
+---
+
+## Error Handling
+
+### Common Error Codes
+
+| Error Code | HTTP Status | Reason | Solution |
+|------------|-------------|--------|----------|
+| `MODEL_NOT_VISION_CAPABLE` | 400 | Model doesn't support images | Use gpt-5, claude-sonnet-4-5, grok-*, or gemini-* |
+| `MODEL_NOT_PDF_CAPABLE` | 400 | Model doesn't support PDFs | Use claude-sonnet-4-5 or grok-* models |
+| `TOO_MANY_IMAGES` | 400 | More than 5 images | Reduce to 5 or fewer images |
+| `TOO_MANY_PDFS` | 400 | More than 3 PDFs | Reduce to 3 or fewer PDFs |
+| `IMAGE_URL_INVALID_SCHEME` | 400 | URL not `data:` or `https:` | Use only data URLs or HTTPS URLs |
+| `IMAGE_URL_TOO_LONG` | 400 | HTTPS URL > 8192 chars | Use shorter URL or convert to data URL |
+| `IMAGE_DATA_URL_TOO_LARGE` | 400 | Data URL > ~1.5 MiB decoded | Compress image or reduce resolution |
+| `INVALID_PDF_ITEM` | 400 | PDF item malformed | Ensure `{base64: string}` format |
+| `PDF_TOO_LARGE` | 413 | PDF > 32 MiB (Anthropic) | Reduce file size or split document |
+| `PDF_TOO_MANY_PAGES` | 413 | PDF > 100 pages (Anthropic) | Split into multiple PDFs |
+| `PDFS_TOO_LARGE` | 413 | Combined PDFs > 35 MiB | Reduce total payload size |
+| `PDFS_NOT_ARRAY` | 400 | `pdfs` field not an array | Use `pdfs: [...]` format |
+
+### Error Response Format
+
+```typescript
+interface ErrorResponse {
+  error: string;
+  code?: string;
+  extra?: Record<string, any>;
+}
+```
+
+### Example Error Handling
+
+```typescript
+async function safePromptRequest(requestBody: any) {
+  try {
+    const response = await fetch('/prompt', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(requestBody)
+    });
+    
+    if (!response.ok) {
+      const errorData = await response.json();
+      
+      switch (errorData.code) {
+        case 'MODEL_NOT_VISION_CAPABLE':
+          console.error('This model does not support images');
+          // Suggest switching to gpt-5 or claude-sonnet-4-5
+          break;
+          
+        case 'MODEL_NOT_PDF_CAPABLE':
+          console.error('This model does not support PDFs');
+          // Suggest switching to claude-sonnet-4-5
+          break;
+          
+        case 'TOO_MANY_IMAGES':
+          console.error('Too many images. Maximum is 5.');
+          break;
+          
+        case 'IMAGE_DATA_URL_TOO_LARGE':
+          console.error('Image too large. Compress or reduce resolution.');
+          break;
+          
+        case 'PDF_TOO_LARGE':
+          console.error(`PDF too large. Max: ${errorData.extra?.limitBytes || 32} MB`);
+          break;
+          
+        default:
+          console.error('Request failed:', errorData.error);
+      }
+      
+      throw new Error(errorData.error);
+    }
+    
+    return response;
+  } catch (error) {
+    console.error('Network or parse error:', error);
+    throw error;
+  }
+}
+```
+
+### Mid-Stream Errors
+
+The streaming response may also include errors or limit notifications:
+
+```typescript
+// During NDJSON streaming:
+{
+  "limitReached": true,
+  "requestId": "uuid"
+}
+
+// Or stream error:
+{
+  "error": {
+    "code": "OPENAI_STREAM_ERROR",
+    "message": "Connection lost"
+  },
+  "requestId": "uuid"
+}
+```
+
+### Validation Before Sending
+
+```typescript
+function validateImageRequest(images: Array<{url: string}>) {
+  if (images.length > 5) {
+    throw new Error('Maximum 5 images allowed');
+  }
+  
+  for (const img of images) {
+    const url = img.url;
+    
+    // Check URL scheme
+    if (!url.startsWith('data:') && !url.startsWith('https://')) {
+      throw new Error('Image URLs must be data: or https: schemes');
+    }
+    
+    // Check HTTPS URL length
+    if (url.startsWith('https://') && url.length > 8192) {
+      throw new Error('HTTPS URL too long (max 8192 characters)');
+    }
+    
+    // Estimate data URL size
+    if (url.startsWith('data:')) {
+      const base64Part = url.split(',')[1] || '';
+      const estimatedBytes = (base64Part.length * 3) / 4;
+      if (estimatedBytes > 1.5 * 1024 * 1024) {
+        throw new Error('Image data URL too large (~1.5 MiB limit)');
+      }
+    }
+  }
+}
+
+function validatePDFRequest(pdfs: Array<{base64: string}>) {
+  if (pdfs.length > 3) {
+    throw new Error('Maximum 3 PDFs allowed');
+  }
+  
+  let totalBytes = 0;
+  for (const pdf of pdfs) {
+    const estimatedBytes = (pdf.base64.length * 3) / 4;
+    totalBytes += estimatedBytes;
+    
+    if (estimatedBytes > 32 * 1024 * 1024) {
+      throw new Error('PDF too large (32 MiB limit per file)');
+    }
+  }
+  
+  if (totalBytes > 35 * 1024 * 1024) {
+    throw new Error('Combined PDFs too large (35 MiB total limit)');
+  }
+}
+```
+
+---
+
+## Additional Notes
+
+### Model Selection Guide
+
+**For image analysis:**
+- **General vision tasks**: `gpt-5`, `claude-sonnet-4-5`, or `gemini-2.5-pro`
+- **Fast image analysis**: `gemini-2.5-flash`
+- **With X/Twitter search**: `grok-4` or `grok-4-fast-reasoning`
+
+**For PDF analysis:**
+- **Best choice**: `claude-sonnet-4-5` (native PDF support, up to 100 pages)
+- **Quick preview** (≤8 pages): `grok-3`, `grok-4`, or `grok-4-fast-reasoning`
+- **OpenAI**: Not yet supported (use file upload API when available)
+
+**For web search:**
+- **General web search**: Any model except `grok-3`
+- **X/Twitter search**: `grok-4` or `grok-4-fast-reasoning` only
+- **URL grounding**: `gemini-2.5-pro` or `gemini-2.5-flash`
+
+### Performance Tips
+
+1. **Image optimization**: Compress images before encoding to base64 to reduce payload size
+2. **Use detail levels wisely**: `"low"` detail is faster and cheaper for simple tasks
+3. **PDF size**: For large PDFs with Claude, consider splitting into multiple requests
+4. **HTTPS vs data URLs**: HTTPS URLs reduce request size but require server to fetch
+
+### Security Notes
+
+- All PDFs are automatically redacted for PII server-side using Presidio
+- Images may be optionally redacted (check with backend team for configuration)
+- No file upload to client-side storage; all processing happens in TEE enclave
+
+---
+
+## Support
+
+For issues or questions:
+1. Check error codes in this guide
+2. Validate request format against examples
+3. Ensure model supports the requested feature (see Quick Reference table)
+4. Contact backend team for server-side issues
+
+**Last Updated**: November 2025
+

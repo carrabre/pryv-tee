@@ -13,11 +13,17 @@ def verify_signature(message: str, signature: str, claimed_address: str) -> bool
             encoded_msg,
             signature=signature,
         )
-    except Exception:
+    except Exception as e:
+        print(f"[CRYPTO] Signature recovery failed: {type(e).__name__}: {e}")
+        print(f"[CRYPTO] Signature length: {len(signature)}")
+        print(f"[CRYPTO] Message: {message}")
         return False
 
     # Step 3: Compare (normalize both addresses to lowercase)
-    return recovered_address.lower() == claimed_address.lower()
+    match = recovered_address.lower() == claimed_address.lower()
+    if not match:
+        print(f"[CRYPTO] Address mismatch: recovered={recovered_address}, claimed={claimed_address}")
+    return match
 
 
 def salt_wallet_address(
