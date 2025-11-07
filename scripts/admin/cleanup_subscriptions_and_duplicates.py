@@ -1,7 +1,11 @@
 import os
 import sys
 import json
+from pathlib import Path
 from typing import Dict, List
+
+# Add parent directory to path for imports
+sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from dotenv import load_dotenv
 from flask import Flask, current_app

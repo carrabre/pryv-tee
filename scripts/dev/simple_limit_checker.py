@@ -10,7 +10,11 @@ Usage:
 import sys
 import hashlib
 import os
+from pathlib import Path
 from dotenv import load_dotenv
+
+# Add parent directory to path for imports (though this script doesn't import from parent currently)
+sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 # Load environment variables
 load_dotenv()

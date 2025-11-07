@@ -5,6 +5,12 @@ This tests both Anthropic's native web search and provides an alternative Google
 """
 import json
 import os
+import sys
+from pathlib import Path
+
+# Add parent directory to path for imports
+sys.path.insert(0, str(Path(__file__).parent.parent.parent))
+
 from anthropic import Anthropic
 
 # Test 1: Verify Anthropic's native web search (recommended approach)

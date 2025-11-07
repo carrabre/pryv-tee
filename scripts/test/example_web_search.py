@@ -8,6 +8,12 @@ This is just for demonstration purposes.
 
 import os
 import json
+import sys
+from pathlib import Path
+
+# Add parent directory to path for imports
+sys.path.insert(0, str(Path(__file__).parent.parent.parent))
+
 from anthropic import Anthropic
 
 def test_anthropic_native_web_search():

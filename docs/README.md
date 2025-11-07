@@ -3,16 +3,58 @@
 Secure Flask + Gunicorn application designed to run inside a Trusted Execution Environment (TEE) while brokering chat requests between a front-end client, Pinata IPFS storage, Stripe subscriptions, and multiple AI providers.
 
 ## 🧭 Repository Layout
+
+### Core Application (Root Directory)
 - `app.py` – primary Flask app: chat streaming (`POST /prompt`), chat/state CRUD, Stripe webhooks, and network-hardening aware responses.
-- `ai_functions.py` – PII-aware prompt handling, streaming helpers, pricing calculations, and provider-specific logic for OpenAI and xAI (Grok).
- - `ai_functions.py` – PII-aware prompt handling, streaming helpers, pricing calculations, and provider-specific logic for OpenAI, xAI (Grok), and Anthropic.
+- `ai_functions.py` – PII-aware prompt handling, streaming helpers, pricing calculations, and provider-specific logic for OpenAI, xAI (Grok), and Anthropic.
 - `models.py` – canonical model catalog with provider metadata, base URLs, and plan pricing.
 - `pinata.py` – Pinata Cloud adapters for chats, histories, subscriptions, Stripe interaction, and controlled retries via `SecureHTTPXClient`.
 - `secure_openai_client.py` / `secure_anthropic_client.py` / `secure_http.py` – network-hardening compliant HTTP clients wrapping `openai`, `anthropic`, and generic HTTP/S requests.
 - `plans.py`, `user_functions.py`, `utils.py`, `data_structures.py` – plan limits, request accounting, helpers, and validation utilities.
+- `crypto_functions.py` – wallet address hashing and signature verification.
 - `templates/` – success & debug HTML helpers (e.g., `templates/debug_prompt.html` for manual prompt exercises).
-- `Dockerfile`, `docker-compose.yml`, `run_local.py` – deployment and local bootstrap assets.
-- `network-hardening-playbook.md` – reference checklist the HTTP client wrappers implement.
+- `static/` – static assets (logos, etc.).
+- `Dockerfile`, `docker-compose*.yml`, `run_local.py`, `wsgi.py` – deployment and local bootstrap assets.
+
+### Documentation (`docs/`)
+- **docs/api/** – API guides and specifications
+  - `FRONTEND_API_GUIDE.md` – comprehensive frontend integration guide
+  - `RESPONSES_API_IMPLEMENTATION_GUIDE.md` – OpenAI Responses API implementation details
+- **docs/guides/** – implementation and feature guides
+  - `network-hardening-playbook.md` – reference checklist the HTTP client wrappers implement
+  - `chat-retrieval-guide.md` – chat history and retrieval patterns
+  - `WEB_SEARCH_GUIDE.md` – web search integration guide
+  - `GROK_SEARCH_IMPLEMENTATION.md` – xAI Grok search implementation
+  - `MOBILE_APP_INTEGRATION.md` – mobile app integration patterns
+  - `MOBILE_DEEP_LINK_GUIDE.md` – deep linking for mobile apps
+- **docs/troubleshooting/** – debugging and troubleshooting resources
+  - `OPENAI_PDF_FIX.md` – PDF handling issues and fixes
+  - `IMAGE_VISION_TROUBLESHOOTING.md` – diagnosing image URL/data URI issues and limits
+  - `FRONTEND_FIX_REQUIRED.md` – known frontend issues
+- **docs/** – quick start guides
+  - `README.md` – this file
+  - `QUICK_START_WEB_SEARCH.md` – quick start for web search
+  - `WEB_SEARCH_SETUP_COMPLETE.md` – web search setup completion guide
+
+### Scripts (`scripts/`)
+- **scripts/admin/** – administrative and maintenance tools
+  - `cleanup_chats.py` – purge all chat data from Pinata
+  - `cleanup_subscriptions_and_duplicates.py` – dedupe user files and purge subscriptions
+  - `debug_pinata_chats.py` – diagnostic tool for Pinata storage
+- **scripts/dev/** – development utilities
+  - `check_user_chats.py` – inspect user chat history
+  - `check_user_limits.py` – verify free tier limits and spending
+  - `simple_limit_checker.py` – demonstrate limit enforcement logic
+  - `cost_calculator.py` – estimate API costs for text inputs
+- **scripts/test/** – test and example scripts
+  - `test_web_search.py` – test web search integration
+  - `example_web_search.py` – simple web search example
+  - `test_stripe_server.py` – minimal Stripe test server
+- **scripts/deploy/** – deployment scripts
+  - `build_push_arm64.sh` – build and push ARM64 Docker image
+  - `get_server_url.sh` – retrieve server URL
+  - `monitor_and_refuel.sh` – monitor and refuel Oyster enclave
+  - `refuel.sh` – refuel enclave balance
 
 ## 🤖 AI Provider Integration
 All AI calls share a hardened transport layer created by `create_secure_openai_client` using a customized `httpx` client that strips tracking headers, enforces TLS verification, and retries idempotent requests.
@@ -223,16 +265,52 @@ Notes:
 - **Oyster CVM**: `docker-compose.yml` runs two services inside the enclave (Caddy reverse proxy + `pryv-server`), with `.env` and Caddy config injected through enclave init parameters (see existing CLI commands in `README` history or `deployment_info.txt`).
 
 ## 🔧 Utilities & Maintenance
-- `cleanup_chats.py`, `cleanup_subscriptions_and_duplicates.py` – maintenance scripts for Pinata storage.
-- `secure_http.py` – generic hardened HTTP client used by helper scripts.
-- `cost_calculator.py`, `simple_limit_checker.py`, `check_user_limits.py` – offline tooling for spend estimation and guardrails.
-- `monitor_and_refuel.sh`, `refuel.sh` – helper scripts for Oyster enclave lifecycle.
+
+All utility scripts are organized in the `scripts/` directory:
+
+- **Admin tools** (`scripts/admin/`):
+  - `cleanup_chats.py` – purge all chat data from Pinata
+  - `cleanup_subscriptions_and_duplicates.py` – dedupe user files and purge subscriptions
+  - `debug_pinata_chats.py` – diagnostic tool for Pinata storage
+
+- **Development tools** (`scripts/dev/`):
+  - `check_user_chats.py` – inspect user chat history
+  - `check_user_limits.py` – verify free tier limits and spending
+  - `simple_limit_checker.py` – demonstrate limit enforcement logic
+  - `cost_calculator.py` – estimate API costs for text inputs
+
+- **Test scripts** (`scripts/test/`):
+  - `test_web_search.py` – test web search integration
+  - `example_web_search.py` – simple web search example
+  - `test_stripe_server.py` – minimal Stripe test server
+
+- **Deployment scripts** (`scripts/deploy/`):
+  - `build_push_arm64.sh` – build and push ARM64 Docker image
+  - `monitor_and_refuel.sh`, `refuel.sh` – Oyster enclave lifecycle management
+
+Note: All scripts in the `scripts/` subdirectories automatically add the project root to their Python path, so they can import from the main application modules regardless of where they're executed from.
 
 ## 📚 Further Reading
-- `network-hardening-playbook.md` – detailed rationale for the secure client configuration.
-- `RESPONSES_API_IMPLEMENTATION_GUIDE.md` – guidance for using OpenAI Responses API and streaming.
-- `IMAGE_VISION_TROUBLESHOOTING.md` – diagnosing image URL/data URI issues and limits.
-- `templates/debug_prompt.html` & `templates/stripe_test.html` – manual QA utilities for development.
+
+All documentation is organized in the `docs/` directory:
+
+- **API Documentation** (`docs/api/`):
+  - `FRONTEND_API_GUIDE.md` – comprehensive frontend integration guide
+  - `RESPONSES_API_IMPLEMENTATION_GUIDE.md` – guidance for using OpenAI Responses API and streaming
+
+- **Implementation Guides** (`docs/guides/`):
+  - `network-hardening-playbook.md` – detailed rationale for the secure client configuration
+  - `WEB_SEARCH_GUIDE.md` – web search integration patterns
+  - `MOBILE_APP_INTEGRATION.md` – mobile app integration guide
+  - `chat-retrieval-guide.md` – chat history retrieval patterns
+
+- **Troubleshooting** (`docs/troubleshooting/`):
+  - `IMAGE_VISION_TROUBLESHOOTING.md` – diagnosing image URL/data URI issues and limits
+  - `OPENAI_PDF_FIX.md` – PDF handling fixes
+  - `FRONTEND_FIX_REQUIRED.md` – known frontend issues
+
+- **Testing Tools** (`templates/`):
+  - `debug_prompt.html` & `stripe_test.html` – manual QA utilities for development
 
 ## 💻 Frontend Integration
 

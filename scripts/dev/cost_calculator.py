@@ -10,7 +10,11 @@ Usage:
 
 import sys
 import re
+from pathlib import Path
 from typing import Literal
+
+# Add parent directory to path for imports (though this script is standalone)
+sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 # Model pricing (per 1M tokens) - same as models.py
 MODEL_PRICES = {

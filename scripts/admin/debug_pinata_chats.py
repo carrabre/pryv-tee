@@ -4,7 +4,11 @@ Debug script to understand what's stored in Pinata and why queries might not be 
 """
 import sys
 import json
+from pathlib import Path
 from dotenv import load_dotenv
+
+# Add parent directory to path for imports
+sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 # Load environment variables BEFORE importing app
 load_dotenv()

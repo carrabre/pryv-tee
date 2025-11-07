@@ -11,6 +11,11 @@ Usage:
 import sys
 import json
 import os
+from pathlib import Path
+
+# Add parent directory to path for imports
+sys.path.insert(0, str(Path(__file__).parent.parent.parent))
+
 from crypto_functions import salt_wallet_address
 from pinata import get_user
 from user_functions import calc_requests_left
