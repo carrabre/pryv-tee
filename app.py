@@ -4,6 +4,8 @@ import time
 from functools import wraps
 import shutil
 import logging
+import subprocess
+import sys
 
 from flask import (
     Flask,
@@ -75,7 +77,27 @@ if DEBUG:
     load_dotenv()
 
 
+def check_tesseract():
+    """Check if Tesseract OCR binary is available for image PII redaction."""
+    try:
+        result = subprocess.run(
+            ["tesseract", "--version"],
+            capture_output=True,
+            check=True,
+            timeout=5
+        )
+        print(f"[STARTUP] Tesseract OK: {result.stdout.decode()[:50]}")
+    except Exception as e:
+        print(f"[STARTUP ERROR] Tesseract OCR not found: {e}")
+        print("[INSTALL] macOS: brew install tesseract")
+        print("[INSTALL] Ubuntu: sudo apt-get install tesseract-ocr")
+        print("[INSTALL] Windows: choco install tesseract")
+        sys.exit(1)
+
+
 def create_app():
+    # Verify Tesseract is available before starting app
+    check_tesseract()
     app = Flask(__name__)
     # Cap request body to prevent overly large JSON payloads from frontend
     # Increased to allow small inline PDFs as base64 for Claude/Grok flows
@@ -804,39 +826,41 @@ def create_app():
                 elif isinstance(t, str):
                     normalized_tools.append({"type": t})
 
-        # Optionally redact PII inside data: images if enabled
-        try:
-            PII_IMAGE_REDACTION = os.environ.get("PII_IMAGE_REDACTION", "0") == "1"
-            PII_STYLE = os.environ.get("PII_STYLE", "placeholders")
-            if PII_IMAGE_REDACTION and isinstance(images, list) and images:
-                from utils import data_url_to_base64, parts_to_data_url, redact_image_with_style, fetch_image_to_base64
-                redacted_images = []
-                for img in images:
-                    if not isinstance(img, dict):
-                        redacted_images.append(img)
-                        continue
-                    url = img.get("url")
-                    if isinstance(url, str):
-                        if url.startswith("data:"):
-                            b64, media_type = data_url_to_base64(url)
-                            if b64 and media_type and media_type in ("image/png", "image/jpeg", "image/jpg"):
-                                try:
-                                    rb64 = redact_image_with_style(b64, style=PII_STYLE)
-                                    img = {**img, "url": parts_to_data_url(media_type, rb64)}
-                                except Exception:
-                                    pass
-                        elif url.startswith("https://"):
-                            try:
-                                b64, media_type = fetch_image_to_base64(url)
-                                if b64 and media_type and media_type in ("image/png", "image/jpeg", "image/jpg"):
-                                    rb64 = redact_image_with_style(b64, style=PII_STYLE)
-                                    img = {**img, "url": parts_to_data_url(media_type, rb64)}
-                            except Exception:
-                                pass
+        # Always redact PII from images (server-side enforcement)
+        if isinstance(images, list) and images:
+            from utils import data_url_to_base64, parts_to_data_url, redact_image_with_style, fetch_image_to_base64
+            redacted_images = []
+            for img in images:
+                if not isinstance(img, dict):
                     redacted_images.append(img)
-                images = redacted_images
-        except Exception:
-            pass
+                    continue
+                url = img.get("url")
+                if isinstance(url, str):
+                    if url.startswith("data:"):
+                        b64, media_type = data_url_to_base64(url)
+                        if b64 and media_type and media_type in ("image/png", "image/jpeg", "image/jpg", "image/webp"):
+                            try:
+                                rb64 = redact_image_with_style(b64, style="enforced")
+                                img = {**img, "url": parts_to_data_url(media_type, rb64)}
+                            except Exception as e:
+                                # Privacy-first: reject if redaction fails
+                                return log_and_return_error(
+                                    f"Image PII redaction failed: {str(e)}",
+                                    code="IMAGE_REDACTION_FAILED"
+                                )
+                    elif url.startswith("https://"):
+                        try:
+                            b64, media_type = fetch_image_to_base64(url)
+                            if b64 and media_type and media_type in ("image/png", "image/jpeg", "image/jpg", "image/webp"):
+                                rb64 = redact_image_with_style(b64, style="enforced")
+                                img = {**img, "url": parts_to_data_url(media_type, rb64)}
+                        except Exception as e:
+                            return log_and_return_error(
+                                f"Image fetch/redaction failed: {str(e)}",
+                                code="IMAGE_REDACTION_FAILED"
+                            )
+                redacted_images.append(img)
+            images = redacted_images
 
         # Build multimodal content parts when images provided; will augment with PDFs below
         content_for_model = clean_prompt
@@ -976,31 +1000,35 @@ def create_app():
                 except Exception:
                     pass
 
-                # Always apply PDF redaction before use
-                try:
-                    PII_STYLE = os.environ.get("PII_STYLE", "placeholders")
-                    if isinstance(pdfs, list) and pdfs:
-                        from utils import redact_pdf_base64
-                        redacted_list = []
-                        for item in pdfs:
-                            if not isinstance(item, dict):
-                                redacted_list.append(item)
-                                continue
-                            b64v = item.get("base64") or item.get("base_64")
-                            if isinstance(b64v, str) and b64v:
-                                try:
-                                    rb = redact_pdf_base64(b64v, style=PII_STYLE)
-                                    # Preserve original key casing if present
-                                    if "base64" in item:
-                                        item = {**item, "base64": rb}
-                                    else:
-                                        item = {**item, "base_64": rb}
-                                except Exception:
-                                    pass
+                # Always apply PDF redaction before use (enforced server-side for security)
+                PII_STYLE = os.environ.get("PII_STYLE", "placeholders")
+                if isinstance(pdfs, list) and pdfs:
+                    from utils import redact_pdf_base64
+                    redacted_list = []
+                    for idx, item in enumerate(pdfs):
+                        if not isinstance(item, dict):
                             redacted_list.append(item)
-                        pdfs = redacted_list
-                except Exception:
-                    pass
+                            continue
+                        b64v = item.get("base64") or item.get("base_64")
+                        if isinstance(b64v, str) and b64v:
+                            try:
+                                rb = redact_pdf_base64(b64v, style=PII_STYLE)
+                                # Preserve original key casing if present
+                                if "base64" in item:
+                                    item = {**item, "base64": rb}
+                                else:
+                                    item = {**item, "base_64": rb}
+                            except Exception as e:
+                                # PDF redaction is mandatory for security - reject request if it fails
+                                dbg("pdf_redaction_failed", {"error": str(e), "pdf_index": idx})
+                                return log_and_return_error(
+                                    f"PDF redaction failed: {str(e)}",
+                                    code="PDF_REDACTION_FAILED",
+                                    extra={"pdfIndex": idx},
+                                    status=500,
+                                )
+                        redacted_list.append(item)
+                    pdfs = redacted_list
         except Exception:
             pass
 

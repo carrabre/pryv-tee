@@ -4,7 +4,7 @@ Gunicorn==23.0.0
 openai==1.99.9
 presidio_analyzer==2.2.359
 presidio_anonymizer==2.2.359
-presidio_image_redactor==0.0.66
+presidio_image_redactor==0.0.57
 httpx==0.25.2
 requests==2.31.0
 stripe==11.1.0
@@ -17,3 +17,4 @@ pymupdf==1.26.5
 Pillow==10.4.0
 spacy==3.7.6
 pytesseract==0.3.13
+opencv-python==4.10.0.84

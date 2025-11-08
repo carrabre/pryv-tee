@@ -240,6 +240,7 @@ def stream_ai_response(
     # Prefer data: URLs for images by default (convert https:// to inline base64)
     try:
         if is_multimodal and isinstance(clean_prompt, list):
+            from utils import redact_base64_image
             converted_parts = []
             for part in clean_prompt:  # type: ignore[assignment]
                 if isinstance(part, dict) and part.get("type") == "input_image":
@@ -249,6 +250,8 @@ def stream_ai_response(
                         try:
                             b64, media_type = fetch_image_to_base64(url)
                             if b64 and media_type:
+                                # Redact PII from fetched image
+                                b64 = redact_base64_image(b64)
                                 data_url = f"data:{media_type};base64,{b64}"
                                 detail = part.get("detail") or (iu.get("detail") if isinstance(iu, dict) else None) or "auto"
                                 part = {"type": "input_image", "image_url": data_url, "detail": detail}
@@ -470,6 +473,7 @@ def stream_ai_response(
         content_blocks: list[dict] = []
         if isinstance(clean_prompt, list):
             # multimodal parts
+            from utils import redact_base64_image
             if isinstance(context, str) and context:
                 content_blocks.append({"type": "text", "text": context})
             appended_pdfs = 0
@@ -486,8 +490,12 @@ def stream_ai_response(
                     b64 = None
                     if isinstance(url, str) and url.startswith("data:"):
                         b64, media_type = data_url_to_base64(url)
+                        if b64 and media_type:
+                            b64 = redact_base64_image(b64)
                     elif isinstance(url, str) and url.startswith("https://"):
                         b64, media_type = fetch_image_to_base64(url)
+                        if b64 and media_type:
+                            b64 = redact_base64_image(b64)
                     if b64 and media_type:
                         content_blocks.append({
                             "type": "image",
@@ -569,6 +577,7 @@ def stream_ai_response(
         
         if is_multimodal_gemini:
             # Process multimodal content (text + images + PDFs)
+            from utils import redact_base64_image
             image_count = 0
             pdf_count = 0
             text_parts = []
@@ -596,6 +605,7 @@ def stream_ai_response(
                                 if url.startswith("data:"):
                                     b64, media_type = data_url_to_base64(url)
                                     if b64 and media_type:
+                                        b64 = redact_base64_image(b64)
                                         parts.append({
                                             "inline_data": {
                                                 "mime_type": media_type,
@@ -607,6 +617,7 @@ def stream_ai_response(
                                     # Fetch and convert HTTPS URLs
                                     b64, media_type = fetch_image_to_base64(url)
                                     if b64 and media_type:
+                                        b64 = redact_base64_image(b64)
                                         parts.append({
                                             "inline_data": {
                                                 "mime_type": media_type,

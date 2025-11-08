@@ -1,8 +1,42 @@
-.marlin/
+# Python
 __pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
 venv/
-*.pyc
-*.log
+ENV/
+.venv/
 
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment
 .env
-deployment_info.txt
+.env.local
+
+# Logs
+*.log
+subscription_status.log
+
+# Test outputs (generated files)
+test_outputs/
+test_data/
+*_comparison.png
+*_redacted.png
+*_redacted.pdf
+*_original.png
+test_*.png
+test_*.pdf
+
+# Temporary files
+create_comparisons.py
+test_clueless_poster.py
