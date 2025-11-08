@@ -27,15 +27,15 @@ Thumbs.db
 *.log
 subscription_status.log
 
-# Test outputs (generated files)
+# Test outputs (generated files - excluded)
 test_outputs/
-test_data/
 *_comparison.png
 *_redacted.png
 *_redacted.pdf
 *_original.png
-test_*.png
-test_*.pdf
+
+# Test data input files are tracked in git
+# (test_data/ directory should be committed)
 
 # Temporary files
 create_comparisons.py
