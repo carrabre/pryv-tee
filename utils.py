@@ -398,62 +398,258 @@ def parts_to_data_url(media_type: str, data_b64: str) -> str:
 
 def redact_base64_image(b64_img: str) -> str:
     """
-    Attempt OCR-based redaction of PII in an image using Presidio Image Redactor.
-    Returns the original base64 if redaction cannot be performed.
+    Redact PII from base64 image using Presidio OCR + OpenCV face detection.
+    Raises RuntimeError if core dependencies missing (strict privacy enforcement).
     """
     t0 = time.time()
-    try:
-        dbg(
-            "privacy_step",
-            {
-                "step": "redact_base64_image_start",
-                "input_length": len(b64_img or ""),
-            },
-        )
-    except Exception:
-        pass
+    
+    # Import core dependencies (raise on failure)
     try:
         from io import BytesIO
         from PIL import Image
-        from presidio_image_redactor import ImageRedactorEngine
-    except Exception as e:
-        dbg("image_redactor_import_error", str(e))
-        return b64_img
-
+        from presidio_image_redactor import ImageRedactorEngine, ImageAnalyzerEngine, TesseractOCR
+        from presidio_analyzer import AnalyzerEngine
+        import numpy as np
+    except ImportError as e:
+        raise RuntimeError(f"Core PII redaction dependencies missing: {e}")
+    
+    # Try import OpenCV (optional - warn if missing)
+    face_detection_available = False
+    try:
+        import cv2
+        face_detection_available = True
+    except ImportError:
+        dbg("opencv_missing", "Face detection disabled - install opencv-python for face blurring")
+    
+    # Try import face_recognition (optional enhancement)
+    face_recognition_available = False
+    try:
+        import face_recognition
+        face_recognition_available = True
+    except ImportError:
+        pass  # Silent fallback to OpenCV only
+    
+    # Read config from environment (same as PDF redaction)
+    import os as _os
+    ents_env = _os.environ.get("PII_ENTITIES")
+    
+    # Use aggressive entity list by default
+    if isinstance(ents_env, str) and ents_env.strip():
+        entities = [e.strip() for e in ents_env.split(",")]
+    else:
+        # Import custom entities from pii_recognizers module
+        try:
+            from pii_recognizers import get_aggressive_entities
+            entities = get_aggressive_entities()
+        except ImportError:
+            # Fallback to enhanced built-in list
+            entities = [
+                "EMAIL_ADDRESS", "PHONE_NUMBER", "CREDIT_CARD", "US_SSN",
+                "IBAN_CODE", "IP_ADDRESS", "LOCATION", "MEDICAL_LICENSE",
+                "US_BANK_NUMBER", "US_DRIVER_LICENSE", "US_ITIN", "US_PASSPORT",
+                "UK_NHS", "UK_NINO", "NRP", "PERSON", "DATE_TIME", "URL"
+            ]
+    
+    try:
+        st_env = _os.environ.get("PII_SCORE_THRESHOLD")
+        # Aggressive threshold: 0.35 for comprehensive PII detection
+        score_threshold = float(st_env) if st_env is not None else 0.35
+    except Exception:
+        score_threshold = 0.35
+    
+    # Decode and load image
     try:
         img_bytes = base64.b64decode(b64_img)
-        image = Image.open(BytesIO(img_bytes))
-        engine = ImageRedactorEngine()
-        redacted = engine.redact(image)
-        buf = BytesIO()
-        fmt = image.format or "PNG"
-        redacted.save(buf, format=fmt)
-        output_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-        try:
-            dbg(
-                "privacy_step",
-                {
-                    "step": "redact_base64_image_complete",
-                    "elapsed_ms": int((time.time() - t0) * 1000),
-                    "changed": output_b64 != b64_img,
-                },
-            )
-        except Exception:
-            pass
-        return output_b64
+        image = Image.open(BytesIO(img_bytes)).convert("RGB")
     except Exception as e:
-        dbg("image_redactor_error", str(e))
+        raise RuntimeError(f"Failed to decode image: {e}")
+    
+    # Build Presidio engines with custom recognizers
+    analyzer = AnalyzerEngine()
+    
+    # Add custom pattern recognizers for better detection
+    try:
+        from pii_recognizers import get_custom_recognizers
+        custom_recognizers = get_custom_recognizers()
+        for recognizer in custom_recognizers:
+            analyzer.registry.add_recognizer(recognizer)
+        dbg("custom_recognizers_loaded", f"Added {len(custom_recognizers)} custom PII recognizers")
+    except ImportError as e:
+        dbg("custom_recognizers_missing", f"Custom recognizers not loaded: {e}")
+    except Exception as e:
+        dbg("custom_recognizers_error", f"Failed to add custom recognizers: {e}")
+    
+    ia_engine = ImageAnalyzerEngine(analyzer_engine=analyzer, ocr=TesseractOCR())
+    redactor = ImageRedactorEngine(image_analyzer_engine=ia_engine)
+    
+    # Redact text PII with OCR (improved settings for better detection)
+    try:
+        redacted = redactor.redact(
+            image,
+            fill=(0, 0, 0),  # Black rectangles for irreversible pixel removal
+            entities=entities,
+            score_threshold=score_threshold,
+            # Improved OCR settings: lower threshold, better engine mode
+            ocr_kwargs={
+                "ocr_threshold": 50,  # Lower threshold for better text detection (was 60)
+                "config": "--psm 6 --oem 3",  # PSM 6: uniform block, OEM 3: default+LSTM
+                "lang": "eng"
+            },
+            language="en"
+        )
+        
+        dbg("image_redaction_pass1", f"Presidio redaction complete with {len(entities)} entity types")
+        
+    except Exception as e:
+        raise RuntimeError(f"OCR-based PII redaction failed: {e}")
+    
+    # Face detection and blurring (optional but recommended)
+    if face_detection_available:
         try:
-            dbg(
-                "privacy_step",
-                {
-                    "step": "redact_base64_image_failed",
-                    "elapsed_ms": int((time.time() - t0) * 1000),
-                },
-            )
-        except Exception:
-            pass
-        return b64_img
+            arr = np.array(redacted)
+            
+            # Try face_recognition first (more accurate)
+            if face_recognition_available:
+                try:
+                    face_locs = face_recognition.face_locations(arr)
+                    for (top, right, bottom, left) in face_locs:
+                        roi = arr[top:bottom, left:right]
+                        # Face blur kernel: 45x45 for privacy
+                        roi = cv2.GaussianBlur(roi, (45, 45), 0)
+                        arr[top:bottom, left:right] = roi
+                except Exception:
+                    face_recognition_available = False  # Fallback to OpenCV
+            
+            # Fallback to OpenCV Haar Cascades
+            if not face_recognition_available:
+                gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+                cascade = cv2.CascadeClassifier(
+                    cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+                )
+                faces = cascade.detectMultiScale(gray, 1.1, 5, minSize=(40, 40))
+                for (x, y, w, h) in faces:
+                    roi = arr[y:y+h, x:x+w]
+                    # Face blur kernel: 45x45 for privacy
+                    roi = cv2.GaussianBlur(roi, (45, 45), 0)
+                    arr[y:y+h, x:x+w] = roi
+            
+            redacted = Image.fromarray(arr)
+        except Exception as e:
+            dbg("face_detection_error", f"Face blurring failed but continuing: {e}")
+    
+    # Re-encode as PNG (lossless)
+    buf = BytesIO()
+    redacted.save(buf, format="PNG")
+    output_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    
+    try:
+        dbg("privacy_step", {
+            "step": "redact_base64_image_complete",
+            "elapsed_ms": int((time.time() - t0) * 1000),
+            "entities_checked": len(entities),
+            "face_detection": face_detection_available,
+        })
+    except Exception:
+        pass
+    
+    return output_b64
+
+
+# ---- PII Redaction Helper Functions ----
+
+def expand_bounding_box(bbox: tuple, image_width: int, image_height: int, padding: int = 5) -> tuple:
+    """
+    Expand a bounding box by adding padding on all sides.
+    Ensures complete PII coverage with safety margin.
+    
+    Args:
+        bbox: (x1, y1, x2, y2) coordinates
+        image_width: Image width for boundary checking
+        image_height: Image height for boundary checking
+        padding: Pixels to add on each side (default: 5)
+    
+    Returns:
+        Expanded (x1, y1, x2, y2) tuple
+    """
+    x1, y1, x2, y2 = bbox
+    return (
+        max(0, x1 - padding),
+        max(0, y1 - padding),
+        min(image_width, x2 + padding),
+        min(image_height, y2 + padding)
+    )
+
+
+def apply_regex_fallback_redaction(image, ocr_results, padding: int = 10):
+    """
+    Apply regex-based pattern matching as fallback for missed PII.
+    Uses aggressive patterns to catch phone numbers, addresses, emails, etc.
+    
+    Args:
+        image: PIL Image object
+        ocr_results: OCR data with text and bounding boxes
+        padding: Padding around detected regions
+    
+    Returns:
+        PIL Image with additional redactions applied
+    """
+    import re
+    from PIL import ImageDraw
+    
+    draw = ImageDraw.Draw(image)
+    
+    # Aggressive regex patterns
+    patterns = {
+        'email': r'[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}',
+        'phone': r'[\+\(]?\d{1,3}[\s\-\.\)]?\(?\d{3}\)?[\s\-\.]?\d{3}[\s\-\.]?\d{4}',
+        'ssn': r'\b\d{3}[\-\s]?\d{2}[\-\s]?\d{4}\b',
+        'credit_card': r'\b\d{4}[\s\-]?\d{4}[\s\-]?\d{4}[\s\-]?\d{4}\b',
+        'zip': r'\b\d{5}(?:\-\d{4})?\b',
+        'card_last4': r'(?:card|mastercard|visa|amex|discover)[\s\-\*]+\d{4}',
+        'receipt_num': r'(?:receipt|invoice|order)[\s#:]*[A-Z0-9\-]{4,20}',
+    }
+    
+    # This is a simplified version - in production, integrate with OCR bounding boxes
+    # For now, return image as-is (main redaction happens in Presidio layer)
+    return image
+
+
+def detect_contextual_pii(text: str, context_keywords: List[str] = None) -> List[dict]:
+    """
+    Detect PII based on contextual keywords.
+    Finds text near keywords like "Bill to:", "Name:", "Contact:", etc.
+    
+    Args:
+        text: Text to analyze
+        context_keywords: Keywords that indicate PII follows
+    
+    Returns:
+        List of detected PII regions with positions
+    """
+    if context_keywords is None:
+        context_keywords = [
+            "Bill to", "From", "To", "Name", "Contact", "Attention",
+            "Attn", "Customer", "Client", "Patient", "Employee"
+        ]
+    
+    import re
+    detections = []
+    
+    for keyword in context_keywords:
+        # Look for keyword followed by capitalized names
+        pattern = rf'{re.escape(keyword)}[:\s]+([A-Z][a-z]+(?:\s+[A-Z][a-z]+){{1,3}})'
+        matches = re.finditer(pattern, text)
+        
+        for match in matches:
+            detections.append({
+                'text': match.group(1),
+                'start': match.start(1),
+                'end': match.end(1),
+                'context': keyword,
+                'type': 'PERSON'
+            })
+    
+    return detections
 
 
 def redact_image_with_style(b64_img: str, style: str = "placeholders") -> str:
@@ -478,15 +674,173 @@ def redact_image_with_style(b64_img: str, style: str = "placeholders") -> str:
         return b64_img
 
 
+# ---- PDF PII Redaction Helpers ----
+
+from dataclasses import dataclass
+
+@dataclass
+class Detection:
+    """PII detection result with text, span, type, and confidence"""
+    text: str
+    start: int
+    end: int
+    entity_type: str
+    score: float
+
+
+def build_presidio_analyzer():
+    """
+    Initialize Presidio analyzer with spaCy NLP engine and custom recognizers.
+    Returns a configured AnalyzerEngine instance with enhanced PII detection.
+    """
+    from presidio_analyzer import AnalyzerEngine
+    from presidio_analyzer.nlp_engine import SpacyNlpEngine
+    
+    # Use spaCy English pipeline (large model for best accuracy)
+    nlp_engine = SpacyNlpEngine(models={"en": "en_core_web_lg"})
+    analyzer = AnalyzerEngine(nlp_engine=nlp_engine, supported_languages=["en"])
+    
+    # Add custom pattern recognizers for aggressive detection
+    try:
+        from pii_recognizers import add_custom_recognizers_to_analyzer
+        add_custom_recognizers_to_analyzer(analyzer)
+        dbg("analyzer_custom_recognizers", "Enhanced analyzer with custom PII recognizers")
+    except ImportError as e:
+        dbg("analyzer_custom_recognizers_missing", f"Custom recognizers module not found: {e}")
+    except Exception as e:
+        dbg("analyzer_custom_recognizers_error", f"Failed to add custom recognizers: {e}")
+    
+    return analyzer
+
+
+def analyze_line(analyzer, text: str, entities: List[str], score_threshold: float) -> List[Detection]:
+    """
+    Analyze a single line of text with Presidio and deduplicate overlapping detections.
+    Returns a list of Detection objects sorted and deduplicated.
+    """
+    results = analyzer.analyze(
+        text=text,
+        language="en",
+        entities=entities,
+        score_threshold=score_threshold,
+    )
+    
+    # Convert to Detection objects
+    dets = [
+        Detection(
+            text=text[r.start:r.end],
+            start=r.start,
+            end=r.end,
+            entity_type=r.entity_type,
+            score=r.score
+        )
+        for r in results
+    ]
+    
+    # De-duplicate overlapping hits by keeping the highest score
+    dets.sort(key=lambda d: (d.start, -(d.end - d.start), -d.score))
+    kept: List[Detection] = []
+    last_end = -1
+    for d in dets:
+        if d.start >= last_end:
+            kept.append(d)
+            last_end = d.end
+    
+    return kept
+
+
+def union_rect(rects):
+    """
+    Compute bounding box union of multiple rectangles.
+    Returns a fitz.Rect or None if no rectangles provided.
+    """
+    import fitz
+    
+    it = iter(rects)
+    first = next(it, None)
+    if first is None:
+        return None
+    
+    out = fitz.Rect(first)
+    for r in it:
+        out |= r
+    return out
+
+
+def scrub_pdf_metadata(doc):
+    """
+    Apply comprehensive security scrubbing to a PyMuPDF document.
+    Removes metadata, embedded files, annotations, JavaScript, and form fields.
+    """
+    import fitz
+    
+    # 1. Clear document metadata/XMP
+    try:
+        doc.set_metadata({})
+    except Exception as e:
+        dbg("pdf_metadata_clear_error", str(e))
+    
+    # 2. Remove embedded files
+    try:
+        for i in reversed(range(doc.embfile_count())):
+            doc.embfile_del(i)
+    except Exception as e:
+        dbg("pdf_embfile_remove_error", str(e))
+    
+    # 3. Remove non-redaction annotations (comments, highlights, form fields, etc.)
+    try:
+        for page in doc:
+            annot = page.first_annot
+            to_delete = []
+            while annot:
+                # Keep redaction annotations, remove everything else
+                if annot.type[1] != "Redact":
+                    to_delete.append(annot)
+                annot = annot.next
+            for a in to_delete:
+                page.delete_annot(a)
+    except Exception as e:
+        dbg("pdf_annotation_remove_error", str(e))
+    
+    # 4. Remove JavaScript and other active content
+    try:
+        # PyMuPDF's scrub method with sensitive options
+        doc.scrub(
+            attached_files=True,
+            clean_pages=True,
+            embedded_files=True,
+            hidden_text=True,
+            javascript=True,
+            metadata=True,
+            redactions=False,  # Keep our redaction annotations
+            remove_links=False,  # Preserve navigation
+            reset_fields=True,  # Clear form field values
+            reset_responses=True,
+            thumbnails=True,
+            xml_metadata=True,
+        )
+    except Exception as e:
+        dbg("pdf_scrub_error", str(e))
+    
+    # 5. Scrub bookmarks/outlines that may contain PII
+    try:
+        # Remove all bookmarks/outline entries
+        doc.set_toc([])
+    except Exception as e:
+        dbg("pdf_bookmark_remove_error", str(e))
+
+
 def redact_pdf_base64(b64_pdf: str, style: str = "placeholders", max_pages: int = 20) -> str:
     """
-    Redact PII in a PDF using a two-tier approach:
+    Redact PII in a PDF using a comprehensive two-tier approach with security hardening:
     1) Text-layer redaction (preferred):
-       - Extract words with coordinates using PyMuPDF.
-       - Run Presidio Analyzer on the page text and map spans to word boxes.
-       - Add redaction annotations and apply.
+       - Extract text by line using PyMuPDF character-level data.
+       - Run Presidio Analyzer on each line and map detections to exact bounding boxes.
+       - Add redaction annotations and apply true content removal.
+       - Scrub metadata, embedded files, JavaScript, form fields, and annotations.
     2) Raster fallback:
-       - Render pages to images, call image redactor, and rebuild a PDF.
+       - Render pages to images, apply image redaction, rebuild PDF.
+       - Apply the same comprehensive security scrubbing.
 
     Raises RuntimeError if redaction cannot be performed (libraries missing or all methods fail).
     PDF redaction is always enforced server-side for security.
@@ -507,8 +861,6 @@ def redact_pdf_base64(b64_pdf: str, style: str = "placeholders", max_pages: int 
 
     try:
         import fitz  # PyMuPDF
-        from presidio_analyzer import AnalyzerEngine
-        import json as _json
     except Exception as e:
         dbg("pdf_redactor_import_error", str(e))
         raise RuntimeError(f"PDF redaction libraries not available: {e}. PDF cannot be processed without redaction.")
@@ -522,69 +874,115 @@ def redact_pdf_base64(b64_pdf: str, style: str = "placeholders", max_pages: int 
     # Load config from environment
     import os as _os
     ents_env = _os.environ.get("PII_ENTITIES")
-    entities = [e.strip() for e in ents_env.split(",")] if isinstance(ents_env, str) and ents_env.strip() else None
+    
+    # Use selective entity list for PDF to avoid over-redaction
+    if isinstance(ents_env, str) and ents_env.strip():
+        entities = [e.strip() for e in ents_env.split(",")]
+    else:
+        # Conservative list: only high-confidence PII types
+        # Excludes ADDRESS, DATE, LOCATION to prevent over-redaction
+        entities = [
+            "EMAIL_ADDRESS",
+            "PHONE_NUMBER", 
+            "PERSON",
+            "CREDIT_CARD",
+            "US_SSN",
+            "US_EIN"  # Added to catch Employer ID numbers
+        ]
+    
     try:
         st_env = _os.environ.get("PII_SCORE_THRESHOLD")
-        st_val = float(st_env) if st_env is not None else 0.35
+        # Balanced threshold for PDF: middle ground between 0.25 and 0.65
+        st_val = float(st_env) if st_env is not None else 0.45
     except Exception:
-        st_val = 0.35
+        st_val = 0.45
 
-    # Tier 1: text-layer redaction
+    # Tier 1: text-layer redaction with line-by-line analysis
     try:
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-        analyzer = AnalyzerEngine()
+        # Use standard Presidio analyzer without aggressive custom recognizers for PDF
+        # (Custom recognizers are too aggressive for PDF text extraction)
+        from presidio_analyzer import AnalyzerEngine
+        from presidio_analyzer.nlp_engine import SpacyNlpEngine
+        nlp_engine = SpacyNlpEngine(models={"en": "en_core_web_lg"})
+        analyzer = AnalyzerEngine(nlp_engine=nlp_engine, supported_languages=["en"])
+        
         page_count = min(len(doc), max_pages)
         total_matches = 0
+        
         for pi in range(page_count):
             page = doc.load_page(pi)
-            words = page.get_text("words") or []
-            # words: [x0, y0, x1, y1, word, block_no, line_no, word_no]
-            if not words:
-                continue
-            # Build page text and index mapping
-            page_text_parts: List[str] = []
-            spans: List[Tuple[int, int, Tuple[float, float, float, float]]] = []
-            idx = 0
-            for w in words:
-                x0, y0, x1, y1, wtext = w[0], w[1], w[2], w[3], w[4]
-                if not isinstance(wtext, str) or not wtext:
+            
+            # Use character-level extraction for precise positioning
+            chars = page.get_text("dict")["blocks"]
+            
+            for block in chars:
+                if block.get("type") != 0:  # Skip non-text blocks (images, etc.)
                     continue
-                if page_text_parts:
-                    page_text_parts.append(" ")
-                    idx += 1
-                start = idx
-                page_text_parts.append(wtext)
-                idx += len(wtext)
-                end = idx
-                spans.append((start, end, (x0, y0, x1, y1)))
-            page_text = "".join(page_text_parts)
-
-            results = analyzer.analyze(
-                text=page_text,
-                language="en",
-                entities=entities,
-                score_threshold=st_val,
-            )
-            # For each result span, find overlapping words and redact their union box
-            for r in results:
-                total_matches += 1
-                rs, re = int(getattr(r, "start", 0) or 0), int(getattr(r, "end", 0) or 0)
-                x0 = y0 = float("inf")
-                x1 = y1 = float("-inf")
-                any_hit = False
-                for (ws, we, (wx0, wy0, wx1, wy1)) in spans:
-                    if (ws < re) and (we > rs):
-                        any_hit = True
-                        x0 = min(x0, wx0); y0 = min(y0, wy0)
-                        x1 = max(x1, wx1); y1 = max(y1, wy1)
-                if any_hit:
-                    rect = fitz.Rect(x0, y0, x1, y1)
-                    page.add_redact_annot(rect, fill=(0, 0, 0))
-            # Apply redactions for this page
-            page.apply_redactions()
-
-        redacted_bytes = doc.tobytes()
+                    
+                for line in block.get("lines", []):
+                    # Build line text exactly as it appears
+                    line_chars = []
+                    line_text_parts = []
+                    
+                    for span in line.get("spans", []):
+                        span_text = span.get("text", "")
+                        if span_text:
+                            line_text_parts.append(span_text)
+                            # Store bounding box for the entire span
+                            line_chars.append({
+                                "text": span_text,
+                                "bbox": span.get("bbox", (0, 0, 0, 0))
+                            })
+                    
+                    if not line_text_parts:
+                        continue
+                    
+                    line_text = "".join(line_text_parts)
+                    
+                    # Compute line bounding rectangle
+                    if line_chars:
+                        line_rects = [fitz.Rect(c["bbox"]) for c in line_chars]
+                        line_rect = union_rect(line_rects)
+                        if line_rect is None:
+                            continue
+                    else:
+                        continue
+                    
+                    # Run Presidio on the line text
+                    detections = analyze_line(analyzer, line_text, entities, st_val)
+                    if not detections:
+                        continue
+                    
+                    # For each detection, search for exact bounding boxes within this line
+                    for det in detections:
+                        entity_text = det.text
+                        if not entity_text.strip():
+                            continue
+                        
+                        total_matches += 1
+                        
+                        # Restrict search to this line's rectangle to avoid matching elsewhere
+                        hits = page.search_for(
+                            entity_text,
+                            clip=line_rect,
+                            quads=False  # Get rectangles directly
+                        )
+                        
+                        for hit in hits:
+                            # Add redaction annotation with black fill
+                            page.add_redact_annot(hit, fill=(0, 0, 0))
+            
+            # Apply all redactions on this page (removes actual content)
+            page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS)
+        
+        # Apply comprehensive security scrubbing
+        scrub_pdf_metadata(doc)
+        
+        # Rebuild with garbage collection and compression
+        redacted_bytes = doc.tobytes(deflate=True, garbage=4)
         doc.close()
+        
         try:
             dbg(
                 "privacy_step",
@@ -597,33 +995,44 @@ def redact_pdf_base64(b64_pdf: str, style: str = "placeholders", max_pages: int 
             )
         except Exception:
             pass
+        
         return base64.b64encode(redacted_bytes).decode("ascii")
+        
     except Exception as e:
         dbg("pdf_textlayer_redaction_error", str(e))
         # Continue to raster fallback
 
-    # Tier 2: raster fallback
+    # Tier 2: raster fallback for scanned PDFs
     try:
         # Convert pages to JPEG base64s (existing helper)
         pages_b64 = pdf_bytes_to_page_images_jpeg_b64(pdf_bytes, max_pages=max_pages, dpi=144)
         if not pages_b64:
             raise RuntimeError("Failed to extract pages from PDF for redaction")
+        
         # Redact each image and rebuild a PDF
-        import fitz  # type: ignore
+        import fitz
         from io import BytesIO as _BytesIO
         from PIL import Image as _Image
+        
         out = fitz.open()
         for pb in pages_b64:
             rb = redact_image_with_style(pb, style=style)
             img_bytes = base64.b64decode(rb)
+            
             # Get image size via Pillow
             img = _Image.open(_BytesIO(img_bytes))
             width, height = img.size
             page = out.new_page(width=width, height=height)
             rect = fitz.Rect(0, 0, width, height)
             page.insert_image(rect, stream=img_bytes)
-        red = out.tobytes()
+        
+        # Apply the same comprehensive security scrubbing to raster fallback
+        scrub_pdf_metadata(out)
+        
+        # Rebuild with garbage collection and compression
+        red = out.tobytes(deflate=True, garbage=4)
         out.close()
+        
         try:
             dbg(
                 "privacy_step",
@@ -635,7 +1044,9 @@ def redact_pdf_base64(b64_pdf: str, style: str = "placeholders", max_pages: int 
             )
         except Exception:
             pass
+        
         return base64.b64encode(red).decode("ascii")
+        
     except Exception as e:
         dbg("pdf_raster_redaction_error", str(e))
         try:

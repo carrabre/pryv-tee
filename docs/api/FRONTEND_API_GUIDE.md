@@ -777,6 +777,7 @@ async function streamPrompt(requestBody: any) {
 | `PDF_TOO_MANY_PAGES` | 413 | PDF > 100 pages (Anthropic) | Split into multiple PDFs |
 | `PDFS_TOO_LARGE` | 413 | Combined PDFs > 35 MiB | Reduce total payload size |
 | `PDFS_NOT_ARRAY` | 400 | `pdfs` field not an array | Use `pdfs: [...]` format |
+| `PDF_REDACTION_FAILED` | 500 | PII redaction failed | Contact support; PDF cannot be processed |
 
 ### Error Response Format
 

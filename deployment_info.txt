@@ -1,0 +1,24 @@
+# Oyster CVM Deployment Info
+# Generated: Sat Aug 23 01:27:46 PDT 2025
+
+IP_ADDRESS=43.205.53.234
+JOB_ID=0x0000000000000000000000000000000000000000000000000000000000001da6
+WALLET_ADDRESS=0x8E33CE5B5916E5a9f62829C2401569DF906Bf92a
+DEPLOYED_AT=2025-08-23 08:27:46 UTC
+DURATION_MINUTES=30
+INSTANCE_TYPE=r6g.xlarge
+
+# URLs (will be available once services start)
+HTTP_URL=http://43.205.53.234:5000
+HTTPS_URL=https://yns4kghs4l3keu3hw44zyw6rm4o7wreqfujtwjy26dbnderujkma.hostedapp.work
+
+# Commands to manage this deployment:
+# Check status: oyster-cvm list --address 0x8E33CE5B5916E5a9f62829C2401569DF906Bf92a
+# Get subdomain: curl -X GET https://getmysubdomain.hostedapp.work/subdomain/43.205.53.234
+# Refuel: ./refuel.sh <private_key> <amount>
+# Stop: oyster-cvm stop --wallet-private-key <private_key> --job-id 0x0000000000000000000000000000000000000000000000000000000000001da6
+
+# Actual URLs:
+SUBDOMAIN=yns4kghs4l3keu3hw44zyw6rm4o7wreqfujtwjy26dbnderujkma
+HTTPS_URL=https://yns4kghs4l3keu3hw44zyw6rm4o7wreqfujtwjy26dbnderujkma.hostedapp.work
+WEBHOOK_URL=https://yns4kghs4l3keu3hw44zyw6rm4o7wreqfujtwjy26dbnderujkma.hostedapp.work/stripe/webhook
