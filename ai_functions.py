@@ -35,6 +35,116 @@ ai_httpx = SecureHTTPXClient(
 )
 
 
+def validate_and_compress_image_for_xai(base64_image: str, max_size_bytes: int = 20 * 1024 * 1024) -> str:
+    """
+    Validate and compress a base64-encoded image for xAI API.
+    
+    xAI has a 20 MiB limit per image. If the image exceeds this limit,
+    it will be resized and compressed to fit within the limit.
+    
+    Args:
+        base64_image: Base64-encoded image string (without data URL prefix)
+        max_size_bytes: Maximum allowed size in bytes (default: 20 MiB)
+    
+    Returns:
+        Base64-encoded image string that fits within the size limit
+    """
+    import base64
+    from io import BytesIO
+    from PIL import Image
+    
+    try:
+        # Decode to get actual byte size
+        image_bytes = base64.b64decode(base64_image)
+        current_size = len(image_bytes)
+        
+        # If within limit, return as-is
+        if current_size <= max_size_bytes:
+            return base64_image
+        
+        # Image is too large - need to compress/resize
+        dbg("xai_image_too_large", {
+            "current_size_mb": round(current_size / (1024 * 1024), 2),
+            "max_size_mb": round(max_size_bytes / (1024 * 1024), 2)
+        })
+        
+        # Load image
+        image = Image.open(BytesIO(image_bytes))
+        
+        # Convert RGBA to RGB if needed (for JPEG compatibility)
+        if image.mode == 'RGBA':
+            rgb_image = Image.new('RGB', image.size, (255, 255, 255))
+            rgb_image.paste(image, mask=image.split()[3])
+            image = rgb_image
+        elif image.mode not in ('RGB', 'L'):
+            image = image.convert('RGB')
+        
+        # Start with current dimensions and gradually reduce
+        width, height = image.size
+        quality = 85  # Start with good quality
+        
+        # Try reducing quality first
+        while quality >= 50:
+            output = BytesIO()
+            image.save(output, format='JPEG', quality=quality, optimize=True)
+            compressed_bytes = output.getvalue()
+            
+            if len(compressed_bytes) <= max_size_bytes:
+                compressed_b64 = base64.b64encode(compressed_bytes).decode('utf-8')
+                dbg("xai_image_compressed", {
+                    "original_size_mb": round(current_size / (1024 * 1024), 2),
+                    "compressed_size_mb": round(len(compressed_bytes) / (1024 * 1024), 2),
+                    "quality": quality,
+                    "dimensions": f"{width}x{height}"
+                })
+                return compressed_b64
+            
+            quality -= 10
+        
+        # If quality reduction wasn't enough, resize the image
+        scale_factor = 0.8
+        while width > 100 and height > 100:
+            width = int(width * scale_factor)
+            height = int(height * scale_factor)
+            resized_image = image.resize((width, height), Image.Resampling.LANCZOS)
+            
+            # Try with reasonable quality
+            for q in [85, 75, 65, 55]:
+                output = BytesIO()
+                resized_image.save(output, format='JPEG', quality=q, optimize=True)
+                compressed_bytes = output.getvalue()
+                
+                if len(compressed_bytes) <= max_size_bytes:
+                    compressed_b64 = base64.b64encode(compressed_bytes).decode('utf-8')
+                    dbg("xai_image_resized_and_compressed", {
+                        "original_size_mb": round(current_size / (1024 * 1024), 2),
+                        "compressed_size_mb": round(len(compressed_bytes) / (1024 * 1024), 2),
+                        "original_dimensions": f"{image.size[0]}x{image.size[1]}",
+                        "new_dimensions": f"{width}x{height}",
+                        "quality": q
+                    })
+                    return compressed_b64
+        
+        # Last resort: very aggressive compression
+        output = BytesIO()
+        tiny_image = image.resize((width, height), Image.Resampling.LANCZOS)
+        tiny_image.save(output, format='JPEG', quality=50, optimize=True)
+        compressed_bytes = output.getvalue()
+        compressed_b64 = base64.b64encode(compressed_bytes).decode('utf-8')
+        
+        dbg("xai_image_aggressive_compression", {
+            "final_size_mb": round(len(compressed_bytes) / (1024 * 1024), 2),
+            "dimensions": f"{width}x{height}"
+        })
+        
+        return compressed_b64
+        
+    except Exception as e:
+        dbg("xai_image_compression_error", str(e))
+        # On error, return original (will likely fail but better than crashing)
+        return base64_image
+
+
 def anonymize_prompt(prompt: str, entities: list[str] | None = None):
     """
     Anonymize PII in a text prompt using Microsoft Presidio.
@@ -245,6 +355,11 @@ def stream_ai_response(
                             if b64 and media_type:
                                 # Redact PII from fetched image
                                 b64 = redact_base64_image(b64)
+                                media_type = "image/png"  # redact_base64_image always returns PNG
+                                # Compress for xAI to avoid 20 MiB limit (PNG can be 5-10x larger than JPEG)
+                                if model["provider"] == "xai":
+                                    b64 = validate_and_compress_image_for_xai(b64)
+                                    media_type = "image/jpeg"  # compression converts to JPEG
                                 data_url = f"data:{media_type};base64,{b64}"
                                 detail = part.get("detail") or (iu.get("detail") if isinstance(iu, dict) else None) or "auto"
                                 part = {"type": "input_image", "image_url": data_url, "detail": detail}
@@ -484,10 +599,12 @@ def stream_ai_response(
                         b64, media_type = data_url_to_base64(url)
                         if b64 and media_type:
                             b64 = redact_base64_image(b64)
+                            media_type = "image/png"  # redact_base64_image always returns PNG
                     elif isinstance(url, str) and url.startswith("https://"):
                         b64, media_type = fetch_image_to_base64(url)
                         if b64 and media_type:
                             b64 = redact_base64_image(b64)
+                            media_type = "image/png"  # redact_base64_image always returns PNG
                     if b64 and media_type:
                         content_blocks.append({
                             "type": "image",
@@ -922,16 +1039,15 @@ def stream_ai_response(
                 pass
 
     else:
-        # xAI using Responses API
-        # Build messages array for Responses API
+        # xAI using Chat Completions API
+        # Build messages array for Chat Completions API
+        msgs: list[ChatCompletionMessageParam] = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+        ]
+        if context:
+            msgs.append({"role": "assistant", "content": context})
+        
         if is_multimodal and isinstance(clean_prompt, list):
-            # Build messages: system/context as plain strings, user content as parts
-            msgs: list[ChatCompletionMessageParam] = [
-                {"role": "system", "content": SYSTEM_PROMPT},
-            ]
-            if context:
-                msgs.insert(1, {"role": "assistant", "content": context})
-            
             # Convert input_pdf parts to JPEG images for xAI (xAI doesn't support native PDF)
             xai_content = []
             pdf_count = 0
@@ -949,16 +1065,56 @@ def stream_ai_response(
                                 pdf_bytes = decode_base64_to_bytes(b64)
                                 # Convert first 8 pages to JPEG at 144 DPI
                                 jpeg_images_b64 = pdf_bytes_to_page_images_jpeg_b64(pdf_bytes, max_pages=8, dpi=144)
-                                # Append each page as an image_url part
+                                # Append each page as an image_url part (Chat Completions API format)
                                 for img_b64 in jpeg_images_b64:
+                                    # Validate and compress if needed for xAI's 20 MiB limit
+                                    validated_b64 = validate_and_compress_image_for_xai(img_b64)
                                     xai_content.append({
-                                        "type": "input_image",
-                                        "image_url": f"data:image/jpeg;base64,{img_b64}"
+                                        "type": "image_url",
+                                        "image_url": {
+                                            "url": f"data:image/jpeg;base64,{validated_b64}",
+                                            "detail": "auto"
+                                        }
                                     })
                                 pdf_count += 1
                                 dbg("xai_pdf_to_images", {"pages_converted": len(jpeg_images_b64)})
                             except Exception as e:
                                 dbg("xai_pdf_conversion_error", str(e))
+                    elif ptype == "input_image":
+                        # Convert input_image to Chat Completions API format
+                        image_url = part.get("image_url")
+                        url = image_url.get("url") if isinstance(image_url, dict) else image_url
+                        if isinstance(url, str) and url:
+                            # Extract base64 from data URL if present
+                            validated_url = url
+                            if url.startswith("data:"):
+                                try:
+                                    b64, media_type = data_url_to_base64(url)
+                                    if b64:
+                                        # Validate and compress if needed for xAI's 20 MiB limit
+                                        validated_b64 = validate_and_compress_image_for_xai(b64)
+                                        # xAI only supports JPEG and PNG
+                                        if media_type and media_type.startswith("image/"):
+                                            validated_url = f"data:{media_type};base64,{validated_b64}"
+                                        else:
+                                            validated_url = f"data:image/jpeg;base64,{validated_b64}"
+                                except Exception:
+                                    pass  # Use original URL on error
+                            xai_content.append({
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": validated_url,
+                                    "detail": "auto"
+                                }
+                            })
+                    elif ptype == "input_text":
+                        # Convert input_text to text format
+                        text_content = part.get("text", "")
+                        if text_content:
+                            xai_content.append({
+                                "type": "text",
+                                "text": text_content
+                            })
                     else:
                         xai_content.append(part)
                 if pdf_count > 0:
@@ -968,60 +1124,112 @@ def stream_ai_response(
                 xai_content = clean_prompt  # type: ignore[assignment]
             
             msgs.append({"role": "user", "content": xai_content})  # type: ignore[arg-type]
-            stream_kwargs = {
-                "model": model["id"],
-                "input": msgs,
-            }
         else:
-            # Text-only: send simple string input and use instructions for system prompt
-            final_input = f"{context}\n\n{clean_prompt}" if context else clean_prompt  # type: ignore[str-bytes-safe]
-            stream_kwargs = {
-                "model": model["id"],
-                "input": final_input,
-                "instructions": SYSTEM_PROMPT,
-            }
+            # Text-only message
+            user_text = f"{clean_prompt}" if isinstance(clean_prompt, str) else ""
+            msgs.append({"role": "user", "content": user_text})
         
-        # Enable xAI search tools (web_search + x_search) for Responses API
+        # Log request details before API call
         try:
-            if tools and models[model_id].get("supports_web_search"):
-                for t in tools:
-                    if (isinstance(t, dict) and t.get("type") == "web_search") or (isinstance(t, str) and t == "web_search"):
-                        stream_kwargs["tools"] = [{"type": "web_search"}, {"type": "x_search"}]
-                        break
-        except Exception:
-            pass
-
-        # Use Responses API for xAI (same as OpenAI)
-        with ai.responses.stream(**stream_kwargs) as stream:
-            for event in stream:
-                # The Responses API emits semantic events. We accumulate text deltas.
-                evt_type = getattr(event, "type", None)
-                if evt_type in ("response.output_text.delta", "output_text.delta", "response.delta", "message.delta"):
-                    delta_text = getattr(event, "delta", "") or getattr(event, "output_text", "") or ""
-                    buffer += delta_text
-
-                    if not ttft_logged and delta_text:
-                        ttft_ms = int((time.time() - stream_start_ts) * 1000)
-                        dbg("TTFT (xAI Responses)", f"{ttft_ms}ms")
-                        ttft_logged = True
-
-                    if len(buffer) >= min_buffer_length_for_manip:
-                        words = buffer.split(" ")
-                        last_word = words.pop() or ""
-                        buffer = last_word
-                        if words and any(w.strip() for w in words):
-                            yield words
-                elif evt_type in ("response.error", "error"):
-                    # Bubble up errors gracefully by raising after loop ends
-                    raise RuntimeError(getattr(event, "error", "stream error"))
-                elif evt_type in ("response.completed", "completed"):
-                    # Completion marker; we'll flush remaining buffer after loop
-                    pass
-            # Ensure we read to completion for responses.stream
+            import json as _json
+            msg_details = []
+            total_content_size = 0
+            for idx, msg in enumerate(msgs):
+                role = msg.get("role", "unknown")
+                content = msg.get("content", "")
+                content_info = {}
+                
+                if isinstance(content, str):
+                    content_info = {"type": "text", "length": len(content)}
+                    total_content_size += len(content)
+                elif isinstance(content, list):
+                    parts_info = []
+                    for part in content:
+                        if isinstance(part, dict):
+                            ptype = part.get("type", "unknown")
+                            if ptype == "image_url":
+                                img_url = part.get("image_url", {})
+                                url = img_url.get("url", "") if isinstance(img_url, dict) else str(img_url)
+                                url_len = len(url)
+                                total_content_size += url_len
+                                url_preview = url[:100] + "..." if len(url) > 100 else url
+                                parts_info.append({"type": "image_url", "url_length": url_len, "url_preview": url_preview, "detail": img_url.get("detail") if isinstance(img_url, dict) else "unknown"})
+                            elif ptype == "text":
+                                text_len = len(part.get("text", ""))
+                                total_content_size += text_len
+                                parts_info.append({"type": "text", "length": text_len})
+                            else:
+                                part_str = str(part)
+                                total_content_size += len(part_str)
+                                parts_info.append({"type": ptype, "length": len(part_str)})
+                    content_info = {"type": "array", "parts": len(content), "parts_detail": parts_info}
+                
+                msg_details.append({"index": idx, "role": role, "content": content_info})
+            
+            # Calculate approximate JSON size
             try:
-                stream.until_done()
+                msgs_json = _json.dumps({"model": model["id"], "messages": msgs, "stream": True, "max_tokens": 4096})
+                json_size = len(msgs_json)
+                json_size_mb = json_size / (1024 * 1024)
             except Exception:
-                pass
+                json_size = total_content_size
+                json_size_mb = json_size / (1024 * 1024)
+            
+            dbg("xai_request_details", {
+                "model": model["id"],
+                "total_messages": len(msgs),
+                "message_details": msg_details,
+                "total_content_size_bytes": total_content_size,
+                "total_content_size_mb": round(total_content_size / (1024 * 1024), 2),
+                "estimated_json_size_bytes": json_size,
+                "estimated_json_size_mb": round(json_size_mb, 2)
+            })
+        except Exception as log_err:
+            dbg("xai_request_logging_error", str(log_err))
+        
+        # Use Chat Completions API for xAI - wrap in try/except for detailed error logging
+        try:
+            dbg("xai_api_call_start", {"model": model["id"], "stream": True})
+            stream = ai.chat.completions.create(
+                model=model["id"],
+                messages=msgs,
+                stream=True,
+                max_tokens=4096,
+            )
+            dbg("xai_stream_created", {"status": "success"})
+        except Exception as api_err:
+            dbg("xai_api_call_failed", {
+                "error_type": type(api_err).__name__,
+                "error_message": str(api_err),
+                "error_repr": repr(api_err),
+                "has_response": hasattr(api_err, "response"),
+                "response_status": getattr(getattr(api_err, "response", None), "status_code", None),
+                "response_text": getattr(getattr(api_err, "response", None), "text", None)
+            })
+            raise api_err
+        
+        for chunk in stream:
+            try:
+                if chunk.choices and len(chunk.choices) > 0:
+                    delta = chunk.choices[0].delta
+                    if delta and delta.content:
+                        delta_text = delta.content
+                        buffer += delta_text
+
+                        if not ttft_logged and delta_text:
+                            ttft_ms = int((time.time() - stream_start_ts) * 1000)
+                            dbg("TTFT (xAI Chat)", f"{ttft_ms}ms")
+                            ttft_logged = True
+
+                        if len(buffer) >= min_buffer_length_for_manip:
+                            words = buffer.split(" ")
+                            last_word = words.pop() or ""
+                            buffer = last_word
+                            if words and any(w.strip() for w in words):
+                                yield words
+            except Exception as e:
+                dbg("xai_stream_chunk_error", str(e))
+                continue
 
     # Consume last of buffer
     words = buffer.split(" ")
@@ -1137,109 +1345,99 @@ def get_ai_response(
             except Exception:
                 pass
     elif model["provider"] == "xai":
-        # xAI Responses API (same as OpenAI provider)
-        # Convert to string input + instructions when all contents are plain text
-        msgs = list(messages)
-        can_flatten = True
-        system_text = None
-        context_text = None
-        user_chunks: list[str] = []
-        for m in msgs:
-            role = m.get("role")  # type: ignore[assignment]
-            content = m.get("content")  # type: ignore[assignment]
-            if isinstance(content, str):
-                if role == "system":
-                    system_text = content
-                elif role == "assistant":
-                    context_text = content
-                elif role == "user":
-                    user_chunks.append(content)
-                else:
-                    user_chunks.append(content)
-            else:
-                can_flatten = False
-                break
-
-        if can_flatten and user_chunks:
-            combined_user = "\n\n".join(user_chunks)
-            final_input = f"{context_text}\n\n{combined_user}" if context_text else combined_user
-            create_kwargs = {
-                "model": model["id"],
-                "input": final_input,
-            }
-            if system_text:
-                create_kwargs["instructions"] = system_text
-        else:
-            # Fallback: forward messages array directly (e.g., multimodal parts)
-            # Convert input_pdf parts to JPEG images for xAI
-            converted_msgs = []
-            try:
-                for msg in msgs:
-                    if not isinstance(msg, dict):
-                        converted_msgs.append(msg)
-                        continue
-                    content = msg.get("content")
-                    if isinstance(content, list):
-                        # Convert PDF parts in content array
-                        converted_content = []
-                        for part in content:
-                            if isinstance(part, dict) and part.get("type") == "input_pdf":
-                                b64 = part.get("base64")
-                                if isinstance(b64, str) and b64:
-                                    try:
-                                        pdf_bytes = decode_base64_to_bytes(b64)
-                                        # Convert first 8 pages to JPEG at 144 DPI
-                                        jpeg_images_b64 = pdf_bytes_to_page_images_jpeg_b64(pdf_bytes, max_pages=8, dpi=144)
-                                        # Append each page as an input_image part
-                                        for img_b64 in jpeg_images_b64:
-                                            converted_content.append({
-                                                "type": "input_image",
-                                                "image_url": f"data:image/jpeg;base64,{img_b64}"
-                                            })
-                                        dbg("xai_pdf_to_images_nonstream", {"pages_converted": len(jpeg_images_b64)})
-                                    except Exception as e:
-                                        dbg("xai_pdf_conversion_error_nonstream", str(e))
-                                else:
-                                    converted_content.append(part)
+        # xAI Chat Completions API
+        # Convert input_pdf parts to JPEG images for xAI
+        converted_msgs = []
+        try:
+            for msg in list(messages):
+                if not isinstance(msg, dict):
+                    converted_msgs.append(msg)
+                    continue
+                content = msg.get("content")
+                if isinstance(content, list):
+                    # Convert PDF parts in content array
+                    converted_content = []
+                    for part in content:
+                        if isinstance(part, dict) and part.get("type") == "input_pdf":
+                            b64 = part.get("base64")
+                            if isinstance(b64, str) and b64:
+                                try:
+                                    pdf_bytes = decode_base64_to_bytes(b64)
+                                    # Convert first 8 pages to JPEG at 144 DPI
+                                    jpeg_images_b64 = pdf_bytes_to_page_images_jpeg_b64(pdf_bytes, max_pages=8, dpi=144)
+                                    # Append each page as image_url part (Chat Completions API format)
+                                    for img_b64 in jpeg_images_b64:
+                                        # Validate and compress if needed for xAI's 20 MiB limit
+                                        validated_b64 = validate_and_compress_image_for_xai(img_b64)
+                                        converted_content.append({
+                                            "type": "image_url",
+                                            "image_url": {
+                                                "url": f"data:image/jpeg;base64,{validated_b64}",
+                                                "detail": "auto"
+                                            }
+                                        })
+                                    dbg("xai_pdf_to_images_nonstream", {"pages_converted": len(jpeg_images_b64)})
+                                except Exception as e:
+                                    dbg("xai_pdf_conversion_error_nonstream", str(e))
                             else:
                                 converted_content.append(part)
-                        converted_msgs.append({**msg, "content": converted_content})
-                    else:
-                        converted_msgs.append(msg)
-            except Exception:
-                converted_msgs = msgs
-            
-            create_kwargs = {
-                "model": model["id"],
-                "input": converted_msgs,
-            }
-        # Enable xAI search tools (web_search + x_search) for Responses API
+                        elif isinstance(part, dict) and part.get("type") == "input_image":
+                            # Convert input_image to Chat Completions API format
+                            image_url = part.get("image_url")
+                            url = image_url.get("url") if isinstance(image_url, dict) else image_url
+                            if isinstance(url, str) and url:
+                                # Extract base64 from data URL if present
+                                validated_url = url
+                                if url.startswith("data:"):
+                                    try:
+                                        b64, media_type = data_url_to_base64(url)
+                                        if b64:
+                                            # Validate and compress if needed for xAI's 20 MiB limit
+                                            validated_b64 = validate_and_compress_image_for_xai(b64)
+                                            # xAI only supports JPEG and PNG
+                                            if media_type and media_type.startswith("image/"):
+                                                validated_url = f"data:{media_type};base64,{validated_b64}"
+                                            else:
+                                                validated_url = f"data:image/jpeg;base64,{validated_b64}"
+                                    except Exception:
+                                        pass  # Use original URL on error
+                                converted_content.append({
+                                    "type": "image_url",
+                                    "image_url": {
+                                        "url": validated_url,
+                                        "detail": "auto"
+                                    }
+                                })
+                        elif isinstance(part, dict) and part.get("type") == "input_text":
+                            # Convert input_text to text format
+                            text_content = part.get("text", "")
+                            if text_content:
+                                converted_content.append({
+                                    "type": "text",
+                                    "text": text_content
+                                })
+                        else:
+                            converted_content.append(part)
+                    converted_msgs.append({**msg, "content": converted_content})
+                else:
+                    converted_msgs.append(msg)
+        except Exception:
+            converted_msgs = list(messages)
+        
+        # Use Chat Completions API for xAI
+        response = ai.chat.completions.create(
+            model=model["id"],
+            messages=converted_msgs,
+            max_tokens=4096,
+        )
+        
+        # Extract response text
+        response_text = ""
         try:
-            if tools and models[model_id].get("supports_web_search"):
-                for t in tools:
-                    if (isinstance(t, dict) and t.get("type") == "web_search") or (isinstance(t, str) and t == "web_search"):
-                        create_kwargs["tools"] = [{"type": "web_search"}, {"type": "x_search"}]
-                        break
+            if response.choices and len(response.choices) > 0:
+                response_text = response.choices[0].message.content or ""
         except Exception:
             pass
-
-        response = ai.responses.create(**create_kwargs)
-        # SDK helper to extract concatenated text
-        response_text = getattr(response, "output_text", None) or ""
-        if not response_text:
-            # Fallback: try to read first output message text
-            try:
-                for item in getattr(response, "output", []) or []:
-                    if getattr(item, "type", None) == "message":
-                        for content in getattr(item, "content", []) or []:
-                            if getattr(content, "type", None) == "output_text":
-                                response_text = getattr(content, "text", "")
-                                if response_text:
-                                    break
-                        if response_text:
-                            break
-            except Exception:
-                pass
     elif model["provider"] == "google":
         # Google Gemini non-streaming via REST generateContent
         try:
