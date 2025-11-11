@@ -35,7 +35,17 @@ ai_httpx = SecureHTTPXClient(
 )
 
 
-def anonymize_prompt(prompt: str):
+def anonymize_prompt(prompt: str, entities: list[str] | None = None):
+    """
+    Anonymize PII in a text prompt using Microsoft Presidio.
+    
+    Args:
+        prompt: The text to anonymize
+        entities: Optional list of specific entity types to redact. If None, uses default list.
+    
+    Returns:
+        dict with "clean_prompt" and "pii_parameters"
+    """
     t0 = time.time()
     try:
         dbg(
@@ -43,70 +53,53 @@ def anonymize_prompt(prompt: str):
             {
                 "step": "anonymize_prompt_start",
                 "prompt_length": len(prompt or ""),
+                "custom_entities": entities is not None,
             },
         )
     except Exception:
         pass
+    
+    # Use provided entities or fall back to comprehensive default list
+    if entities is None:
+        entities = [
+            # fmt: off
+            # Comprehensive entity list - ALL ENABLED by default
+            # Frontend can override by passing custom entity list
+            # ================================================================
+            # Global
+            "CREDIT_CARD",                   # Credit card numbers
+            "CRYPTO",                        # Crypto wallet (Bitcoin)
+            "DATE_TIME",                     # Dates and times ✅ ENABLED
+            "EMAIL_ADDRESS",                 # Email addresses
+            "IBAN_CODE",                     # International bank accounts
+            "IP_ADDRESS",                    # IP addresses
+            "NRP",                           # Nationality, religious, political
+            "LOCATION",                      # Cities, countries, regions
+            "PERSON",                        # Personal names ✅ ENABLED
+            "PHONE_NUMBER",                  # Phone numbers
+            "MEDICAL_LICENSE",               # Medical license numbers
+            "URL",                           # Website URLs ✅ ENABLED
+            # USA
+            "US_BANK_NUMBER",                # US bank accounts
+            "US_DRIVER_LICENSE",             # US driver licenses
+            "US_ITIN",                       # US Taxpayer ID
+            "US_PASSPORT",                   # US passports
+            "US_SSN",                        # US Social Security
+            "US_EIN",                        # US Employer ID ✅ ADDED
+            # UK
+            "UK_NHS",                        # UK health numbers
+            "UK_NINO",                       # UK insurance numbers
+            # Custom (from pii_recognizers.py)
+            "ADDRESS",                       # Street addresses ✅ ADDED
+            "CREDIT_CARD_LAST4",             # Card last 4 digits ✅ ADDED
+            "RECEIPT_NUMBER",                # Invoice numbers ✅ ADDED
+            "DATE",                          # Date patterns ✅ ADDED
+            # fmt: on
+        ]
+    
     results = analyzer.analyze(
         text=prompt,
-        entities=[
-            # fmt: off
-            # The available entity types are taken from: https://microsoft.github.io/presidio/supported_entities/
-            # ===================================================================================================
-            # Global
-            "CREDIT_CARD",                   # A credit card number is between 12 to 19 digits. https://en.wikipedia.org/wiki/Payment_card_number
-            "CRYPTO",                        # A Crypto wallet number. Currently only Bitcoin address is supported
-            # "DATE_TIME",                     # Absolute or relative dates or periods or times smaller than a day.
-            "EMAIL_ADDRESS",                 # An email address identifies an email box to which email messages are delivered
-            "IBAN_CODE",                     # The International Bank Account Number (IBAN) is an internationally agreed system of identifying bank accounts across national borders to facilitate the communication and processing of cross border transactions with a reduced risk of transcription errors.
-            "IP_ADDRESS",                    # An Internet Protocol (IP) address (either IPv4 or IPv6).
-            "NRP",                           # A person’s Nationality, religious or political group.
-            "LOCATION",                      # Name of politically or geographically defined location (cities, provinces, countries, international regions, bodies of water, mountains
-            # "PERSON",                        # A full person name, which can include first names, middle names or initials, and last names.
-            "PHONE_NUMBER",                  # A telephone number
-            "MEDICAL_LICENSE",               # Common medical license numbers.
-            # "URL",                           # A URL (Uniform Resource Locator), unique identifier used to locate a resource on the Internet
-            # USA
-            "US_BANK_NUMBER",                # A US bank account number is between 8 to 17 digits.
-            "US_DRIVER_LICENSE",             # A US driver license according to https://ntsi.com/drivers-license-format/
-            "US_ITIN",                       # US Individual Taxpayer Identification Number (ITIN). Nine digits that start with a "9" and contain a "7" or "8" as the 4 digit.
-            "US_PASSPORT",                   # A US passport number with 9 digits.
-            "US_SSN",                        # A US Social Security Number (SSN) with 9 digits.
-            # UK
-            "UK_NHS",                        # A UK NHS number is 10 digits.
-            "UK_NINO",                       # UK National Insurance Number is a unique identifier used in the administration of National Insurance and tax.
-            # Spain
-            # "ES_NIF",                        # A spanish NIF number (Personal tax ID) .
-            # "ES_NIE",                        # A spanish NIE number (Foreigners ID card) .
-            # Italy
-            # "IT_FISCAL_CODE",                # An Italian personal identification code. https://en.wikipedia.org/wiki/Italian_fiscal_code
-            # "IT_DRIVER_LICENSE",             # An Italian driver license number.
-            # "IT_VAT_CODE",                   # An Italian VAT code number
-            # "IT_PASSPORT",                   # An Italian passport number.
-            # "IT_IDENTITY_CARD",              # An Italian identity card number. https://en.wikipedia.org/wiki/Italian_electronic_identity_card
-            # Poland
-            # "PL_PESEL",                      # Polish PESEL number
-            # Singapore
-            # "SG_NRIC_FIN",                   # A National Registration Identification Card
-            # "SG_UEN",                        # A Unique Entity Number (UEN) is a standard identification number for entities registered in Singapore.
-            # Australia
-            # "AU_ABN",                        # The Australian Business Number (ABN) is a unique 11 digit identifier issued to all entities registered in the Australian Business Register (ABR).
-            # "AU_ACN",                        # An Australian Company Number is a unique nine-digit number issued by the Australian Securities and Investments Commission to every company registered under the Commonwealth Corporations Act 2001 as an identifier.
-            # "AU_TFN",                        # The tax file number (TFN) is a unique identifier issued by the Australian Taxation Office to each taxpaying entity
-            # "AU_MEDICARE",                   # Medicare number is a unique identifier issued by Australian Government that enables the cardholder to receive a rebates of medical expenses under Australia's Medicare system
-            # India
-            # "IN_PAN",                        # The Indian Permanent Account Number (PAN) is a unique 12 character alphanumeric identifier issued to all business and individual entities registered as Tax Payers.
-            # "IN_AADHAAR",                    # Indian government issued unique 12 digit individual identity number
-            # "IN_VEHICLE_REGISTRATION",       # Indian government issued transport (govt, personal, diplomatic, defence) vehicle registration number
-            # "IN_VOTER",                      # Indian Election Commission issued 10 digit alpha numeric voter id for all indian citizens (age 18 or above)
-            # "IN_PASSPORT",                   # Indian Passport Number
-            # Finland
-            # "FI_PERSONAL_IDENTITY_CODE",     # The Finnish Personal Identity Code (Henkilötunnus) is a unique 11 character individual identity number.
-            # Custom
-            # Custom entity types can be added. More information: https://microsoft.github.io/presidio/analyzer/adding_recognizers/
-            "",
-            # fmt: on
-        ],
+        entities=entities,
         language="en",
     )
 
@@ -380,7 +373,6 @@ def stream_ai_response(
             
             # Enhanced debug logging: show exact request structure being sent to OpenAI
             try:
-                import json
                 # Log the user message content structure in detail
                 user_msg = msgs[-1] if msgs else None
                 if user_msg:
@@ -756,62 +748,146 @@ def stream_ai_response(
                     except Exception:
                         pass
                     raise e
-                for raw_line in resp.iter_lines():
-                    if not raw_line:
+                # Proper SSE parsing: accumulate events until double newline
+                event_buffer = b""
+                chunk_count = 0
+                for raw_chunk in resp.iter_bytes():
+                    chunk_count += 1
+                    if not raw_chunk:
                         continue
+                    event_buffer += raw_chunk
                     try:
-                        line = raw_line.decode("utf-8") if isinstance(raw_line, (bytes, bytearray)) else str(raw_line)
+                        if chunk_count == 1:
+                            dbg("gemini_first_chunk", {"size": len(raw_chunk), "preview": raw_chunk[:100]})
                     except Exception:
-                        continue
-                    line = line.strip()
-                    if not line or not line.startswith("data:"):
-                        continue
-                    sse_lines += 1
-                    data_str = line[5:].strip()
-                    if not data_str or data_str == "[DONE]":
-                        continue
-                    try:
-                        chunk = json.loads(data_str)
-                    except Exception:
+                        pass
+                    
+                    # SSE events are delimited by double newlines
+                    while b"\n\n" in event_buffer:
+                        event, event_buffer = event_buffer.split(b"\n\n", 1)
                         try:
-                            dbg("gemini_stream_json_parse_error", data_str[:256])
+                            event_str = event.decode("utf-8")
                         except Exception:
-                            pass
-                        continue
+                            continue
+                        
+                        # Extract all data: lines from the event
+                        # Each data: line contains its own complete JSON object
+                        for line in event_str.split("\n"):
+                            line = line.strip()
+                            if not line.startswith("data:"):
+                                continue
+                            
+                            data_str = line[5:].strip()
+                            if not data_str or data_str == "[DONE]":
+                                continue
+                            
+                            sse_lines += 1
+                            try:
+                                chunk = json.loads(data_str)
+                            except Exception:
+                                try:
+                                    dbg("gemini_stream_json_parse_error", data_str[:256])
+                                except Exception:
+                                    pass
+                                continue
 
-                    # Extract incremental text
+                            # Extract incremental text
+                            try:
+                                cand = (chunk.get("candidates") or [None])[0] or {}
+                                # usage
+                                usage_meta = chunk.get("usageMetadata") or usage_meta
+                                # grounding metadata
+                                gm = cand.get("groundingMetadata") or cand.get("grounding_metadata") or gm
+                                url_meta = cand.get("url_context_metadata") or chunk.get("url_context_metadata") or url_meta
+                                content = cand.get("content") or {}
+                                parts = content.get("parts") or []
+                                agg = "".join([p.get("text", "") for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str)])
+                                if agg:
+                                    delta_text = agg[len(total_text):] if agg.startswith(total_text) else agg
+                                    total_text = agg if len(agg) >= len(total_text) else total_text
+                                    if delta_text:
+                                        delta_events += 1
+                                        buffer += delta_text
+                                        if not ttft_logged and delta_text:
+                                            ttft_ms = int((time.time() - stream_start_ts) * 1000)
+                                            dbg("TTFT (Gemini)", f"{ttft_ms}ms")
+                                            ttft_logged = True
+                                        if len(buffer) >= min_buffer_length_for_manip:
+                                            words = buffer.split(" ")
+                                            last_word = words.pop() or ""
+                                            buffer = last_word
+                                            if words and any(w.strip() for w in words):
+                                                yield words
+                            except Exception as e:
+                                try:
+                                    dbg("gemini_stream_chunk_error", str(e))
+                                except Exception:
+                                    pass
+                                continue
+                
+                # Process any remaining data in the buffer (last event may not have trailing \n\n)
+                if event_buffer:
                     try:
-                        cand = (chunk.get("candidates") or [None])[0] or {}
-                        # usage
-                        usage_meta = chunk.get("usageMetadata") or usage_meta
-                        # grounding metadata
-                        gm = cand.get("groundingMetadata") or cand.get("grounding_metadata") or gm
-                        url_meta = cand.get("url_context_metadata") or chunk.get("url_context_metadata") or url_meta
-                        content = cand.get("content") or {}
-                        parts = content.get("parts") or []
-                        agg = "".join([p.get("text", "") for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str)])
-                        if agg:
-                            delta_text = agg[len(total_text):] if agg.startswith(total_text) else agg
-                            total_text = agg if len(agg) >= len(total_text) else total_text
-                            if delta_text:
-                                delta_events += 1
-                                buffer += delta_text
-                                if not ttft_logged and delta_text:
-                                    ttft_ms = int((time.time() - stream_start_ts) * 1000)
-                                    dbg("TTFT (Gemini)", f"{ttft_ms}ms")
-                                    ttft_logged = True
-                                if len(buffer) >= min_buffer_length_for_manip:
-                                    words = buffer.split(" ")
-                                    last_word = words.pop() or ""
-                                    buffer = last_word
-                                    if words and any(w.strip() for w in words):
-                                        yield words
-                    except Exception as e:
-                        try:
-                            dbg("gemini_stream_chunk_error", str(e))
-                        except Exception:
-                            pass
-                        continue
+                        # Split remaining buffer by \n\n to get individual SSE events
+                        events = event_buffer.split(b"\n\n")
+                        for event in events:
+                            if not event:
+                                continue
+                            try:
+                                event_str = event.decode("utf-8")
+                            except Exception:
+                                continue
+                            
+                            # Extract all data: lines from the event
+                            # Each data: line contains its own complete JSON object
+                            for line in event_str.split("\n"):
+                                line = line.strip()
+                                if not line.startswith("data:"):
+                                    continue
+                                
+                                data_str = line[5:].strip()
+                                if not data_str or data_str == "[DONE]":
+                                    continue
+                                
+                                sse_lines += 1
+                                try:
+                                    chunk = json.loads(data_str)
+                                    # Extract incremental text (same as above)
+                                    cand = (chunk.get("candidates") or [None])[0] or {}
+                                    usage_meta = chunk.get("usageMetadata") or usage_meta
+                                    gm = cand.get("groundingMetadata") or cand.get("grounding_metadata") or gm
+                                    url_meta = cand.get("url_context_metadata") or chunk.get("url_context_metadata") or url_meta
+                                    content = cand.get("content") or {}
+                                    parts = content.get("parts") or []
+                                    agg = "".join([p.get("text", "") for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str)])
+                                    if agg:
+                                        delta_text = agg[len(total_text):] if agg.startswith(total_text) else agg
+                                        total_text = agg if len(agg) >= len(total_text) else total_text
+                                        if delta_text:
+                                            delta_events += 1
+                                            buffer += delta_text
+                                            if not ttft_logged and delta_text:
+                                                ttft_ms = int((time.time() - stream_start_ts) * 1000)
+                                                dbg("TTFT (Gemini)", f"{ttft_ms}ms")
+                                                ttft_logged = True
+                                            if len(buffer) >= min_buffer_length_for_manip:
+                                                words = buffer.split(" ")
+                                                last_word = words.pop() or ""
+                                                buffer = last_word
+                                                if words and any(w.strip() for w in words):
+                                                    yield words
+                                except Exception as e:
+                                    try:
+                                        dbg("gemini_final_buffer_parse_error", {"error": str(e), "data_preview": data_str[:200] if isinstance(data_str, str) else str(data_str)[:200]})
+                                    except Exception:
+                                        pass
+                    except Exception:
+                        pass
+                
+                try:
+                    dbg("gemini_loop_complete", {"total_chunks": chunk_count, "final_buffer_size": len(event_buffer), "processed_buffer": event_buffer is not None and len(event_buffer) > 0})
+                except Exception:
+                    pass
         except Exception as e:
             try:
                 dbg("gemini_stream_exception", str(e))
@@ -819,7 +895,7 @@ def stream_ai_response(
                 pass
             raise e
         try:
-            dbg("gemini_stream_end", {"sse_lines": sse_lines, "delta_events": delta_events, "total_text_len": len(total_text), "has_grounding": bool(gm), "has_url_meta": bool(url_meta), "has_usage": bool(usage_meta), "request_id": request_id})
+            dbg("gemini_stream_end", {"sse_lines": sse_lines, "delta_events": delta_events, "total_text_len": len(total_text), "has_grounding": bool(gm), "has_url_meta": bool(url_meta), "has_usage": bool(usage_meta), "request_id": request_id, "total_chunks": chunk_count})
         except Exception:
             pass
 

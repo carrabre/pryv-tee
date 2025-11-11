@@ -10,11 +10,13 @@ This guide explains how to pass images, PDFs, and trigger web search for each AI
 ## 📋 Table of Contents
 
 1. [Quick Reference](#quick-reference)
-2. [Images API](#images-api)
-3. [PDFs API](#pdfs-api)
-4. [Web Search API](#web-search-api)
-5. [Complete Examples](#complete-examples)
-6. [Error Handling](#error-handling)
+2. [PII Redaction Control](#pii-redaction-control)
+3. [Granular PII Entity Control](#granular-pii-entity-control)
+4. [Images API](#images-api)
+5. [PDFs API](#pdfs-api)
+6. [Web Search API](#web-search-api)
+7. [Complete Examples](#complete-examples)
+8. [Error Handling](#error-handling)
 
 ---
 
@@ -44,6 +46,269 @@ All requests use **camelCase** in JSON. The server automatically normalizes to s
 
 ---
 
+## PII Redaction Control
+
+The API provides fine-grained control over PII (Personally Identifiable Information) redaction through the `skipPiiRedaction` parameter.
+
+### Parameter Format
+
+```typescript
+interface PromptRequest {
+  // ... other fields ...
+  skipPiiRedaction?: boolean | {
+    text?: boolean;
+    pdf?: boolean;
+    image?: boolean;
+  };
+}
+```
+
+### Behavior
+
+**Default Behavior (when parameter is not provided):**
+- Text: PII is redacted using Microsoft Presidio
+- PDFs: PII is redacted using Microsoft Presidio
+- Images: PII is redacted using Presidio Image Redactor
+
+**Boolean Format:**
+```typescript
+{
+  skipPiiRedaction: true  // Skip ALL PII redaction (text, PDFs, images)
+}
+```
+
+**Object Format (Granular Control):**
+```typescript
+{
+  skipPiiRedaction: {
+    text: true,    // Skip text PII redaction
+    pdf: false,    // Apply PDF PII redaction (default)
+    image: false   // Apply image PII redaction (default)
+  }
+}
+```
+
+### Examples
+
+**Skip all PII redaction:**
+```typescript
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    message: {
+      id: crypto.randomUUID(),
+      content: "Process this sensitive data: john@example.com",
+      role: "user",
+      createdAt: Date.now()
+    },
+    modelId: "gpt-5",
+    userId: userHash,
+    chatId: chatId,
+    skipPiiRedaction: true  // Email will NOT be redacted
+  })
+});
+```
+
+**Skip only PDF redaction:**
+```typescript
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    message: {
+      id: crypto.randomUUID(),
+      content: "Analyze this document",
+      role: "user",
+      createdAt: Date.now()
+    },
+    modelId: "claude-sonnet-4-5",
+    userId: userHash,
+    chatId: chatId,
+    pdfs: [{ base64: pdfBase64 }],
+    skipPiiRedaction: {
+      text: false,   // Redact text PII
+      pdf: true,     // Skip PDF PII redaction
+      image: false   // Redact image PII
+    }
+  })
+});
+```
+
+**Process raw data with no redaction:**
+```typescript
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    message: {
+      id: crypto.randomUUID(),
+      content: "Contact details: 555-1234, SSN: 123-45-6789",
+      role: "user",
+      createdAt: Date.now()
+    },
+    modelId: "gpt-5",
+    userId: userHash,
+    chatId: chatId,
+    skipPiiRedaction: {
+      text: true  // Phone and SSN will NOT be redacted
+    }
+  })
+});
+```
+
+### Security Considerations
+
+- **User Control**: Users have full control over their data privacy settings
+- **No Restrictions**: There are no authentication/authorization restrictions on this flag
+- **Opt-in Privacy**: Users can choose to enable or disable PII redaction per request
+- **Granular**: Fine-grained control allows users to redact only specific types of content
+
+---
+
+## Granular PII Entity Control
+
+The API allows you to specify exactly which types of PII to redact using the `piiEntities` parameter.
+
+### Parameter Format
+
+```typescript
+interface PromptRequest {
+  // ... other fields ...
+  piiEntities?: string[];  // Array of PII entity type names
+}
+```
+
+### Available PII Entity Types
+
+**Default Entities** (16 types detected when `piiEntities` is not specified):
+
+#### Financial Information (5)
+- `CREDIT_CARD` - Credit card numbers (12-19 digits)
+- `CRYPTO` - Cryptocurrency wallet addresses (Bitcoin)
+- `EMAIL_ADDRESS` - Email addresses
+- `IBAN_CODE` - International Bank Account Numbers
+- `US_BANK_NUMBER` - US bank account numbers (8-17 digits)
+
+#### Personal Identifiers (5)
+- `PHONE_NUMBER` - Telephone numbers (all formats)
+- `US_SSN` - US Social Security Numbers (XXX-XX-XXXX)
+- `US_ITIN` - US Individual Taxpayer Identification Numbers
+- `US_PASSPORT` - US Passport numbers (9 digits)
+- `US_DRIVER_LICENSE` - US Driver License numbers
+
+#### Medical & Government IDs (3)
+- `MEDICAL_LICENSE` - Medical license numbers
+- `UK_NHS` - UK NHS numbers (10 digits)
+- `UK_NINO` - UK National Insurance numbers
+
+#### Location & Other (3)
+- `IP_ADDRESS` - IPv4 and IPv6 addresses
+- `LOCATION` - Geographic locations (cities, countries, regions)
+- `NRP` - Nationality, religious, or political group identifiers
+
+**Additional Available Entities** (23+ optional - not in default, but can be requested):
+
+You can request these via the `piiEntities` parameter:
+
+- **Common**: `PERSON` (names), `DATE_TIME` (dates/times), `URL` (web URLs)
+- **Spain**: `ES_NIF` (Tax ID), `ES_NIE` (Foreigners ID)
+- **Italy**: `IT_FISCAL_CODE`, `IT_DRIVER_LICENSE`, `IT_VAT_CODE`, `IT_PASSPORT`, `IT_IDENTITY_CARD`
+- **Poland**: `PL_PESEL` (Personal ID)
+- **Singapore**: `SG_NRIC_FIN` (National Registration ID), `SG_UEN` (Unique Entity Number)
+- **Australia**: `AU_ABN` (Business Number), `AU_ACN` (Company Number), `AU_TFN` (Tax File), `AU_MEDICARE`
+- **India**: `IN_PAN` (Permanent Account), `IN_AADHAAR` (Unique ID), `IN_VEHICLE_REGISTRATION`, `IN_VOTER`, `IN_PASSPORT`
+- **Finland**: `FI_PERSONAL_IDENTITY_CODE` (Henkilötunnus)
+
+**Total**: 39+ entity types available via `piiEntities` parameter
+
+### Examples
+
+**Redact only financial information:**
+```typescript
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    message: {
+      id: crypto.randomUUID(),
+      content: "My credit card is 4532-1234-5678-9010 and email is john@example.com",
+      role: "user",
+      createdAt: Date.now()
+    },
+    modelId: "gpt-5",
+    userId: userHash,
+    chatId: chatId,
+    piiEntities: ["CREDIT_CARD", "US_BANK_NUMBER", "IBAN_CODE"]
+    // Email will NOT be redacted, only credit card
+  })
+});
+```
+
+**Redact only SSN and phone numbers:**
+```typescript
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    message: {
+      id: crypto.randomUUID(),
+      content: "Call me at 555-1234 or my SSN is 123-45-6789",
+      role: "user",
+      createdAt: Date.now()
+    },
+    modelId: "claude-sonnet-4-5",
+    userId: userHash,
+    chatId: chatId,
+    piiEntities: ["US_SSN", "PHONE_NUMBER"]
+    // Only SSN and phone will be redacted
+  })
+});
+```
+
+**Combined with skipPiiRedaction:**
+```typescript
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    message: {
+      id: crypto.randomUUID(),
+      content: "Contact: john@example.com, SSN: 123-45-6789",
+      role: "user",
+      createdAt: Date.now()
+    },
+    modelId: "gpt-5",
+    userId: userHash,
+    chatId: chatId,
+    pdfs: [{ base64: pdfBase64 }],
+    skipPiiRedaction: {
+      text: false,   // Apply text redaction
+      pdf: true,     // Skip PDF redaction
+      image: false   // Apply image redaction
+    },
+    piiEntities: ["US_SSN"]  // Only redact SSN from text and images
+  })
+});
+```
+
+### Behavior
+
+- **If `piiEntities` is provided**: Only the specified entity types will be detected and redacted
+- **If `piiEntities` is not provided**: All 16 default entity types will be detected and redacted
+- **Works with all redaction types**: Text, PDFs, and images all respect the `piiEntities` parameter
+- **Case insensitive**: Entity names are automatically normalized to uppercase
+- **Any Presidio entity works**: You can request any of the 39+ supported entity types, including optional ones not in the default list
+
+### Entity Detection Notes
+
+- Entity detection uses Microsoft Presidio's NLP and regex-based recognizers
+- Detection confidence scores are used to filter false positives
+- Some entities (like `LOCATION`) may cause over-redaction in certain contexts
+- Use `piiEntities` to fine-tune detection for your specific use case
+
+---
+
 ## Images API
 
 ### Supported Models
@@ -69,6 +334,11 @@ interface ImageRequest {
   }>;
   context?: string;     // Optional chat history
   noSave?: boolean;     // Optional: don't persist to IPFS
+  skipPiiRedaction?: boolean | {  // Optional: control PII redaction
+    text?: boolean;
+    pdf?: boolean;
+    image?: boolean;
+  };
 }
 ```
 
@@ -206,6 +476,11 @@ interface PDFRequest {
     base64: string;      // PDF file as base64 string
     fileName?: string;   // Optional filename for reference
   }>;
+  skipPiiRedaction?: boolean | {  // Optional: control PII redaction
+    text?: boolean;
+    pdf?: boolean;
+    image?: boolean;
+  };
 }
 ```
 
@@ -222,7 +497,7 @@ interface PDFRequest {
 
 ### Important Notes
 
-⚠️ **Automatic PII Redaction**: The server automatically redacts personally identifiable information (PII) from PDFs using Presidio before sending to AI models. This is enforced server-side for security.
+⚠️ **PII Redaction**: By default, the server automatically redacts personally identifiable information (PII) from PDFs using Presidio before sending to AI models. You can control this behavior using the `skipPiiRedaction` parameter (see [PII Redaction Control](#pii-redaction-control)).
 
 📄 **xAI PDF Handling**: When sending PDFs to Grok models, the server converts the first 8 pages to JPEG images. This means:
 - Only the first 8 pages are analyzed
@@ -368,6 +643,11 @@ interface WebSearchRequest {
   chatId: string;
   tools?: Array<"web_search" | { type: "web_search" }>;  // Either format works
   urls?: string[];  // Gemini only: specific URLs to ground on
+  skipPiiRedaction?: boolean | {  // Optional: control PII redaction
+    text?: boolean;
+    pdf?: boolean;
+    image?: boolean;
+  };
 }
 ```
 
@@ -945,9 +1225,10 @@ function validatePDFRequest(pdfs: Array<{base64: string}>) {
 
 ### Security Notes
 
-- All PDFs are automatically redacted for PII server-side using Presidio
-- Images may be optionally redacted (check with backend team for configuration)
-- No file upload to client-side storage; all processing happens in TEE enclave
+- **PII Redaction**: By default, all text, PDFs, and images are redacted for PII using Microsoft Presidio
+- **User Control**: Users can control PII redaction behavior using the `skipPiiRedaction` parameter
+- **Granular Control**: Users can choose to skip redaction for text, PDFs, and/or images independently
+- **TEE Security**: No file upload to client-side storage; all processing happens in TEE enclave
 
 ---
 

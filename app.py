@@ -478,6 +478,34 @@ def create_app():
         user_id = json_data["user_id"]
         chat_id = json_data["chat_id"]
 
+        # Parse skipPiiRedaction parameter (frontend-controlled PII redaction toggle)
+        # Supports both boolean (skip all) or object format { text?: bool, pdf?: bool, image?: bool }
+        skip_pii_param = json_data.get("skip_pii_redaction")
+        skip_pii_text = False
+        skip_pii_pdf = False
+        skip_pii_image = False  # Default to False (apply image redaction) to maintain current behavior
+        
+        if skip_pii_param is not None:
+            if isinstance(skip_pii_param, bool):
+                # Boolean format: apply to all types
+                skip_pii_text = skip_pii_param
+                skip_pii_pdf = skip_pii_param
+                skip_pii_image = skip_pii_param
+            elif isinstance(skip_pii_param, dict):
+                # Object format: granular control
+                skip_pii_text = skip_pii_param.get("text", False)
+                skip_pii_pdf = skip_pii_param.get("pdf", False)
+                skip_pii_image = skip_pii_param.get("image", False)
+        
+        # Parse piiEntities parameter (specify which PII entity types to redact)
+        # If not provided, uses default list of 14 entity types
+        pii_entities = json_data.get("pii_entities")
+        if isinstance(pii_entities, list) and pii_entities:
+            # Validate that entities are strings
+            pii_entities = [str(e).strip().upper() for e in pii_entities if isinstance(e, str) and e.strip()]
+        else:
+            pii_entities = None  # Will use default list
+
         # Enhanced input validation
         if (
             not isinstance(user_message_id, str)
@@ -616,7 +644,8 @@ def create_app():
         except Exception:
             pass
         try:
-            if not no_pii_redaction and os.environ.get("PII_JSON_MODE", "0") == "1":
+            # Skip JSON mode PII redaction if no_pii_redaction env var is set OR skip_pii_text flag is set
+            if not no_pii_redaction and not skip_pii_text and os.environ.get("PII_JSON_MODE", "0") == "1":
                 try:
                     obj = json.loads(user_message_content)
                 except Exception:
@@ -624,8 +653,12 @@ def create_app():
                 if obj is not None:
                     try:
                         from utils import anonymize_json_strings
-                        ents_env = os.environ.get("PII_ENTITIES")
-                        entities = [e.strip() for e in ents_env.split(",")] if isinstance(ents_env, str) and ents_env.strip() else None
+                        # Use frontend-provided entities if available, else check env var
+                        if pii_entities is not None:
+                            entities = pii_entities
+                        else:
+                            ents_env = os.environ.get("PII_ENTITIES")
+                            entities = [e.strip() for e in ents_env.split(",")] if isinstance(ents_env, str) and ents_env.strip() else None
                         try:
                             st_env = os.environ.get("PII_SCORE_THRESHOLD")
                             st_val = float(st_env) if st_env is not None else None
@@ -648,9 +681,11 @@ def create_app():
                     except Exception as e:
                         dbg("anonymize_json_strings failed", e)
                         used_json_presidio = False
-            if not used_json_presidio and not no_pii_redaction:
+            # Skip text PII redaction if no_pii_redaction env var is set OR skip_pii_text flag is set
+            if not used_json_presidio and not no_pii_redaction and not skip_pii_text:
                 t_an_text = time.time()
-                analysis = anonymize_prompt(user_message_content)
+                # Pass frontend-provided entities to anonymize_prompt (or None to use defaults)
+                analysis = anonymize_prompt(user_message_content, entities=pii_entities)
                 clean_prompt = analysis.get("clean_prompt", user_message_content)
                 new_pii_parameters = analysis.get("pii_parameters", {}) or {}
                 try:
@@ -712,7 +747,8 @@ def create_app():
                     {new_pii_placeholder: new_label_text},
                 )
 
-        if no_pii_redaction:  # Reset hiding PII, based on DEV parameter
+        # Reset hiding PII if env var or frontend flag indicates to skip text redaction
+        if no_pii_redaction or skip_pii_text:
             clean_prompt = user_message_content
 
         # Parse tools/images/pdfs AFTER we have clean_prompt, and build content_for_model
@@ -826,8 +862,9 @@ def create_app():
                 elif isinstance(t, str):
                     normalized_tools.append({"type": t})
 
-        # Always redact PII from images (server-side enforcement)
-        if isinstance(images, list) and images:
+        # Redact PII from images unless skip_pii_image flag is set
+        # Redaction can be controlled by frontend via skipPiiRedaction parameter
+        if not skip_pii_image and isinstance(images, list) and images:
             from utils import data_url_to_base64, parts_to_data_url, redact_image_with_style, fetch_image_to_base64
             redacted_images = []
             for img in images:
@@ -840,10 +877,11 @@ def create_app():
                         b64, media_type = data_url_to_base64(url)
                         if b64 and media_type and media_type in ("image/png", "image/jpeg", "image/jpg", "image/webp"):
                             try:
-                                rb64 = redact_image_with_style(b64, style="enforced")
+                                # Pass frontend-provided entities to redact_image_with_style (or None to use defaults)
+                                rb64 = redact_image_with_style(b64, style="enforced", entities=pii_entities)
                                 img = {**img, "url": parts_to_data_url(media_type, rb64)}
                             except Exception as e:
-                                # Privacy-first: reject if redaction fails
+                                # Image redaction failed - reject request if redaction was requested
                                 return log_and_return_error(
                                     f"Image PII redaction failed: {str(e)}",
                                     code="IMAGE_REDACTION_FAILED"
@@ -852,7 +890,8 @@ def create_app():
                         try:
                             b64, media_type = fetch_image_to_base64(url)
                             if b64 and media_type and media_type in ("image/png", "image/jpeg", "image/jpg", "image/webp"):
-                                rb64 = redact_image_with_style(b64, style="enforced")
+                                # Pass frontend-provided entities to redact_image_with_style (or None to use defaults)
+                                rb64 = redact_image_with_style(b64, style="enforced", entities=pii_entities)
                                 img = {**img, "url": parts_to_data_url(media_type, rb64)}
                         except Exception as e:
                             return log_and_return_error(
@@ -1000,9 +1039,10 @@ def create_app():
                 except Exception:
                     pass
 
-                # Always apply PDF redaction before use (enforced server-side for security)
-                PII_STYLE = os.environ.get("PII_STYLE", "placeholders")
-                if isinstance(pdfs, list) and pdfs:
+                # Apply PDF redaction before use unless skip_pii_pdf flag is set
+                # Redaction can be controlled by frontend via skipPiiRedaction parameter
+                if not skip_pii_pdf and isinstance(pdfs, list) and pdfs:
+                    PII_STYLE = os.environ.get("PII_STYLE", "placeholders")
                     from utils import redact_pdf_base64
                     redacted_list = []
                     for idx, item in enumerate(pdfs):
@@ -1012,14 +1052,15 @@ def create_app():
                         b64v = item.get("base64") or item.get("base_64")
                         if isinstance(b64v, str) and b64v:
                             try:
-                                rb = redact_pdf_base64(b64v, style=PII_STYLE)
+                                # Pass frontend-provided entities to redact_pdf_base64 (or None to use defaults)
+                                rb = redact_pdf_base64(b64v, style=PII_STYLE, entities=pii_entities)
                                 # Preserve original key casing if present
                                 if "base64" in item:
                                     item = {**item, "base64": rb}
                                 else:
                                     item = {**item, "base_64": rb}
                             except Exception as e:
-                                # PDF redaction is mandatory for security - reject request if it fails
+                                # PDF redaction failed - reject request if redaction was requested
                                 dbg("pdf_redaction_failed", {"error": str(e), "pdf_index": idx})
                                 return log_and_return_error(
                                     f"PDF redaction failed: {str(e)}",
