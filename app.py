@@ -879,6 +879,18 @@ def create_app():
                             try:
                                 # Pass frontend-provided entities to redact_image_with_style (or None to use defaults)
                                 rb64 = redact_image_with_style(b64, style="enforced", entities=pii_entities)
+                                # Compress for xAI to avoid 20 MiB limit (redaction converts to PNG which can be 5-10x larger)
+                                if provider == "xai":
+                                    dbg("xai_compression_start_data", {"image_size_before_b64": len(rb64), "provider": provider})
+                                    try:
+                                        from ai_functions import validate_and_compress_image_for_xai
+                                        rb64_compressed = validate_and_compress_image_for_xai(rb64)
+                                        dbg("xai_compression_complete_data", {"image_size_after_b64": len(rb64_compressed)})
+                                        rb64 = rb64_compressed
+                                        media_type = "image/jpeg"  # compression converts to JPEG
+                                    except Exception as comp_err:
+                                        dbg("xai_compression_failed_data", {"error": str(comp_err), "error_type": type(comp_err).__name__})
+                                        # Continue with uncompressed image on error
                                 img = {**img, "url": parts_to_data_url(media_type, rb64)}
                             except Exception as e:
                                 # Image redaction failed - reject request if redaction was requested
@@ -892,6 +904,18 @@ def create_app():
                             if b64 and media_type and media_type in ("image/png", "image/jpeg", "image/jpg", "image/webp"):
                                 # Pass frontend-provided entities to redact_image_with_style (or None to use defaults)
                                 rb64 = redact_image_with_style(b64, style="enforced", entities=pii_entities)
+                                # Compress for xAI to avoid 20 MiB limit (redaction converts to PNG which can be 5-10x larger)
+                                if provider == "xai":
+                                    dbg("xai_compression_start_https", {"image_size_before_b64": len(rb64), "provider": provider})
+                                    try:
+                                        from ai_functions import validate_and_compress_image_for_xai
+                                        rb64_compressed = validate_and_compress_image_for_xai(rb64)
+                                        dbg("xai_compression_complete_https", {"image_size_after_b64": len(rb64_compressed)})
+                                        rb64 = rb64_compressed
+                                        media_type = "image/jpeg"  # compression converts to JPEG
+                                    except Exception as comp_err:
+                                        dbg("xai_compression_failed_https", {"error": str(comp_err), "error_type": type(comp_err).__name__})
+                                        # Continue with uncompressed image on error
                                 img = {**img, "url": parts_to_data_url(media_type, rb64)}
                         except Exception as e:
                             return log_and_return_error(
