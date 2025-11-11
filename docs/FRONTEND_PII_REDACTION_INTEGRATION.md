@@ -2,26 +2,107 @@
 
 ## Overview
 
-The server **automatically redacts all images and PDFs** sent through the `/prompt` endpoint. No special frontend configuration is required - redaction happens transparently on the backend.
+The server provides **flexible PII redaction control** for all content sent through the `/prompt` endpoint. You can:
+- ✅ **Toggle redaction on/off** for text, PDFs, and images independently
+- ✅ **Choose specific PII types** to redact (emails, SSNs, phones, etc.)
+- ✅ **Use defaults** - automatic redaction of all PII types (14 entity types)
 
-**Key Point**: Redaction is **server-side enforced** and cannot be disabled or bypassed by the frontend.
+**Default Behavior**: If no parameters are provided, all PII is automatically redacted from text, images, and PDFs.
+
+---
+
+## PII Redaction Control
+
+### Control Parameters
+
+Two optional parameters give you fine-grained control over PII redaction:
+
+#### 1. `skipPiiRedaction` - Toggle Redaction On/Off
+
+Control whether to redact text, PDFs, and/or images:
+
+```typescript
+// Boolean format - skip ALL redaction
+{
+  skipPiiRedaction: true  // Skip text, PDF, and image redaction
+}
+
+// Object format - granular control
+{
+  skipPiiRedaction: {
+    text: false,   // Redact text (default)
+    pdf: true,     // Skip PDF redaction
+    image: false   // Redact images (default)
+  }
+}
+```
+
+#### 2. `piiEntities` - Choose Specific PII Types
+
+Specify exactly which PII entity types to redact:
+
+```typescript
+{
+  piiEntities: ["EMAIL_ADDRESS", "PHONE_NUMBER", "US_SSN"]
+  // Only these types will be redacted; others will pass through
+}
+```
+
+**Default PII Entity Types** (16 enabled by default):
+
+### Financial (5)
+- `CREDIT_CARD` - Credit card numbers
+- `CRYPTO` - Cryptocurrency wallet addresses
+- `EMAIL_ADDRESS` - Email addresses
+- `IBAN_CODE` - International bank account numbers
+- `US_BANK_NUMBER` - US bank account numbers
+
+### Personal IDs (5)
+- `PHONE_NUMBER` - Phone numbers (all formats)
+- `US_SSN` - Social Security Numbers
+- `US_ITIN` - Individual Taxpayer IDs
+- `US_PASSPORT` - Passport numbers
+- `US_DRIVER_LICENSE` - Driver licenses
+
+### Medical/Government (3)
+- `MEDICAL_LICENSE` - Medical licenses
+- `UK_NHS` - UK NHS numbers
+- `UK_NINO` - UK National Insurance
+
+### Location & Other (3)
+- `IP_ADDRESS` - IP addresses
+- `LOCATION` - Geographic locations
+- `NRP` - Nationality/religion/politics
+
+**Additional Available Entities** (23+ optional):
+
+You can also request these via `piiEntities` even though they're not in the default list:
+
+- **Common**: `PERSON`, `DATE_TIME`, `URL`
+- **Spain**: `ES_NIF`, `ES_NIE`
+- **Italy**: `IT_FISCAL_CODE`, `IT_DRIVER_LICENSE`, `IT_VAT_CODE`, `IT_PASSPORT`, `IT_IDENTITY_CARD`
+- **Poland**: `PL_PESEL`
+- **Singapore**: `SG_NRIC_FIN`, `SG_UEN`
+- **Australia**: `AU_ABN`, `AU_ACN`, `AU_TFN`, `AU_MEDICARE`
+- **India**: `IN_PAN`, `IN_AADHAAR`, `IN_VEHICLE_REGISTRATION`, `IN_VOTER`, `IN_PASSPORT`
+- **Finland**: `FI_PERSONAL_IDENTITY_CODE`
+
+**Total Available**: 39+ entity types you can use in `piiEntities` parameter.
+
+See [FRONTEND_API_GUIDE.md](./api/FRONTEND_API_GUIDE.md) for complete details.
 
 ---
 
 ## Quick Start
 
-### Sending Images (Automatic Redaction)
+### Example 1: Default Automatic Redaction
 
-Images sent to the `/prompt` endpoint are automatically redacted before being forwarded to AI providers.
-
-#### Example: Send Image with Text Prompt
+By default, all PII is automatically redacted from text, images, and PDFs:
 
 ```typescript
 const response = await fetch('https://your-server.com/prompt', {
   method: 'POST',
-  headers: {
-    'Content-Type': 'application/json',
-  },
+  headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify({
     userId: "user_123",
     chatId: "chat_456",
@@ -32,21 +113,152 @@ const response = await fetch('https://your-server.com/prompt', {
       role: "user",
       createdAt: Date.now()
     },
-    images: [
-      {
-        url: "data:image/png;base64,iVBORw0KGgo...",  // Your image
-        detail: "auto"
-      }
-    ]
+    images: [{
+      url: "data:image/png;base64,iVBORw0KGgo...",
+      detail: "auto"
+    }]
+    // No skipPiiRedaction or piiEntities = default behavior
+    // Server automatically redacts all 16 default PII types
   })
 });
+```
 
-// Server automatically:
-// 1. Detects PII in the image
-// 2. Redacts with black rectangles
-// 3. Blurs any faces
-// 4. Sends redacted image to AI
-// 5. Returns AI response
+### Example 2: Skip All Redaction
+
+To disable redaction entirely (send raw data):
+
+```typescript
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    userId: "user_123",
+    chatId: "chat_456",
+    modelId: "gpt-5",
+    message: {
+      id: "msg_789",
+      content: "My email is john@example.com",
+      role: "user",
+      createdAt: Date.now()
+    },
+    skipPiiRedaction: true  // Skip ALL redaction (text, PDFs, images)
+    // Email will NOT be redacted
+  })
+});
+```
+
+### Example 3: Granular Control - Skip Only PDF Redaction
+
+Keep text and image redaction, but send PDFs unredacted:
+
+```typescript
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    userId: "user_123",
+    chatId: "chat_456",
+    modelId: "claude-sonnet-4-5",
+    message: {
+      id: "msg_789",
+      content: "Analyze this financial document",
+      role: "user",
+      createdAt: Date.now()
+    },
+    pdfs: [{ base64: pdfBase64, fileName: "report.pdf" }],
+    skipPiiRedaction: {
+      text: false,   // Still redact text PII
+      pdf: true,     // Skip PDF redaction
+      image: false   // Still redact image PII
+    }
+  })
+});
+```
+
+### Example 4: Redact Only Specific PII Types
+
+Only redact SSN and credit cards, allow emails and phone numbers:
+
+```typescript
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    userId: "user_123",
+    chatId: "chat_456",
+    modelId: "gpt-5",
+    message: {
+      id: "msg_789",
+      content: "Contact: john@example.com, Phone: 555-1234, SSN: 123-45-6789",
+      role: "user",
+      createdAt: Date.now()
+    },
+    piiEntities: ["US_SSN", "CREDIT_CARD"]
+    // Only SSN and credit cards will be redacted
+    // Email and phone will pass through unredacted
+  })
+});
+```
+
+### Example 5: Using Optional/International Entities
+
+Request entity types not in the default list (e.g., for international users):
+
+```typescript
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    userId: "user_123",
+    chatId: "chat_456",
+    modelId: "gpt-5",
+    message: {
+      id: "msg_789",
+      content: "Italian user data: Fiscal Code: ABC123..., Aadhaar: 1234...",
+      role: "user",
+      createdAt: Date.now()
+    },
+    piiEntities: [
+      "IT_FISCAL_CODE",      // Italian entity (not in default)
+      "IN_AADHAAR",          // Indian entity (not in default)
+      "PERSON",              // Person names (not in default)
+      "EMAIL_ADDRESS"        // Standard entity
+    ]
+    // Only these 4 types will be redacted
+  })
+});
+```
+
+### Example 6: Combined Control
+
+Use both parameters for maximum flexibility:
+
+```typescript
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    userId: "user_123",
+    chatId: "chat_456",
+    modelId: "claude-sonnet-4-5",
+    message: {
+      id: "msg_789",
+      content: "Review this receipt: john@example.com, Total: $50",
+      role: "user",
+      createdAt: Date.now()
+    },
+    images: [{ url: "data:image/png;base64,...", detail: "high" }],
+    pdfs: [{ base64: pdfBase64 }],
+    skipPiiRedaction: {
+      text: false,   // Apply text redaction
+      pdf: true,     // Skip PDF redaction (keep original)
+      image: false   // Apply image redaction
+    },
+    piiEntities: ["EMAIL_ADDRESS", "PHONE_NUMBER"]
+    // Only emails and phones redacted from text and images
+    // PDFs pass through unchanged
+  })
+});
 ```
 
 ---
@@ -128,11 +340,17 @@ interface PromptRequest {
     url: string;        // data: URL or https:// URL
     detail?: "auto" | "low" | "high";
   }>;
-  attachments?: Array<{
-    type: "application/pdf";
+  pdfs?: Array<{
     base64: string;     // PDF as base64 (without data: prefix)
-    name?: string;
+    fileName?: string;
   }>;
+  // PII Redaction Control (optional)
+  skipPiiRedaction?: boolean | {
+    text?: boolean;     // Skip text redaction
+    pdf?: boolean;      // Skip PDF redaction
+    image?: boolean;    // Skip image redaction
+  };
+  piiEntities?: string[];  // Specific PII types to redact (e.g., ["EMAIL_ADDRESS", "US_SSN"])
 }
 
 // Full example
@@ -365,6 +583,8 @@ export function ChatWithImages() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
   const [image, setImage] = useState<string | null>(null);
+  const [redactPii, setRedactPii] = useState(true);  // Toggle for PII redaction
+  const [selectedEntities, setSelectedEntities] = useState<string[]>([]);  // Specific entities to redact
 
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -395,10 +615,14 @@ export function ChatWithImages() {
       message: userMessage,
       ...(image && {
         images: [{
-          url: image,  // Server will automatically redact
+          url: image,
           detail: 'auto'
         }]
-      })
+      }),
+      // Optional: Control PII redaction
+      ...(!redactPii && { skipPiiRedaction: true }),
+      // Optional: Redact only specific PII types
+      ...(selectedEntities.length > 0 && { piiEntities: selectedEntities })
     };
 
     try {
@@ -467,6 +691,39 @@ export function ChatWithImages() {
         ))}
       </div>
 
+      {/* PII Redaction Controls */}
+      <div className="privacy-controls">
+        <label>
+          <input
+            type="checkbox"
+            checked={redactPii}
+            onChange={e => setRedactPii(e.target.checked)}
+          />
+          Enable PII Redaction
+        </label>
+        
+        {redactPii && (
+          <div>
+            <label>Redact specific types (optional):</label>
+            <select
+              multiple
+              value={selectedEntities}
+              onChange={e => setSelectedEntities(
+                Array.from(e.target.selectedOptions, o => o.value)
+              )}
+            >
+              <option value="EMAIL_ADDRESS">Email Addresses</option>
+              <option value="PHONE_NUMBER">Phone Numbers</option>
+              <option value="US_SSN">Social Security Numbers</option>
+              <option value="CREDIT_CARD">Credit Cards</option>
+              <option value="LOCATION">Locations</option>
+              {/* Add more entity types as needed */}
+            </select>
+            <small>Leave empty to redact all PII types</small>
+          </div>
+        )}
+      </div>
+
       {/* Input */}
       <div className="input-area">
         <input
@@ -523,25 +780,27 @@ export function ChatWithImages() {
 
 ### Client-Side Considerations
 
-**What the frontend should know**:
+**User Control & Privacy**:
 
-1. ✅ **No PII reaches AI providers** - Server guarantees this
-2. ✅ **Redaction is mandatory** - Cannot be disabled
-3. ✅ **Images not stored** - Processed in-memory only
-4. ✅ **Fail-safe** - Errors reject the request, never forward unredacted
+1. ✅ **Flexible Control** - Toggle redaction on/off per request
+2. ✅ **Granular Selection** - Choose specific PII types to protect
+3. ✅ **Default Protection** - All PII redacted if no parameters provided
+4. ✅ **Images not stored** - Processed in-memory only
+5. ✅ **Transparent** - You control exactly what gets redacted
 
-**What you should NOT do**:
-- ❌ Don't try to bypass redaction
-- ❌ Don't send pre-redacted images (server will re-redact)
-- ❌ Don't assume unredacted images are sent
+**Best Practices**:
+- ✅ **Use defaults for sensitive data** - Omit parameters to redact all PII
+- ✅ **Be selective when needed** - Use `piiEntities` to keep necessary info (e.g., keep locations in mapping apps)
+- ✅ **Document your choices** - Make it clear to users when PII protection is disabled
+- ⚠️ **User consent** - If skipping redaction, ensure users understand their data exposure
 
 ### Data Flow
 
 ```
 User's Device
-    ↓ (upload)
+    ↓ (upload with optional skipPiiRedaction/piiEntities params)
 Your Server
-    ↓ (automatic redaction in-memory)
+    ↓ (conditional redaction based on request params)
 AI Provider (OpenAI/Anthropic/Google)
     ↓ (AI response)
 Your Server
@@ -549,34 +808,32 @@ Your Server
 User's Device
 ```
 
-**Original images never leave your server** except in redacted form.
+**Privacy Control**:
+- **Default**: All PII redacted before sending to AI providers
+- **With skipPiiRedaction**: You control which content types get redacted
+- **With piiEntities**: You control which specific PII types get redacted
+- **User responsibility**: If you skip redaction, ensure users understand data handling
 
 ---
 
 ## Testing
 
-### Verify Redaction Works
+### Test 1: Verify Default Redaction Works
 
-Send a test image with visible PII:
+Send a test with PII to ensure default redaction is active:
 
 ```typescript
-// Test image with PII
-const testImage = "data:image/png;base64,...";  // Image containing email/phone
-
 const testPayload = {
   userId: "test_user",
   chatId: "test_chat",
-  modelId: "gpt-4-vision",
+  modelId: "gpt-5",
   message: {
     id: "test_msg",
-    content: "What email address do you see?",
+    content: "My email is john@example.com and SSN is 123-45-6789",
     role: "user",
     createdAt: Date.now()
-  },
-  images: [{
-    url: testImage,
-    detail: "high"
-  }]
+  }
+  // No skipPiiRedaction or piiEntities = default redaction
 };
 
 const response = await fetch('/prompt', {
@@ -585,8 +842,65 @@ const response = await fetch('/prompt', {
   body: JSON.stringify(testPayload)
 });
 
-// AI should respond: "I don't see any email address" or "The email is redacted"
-// If AI sees the actual email, redaction failed (report immediately)
+// Expected: AI should see placeholders like <EMAIL_ADDRESS_1> and <US_SSN_1>
+// AI should NOT see actual email or SSN
+```
+
+### Test 2: Verify skipPiiRedaction Works
+
+Test that redaction can be disabled:
+
+```typescript
+const testPayload = {
+  userId: "test_user",
+  chatId: "test_chat",
+  modelId: "gpt-5",
+  message: {
+    id: "test_msg",
+    content: "My email is john@example.com",
+    role: "user",
+    createdAt: Date.now()
+  },
+  skipPiiRedaction: true  // Disable all redaction
+};
+
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(testPayload)
+});
+
+// Expected: AI should see the actual email "john@example.com"
+```
+
+### Test 3: Verify Granular Entity Control
+
+Test that `piiEntities` parameter works correctly:
+
+```typescript
+const testPayload = {
+  userId: "test_user",
+  chatId: "test_chat",
+  modelId: "gpt-5",
+  message: {
+    id: "test_msg",
+    content: "Contact: john@example.com, Phone: 555-1234, SSN: 123-45-6789",
+    role: "user",
+    createdAt: Date.now()
+  },
+  piiEntities: ["US_SSN"]  // Only redact SSN
+};
+
+const response = await fetch('/prompt', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(testPayload)
+});
+
+// Expected: 
+// - AI should see actual email: "john@example.com"
+// - AI should see actual phone: "555-1234"
+// - AI should see placeholder: "<US_SSN_1>" instead of "123-45-6789"
 ```
 
 ---
@@ -639,14 +953,42 @@ const payload = {
 
 ### Common Issues
 
-**Q: AI still sees PII in my image**  
-A: This should never happen. If it does:
-1. Check server logs for redaction errors
-2. Verify Tesseract and Presidio are installed
-3. Report to backend team immediately
+**Q: AI still sees PII even with default settings**  
+A: Check if you accidentally passed `skipPiiRedaction: true`. Default behavior (no parameters) should redact all PII.
 
-**Q: Redaction is too aggressive**  
-A: Contact backend team to adjust threshold (server-side setting)
+**Q: Redaction is too aggressive - removing data I need**  
+A: Use the `piiEntities` parameter to redact only specific types:
+```typescript
+{
+  piiEntities: ["US_SSN", "CREDIT_CARD"]  // Only redact sensitive financial info
+  // Emails, phones, locations will pass through
+}
+```
+
+**Q: How do I keep locations but redact everything else?**  
+A: Specify all entity types except `LOCATION`:
+```typescript
+{
+  piiEntities: [
+    "CREDIT_CARD", "CRYPTO", "EMAIL_ADDRESS", "IBAN_CODE", "US_BANK_NUMBER",
+    "PHONE_NUMBER", "US_SSN", "US_ITIN", "US_PASSPORT", "US_DRIVER_LICENSE",
+    "MEDICAL_LICENSE", "UK_NHS", "UK_NINO", "IP_ADDRESS", "NRP"
+  ]
+  // LOCATION not included, so locations will pass through
+}
+```
+
+**Q: Can I disable redaction for specific content types?**  
+A: Yes! Use `skipPiiRedaction` with object format:
+```typescript
+{
+  skipPiiRedaction: {
+    text: false,   // Keep text redaction
+    pdf: true,     // Skip PDF redaction
+    image: false   // Keep image redaction
+  }
+}
+```
 
 **Q: Image upload fails**  
 A: Ensure image is:
@@ -655,10 +997,11 @@ A: Ensure image is:
 - Under size limit (if any)
 
 **Q: Slow response with images**  
-A: Redaction adds 2-8 seconds processing time. Consider:
-- Resizing large images before upload
-- Using `detail: "low"` for simple tasks
-- Showing loading indicator to user
+A: Redaction adds 2-8 seconds processing time. Options:
+- Skip redaction with `skipPiiRedaction: { image: true }`
+- Resize large images before upload
+- Use `detail: "low"` for simple tasks
+- Show loading indicator to user
 
 ---
 
@@ -674,11 +1017,33 @@ A: Redaction adds 2-8 seconds processing time. Consider:
 
 **For Frontend Developers**:
 
-1. ✅ Send images normally via `/prompt` endpoint
-2. ✅ Server automatically redacts all PII
-3. ✅ No special frontend code needed
-4. ✅ Handle errors gracefully
-5. ✅ Trust the server to protect privacy
+1. ✅ **Default behavior**: Send content normally - all PII automatically redacted
+2. ✅ **Fine-tune control**: Use `skipPiiRedaction` to toggle redaction on/off
+3. ✅ **Ultra-granular**: Use `piiEntities` to choose specific PII types to protect
+4. ✅ **Flexible**: Combine both parameters for maximum control
+5. ✅ **User-friendly**: Handle errors gracefully and inform users of privacy settings
 
-**Key Takeaway**: Redaction is **transparent and automatic**. Your frontend code doesn't change - the server handles all privacy protection.
+**Key Takeaways**:
+
+- **Default = Maximum Protection**: If you don't specify parameters, all 16 default PII types are redacted from text, images, and PDFs (39+ types available on request)
+- **You Control Privacy**: Two simple parameters give you complete control over what gets redacted
+- **Transparent**: No hidden behavior - you choose exactly what privacy protection to apply
+
+**Quick Reference**:
+
+```typescript
+// Maximum privacy (default)
+{ /* no parameters */ }
+
+// Skip all redaction
+{ skipPiiRedaction: true }
+
+// Granular control
+{ 
+  skipPiiRedaction: { text: false, pdf: true, image: false },
+  piiEntities: ["EMAIL_ADDRESS", "US_SSN"]
+}
+```
+
+For complete API documentation, see [FRONTEND_API_GUIDE.md](./api/FRONTEND_API_GUIDE.md).
 

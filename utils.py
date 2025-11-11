@@ -396,9 +396,14 @@ def parts_to_data_url(media_type: str, data_b64: str) -> str:
         return f"data:application/octet-stream;base64,{data_b64}"
 
 
-def redact_base64_image(b64_img: str) -> str:
+def redact_base64_image(b64_img: str, entities: list[str] | None = None) -> str:
     """
     Redact PII from base64 image using Presidio OCR + OpenCV face detection.
+    
+    Args:
+        b64_img: Base64-encoded image content
+        entities: Optional list of specific PII entity types to redact. If None, uses default list.
+    
     Raises RuntimeError if core dependencies missing (strict privacy enforcement).
     """
     t0 = time.time()
@@ -429,26 +434,30 @@ def redact_base64_image(b64_img: str) -> str:
     except ImportError:
         pass  # Silent fallback to OpenCV only
     
-    # Read config from environment (same as PDF redaction)
+    # Read config from environment or use provided entities
     import os as _os
-    ents_env = _os.environ.get("PII_ENTITIES")
     
-    # Use aggressive entity list by default
-    if isinstance(ents_env, str) and ents_env.strip():
-        entities = [e.strip() for e in ents_env.split(",")]
-    else:
-        # Import custom entities from pii_recognizers module
-        try:
-            from pii_recognizers import get_aggressive_entities
-            entities = get_aggressive_entities()
-        except ImportError:
-            # Fallback to enhanced built-in list
-            entities = [
-                "EMAIL_ADDRESS", "PHONE_NUMBER", "CREDIT_CARD", "US_SSN",
-                "IBAN_CODE", "IP_ADDRESS", "LOCATION", "MEDICAL_LICENSE",
-                "US_BANK_NUMBER", "US_DRIVER_LICENSE", "US_ITIN", "US_PASSPORT",
-                "UK_NHS", "UK_NINO", "NRP", "PERSON", "DATE_TIME", "URL"
-            ]
+    # Use provided entities parameter, or fall back to environment/defaults
+    if entities is None:
+        ents_env = _os.environ.get("PII_ENTITIES")
+        
+        # Use comprehensive entity list by default (same as text/PDF)
+        if isinstance(ents_env, str) and ents_env.strip():
+            entities = [e.strip() for e in ents_env.split(",")]
+        else:
+            # Unified comprehensive list matching text/PDF redaction
+            try:
+                from pii_recognizers import get_aggressive_entities
+                entities = get_aggressive_entities()
+            except ImportError:
+                # Fallback to comprehensive built-in list
+                entities = [
+                    "EMAIL_ADDRESS", "PHONE_NUMBER", "PERSON", "CREDIT_CARD",
+                    "US_SSN", "US_EIN", "IBAN_CODE", "IP_ADDRESS", "LOCATION",
+                    "MEDICAL_LICENSE", "US_BANK_NUMBER", "US_DRIVER_LICENSE",
+                    "US_ITIN", "US_PASSPORT", "UK_NHS", "UK_NINO", "NRP",
+                    "DATE_TIME", "URL", "CRYPTO"
+                ]
     
     try:
         st_env = _os.environ.get("PII_SCORE_THRESHOLD")
@@ -652,11 +661,15 @@ def detect_contextual_pii(text: str, context_keywords: List[str] = None) -> List
     return detections
 
 
-def redact_image_with_style(b64_img: str, style: str = "placeholders") -> str:
+def redact_image_with_style(b64_img: str, style: str = "placeholders", entities: list[str] | None = None) -> str:
     """
     Styled wrapper around image redaction. Currently applies pixel masking via
-    Presidio Image Redactor. The `style` parameter is reserved for future
-    overlay of labels/placeholders; masking behavior is identical for now.
+    Presidio Image Redactor.
+    
+    Args:
+        b64_img: Base64-encoded image content
+        style: Redaction style (reserved for future use)
+        entities: Optional list of specific PII entity types to redact. If None, uses default list.
     """
     try:
         dbg(
@@ -664,12 +677,13 @@ def redact_image_with_style(b64_img: str, style: str = "placeholders") -> str:
             {
                 "step": "redact_image_with_style",
                 "style": style,
+                "custom_entities": entities is not None,
             },
         )
     except Exception:
         pass
     try:
-        return redact_base64_image(b64_img)
+        return redact_base64_image(b64_img, entities=entities)
     except Exception:
         return b64_img
 
@@ -830,7 +844,7 @@ def scrub_pdf_metadata(doc):
         dbg("pdf_bookmark_remove_error", str(e))
 
 
-def redact_pdf_base64(b64_pdf: str, style: str = "placeholders", max_pages: int = 20) -> str:
+def redact_pdf_base64(b64_pdf: str, style: str = "placeholders", max_pages: int = 20, entities: list[str] | None = None) -> str:
     """
     Redact PII in a PDF using a comprehensive two-tier approach with security hardening:
     1) Text-layer redaction (preferred):
@@ -842,8 +856,13 @@ def redact_pdf_base64(b64_pdf: str, style: str = "placeholders", max_pages: int 
        - Render pages to images, apply image redaction, rebuild PDF.
        - Apply the same comprehensive security scrubbing.
 
+    Args:
+        b64_pdf: Base64-encoded PDF content
+        style: Redaction style ("placeholders" or other)
+        max_pages: Maximum number of pages to process
+        entities: Optional list of specific PII entity types to redact. If None, uses default list.
+
     Raises RuntimeError if redaction cannot be performed (libraries missing or all methods fail).
-    PDF redaction is always enforced server-side for security.
     """
     t0 = time.time()
     try:
@@ -871,24 +890,31 @@ def redact_pdf_base64(b64_pdf: str, style: str = "placeholders", max_pages: int 
         dbg("pdf_redactor_b64_decode_error", str(e))
         raise ValueError(f"Invalid base64 PDF data: {e}")
 
-    # Load config from environment
+    # Load config from environment or use provided entities
     import os as _os
-    ents_env = _os.environ.get("PII_ENTITIES")
     
-    # Use selective entity list for PDF to avoid over-redaction
+    # Use provided entities parameter, or fall back to environment/defaults
+    if entities is None:
+        ents_env = _os.environ.get("PII_ENTITIES")
+        
+    # Use comprehensive entity list matching text/image redaction
     if isinstance(ents_env, str) and ents_env.strip():
         entities = [e.strip() for e in ents_env.split(",")]
     else:
-        # Conservative list: only high-confidence PII types
-        # Excludes ADDRESS, DATE, LOCATION to prevent over-redaction
-        entities = [
-            "EMAIL_ADDRESS",
-            "PHONE_NUMBER", 
-            "PERSON",
-            "CREDIT_CARD",
-            "US_SSN",
-            "US_EIN"  # Added to catch Employer ID numbers
-        ]
+        # Unified comprehensive list - same as text/image redaction
+        # Frontend can override by passing custom entity list
+        try:
+            from pii_recognizers import get_aggressive_entities
+            entities = get_aggressive_entities()
+        except ImportError:
+            # Fallback to comprehensive built-in list
+            entities = [
+                "EMAIL_ADDRESS", "PHONE_NUMBER", "PERSON", "CREDIT_CARD",
+                "US_SSN", "US_EIN", "IBAN_CODE", "IP_ADDRESS", "LOCATION",
+                "MEDICAL_LICENSE", "US_BANK_NUMBER", "US_DRIVER_LICENSE",
+                "US_ITIN", "US_PASSPORT", "UK_NHS", "UK_NINO", "NRP",
+                "DATE_TIME", "URL", "CRYPTO"
+            ]
     
     try:
         st_env = _os.environ.get("PII_SCORE_THRESHOLD")
