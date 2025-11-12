@@ -450,13 +450,17 @@ def redact_base64_image(b64_img: str, entities: list[str] | None = None) -> str:
                 from pii_recognizers import get_aggressive_entities
                 entities = get_aggressive_entities()
             except ImportError:
-                # Fallback to comprehensive built-in list
+                # Fallback to comprehensive built-in list (matches get_aggressive_entities)
                 entities = [
-                    "EMAIL_ADDRESS", "PHONE_NUMBER", "PERSON", "CREDIT_CARD",
-                    "US_SSN", "US_EIN", "IBAN_CODE", "IP_ADDRESS", "LOCATION",
-                    "MEDICAL_LICENSE", "US_BANK_NUMBER", "US_DRIVER_LICENSE",
-                    "US_ITIN", "US_PASSPORT", "UK_NHS", "UK_NINO", "NRP",
-                    "DATE_TIME", "URL", "CRYPTO"
+                    # Standard Presidio entities
+                    "EMAIL_ADDRESS", "PHONE_NUMBER", "CREDIT_CARD", "US_SSN",
+                    "IBAN_CODE", "IP_ADDRESS", "MEDICAL_LICENSE",
+                    "US_BANK_NUMBER", "US_DRIVER_LICENSE", "US_ITIN", "US_PASSPORT",
+                    "UK_NHS", "UK_NINO", "NRP", "PERSON", "URL",
+                    "CRYPTO", "DATE_TIME",
+                    # Custom entities (from pii_recognizers.py)
+                    "ADDRESS", "CREDIT_CARD_LAST4", "US_EIN",
+                    "LOCATION", "RECEIPT_NUMBER", "DATE"
                 ]
     
     try:
@@ -897,24 +901,28 @@ def redact_pdf_base64(b64_pdf: str, style: str = "placeholders", max_pages: int 
     if entities is None:
         ents_env = _os.environ.get("PII_ENTITIES")
         
-    # Use comprehensive entity list matching text/image redaction
-    if isinstance(ents_env, str) and ents_env.strip():
-        entities = [e.strip() for e in ents_env.split(",")]
-    else:
-        # Unified comprehensive list - same as text/image redaction
-        # Frontend can override by passing custom entity list
-        try:
-            from pii_recognizers import get_aggressive_entities
-            entities = get_aggressive_entities()
-        except ImportError:
-            # Fallback to comprehensive built-in list
-            entities = [
-                "EMAIL_ADDRESS", "PHONE_NUMBER", "PERSON", "CREDIT_CARD",
-                "US_SSN", "US_EIN", "IBAN_CODE", "IP_ADDRESS", "LOCATION",
-                "MEDICAL_LICENSE", "US_BANK_NUMBER", "US_DRIVER_LICENSE",
-                "US_ITIN", "US_PASSPORT", "UK_NHS", "UK_NINO", "NRP",
-                "DATE_TIME", "URL", "CRYPTO"
-            ]
+        # Use comprehensive entity list matching text/image redaction
+        if isinstance(ents_env, str) and ents_env.strip():
+            entities = [e.strip() for e in ents_env.split(",")]
+        else:
+            # Unified comprehensive list - same as text/image redaction
+            # Frontend can override by passing custom entity list
+            try:
+                from pii_recognizers import get_aggressive_entities
+                entities = get_aggressive_entities()
+            except ImportError:
+                # Fallback to comprehensive built-in list (matches get_aggressive_entities)
+                entities = [
+                    # Standard Presidio entities
+                    "EMAIL_ADDRESS", "PHONE_NUMBER", "CREDIT_CARD", "US_SSN",
+                    "IBAN_CODE", "IP_ADDRESS", "MEDICAL_LICENSE",
+                    "US_BANK_NUMBER", "US_DRIVER_LICENSE", "US_ITIN", "US_PASSPORT",
+                    "UK_NHS", "UK_NINO", "NRP", "PERSON", "URL",
+                    "CRYPTO", "DATE_TIME",
+                    # Custom entities (from pii_recognizers.py)
+                    "ADDRESS", "CREDIT_CARD_LAST4", "US_EIN",
+                    "LOCATION", "RECEIPT_NUMBER", "DATE"
+                ]
     
     try:
         st_env = _os.environ.get("PII_SCORE_THRESHOLD")
@@ -1042,7 +1050,7 @@ def redact_pdf_base64(b64_pdf: str, style: str = "placeholders", max_pages: int 
         
         out = fitz.open()
         for pb in pages_b64:
-            rb = redact_image_with_style(pb, style=style)
+            rb = redact_image_with_style(pb, style=style, entities=entities)
             img_bytes = base64.b64decode(rb)
             
             # Get image size via Pillow

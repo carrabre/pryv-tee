@@ -230,6 +230,7 @@ def get_aggressive_entities() -> List[str]:
         "IBAN_CODE", "IP_ADDRESS", "MEDICAL_LICENSE",
         "US_BANK_NUMBER", "US_DRIVER_LICENSE", "US_ITIN", "US_PASSPORT",
         "UK_NHS", "UK_NINO", "NRP", "PERSON", "URL",
+        "CRYPTO", "DATE_TIME",  # Added for consistency with text redaction
         # Custom entities from our recognizers
         "ADDRESS", "CREDIT_CARD_LAST4", "US_EIN",
         "LOCATION", "RECEIPT_NUMBER", "DATE"  # Re-added per request
