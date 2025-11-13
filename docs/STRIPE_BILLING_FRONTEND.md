@@ -1,0 +1,220 @@
+# Stripe Billing Session Management (TypeScript Frontend)
+
+This README shows how to invoke the Stripe subscription flows that `app.py` already exposes. The TEE encloses all sensitive logic (API keys, price validation, webhook storage), so the frontend only needs the publishable key plus a few fetch helpers to steer customers toward checkout or the billing portal.
+
+## What you get
+- Fetch server-approved price IDs so the UI never hardcodes Stripe secrets.
+- Create subscription Checkout sessions and redirect with `@stripe/stripe-js`.
+- Open the Stripe Billing Customer Portal for upgrades, payment-method updates, or cancellations.
+- Read subscription state to decide when to show checkout vs. manage billing CTAs.
+
+## Prerequisites
+
+### Server configuration (`.env` consumed by Flask)
+- `STRIPE_SECRET_KEY` – server-side key used by `stripe_httpx`.
+- `STRIPE_WEBHOOK_SECRET` – signature verification for `/stripe/webhook`.
+- `STRIPE_PRICE_ID_BASIC` / `STRIPE_PRICE_ID_PRO` (+ matching `STRIPE_PRODUCT_ID_*`) – exposed via `/stripe/prices`.
+- `PLAN_MAX_USD_SPENT_*` – already required; keeps request limits aligned with tiers.
+
+All of the variables above are documented in `docs/README.md#configuration--secrets`. Restart the server whenever you change them.
+
+### Frontend configuration
+- Install Stripe’s browser SDK where your React/Next.js app runs:
+  ```bash
+  npm install @stripe/stripe-js
+  ```
+- Export the server base URL and publishable key to the browser:
+  ```bash
+  # .env.local (Next.js example)
+  NEXT_PUBLIC_TEE_ENCLAVE_URL=https://tee.pryv.xyz
+  NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY=pk_live_xxx    # or pk_test_xxx locally
+  ```
+  The publishable key **must** start with `pk_`; never embed your secret key in the frontend bundle.
+
+## API surface exposed by the enclave
+
+| Method & Path | Purpose | Request essentials | Response gist |
+| --- | --- | --- | --- |
+| `GET /stripe/prices` | Returns `{ prices: { tier: priceId } }` based on the env-configured plans. | none | 200 + map |
+| `GET /stripe/price-details` | Enrich UI with amount/currency/interval for each tier. | none | 200 + `{ prices: { tier: {...} } }` |
+| `POST /stripe/create-checkout-session` (alias `/api/subscribe`) | Creates a subscription Checkout session and stores `user_id` metadata. | JSON `{ userId, priceId? , tier?, successRedirect?, cancelRedirect? }` | 200 + `{ sessionId, url }` |
+| `POST /stripe/create-portal-session` | Generates a Stripe Billing Portal link for an existing customer. | JSON `{ userId?, subscriptionId?, returnUrl? }` | 200 + `{ url }` |
+| `GET /subscription-status?userId=...` | Indicates whether the user currently has an active subscription. | `userId` query param | 200 + `{ has_subscription, status, tier }` |
+| `GET /subscription-details?userId=...` | Fetches the full Stripe subscription payload (server-to-server). | `userId` query param | Stripe JSON |
+
+> Tip: hit `http://localhost:8000/stripe-test` in DEBUG mode to see each endpoint wired together in plain JavaScript before porting to your TypeScript UI.
+
+## TypeScript helper module
+
+Create a lightweight client (e.g. `frontend/lib/stripeBilling.ts`) that wraps the endpoints and stripe-js. This keeps components tiny and enforces consistent error reporting.
+
+```typescript
+// frontend/lib/stripeBilling.ts
+import { loadStripe, Stripe } from '@stripe/stripe-js'
+
+const stripePromise = loadStripe(
+  process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY ?? ''
+)
+
+const API_BASE =
+  process.env.NEXT_PUBLIC_TEE_ENCLAVE_URL ?? 'http://localhost:8000'
+
+async function fetchJson<T>(
+  path: string,
+  init?: RequestInit
+): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+    ...init
+  })
+  if (!res.ok) {
+    const detail = await res.text()
+    throw new Error(`Stripe API (${path}) failed: ${res.status} ${detail}`)
+  }
+  return res.json() as Promise<T>
+}
+
+export type StripeTier = 'basic' | 'pro'
+
+export async function listPriceIds() {
+  return fetchJson<{ prices: Record<string, string> }>('/stripe/prices')
+}
+
+type CheckoutOptions = {
+  priceId?: string
+  tier?: StripeTier
+  successRedirect?: string
+  cancelRedirect?: string
+}
+
+export async function startSubscriptionCheckout(
+  userId: string,
+  options: CheckoutOptions
+) {
+  if (!userId) throw new Error('Missing userId for checkout')
+  const stripe = await stripePromise
+  if (!stripe) throw new Error('Stripe publishable key not configured')
+
+  const payload = {
+    userId,
+    ...('priceId' in options ? { priceId: options.priceId } : {}),
+    ...('tier' in options ? { tier: options.tier } : {}),
+    ...('successRedirect' in options
+      ? { successRedirect: options.successRedirect }
+      : {}),
+    ...('cancelRedirect' in options
+      ? { cancelRedirect: options.cancelRedirect }
+      : {})
+  }
+
+  const { sessionId } = await fetchJson<{ sessionId: string }>(
+    '/stripe/create-checkout-session',
+    { method: 'POST', body: JSON.stringify(payload) }
+  )
+
+  const { error } = await stripe.redirectToCheckout({ sessionId })
+  if (error) throw error
+}
+
+export async function openBillingPortal(
+  userId: string,
+  returnUrl: string
+) {
+  const { url } = await fetchJson<{ url: string }>(
+    '/stripe/create-portal-session',
+    {
+      method: 'POST',
+      body: JSON.stringify({ userId, returnUrl })
+    }
+  )
+  window.location.assign(url)
+}
+
+export async function getSubscriptionStatus(userId: string) {
+  return fetchJson(`/subscription-status?userId=${encodeURIComponent(userId)}`)
+}
+```
+
+### Notes on redirects
+`app.py`'s `validate_redirect_url` currently allows `https://pryv.xyz`, `http://localhost`, and the two custom URI schemes (`pryv://`, `pryvapp://`). Update that allowlist before passing new deep links in `successRedirect`/`cancelRedirect`.
+
+## Creating a subscription checkout flow
+1. **Render plan cards** – hydrate UI with `await listPriceIds()` or `GET /stripe/price-details` so the select box stays in sync with the backend.
+2. **Collect a `userId`** – this is the same identifier you send to `/prompt`; the server stores it in `metadata[user_id]`.
+3. **Call `startSubscriptionCheckout(userId, { priceId })`** from your button handler.
+4. **Let Stripe host the payment step** – the helper uses `stripe.redirectToCheckout`, so no card data ever touches your app.
+5. **Post-checkout** – webhooks store the subscription on Pinata/IPFS; `/subscription-status` will flip to `has_subscription: true`. Use `successRedirect` to bring the user back into your app (defaults to `/success` served by Flask).
+
+```typescript
+// Example React handler
+import { startSubscriptionCheckout } from '@/lib/stripeBilling'
+
+async function handleSubscribe(tier: 'basic' | 'pro') {
+  setLoading(true)
+  try {
+    await startSubscriptionCheckout(currentUserId, {
+      tier,
+      successRedirect: 'https://app.pryv.xyz/payments/success',
+      cancelRedirect: 'https://app.pryv.xyz/payments/cancelled'
+    })
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : 'Checkout failed')
+  } finally {
+    setLoading(false)
+  }
+}
+```
+
+## Managing billing via the Customer Portal
+Only show the portal button when `getSubscriptionStatus` reports an active subscription.
+
+```typescript
+import { openBillingPortal } from '@/lib/stripeBilling'
+
+function ManageBillingButton({ userId }: { userId: string }) {
+  const [loading, setLoading] = useState(false)
+
+  return (
+    <button
+      disabled={loading}
+      onClick={async () => {
+        setLoading(true)
+        try {
+          await openBillingPortal(
+            userId,
+            'https://app.pryv.xyz/payments/manage'
+          )
+        } finally {
+          setLoading(false)
+        }
+      }}
+    >
+      Manage billing
+    </button>
+  )
+}
+```
+
+`returnUrl` must be an allowlisted origin (see note above). Stripe will push the customer back there after they change plans, download invoices, or update cards.
+
+## Reading subscription state for UI logic
+- `GET /subscription-status?userId=...` → quick boolean + Tier (fast, cached in Pinata).
+- `GET /subscription-details?userId=...` → live Stripe payload (use sparingly if you need `current_period_end`, `items`, etc.).
+
+Typical UI pattern:
+1. On app load, fetch `subscription-status`.
+2. If `has_subscription` is false, show the checkout CTA.
+3. If true, hide checkout and expose the portal button plus plan metadata (maybe call `/stripe/price-details` to show what “Pro” includes).
+
+## Webhooks & local testing
+- Production webhooks hit `POST /stripe/webhook` and store subscriptions via `save_user_subscription`.
+- DEBUG builds additionally expose `/stripe/webhook/test` and `/stripe-test` (the HTML playground in `templates/stripe_test.html`) so you can simulate events without live Stripe calls.
+- When iterating locally, run `ngrok http 8000` and use the forwarding URL inside the Stripe Dashboard so the webhook signature matches your `STRIPE_WEBHOOK_SECRET`.
+
+## Troubleshooting checklist
+- `Missing default configuration` errors during portal creation mean Stripe Billing Portal wasn’t enabled yet; `create_portal_session` auto-creates a minimal configuration, but verify it once in the dashboard.
+- `Invalid priceId` responses mean the frontend is trying to use a price that isn’t present in `plans.py` / env. Always derive IDs from `/stripe/prices`.
+- `Stripe not initialized` exceptions come from `loadStripe` receiving an empty publishable key—double-check `NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY`.
+- If redirects silently fail on mobile, confirm the deep-link scheme is allowlisted in `validate_redirect_url`.
+
+With these pieces in place, the frontend never touches secrets yet can fully control subscription sign-up and management flows. Keep the helper module as the single integration surface so future backend changes (new tiers, different return URLs, etc.) only require tweaks in one place.
