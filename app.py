@@ -29,6 +29,8 @@ from ai_functions import (
 )
 from crypto_functions import salt_wallet_address, verify_signature
 from models import models
+from minting_config import is_minting_configured
+from minting_service import process_subscription_award, get_tier_from_subscription
 from pinata import (
     check_user_has_active_subscription,
     delete_chat,
@@ -1744,6 +1746,88 @@ def create_app():
         return create_checkout_session()
 
     # Mobile app endpoints - accept walletAddress instead of userId
+    @app.get("/mint/simulate")
+    def mint_simulate():
+        """
+        Simulate minting configuration and connectivity.
+        
+        Tests blockchain configuration without executing any transactions.
+        Useful for verifying environment variables and RPC connectivity.
+        
+        Query params:
+            to: Optional wallet address to use as target (defaults to signer address)
+        
+        Returns:
+            JSON with configuration status and validation results
+        """
+        try:
+            from minting_config import get_tier_nft_config, get_pryv_config
+            from blockchain_client import get_signer_account
+            
+            # Optional target address parameter
+            to_address = request.args.get('to')
+            if not to_address:
+                try:
+                    to_address = get_signer_account().address
+                except Exception:
+                    to_address = None
+            
+            # Get configurations
+            nft_config = get_tier_nft_config()
+            pryv_config = get_pryv_config()
+            configured = is_minting_configured()
+            
+            # Partial RPC URL for security (don't expose full URL)
+            rpc_url = os.getenv('RPC_URL', '')
+            rpc_display = ''
+            if rpc_url:
+                parts = rpc_url.split('/')
+                if len(parts) >= 3:
+                    rpc_display = f"{parts[0]}//{parts[2]}/..."
+            
+            chain_id = int(os.getenv('CHAIN_ID', '466'))
+            
+            return {
+                'configured': configured,
+                'target_address': to_address,
+                'nft_basic': nft_config.get('basic'),
+                'nft_pro': nft_config.get('pro'),
+                'pryv_token': pryv_config.get('token_address'),
+                'pryv_amounts': pryv_config.get('amounts'),
+                'chain_id': chain_id,
+                'rpc_url': rpc_display,
+                'minting_enabled': os.getenv('MINTING_ENABLED', 'true').lower() != 'false'
+            }
+        except Exception as e:
+            return {'error': str(e), 'configured': False}, 500
+    
+    @app.get("/mint/award-status/<wallet_address>")
+    def get_award_status_endpoint(wallet_address: str):
+        """
+        Get award history for a wallet address.
+        
+        Returns all minting award records from Pinata/IPFS for the given wallet.
+        Useful for debugging and customer support.
+        
+        Path params:
+            wallet_address: Ethereum wallet address
+        
+        Returns:
+            JSON with wallet address and list of award records
+        """
+        try:
+            from minting_award_store import get_all_awards_for_wallet
+            
+            awards = get_all_awards_for_wallet(wallet_address)
+            
+            return {
+                'wallet_address': wallet_address,
+                'awards': awards,
+                'count': len(awards)
+            }
+        except Exception as e:
+            return {'error': str(e), 'wallet_address': wallet_address}, 500
+    
     @app.get("/api/mobile/subscription-status")
     def mobile_subscription_status():
         """Mobile-friendly subscription status check (accepts walletAddress)"""
@@ -2061,6 +2145,56 @@ def create_app():
                                     "subscription_id": subscription_id,
                                 },
                             )
+                            
+                            # Trigger minting for new subscription
+                            if is_minting_configured():
+                                try:
+                                    tier = get_tier_from_subscription(subscription_details)
+                                    period_end_seconds = subscription_details.get('current_period_end', 0)
+                                    period_end_ms = period_end_seconds * 1000 if period_end_seconds else 0
+
+                                    result = process_subscription_award(
+                                        wallet_address=user_id,
+                                        tier=tier,
+                                        period_end=period_end_ms,
+                                        subscription_id=subscription_id,
+                                    )
+                                    dbg_stripe("✅ Minting completed", result)
+                                except Exception as e:
+                                    # Log but don't fail webhook
+                                    elog_on_pinata(
+                                        request.path,
+                                        {
+                                            'minting_error': str(e),
+                                            'user_id': user_id,
+                                            'subscription_id': subscription_id,
+                                        },
+                                    )
+                                    dbg_stripe("⚠️ Minting failed", str(e))
+                            else:
+                                try:
+                                    from minting_config import get_tier_nft_config, get_pryv_config
+
+                                    nft_cfg = get_tier_nft_config()
+                                    pryv_cfg = get_pryv_config()
+                                    cfg_snapshot = {
+                                        'minting_enabled_env': os.environ.get('MINTING_ENABLED', 'true'),
+                                        'has_basic_nft': bool((nft_cfg.get('basic') or {}).get('address')),
+                                        'has_pro_nft': bool((nft_cfg.get('pro') or {}).get('address')),
+                                        'pryv_token_configured': bool(pryv_cfg.get('token_address')),
+                                    }
+                                except Exception as config_error:
+                                    cfg_snapshot = {'error': str(config_error)}
+
+                                dbg_stripe(
+                                    "ℹ️ Minting skipped: configuration incomplete or disabled",
+                                    {
+                                        'user_id': user_id,
+                                        'subscription_id': subscription_id,
+                                        'context': 'checkout.session.completed',
+                                        'config': cfg_snapshot,
+                                    },
+                                )
                         except Exception as e:
                             elog_on_pinata(
                                 request.path,
@@ -2297,6 +2431,53 @@ def create_app():
                                 "✅ Payment success updated in IPFS",
                                 {"user_id": user_id},
                             )
+                            
+                            # Trigger minting for recurring payment
+                            if is_minting_configured():
+                                try:
+                                    tier = get_tier_from_subscription(subscription_details)
+                                    period_end_seconds = subscription_details.get('current_period_end', 0)
+                                    period_end_ms = period_end_seconds * 1000 if period_end_seconds else 0
+                                    
+                                    result = process_subscription_award(
+                                        wallet_address=user_id,
+                                        tier=tier,
+                                        period_end=period_end_ms,
+                                        subscription_id=subscription_id
+                                    )
+                                    dbg_stripe("✅ Minting completed", result)
+                                except Exception as e:
+                                    # Log but don't fail webhook
+                                    elog_on_pinata(request.path, {
+                                        'minting_error': str(e),
+                                        'user_id': user_id,
+                                        'subscription_id': subscription_id
+                                    })
+                                    dbg_stripe("⚠️ Minting failed", str(e))
+                            else:
+                                try:
+                                    from minting_config import get_tier_nft_config, get_pryv_config
+
+                                    nft_cfg = get_tier_nft_config()
+                                    pryv_cfg = get_pryv_config()
+                                    cfg_snapshot = {
+                                        'minting_enabled_env': os.environ.get('MINTING_ENABLED', 'true'),
+                                        'has_basic_nft': bool((nft_cfg.get('basic') or {}).get('address')),
+                                        'has_pro_nft': bool((nft_cfg.get('pro') or {}).get('address')),
+                                        'pryv_token_configured': bool(pryv_cfg.get('token_address')),
+                                    }
+                                except Exception as config_error:
+                                    cfg_snapshot = {'error': str(config_error)}
+
+                                dbg_stripe(
+                                    "ℹ️ Minting skipped: configuration incomplete or disabled",
+                                    {
+                                        'user_id': user_id,
+                                        'subscription_id': subscription_id,
+                                        'context': 'invoice.payment_succeeded',
+                                        'config': cfg_snapshot,
+                                    },
+                                )
                         else:
                             elog_on_pinata(
                                 request.path,
