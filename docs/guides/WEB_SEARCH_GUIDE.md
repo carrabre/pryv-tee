@@ -223,7 +223,7 @@ Your implementation also supports web search for:
 
 ### OpenAI
 - Uses Responses API tools parameter
-- Enabled for `gpt-5` and `gpt-5-pro`
+- Enabled for `gpt-5`, `gpt-5.1`, and `gpt-5-pro`
 
 ## Testing
 
@@ -309,4 +309,3 @@ print(models["claude-sonnet-4-5"]["supports_web_search"])  # Should be True
 - ❌ Pay for separate search API
 
 **The example code you provided is for a different pattern** (server-side tool execution), but Anthropic now handles web search natively, which is simpler and more efficient.
-

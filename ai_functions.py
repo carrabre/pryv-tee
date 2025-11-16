@@ -376,7 +376,7 @@ def stream_ai_response(
         target_tokens = max(1, CONTEXT_TOKEN_BUDGET - 2000)
         try:
             if models[model_id]["provider"] == "openai":
-                enc = tiktoken.encoding_for_model("gpt-4o" if model_id in ("gpt-5", "gpt-5-pro") else model_id)
+                enc = tiktoken.encoding_for_model("gpt-4o" if model_id in ("gpt-5", "gpt-5.1", "gpt-5-pro") else model_id)
                 tokens = enc.encode(context)
                 if len(tokens) > target_tokens:
                     tokens = tokens[-target_tokens:]
