@@ -27,6 +27,7 @@ This guide explains how to pass images, PDFs, and trigger web search for each AI
 | Model ID | Provider | Images | PDFs | Web Search | Notes |
 |----------|----------|--------|------|------------|-------|
 | `gpt-5` | OpenAI | ✅ | ❌* | ✅ | *Use `attachmentIds` for PDFs (not yet available) |
+| `gpt-5.1` | OpenAI | ✅ | ❌* | ✅ | *Use `attachmentIds` for PDFs (not yet available) |
 | `gpt-5-pro` | OpenAI | ✅ | ❌* | ✅ | *Use `attachmentIds` for PDFs (not yet available) |
 | `grok-3` | xAI | ✅ | ✅** | ❌ | **Converts PDFs to images (8 pages max) |
 | `grok-4` | xAI | ✅ | ✅** | ✅ | **Converts PDFs to images (8 pages max) |
@@ -457,7 +458,7 @@ const response = await fetch('/prompt', {
 | `grok-3` | ✅ Converted | Pages → JPEG images | Quick previews (8 pages) |
 | `grok-4` | ✅ Converted | Pages → JPEG images | Quick previews (8 pages) |
 | `grok-4-fast-reasoning` | ✅ Converted | Pages → JPEG images | Quick previews (8 pages) |
-| `gpt-5` / `gpt-5-pro` | ✅ **Native** | Inline base64 | Full PDF analysis |
+| `gpt-5` / `gpt-5.1` / `gpt-5-pro` | ✅ **Native** | Inline base64 | Full PDF analysis |
 
 ### Request Format
 
@@ -469,7 +470,7 @@ interface PDFRequest {
     role: "user";
     createdAt: number;
   };
-  modelId: "claude-sonnet-4-5" | "gemini-2.5-pro" | "gemini-2.5-flash" | "grok-3" | "grok-4" | "grok-4-fast-reasoning" | "gpt-5" | "gpt-5-pro";
+  modelId: "claude-sonnet-4-5" | "gemini-2.5-pro" | "gemini-2.5-flash" | "grok-3" | "grok-4" | "grok-4-fast-reasoning" | "gpt-5" | "gpt-5.1" | "gpt-5-pro";
   userId: string;
   chatId: string;
   pdfs?: Array<{
@@ -512,7 +513,7 @@ interface PDFRequest {
 🤖 **OpenAI PDF Handling**: GPT-5 models support native PDF understanding via inline base64 format:
 - Full document processing with text and image extraction
 - PDFs are converted to OpenAI's file format on the server
-- Works with `gpt-5` and `gpt-5-pro`
+- Works with `gpt-5`, `gpt-5.1`, and `gpt-5-pro`
 
 ✅ **Claude Recommendation**: For full PDF analysis with native document understanding, use `claude-sonnet-4-5`, Gemini models, or GPT-5 models.
 
@@ -620,6 +621,7 @@ const response = await fetch('/prompt', {
 | Model | Web Search | Implementation |
 |-------|------------|----------------|
 | `gpt-5` | ✅ | OpenAI Responses API tools |
+| `gpt-5.1` | ✅ | OpenAI Responses API tools |
 | `gpt-5-pro` | ✅ | OpenAI Responses API tools |
 | `grok-3` | ❌ | Not supported |
 | `grok-4` | ✅ | `web_search` + `x_search` (Twitter/X) |
@@ -683,7 +685,7 @@ tools: [{ type: "web_search" }]
 
 ### Provider-Specific Behavior
 
-#### OpenAI (gpt-5, gpt-5-pro)
+#### OpenAI (gpt-5 family)
 
 ```typescript
 const response = await fetch('/prompt', {
@@ -1045,7 +1047,7 @@ async function streamPrompt(requestBody: any) {
 
 | Error Code | HTTP Status | Reason | Solution |
 |------------|-------------|--------|----------|
-| `MODEL_NOT_VISION_CAPABLE` | 400 | Model doesn't support images | Use gpt-5, claude-sonnet-4-5, grok-*, or gemini-* |
+| `MODEL_NOT_VISION_CAPABLE` | 400 | Model doesn't support images | Use gpt-5, gpt-5.1, claude-sonnet-4-5, grok-*, or gemini-* |
 | `MODEL_NOT_PDF_CAPABLE` | 400 | Model doesn't support PDFs | Use claude-sonnet-4-5 or grok-* models |
 | `TOO_MANY_IMAGES` | 400 | More than 5 images | Reduce to 5 or fewer images |
 | `TOO_MANY_PDFS` | 400 | More than 3 PDFs | Reduce to 3 or fewer PDFs |
@@ -1086,7 +1088,7 @@ async function safePromptRequest(requestBody: any) {
       switch (errorData.code) {
         case 'MODEL_NOT_VISION_CAPABLE':
           console.error('This model does not support images');
-          // Suggest switching to gpt-5 or claude-sonnet-4-5
+          // Suggest switching to gpt-5, gpt-5.1, or claude-sonnet-4-5
           break;
           
         case 'MODEL_NOT_PDF_CAPABLE':
@@ -1202,7 +1204,7 @@ function validatePDFRequest(pdfs: Array<{base64: string}>) {
 ### Model Selection Guide
 
 **For image analysis:**
-- **General vision tasks**: `gpt-5`, `claude-sonnet-4-5`, or `gemini-2.5-pro`
+- **General vision tasks**: `gpt-5`, `gpt-5.1`, `claude-sonnet-4-5`, or `gemini-2.5-pro`
 - **Fast image analysis**: `gemini-2.5-flash`
 - **With X/Twitter search**: `grok-4` or `grok-4-fast-reasoning`
 
@@ -1241,4 +1243,3 @@ For issues or questions:
 4. Contact backend team for server-side issues
 
 **Last Updated**: November 2025
-

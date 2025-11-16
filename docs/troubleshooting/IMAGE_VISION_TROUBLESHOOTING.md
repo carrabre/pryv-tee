@@ -3,7 +3,7 @@
 Audience: Frontend teams integrating with Pryv server (no backend access required).
 
 ### Supported models
-- Use `gpt-5` or `gpt-5-pro` for prompts that include images.
+- Use `gpt-5`, `gpt-5.1`, or `gpt-5-pro` for prompts that include images.
 - Do not send images with xAI models (`grok-3`, `grok-4-fast-reasoning`); the server will reject with `400 { code: "MODEL_NOT_VISION_CAPABLE" }`.
 
 ### Request shape (POST /prompt)
@@ -31,7 +31,7 @@ Send camelCase JSON. The server normalizes it.
 ### Choosing a model
 ```ts
 const wantsVision = (body.images?.length ?? 0) > 0;
-const modelId = wantsVision ? 'gpt-5' : 'grok-3';
+const modelId = wantsVision ? 'gpt-5.1' : 'grok-3';
 await streamPrompt(baseUrl, { ...body, modelId });
 ```
 
@@ -53,7 +53,7 @@ Your parser should handle these line by line:
 
 ### Error codes you may see
 - Validation
-  - `MODEL_NOT_VISION_CAPABLE`: Use `gpt-5` / `gpt-5-pro` for images.
+  - `MODEL_NOT_VISION_CAPABLE`: Use `gpt-5`, `gpt-5.1`, or `gpt-5-pro` for images.
   - `TOO_MANY_IMAGES`: Max 5 images.
   - `MISSING_IMAGE_URL`, `INVALID_IMAGE_ITEM`, `INVALID_IMAGE_DETAIL`.
   - `UNSUPPORTED_IMAGE_URL_SCHEME`: Only `data:` or `https:`.
@@ -91,7 +91,7 @@ export function estimateDataUriBytes(dataUri: string): number {
 
 export function pickModelId(images?: Array<{ url: string }>): string {
   const hasImages = !!images && images.length > 0;
-  return hasImages ? 'gpt-5' : 'grok-3';
+  return hasImages ? 'gpt-5.1' : 'grok-3';
 }
 ```
 
@@ -107,5 +107,4 @@ curl -N -H 'Content-Type: application/json' -X POST \
     "images": [{"url": "data:image/png;base64,AAAA..."}]
   }'
 ```
-
 

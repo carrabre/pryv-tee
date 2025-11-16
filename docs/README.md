@@ -64,7 +64,7 @@ All AI calls share a hardened transport layer created by `create_secure_openai_c
 - **Endpoints used**:
   - `POST /responses` via `OpenAI.responses.create` for non-streaming tasks (summaries, titles).
   - `POST /responses` + server-sent events via `OpenAI.responses.stream` for streaming assistant replies in `stream_ai_response`.
-- **Models**: `gpt-5`, `gpt-5-pro` – defined in `models.py` with per-model pricing and plan metadata.
+- **Models**: `gpt-5`, `gpt-5.1`, `gpt-5-pro` – defined in `models.py` with per-model pricing and plan metadata.
 - **Token accounting**: uses local `tiktoken` encoders for OpenAI models; pricing is derived from model metadata in `calculate_price_for_text`.
 
 ### Usage examples (Node.js)
@@ -398,4 +398,3 @@ export function buildPromptBody(params: {
 - File management endpoints: list and delete user files
 - Image generation endpoints
 - Structured output endpoint
-

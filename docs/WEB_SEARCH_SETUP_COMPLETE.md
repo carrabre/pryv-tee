@@ -196,7 +196,7 @@ Your implementation also supports web search for:
 - Status: ✅ Enabled
 
 ### OpenAI
-- Models: `gpt-5`, `gpt-5-pro`
+- Models: `gpt-5`, `gpt-5.1`, `gpt-5-pro`
 - Tool: Responses API tools parameter
 - Status: ✅ Enabled
 
@@ -247,4 +247,3 @@ cat md/WEB_SEARCH_GUIDE.md
 ---
 
 **Your web search is ready to use! Just add `tools: ["web_search"]` to your requests! 🚀**
-

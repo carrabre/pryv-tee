@@ -113,6 +113,7 @@ def test_all_providers():
     
     providers = [
         ("gpt-5", "OpenAI"),
+        ("gpt-5.1", "OpenAI GPT 5.1"),
         ("grok-3", "xAI"),
         ("claude-sonnet-4-5", "Anthropic"),
         ("gemini-2.5-pro", "Google Gemini")
@@ -206,4 +207,3 @@ def main():
 if __name__ == "__main__":
     success = main()
     exit(0 if success else 1)
-
