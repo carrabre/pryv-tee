@@ -402,6 +402,54 @@ def create_app():
     # region Chat
     # =========================================================================
 
+    def resolve_image_url(image_item: dict | None) -> str | None:
+        """Try multiple keys and fallbacks to derive the canonical image URL."""
+        if not isinstance(image_item, dict):
+            return None
+
+        # Direct URL-like properties
+        for field in ("url", "uri", "imageUrl", "image_url", "imageURL"):
+            value = image_item.get(field)
+            if isinstance(value, str) and value:
+                return value
+
+        # Data URI variants
+        for field in ("dataUri", "dataURI", "data_uri", "dataUrl", "data_url", "dataURL"):
+            data_uri = image_item.get(field)
+            if isinstance(data_uri, str) and data_uri:
+                return data_uri
+
+        # Raw base64 payloads: convert to data URI when possible
+        for field in ("data", "base64", "b64", "content"):
+            payload = image_item.get(field)
+            if isinstance(payload, str) and payload:
+                if payload.startswith("data:"):
+                    return payload
+                mime = image_item.get("mimeType") or image_item.get("mime") or "application/octet-stream"
+                return f"data:{mime};base64,{payload}"
+
+        return None
+
+    def describe_image_item(image_item: dict | None) -> dict:
+        """Return a small diagnostic map describing the received image entry."""
+        info = {"type": type(image_item).__name__}
+        if not isinstance(image_item, dict):
+            return info
+        info["keys"] = sorted(image_item.keys())
+        url = resolve_image_url(image_item)
+        if url:
+            scheme = "data" if url.startswith("data:") else "https" if url.startswith("https://") else "http" if url.startswith("http://") else "other"
+            info.update(
+                {
+                    "resolvedKind": scheme,
+                    "resolvedLen": len(url),
+                    "hasMime": bool(image_item.get("mimeType") or image_item.get("mime")),
+                }
+            )
+        else:
+            info["resolvedKind"] = None
+        return info
+
     @app.route("/prompt", methods=["OPTIONS"])
     def prompt_preflight():
         # Explicit preflight handler for browsers
@@ -801,8 +849,8 @@ def create_app():
             provider = model_info.get("provider")
             images_count = len(images) if isinstance(images, list) else 0
             first_url = None
-            if images_count > 0 and isinstance(images[0], dict):
-                first_url = images[0].get("url")
+            if images_count > 0:
+                first_url = resolve_image_url(images[0])
             first_kind = None
             first_len = None
             if isinstance(first_url, str):
@@ -853,7 +901,8 @@ def create_app():
                     if not isinstance(img, dict):
                         dbg("vision_invalid", {"reason": "invalid image item", "itemType": type(img).__name__})
                         return log_and_return_error("invalid image item", code="INVALID_IMAGE_ITEM")
-                    url = img.get("url")
+                    dbg("vision_image_item", describe_image_item(img))
+                    url = resolve_image_url(img)
                     detail = img.get("detail")
                     if not isinstance(url, str) or not url:
                         dbg("vision_invalid", {"reason": "missing image url"})
@@ -909,7 +958,7 @@ def create_app():
                 if not isinstance(img, dict):
                     redacted_images.append(img)
                     continue
-                url = img.get("url")
+                url = resolve_image_url(img)
                 if isinstance(url, str):
                     if url.startswith("data:"):
                         b64, media_type = data_url_to_base64(url)
