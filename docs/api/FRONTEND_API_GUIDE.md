@@ -974,11 +974,11 @@ async function streamPrompt(requestBody: any) {
   let requestId = '';
   let fullText = '';
   
-  while (true) {
-    const { done, value } = await reader!.read();
-    if (done) break;
-    
-    const chunk = decoder.decode(value);
+    while (true) {
+      const { done, value } = await reader!.read();
+      if (done) break;
+      
+      const chunk = decoder.decode(value);
     const lines = chunk.split('\n').filter(line => line.trim());
     
     for (const line of lines) {
@@ -1038,6 +1038,19 @@ async function streamPrompt(requestBody: any) {
   return fullText;
 }
 ```
+
+### Stopping early
+
+As soon as the backend sends `{ limitReached: true }` or the final `{ complete: true }` indicator, cancel the reader and return so the frontend can update state immediately instead of waiting for the stream to drain naturally. A tiny helper looks like:
+
+```ts
+if (data.limitReached || data.complete) {
+  reader?.cancel();
+  return fullText;
+}
+```
+
+That keeps the UI responsive and lets the caller show the stop/limit badge as soon as the server reports it.
 
 ---
 
