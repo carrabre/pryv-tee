@@ -165,7 +165,7 @@
                                 streamOutput += `📊 <strong>Analysis:</strong> ${JSON.stringify(data.analysis)}<br>`;
                             } else if (data.w) {
                                 const words = data.w.join(' ');
-                                fullMessage += words;
+                                fullMessage = fullMessage ? `${fullMessage} ${words}` : words;
                                 streamOutput += `📝 <strong>Words:</strong> ${words}<br>`;
                             } else if (data.complete) {
                                 streamOutput += `<br>🎉 <strong>Complete!</strong><br><br>`;
