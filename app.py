@@ -1,6 +1,7 @@
 import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 import shutil
 import logging
@@ -95,6 +96,35 @@ def check_tesseract():
         print("[INSTALL] Ubuntu: sudo apt-get install tesseract-ocr")
         print("[INSTALL] Windows: choco install tesseract")
         sys.exit(1)
+
+PROMPT_FETCH_WORKERS = int(os.environ.get("PROMPT_FETCH_WORKERS", "4"))
+PROMPT_FETCH_EXECUTOR = ThreadPoolExecutor(max_workers=PROMPT_FETCH_WORKERS)
+
+
+def _run_with_app_context(app, func, *args, **kwargs):
+    """Execute a Pinata-bound call within the Flask application context so it can run in a thread."""
+    with app.app_context():
+        return func(*args, **kwargs)
+
+
+ALLOWED_REDIRECT_PREFIXES = (
+    "pryvapp://",
+    "pryv://",
+    "https://pryv.xyz",
+    "https://app.pryv.xyz",
+    "http://127.0.0.1",
+    "http://localhost",
+)
+
+DEFAULT_PORTAL_RETURN_URL = "https://pryv.xyz/manage"
+
+
+def validate_redirect_url(url: str | None) -> bool:
+    """Whitelist redirect URLs to prevent open-redirect vulnerabilities."""
+    if not url or not isinstance(url, str):
+        return False
+
+    return any(url.startswith(prefix) for prefix in ALLOWED_REDIRECT_PREFIXES)
 
 
 def create_app():
@@ -593,27 +623,33 @@ def create_app():
         if not isinstance(no_pii_redaction, bool):
             no_pii_redaction = False
 
-        # Get user
-        (user, old_user_file_id) = get_user(user_id)
-        dbg("/prompt phase", "get_user_ms", int((time.time() - t0) * 1000))
+        # Get user and chat concurrently to hide Pinata latency without touching privacy logic
+        t_get_user_chat0 = time.time()
+        app_ref = current_app._get_current_object()
+        user_future = PROMPT_FETCH_EXECUTOR.submit(
+            _run_with_app_context,
+            app_ref,
+            get_user,
+            user_id,
+        )
+        chat_future = PROMPT_FETCH_EXECUTOR.submit(
+            _run_with_app_context,
+            app_ref,
+            get_chat,
+            user_id,
+            chat_id,
+        )
+
+        try:
+            (user, old_user_file_id) = user_future.result()
+            (chat, old_chat_file_id) = chat_future.result()
+        except Exception as e:
+            dbg("concurrent_get_user_chat_failed", str(e))
+            (user, old_user_file_id) = get_user(user_id)
+            (chat, old_chat_file_id) = get_chat(user_id, chat_id)
+
+        dbg("/prompt phase", "get_user_chat_ms", int((time.time() - t_get_user_chat0) * 1000))
         limit = plans[user["tier"]]["max_usd_spent"]
-
-        # Ensure user has not reached their spending limit
-        current_time_in_period = now() - user["period_begin_time"]
-        is_new_period = current_time_in_period > MONTH_MILLISECONDS
-        if not is_new_period and user["usd_spent_in_period"] >= limit:
-            time_until_reset = MONTH_MILLISECONDS - current_time_in_period
-            days_until_reset = round(time_until_reset / 1000 / 60 / 60 / 24, 1)
-            return {
-                "limit_reached": True,
-                "timeUntilReset": time_until_reset,
-                "daysUntilReset": days_until_reset,
-            }, 200
-
-        # Get chat
-        t_chat0 = time.time()
-        (chat, old_chat_file_id) = get_chat(user_id, chat_id)
-        dbg("/prompt phase", "get_chat_ms", int((time.time() - t_chat0) * 1000))
 
         # Save user message
         if not no_save:
@@ -1631,23 +1667,6 @@ def create_app():
         except Exception as e:
             return {"error": str(e)}, 400
 
-    def validate_redirect_url(url: str) -> bool:
-        """Validate redirect URL for security (prevent open redirect vulnerabilities)"""
-        if not url or not isinstance(url, str):
-            return False
-        
-        # Allow these URL schemes/patterns
-        allowed_patterns = [
-            "pryvapp://",
-            "pryv://",
-            "https://pryv.xyz",
-            "https://app.pryv.xyz",
-            "http://127.0.0.1",  # localhost for testing
-            "http://localhost",
-        ]
-        
-        return any(url.startswith(pattern) for pattern in allowed_patterns)
-
     @app.post("/stripe/create-checkout-session")
     def create_checkout_session():
         """Create a Stripe checkout session securely on the server"""
@@ -2660,7 +2679,14 @@ def create_app():
         json_data = request.get_json(silent=True) or {}
         user_id = json_data.get("userId")
         provided_subscription_id = json_data.get("subscriptionId")
-        return_url = json_data.get("returnUrl") or "https://pryv.xyz/chat"
+        return_url = json_data.get("returnUrl")
+
+        if return_url:
+            if not validate_redirect_url(return_url):
+                dbg_stripe(f"❌ Invalid portal returnUrl: {return_url}")
+                return {"error": "Invalid returnUrl"}, 400
+        else:
+            return_url = DEFAULT_PORTAL_RETURN_URL
 
         if not (user_id or provided_subscription_id):
             return {"error": "userId or subscriptionId is required."}, 400

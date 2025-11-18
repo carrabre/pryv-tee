@@ -36,46 +36,26 @@ Organize test files and add cleanup summary
 
 ```
 pryv-tee/
-├── 📁 docs/
-│   ├── api/                    - API documentation
-│   ├── guides/                 - Implementation guides
-│   ├── test_results/          - Test result documentation (5 files)
-│   ├── IMAGE_PII_REDACTION_README.md
-│   ├── PDF_PII_REDACTION_README.md
-│   ├── TEXT_PII_REDACTION_README.md
-│   └── TESTING_QUICKSTART.md
-│
-├── 📁 tests/                   - Complete test suite
-│   ├── README.md              - Full test documentation
-│   ├── QUICKSTART.md          - Quick reference
-│   ├── run_all_pii_tests.py   - Master test runner
-│   ├── test_pii_receipt_redaction.py
-│   ├── test_pii_validation.py
-│   ├── test_api_integration.py
-│   └── ... 4 more test files
-│
-├── 📁 test_data/               - Test input files (tracked)
-│   ├── README.md
-│   ├── testPII.pdf            - Receipt PDF
-│   ├── testPII.png            - Receipt PNG
-│   └── clueless.jpg           - Face detection test
-│
-├── 📁 test_outputs/            - Generated outputs (gitignored)
-│   ├── README.md
-│   ├── pdf_receipt_comparison.png
-│   ├── png_receipt_comparison.png
-│   ├── clueless_poster_comparison.png
-│   └── ... all redacted outputs
-│
-├── 🐍 pii_recognizers.py      - Custom PII pattern recognizers (NEW)
-├── 🐍 utils.py                - Enhanced redaction functions
-├── 🐍 ai_functions.py         - Updated AI integrations
-├── 🐍 app.py                  - Main application
-├── 📄 RUN_PII_TESTS.md        - Quick start guide
-├── 📄 .gitignore              - Updated exclusions
-└── 📄 requirements.txt        - Updated dependencies
+├── docs/
+│   ├── notes/
+│   │   ├── CLEANUP_AND_PUSH_SUMMARY.md
+│   │   └── COMPLETE_SUMMARY.md
+│   └── guides/
+│       ├── minting/
+│       │   ├── FRONTEND_MINTING_INTEGRATION.md
+│       │   └── MINTING_ENV_VARIABLES.md
+│       └── testing/
+│           └── RUN_PII_TESTS.md
+├── tests/
+├── test_data/
+├── test_outputs/
+├── pii_recognizers.py
+├── utils.py
+├── ai_functions.py
+├── app.py
+├── .gitignore
+└── requirements.txt
 ```
-
 ---
 
 ## Final Settings (Optimized)
@@ -205,4 +185,3 @@ All changes are production-ready and pushed to GitHub. The enhanced PII redactio
 ✅ **Pushed to GitHub**: All changes live  
 
 **Everything is complete and ready for production!** 🚀
-

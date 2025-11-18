@@ -195,6 +195,8 @@ function ManageBillingButton({ userId }: { userId: string }) {
 }
 ```
 
+The server now defaults `returnUrl` to `https://pryv.xyz/manage` and validates any override with the same whitelist that protects checkout `successRedirect`/`cancelRedirect` URLs. Invalid values will surface as an HTTP 400 error.
+
 `returnUrl` must be an allowlisted origin (see note above). Stripe will push the customer back there after they change plans, download invoices, or update cards.
 
 ## Reading subscription state for UI logic

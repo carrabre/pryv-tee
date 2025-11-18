@@ -35,6 +35,26 @@ ai_httpx = SecureHTTPXClient(
 )
 
 
+def _grok_search_tools(tools: list[dict] | None) -> list[dict] | None:
+    """
+    Return the search tool payload xAI expects when web/x search is requested.
+    """
+    if not tools:
+        return None
+    try:
+        has_search = False
+        for t in tools:
+            tool_type = t.get("type") if isinstance(t, dict) else t
+            if isinstance(tool_type, str) and tool_type in ("web_search", "x_search"):
+                has_search = True
+                break
+    except Exception:
+        return None
+    if not has_search:
+        return None
+    return [{"type": "web_search"}, {"type": "x_search"}]
+
+
 def validate_and_compress_image_for_xai(base64_image: str, max_size_bytes: int = 20 * 1024 * 1024) -> str:
     """
     Validate and compress a base64-encoded image for xAI API.
@@ -1039,7 +1059,7 @@ def stream_ai_response(
                 pass
 
     else:
-        # xAI using Chat Completions API
+        # xAI using Responses API
         # Build messages array for Chat Completions API
         msgs: list[ChatCompletionMessageParam] = [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -1187,49 +1207,54 @@ def stream_ai_response(
         except Exception as log_err:
             dbg("xai_request_logging_error", str(log_err))
         
-        # Use Chat Completions API for xAI - wrap in try/except for detailed error logging
+        # Use Responses API for xAI (grok) with search tools enabled when requested
+        stream_kwargs = {
+            "model": model["id"],
+            "input": msgs,
+        }
+        tools_payload = None
         try:
-            dbg("xai_api_call_start", {"model": model["id"], "stream": True})
-            stream = ai.chat.completions.create(
-                model=model["id"],
-                messages=msgs,
-                stream=True,
-                max_tokens=4096,
-            )
-            dbg("xai_stream_created", {"status": "success"})
-        except Exception as api_err:
-            dbg("xai_api_call_failed", {
-                "error_type": type(api_err).__name__,
-                "error_message": str(api_err),
-                "error_repr": repr(api_err),
-                "has_response": hasattr(api_err, "response"),
-                "response_status": getattr(getattr(api_err, "response", None), "status_code", None),
-                "response_text": getattr(getattr(api_err, "response", None), "text", None)
+            tools_payload = _grok_search_tools(tools)
+            if tools_payload:
+                stream_kwargs["tools"] = tools_payload
+        except Exception:
+            tools_payload = None
+
+        try:
+            dbg("xai_responses_stream_begin", {
+                "model": model["id"],
+                "has_tools": bool(tools_payload),
+                "request_id": request_id,
             })
-            raise api_err
-        
-        for chunk in stream:
+        except Exception:
+            pass
+
+        with ai.responses.stream(**stream_kwargs) as stream:
+            for event in stream:
+                evt_type = getattr(event, "type", None)
+                if evt_type in ("response.output_text.delta", "output_text.delta", "response.delta", "message.delta"):
+                    delta_text = getattr(event, "delta", "") or getattr(event, "output_text", "") or ""
+                    buffer += delta_text
+
+                    if not ttft_logged and delta_text:
+                        ttft_ms = int((time.time() - stream_start_ts) * 1000)
+                        dbg("TTFT (Responses - xAI)", f"{ttft_ms}ms")
+                        ttft_logged = True
+
+                    if len(buffer) >= min_buffer_length_for_manip:
+                        words = buffer.split(" ")
+                        last_word = words.pop() or ""
+                        buffer = last_word
+                        if words and any(w.strip() for w in words):
+                            yield words
+                elif evt_type in ("response.error", "error"):
+                    raise RuntimeError(getattr(event, "error", "xAI Responses stream error"))
+                elif evt_type in ("response.completed", "completed"):
+                    pass
             try:
-                if chunk.choices and len(chunk.choices) > 0:
-                    delta = chunk.choices[0].delta
-                    if delta and delta.content:
-                        delta_text = delta.content
-                        buffer += delta_text
-
-                        if not ttft_logged and delta_text:
-                            ttft_ms = int((time.time() - stream_start_ts) * 1000)
-                            dbg("TTFT (xAI Chat)", f"{ttft_ms}ms")
-                            ttft_logged = True
-
-                        if len(buffer) >= min_buffer_length_for_manip:
-                            words = buffer.split(" ")
-                            last_word = words.pop() or ""
-                            buffer = last_word
-                            if words and any(w.strip() for w in words):
-                                yield words
-            except Exception as e:
-                dbg("xai_stream_chunk_error", str(e))
-                continue
+                stream.until_done()
+            except Exception:
+                pass
 
     # Consume last of buffer
     words = buffer.split(" ")
@@ -1249,7 +1274,7 @@ def get_ai_response(
         base_url=model["base_url"],
     )
 
-    # Prefer Responses API for OpenAI provider; x.ai currently uses Chat Completions-compatible API
+    # Prefer Responses API for OpenAI provider; x.ai also uses Responses API for grok
     if model["provider"] == "openai":
         # Convert to string input + instructions when all contents are plain text
         msgs = list(messages)
@@ -1345,8 +1370,7 @@ def get_ai_response(
             except Exception:
                 pass
     elif model["provider"] == "xai":
-        # xAI Chat Completions API
-        # Convert input_pdf parts to JPEG images for xAI
+        # xAI Responses API with search tools (grok)
         converted_msgs = []
         try:
             for msg in list(messages):
@@ -1365,9 +1389,8 @@ def get_ai_response(
                                     pdf_bytes = decode_base64_to_bytes(b64)
                                     # Convert first 8 pages to JPEG at 144 DPI
                                     jpeg_images_b64 = pdf_bytes_to_page_images_jpeg_b64(pdf_bytes, max_pages=8, dpi=144)
-                                    # Append each page as image_url part (Chat Completions API format)
+                                    # Append each page as image_url part
                                     for img_b64 in jpeg_images_b64:
-                                        # Validate and compress if needed for xAI's 20 MiB limit
                                         validated_b64 = validate_and_compress_image_for_xai(img_b64)
                                         converted_content.append({
                                             "type": "image_url",
@@ -1382,25 +1405,22 @@ def get_ai_response(
                             else:
                                 converted_content.append(part)
                         elif isinstance(part, dict) and part.get("type") == "input_image":
-                            # Convert input_image to Chat Completions API format
+                            # Convert input_image to Chat Completions-compatible format
                             image_url = part.get("image_url")
                             url = image_url.get("url") if isinstance(image_url, dict) else image_url
                             if isinstance(url, str) and url:
-                                # Extract base64 from data URL if present
                                 validated_url = url
                                 if url.startswith("data:"):
                                     try:
                                         b64, media_type = data_url_to_base64(url)
                                         if b64:
-                                            # Validate and compress if needed for xAI's 20 MiB limit
                                             validated_b64 = validate_and_compress_image_for_xai(b64)
-                                            # xAI only supports JPEG and PNG
                                             if media_type and media_type.startswith("image/"):
                                                 validated_url = f"data:{media_type};base64,{validated_b64}"
                                             else:
                                                 validated_url = f"data:image/jpeg;base64,{validated_b64}"
                                     except Exception:
-                                        pass  # Use original URL on error
+                                        pass
                                 converted_content.append({
                                     "type": "image_url",
                                     "image_url": {
@@ -1409,7 +1429,6 @@ def get_ai_response(
                                     }
                                 })
                         elif isinstance(part, dict) and part.get("type") == "input_text":
-                            # Convert input_text to text format
                             text_content = part.get("text", "")
                             if text_content:
                                 converted_content.append({
@@ -1423,21 +1442,34 @@ def get_ai_response(
                     converted_msgs.append(msg)
         except Exception:
             converted_msgs = list(messages)
-        
-        # Use Chat Completions API for xAI
-        response = ai.chat.completions.create(
-            model=model["id"],
-            messages=converted_msgs,
-            max_tokens=4096,
-        )
-        
-        # Extract response text
-        response_text = ""
+
+        create_kwargs = {
+            "model": model["id"],
+            "input": converted_msgs,
+        }
+        tools_payload = None
         try:
-            if response.choices and len(response.choices) > 0:
-                response_text = response.choices[0].message.content or ""
+            tools_payload = _grok_search_tools(tools)
+            if tools_payload:
+                create_kwargs["tools"] = tools_payload
         except Exception:
-            pass
+            tools_payload = None
+
+        response = ai.responses.create(**create_kwargs)
+        response_text = getattr(response, "output_text", None) or ""
+        if not response_text:
+            try:
+                for item in getattr(response, "output", []) or []:
+                    if getattr(item, "type", None) == "message":
+                        for content in getattr(item, "content", []) or []:
+                            if getattr(content, "type", None) == "output_text":
+                                response_text = getattr(content, "text", "")
+                                if response_text:
+                                    break
+                        if response_text:
+                            break
+            except Exception:
+                pass
     elif model["provider"] == "google":
         # Google Gemini non-streaming via REST generateContent
         try:
