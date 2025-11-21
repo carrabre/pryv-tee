@@ -110,6 +110,7 @@ def _run_with_app_context(app, func, *args, **kwargs):
 ALLOWED_REDIRECT_PREFIXES = (
     "pryvapp://",
     "pryv://",
+    "com.pryv.xyz://",
     "https://pryv.xyz",
     "https://app.pryv.xyz",
     "http://127.0.0.1",
@@ -264,13 +265,7 @@ def create_app():
 
     @app.route("/")
     def index():
-        return f"""
-            <p style='font-family: "San Francisco", "Helvetica Neue", "Segoe UI", Calibri, Ubuntu, "Liberation Sans", sans-serif;'>
-                Secure server running in a TEE enclave.<br/>
-                <small>Network hardening implemented as per <a href="/network-hardening-playbook.md">network-hardening-playbook.md</a></small><br/>
-                {'<a href="/stripe-test">🧪 Test Stripe Subscriptions</a>' if DEBUG else ""}
-            </p>
-        """
+        return render_template("index.html", debug=DEBUG)
 
     @app.errorhandler(404)
     def page_not_found(err):
@@ -2372,48 +2367,45 @@ def create_app():
                     except Exception:
                         pass
 
-                if user_id:
+                if user_id and subscription_id:
                     dbg_stripe(
                         "🔄 Processing subscription update",
                         {
                             "user_id": user_id,
                             "subscription_id": subscription_id,
-                            "status": subscription["status"],
+                            "status": subscription.get("status"),
                         },
                     )
-                    # Attach event created timestamp (seconds) so we can record exact change time
-                    enriched = dict(subscription)
+
+                    subscription_details = subscription
+                    try:
+                        subscription_details = get_subscription_from_stripe(subscription_id)
+                    except Exception as e:
+                        dbg_stripe(
+                            "⚠️ Failed to refresh subscription for update, using webhook data",
+                            str(e),
+                        )
+
+                    enriched = dict(subscription_details or subscription)
                     try:
                         enriched["event_created"] = event.get("created")
                         enriched["event_id"] = event.get("id")
                     except Exception:
                         pass
-                    # Ensure period boundaries and core fields present; fetch fresh if missing
-                    try:
-                        needs_periods = (not enriched.get("current_period_start") or not enriched.get("current_period_end"))
-                        if needs_periods and subscription_id:
-                            fresh = get_subscription_from_stripe(subscription_id)
-                            for key in (
-                                "current_period_start",
-                                "current_period_end",
-                                "items",
-                                "customer",
-                                "status",
-                            ):
-                                val = fresh.get(key)
-                                if val is not None:
-                                    enriched[key] = val
-                    except Exception:
-                        pass
+
                     save_user_subscription(
                         user_id=user_id,
                         subscription_id=subscription_id,
-                        status=subscription["status"],
+                        status=enriched.get("status") or subscription.get("status"),
                         webhook_data=enriched,
                     )
                     dbg_stripe(
                         "✅ Subscription update saved to IPFS",
-                        {"user_id": user_id, "status": subscription["status"]},
+                        {
+                            "user_id": user_id,
+                            "subscription_id": subscription_id,
+                            "status": enriched.get("status") or subscription.get("status"),
+                        },
                     )
                 else:
                     elog_on_pinata(

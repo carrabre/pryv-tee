@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Pryv · Secure AI Enclave</title>
+    <link rel="icon" href="{{ url_for('static', filename='favicon.png') }}" type="image/png">
+    <style>
+        :root { --primary:#87CEEE; --primary-dark:#76CFF8; --ink:#0b1f33; --muted:#4b617a; --bg:#f4f7ff; }
+        * { box-sizing:border-box; }
+        body { margin:0; font-family:"Inter","SF Pro Display","SF Pro Text","Segoe UI",system-ui,sans-serif; color:var(--ink); background:linear-gradient(180deg,#ffffff 0%,var(--bg) 100%); min-height:100vh; }
+        .page { max-width:720px; margin:0 auto; padding:48px 22px; text-align:center; }
+        .brand img { width:140px; height:auto; }
+        .tagline { margin-top:6px; color:var(--muted); font-weight:600; }
+        h1 { margin:18px 0 10px; font-size:30px; line-height:1.15; }
+        .lead { margin:0 auto 20px; max-width:520px; color:var(--muted); font-size:16px; }
+        .actions { display:flex; justify-content:center; gap:10px; flex-wrap:wrap; margin-bottom:18px; }
+        .btn { display:inline-flex; align-items:center; justify-content:center; gap:8px; padding:12px 16px; border-radius:12px; text-decoration:none; font-weight:700; transition:transform 120ms ease, box-shadow 200ms ease; border:1px solid transparent; }
+        .btn-primary { background:linear-gradient(120deg,var(--primary) 0%,var(--primary-dark) 100%); color:#0b1f33; box-shadow:0 10px 24px rgba(135,206,238,0.35); }
+        .btn-primary:hover { transform:translateY(-1px); }
+        .btn-ghost { background:rgba(135,206,238,0.12); border-color:rgba(135,206,238,0.35); color:var(--ink); }
+        .pill-row { display:flex; justify-content:center; gap:10px; flex-wrap:wrap; margin:8px 0 14px; }
+        .pill { padding:8px 12px; border-radius:10px; background:rgba(135,206,238,0.16); border:1px solid rgba(135,206,238,0.3); font-weight:600; color:var(--ink); font-size:13px; }
+        .card { margin:18px auto 0; max-width:520px; background:#fff; border:1px solid #d8e7ff; border-radius:14px; padding:14px 16px; box-shadow:0 16px 30px rgba(12,31,51,0.06); color:var(--muted); }
+        footer { margin-top:20px; color:var(--muted); font-size:12px; }
+    </style>
+</head>
+<body>
+    <div class="page">
+        <div class="brand">
+            <img src="{{ url_for('static', filename='pryv-logo-blue-hd.png') }}" alt="Pryv logo" width="160" height="64" loading="lazy">
+            <div class="tagline">AI-powered chat · Secure enclave backend</div>
+        </div>
+
+        <h1>Secure AI infrastructure for Pryv Chat</h1>
+        <p class="lead">This enclave streams Pryv chat, handles PII-aware requests, and manages subscriptions—fast, private, and steady.</p>
+
+        <div class="actions">
+            <a class="btn btn-primary" href="https://pryv.xyz" target="_blank" rel="noopener">Open Pryv Chat →</a>
+        </div>
+
+        <div class="pill-row">
+            <div class="pill">Multi-provider AI streaming</div>
+            <div class="pill">PII-aware processing</div>
+            <div class="pill">Stripe subscriptions</div>
+        </div>
+
+        <div class="card">
+            Live and ready: prompt streaming, chat storage, and webhook-verified billing. Providers: OpenAI, xAI Grok, Anthropic, Gemini.
+        </div>
+
+        <footer>Pryv · Sky-blue, calm, and private.</footer>
+    </div>
+</body>
+</html>

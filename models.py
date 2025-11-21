@@ -19,6 +19,7 @@ ModelId = Literal[
     # Google Gemini models
     "gemini-2.5-pro",
     "gemini-2.5-flash",
+    "gemini-3-pro-preview",
 ]
 
 Provider = Literal["openai", "xai", "anthropic", "google"]
@@ -144,6 +145,17 @@ models: dict[ModelId, Model] = {
         "api_key": GOOGLE_API_KEY,
         "input_price": 1,   # placeholder; update per Google pricing
         "output_price": 5,  # placeholder; update per Google pricing
+        "supports_web_search": True,
+    },
+    "gemini-3-pro-preview": {
+        "id": "gemini-3-pro-preview",
+        "name": "Gemini 3 Pro (Preview)",
+        "description": "Google Gemini 3 Pro (preview) – high-reasoning multimodal model",
+        "provider": "google",
+        "base_url": "https://generativelanguage.googleapis.com",
+        "api_key": GOOGLE_API_KEY,
+        "input_price": 2,   # placeholder; update per Google pricing
+        "output_price": 12, # placeholder; update per Google pricing
         "supports_web_search": True,
     },
 }

@@ -116,7 +116,8 @@ def test_all_providers():
         ("gpt-5.1", "OpenAI GPT 5.1"),
         ("grok-3", "xAI"),
         ("claude-sonnet-4-5", "Anthropic"),
-        ("gemini-2.5-pro", "Google Gemini")
+        ("gemini-2.5-pro", "Google Gemini"),
+        ("gemini-3-pro-preview", "Google Gemini 3 Pro")
     ]
     
     results = {}

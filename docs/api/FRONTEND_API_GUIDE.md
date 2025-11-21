@@ -35,6 +35,7 @@ This guide explains how to pass images, PDFs, and trigger web search for each AI
 | `claude-sonnet-4-5` | Anthropic | ✅ | ✅ | ✅ | Native PDF support (best for PDFs) |
 | `gemini-2.5-pro` | Google | ✅ | ❌ | ✅ | Supports URL grounding |
 | `gemini-2.5-flash` | Google | ✅ | ❌ | ✅ | Supports URL grounding |
+| `gemini-3-pro-preview` | Google | ✅ | ✅ | ✅ | Supports URL grounding + advanced reasoning (see [Gemini 3 Guide](../GEMINI_3_OVERVIEW.md)) |
 
 ### Base API Endpoint
 
@@ -110,6 +111,8 @@ const response = await fetch('/prompt', {
   })
 });
 ```
+
+You can send the same request using `gemini-2.5-pro` or `gemini-2.5-flash` if you need the earlier release.
 
 **Skip only PDF redaction:**
 ```typescript
@@ -422,7 +425,7 @@ const response = await fetch('/prompt', {
       role: "user",
       createdAt: Date.now()
     },
-    modelId: "gemini-2.5-pro",
+    modelId: "gemini-3-pro-preview",
     userId: userHash,
     chatId: chatId,
     images: [
@@ -455,6 +458,7 @@ const response = await fetch('/prompt', {
 | `claude-sonnet-4-5` | ✅ **Native** | Inline base64 | **Recommended for PDFs** |
 | `gemini-2.5-pro` | ✅ **Native** | Inline base64 | Full PDF analysis (15MB limit) |
 | `gemini-2.5-flash` | ✅ **Native** | Inline base64 | Fast PDF analysis (15MB limit) |
+| `gemini-3-pro-preview` | ✅ **Native** | Inline base64 | Advanced PDF reasoning (15MB limit) |
 | `grok-3` | ✅ Converted | Pages → JPEG images | Quick previews (8 pages) |
 | `grok-4` | ✅ Converted | Pages → JPEG images | Quick previews (8 pages) |
 | `grok-4-fast-reasoning` | ✅ Converted | Pages → JPEG images | Quick previews (8 pages) |
@@ -470,7 +474,7 @@ interface PDFRequest {
     role: "user";
     createdAt: number;
   };
-  modelId: "claude-sonnet-4-5" | "gemini-2.5-pro" | "gemini-2.5-flash" | "grok-3" | "grok-4" | "grok-4-fast-reasoning" | "gpt-5" | "gpt-5.1" | "gpt-5-pro";
+  modelId: "claude-sonnet-4-5" | "gemini-2.5-pro" | "gemini-2.5-flash" | "gemini-3-pro-preview" | "grok-3" | "grok-4" | "grok-4-fast-reasoning" | "gpt-5" | "gpt-5.1" | "gpt-5-pro";
   userId: string;
   chatId: string;
   pdfs?: Array<{
@@ -508,7 +512,7 @@ interface PDFRequest {
 🔷 **Google Gemini PDF Handling**: Gemini models support native PDF understanding via base64 inline_data format:
 - 15 MiB per file limit (due to 20 MiB total request size limit)
 - Full document processing with text extraction
-- Works with `gemini-2.5-pro` and `gemini-2.5-flash`
+- Works with `gemini-2.5-pro`, `gemini-2.5-flash`, and `gemini-3-pro-preview`
 
 🤖 **OpenAI PDF Handling**: GPT-5 models support native PDF understanding via inline base64 format:
 - Full document processing with text and image extraction
@@ -629,6 +633,7 @@ const response = await fetch('/prompt', {
 | `claude-sonnet-4-5` | ✅ | Native `web_search_20250305` (max 5 uses) |
 | `gemini-2.5-pro` | ✅ | Google Search grounding + optional URL context |
 | `gemini-2.5-flash` | ✅ | Google Search grounding + optional URL context |
+| `gemini-3-pro-preview` | ✅ | Google Search grounding + optional URL context plus Gemini 3 features (see guide) |
 
 ### Request Format
 
@@ -773,7 +778,7 @@ const response = await fetch('/prompt', {
 
 ---
 
-#### Google Gemini (gemini-2.5-pro, gemini-2.5-flash)
+#### Google Gemini (gemini-3-pro-preview, gemini-2.5-pro, gemini-2.5-flash)
 
 **Basic Web Search:**
 
@@ -788,13 +793,15 @@ const response = await fetch('/prompt', {
       role: "user",
       createdAt: Date.now()
     },
-    modelId: "gemini-2.5-pro",
+    modelId: "gemini-3-pro-preview",
     userId: userHash,
     chatId: chatId,
     tools: ["web_search"]
   })
 });
 ```
+
+You can swap in `gemini-2.5-pro` or `gemini-2.5-flash` if you prefer the earlier releases, but the request shape stays the same.
 
 **URL Grounding (Gemini-specific feature):**
 
@@ -809,7 +816,7 @@ const response = await fetch('/prompt', {
       role: "user",
       createdAt: Date.now()
     },
-    modelId: "gemini-2.5-pro",
+    modelId: "gemini-3-pro-preview",
     userId: userHash,
     chatId: chatId,
     urls: [
@@ -826,6 +833,7 @@ const response = await fetch('/prompt', {
 - `urls: [...]` → Enables `urlContext` tool (Gemini reads from specific URLs)
 - Both can be used together or independently
 - Grounding metadata available via `/prompt-metadata?requestId=...` endpoint
+- Gemini 3 Pro (preview) adds features such as `thinking_level`, `media_resolution`, and structured output tooling; see the [Gemini 3 Guide](../GEMINI_3_OVERVIEW.md) for details.
 
 **Accessing Grounding Metadata:**
 
@@ -939,7 +947,7 @@ const response = await fetch('/prompt', {
       role: "user",
       createdAt: Date.now()
     },
-    modelId: "gemini-2.5-pro",
+    modelId: "gemini-3-pro-preview",
     userId: userHash,
     chatId: chatId,
     urls: [
@@ -950,6 +958,8 @@ const response = await fetch('/prompt', {
   })
 });
 ```
+
+You can also replace `modelId` with `gemini-2.5-pro` or `gemini-2.5-flash` if you prefer the legacy models; the streaming metadata stays the same.
 
 ### Example 5: Handling Streaming Response
 
@@ -1041,11 +1051,13 @@ async function streamPrompt(requestBody: any) {
 
 ### Stopping early
 
-As soon as the backend sends `{ limitReached: true }` or the final `{ complete: true }` indicator, cancel the reader and return so the frontend can update state immediately instead of waiting for the stream to drain naturally. A tiny helper looks like:
+As soon as the backend sends `{ limitReached: true }` or the final `{ complete: true }` indicator, cancel the reader, immediately mark the request as done in your UI state, then return so the frontend reflects the finished status without waiting for any remaining bytes to drain. A tiny helper looks like:
 
 ```ts
 if (data.limitReached || data.complete) {
   reader?.cancel();
+  setIsStreaming(false); // flip whatever flag drives your “streaming” spinner
+  markRequestDone();     // update the UI results/limit badge right away
   return fullText;
 }
 ```
@@ -1217,7 +1229,7 @@ function validatePDFRequest(pdfs: Array<{base64: string}>) {
 ### Model Selection Guide
 
 **For image analysis:**
-- **General vision tasks**: `gpt-5`, `gpt-5.1`, `claude-sonnet-4-5`, or `gemini-2.5-pro`
+- **General vision tasks**: `gpt-5`, `gpt-5.1`, `claude-sonnet-4-5`, `gemini-2.5-pro`, or `gemini-3-pro-preview`
 - **Fast image analysis**: `gemini-2.5-flash`
 - **With X/Twitter search**: `grok-4` or `grok-4-fast-reasoning`
 
@@ -1229,7 +1241,9 @@ function validatePDFRequest(pdfs: Array<{base64: string}>) {
 **For web search:**
 - **General web search**: Any model except `grok-3`
 - **X/Twitter search**: `grok-4` or `grok-4-fast-reasoning` only
-- **URL grounding**: `gemini-2.5-pro` or `gemini-2.5-flash`
+- **URL grounding**: `gemini-2.5-pro`, `gemini-2.5-flash`, or `gemini-3-pro-preview`
+
+See the [Gemini 3 Guide](../GEMINI_3_OVERVIEW.md) for advanced configuration options, thought signatures, and media resolution controls for the latest Google model.
 
 ### Performance Tips
 
