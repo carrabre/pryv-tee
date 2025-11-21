@@ -35,6 +35,8 @@ Secure Flask + Gunicorn application designed to run inside a Trusted Execution E
   - `README.md` – this file
   - `QUICK_START_WEB_SEARCH.md` – quick start for web search
   - `WEB_SEARCH_SETUP_COMPLETE.md` – web search setup completion guide
+  - `GEMINI_3_OVERVIEW.md` – Gemini 3 model capabilities, APIs, and migration notes
+  - `MARLIN_DEPLOYMENT.md` – instructions for deploying Pryv TEE on Marlin enclaves
 
 ### Scripts (`scripts/`)
 - **scripts/admin/** – administrative and maintenance tools

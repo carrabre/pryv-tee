@@ -136,7 +136,7 @@ export async function getSubscriptionStatus(userId: string) {
 ```
 
 ### Notes on redirects
-`app.py`'s `validate_redirect_url` currently allows `https://pryv.xyz`, `http://localhost`, and the two custom URI schemes (`pryv://`, `pryvapp://`). Update that allowlist before passing new deep links in `successRedirect`/`cancelRedirect`.
+`app.py`'s `validate_redirect_url` currently allows `https://pryv.xyz`, `https://app.pryv.xyz`, `http://localhost`, `http://127.0.0.1`, and the custom URI schemes `pryv://`, `pryvapp://`, and `com.pryv.xyz://`. Update that allowlist before passing new deep links in `successRedirect`/`cancelRedirect`.
 
 ## Creating a subscription checkout flow
 1. **Render plan cards** – hydrate UI with `await listPriceIds()` or `GET /stripe/price-details` so the select box stays in sync with the backend.

@@ -1,6 +1,11 @@
-# syntax=docker/dockerfile:1
-FROM python:3.13.6-slim
+FROM python:3.11-slim-bullseye
 WORKDIR /app
+
+# Install essential build tools so dependencies like NumPy can compile if wheels are unavailable.
+RUN apt-get update && \
+    apt-get install -y build-essential gcc g++ && \
+    rm -rf /var/lib/apt/lists/*
+
 COPY requirements.txt .
 RUN pip install --upgrade pip
 RUN pip install --no-cache-dir -r requirements.txt
