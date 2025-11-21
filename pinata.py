@@ -238,7 +238,8 @@ def save_chat(chat: Chat, user_id: str, chat_id: str, old_file_id: str = None):
             dbg("Pinata not configured; skipping save_chat")
             return old_file_id
 
-    dbg(f"Replacing chat (has {len(chat["messages"]) } messages) file on IPFS")
+    message_count = len(chat.get("messages", []))
+    dbg(f"Replacing chat (has {message_count} messages) file on IPFS")
 
     return replace_json(
         json_data=chat,
@@ -499,11 +500,16 @@ def delete_chat_history(user_id: str):
 
     # Delete all individual chats
     chat_history: ChatHistory = get_json_from_cid(file["cid"])
-    for chat_id in chat_history:
-        delete_chat(chat_id)
+    for chat in chat_history:
+        chat_id = chat.get("id") if isinstance(chat, dict) else chat
+        if not chat_id:
+            continue
+        delete_chat(user_id, chat_id)
 
     # Delete the chat history file
-    delete_res = pinata_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file["id"]}")
+    delete_res = pinata_httpx.delete(
+        f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file['id']}"
+    )
     dbg("Delete chat history", delete_res.status_code)
 
 
@@ -1258,7 +1264,7 @@ def delete_user(user_id: str):
     if file is None:
         return
 
-    delete_res = pinata_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file["id"]}")
+    delete_res = pinata_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file['id']}")
     dbg("Delete user", delete_res.status_code)
 
 
@@ -1446,7 +1452,7 @@ def delete_all_files():
 
     for file in files:
         delete_res = pinata_httpx.delete(
-            f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file["id"]}"
+            f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file['id']}"
         )
         dbg(f"Delete file #{nr}", delete_res.status_code)
         nr += 1
@@ -1460,4 +1466,4 @@ def delete_all_groups():
     data = res.json()["data"]
 
     for group in data["groups"]:
-        pinata_httpx.delete(f"{PNT_BASE_URL}/groups/{PNT_NETWORK}/{group["id"]}")
+        pinata_httpx.delete(f"{PNT_BASE_URL}/groups/{PNT_NETWORK}/{group['id']}")

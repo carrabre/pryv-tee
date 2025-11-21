@@ -58,6 +58,11 @@ Secure Flask + Gunicorn application designed to run inside a Trusted Execution E
   - `monitor_and_refuel.sh` – monitor and refuel Oyster enclave
   - `refuel.sh` – refuel enclave balance
 
+### Repo hygiene helpers
+- `scripts/dev/clean.sh` – remove caches/logs/bytecode; add `--with-test-outputs` to clear ignored redaction artifacts.
+- `scripts/dev/install-hooks.sh` – point Git to `.githooks/` and make hook scripts executable.
+- `.githooks/pre-commit` – runs `scripts/dev/pre-commit.sh` (syntax check + targeted pytest) before each commit; install via the script above.
+
 ## 🤖 AI Provider Integration
 All AI calls share a hardened transport layer created by `create_secure_openai_client` using a customized `httpx` client that strips tracking headers, enforces TLS verification, and retries idempotent requests.
 

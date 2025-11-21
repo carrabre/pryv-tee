@@ -4,6 +4,10 @@ __pycache__/
 *$py.class
 *.so
 .Python
+.pycache/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
 venv/
 ENV/
 .venv/
@@ -11,17 +15,22 @@ ENV/
 # IDEs
 .vscode/
 .idea/
+.DS_Store
 *.swp
 *.swo
 *~
 
 # OS
-.DS_Store
 Thumbs.db
 
 # Environment
 .env
 .env.local
+
+# Packaging / tooling
+*.egg-info/
+pip-wheel-metadata/
+.python-version
 
 # Logs
 *.log
@@ -33,6 +42,9 @@ test_outputs/
 *_redacted.png
 *_redacted.pdf
 *_original.png
+htmlcov/
+.coverage
+coverage.xml
 
 # Test data input files are tracked in git
 # (test_data/ directory should be committed)

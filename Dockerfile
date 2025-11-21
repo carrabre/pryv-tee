@@ -1,9 +1,10 @@
 FROM python:3.11-slim-bullseye
 WORKDIR /app
 
-# Install essential build tools so dependencies like NumPy can compile if wheels are unavailable.
+# Install essential build tools so dependencies like NumPy can compile if wheels are unavailable,
+# and add Tesseract OCR which the app requires at startup.
 RUN apt-get update && \
-    apt-get install -y build-essential gcc g++ && \
+    apt-get install -y build-essential gcc g++ tesseract-ocr && \
     rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
