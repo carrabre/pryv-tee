@@ -32,6 +32,7 @@ MODEL_PRICES = {
     "grok-4": {"input": 3.00, "output": 15.00, "provider": "xai"},
     "grok-4-fast-reasoning": {"input": 3.00, "output": 15.00, "provider": "xai"},
     "claude-sonnet-4-5": {"input": 3.00, "output": 15.00, "provider": "anthropic"},
+    "claude-opus-4-5": {"input": 15.00, "output": 75.00, "provider": "anthropic"},
     "claude-opus-4-1": {"input": 15.00, "output": 75.00, "provider": "anthropic"},
 }
 

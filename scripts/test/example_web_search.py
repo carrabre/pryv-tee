@@ -38,11 +38,11 @@ def test_anthropic_native_web_search():
     # IMPORTANT: Use the correct model ID
     # Check https://docs.anthropic.com/en/docs/about-claude/models for latest
     # Common model IDs:
-    # - claude-3-7-sonnet-20250219 (Claude 3.7 Sonnet - latest as of Feb 2025)
-    # - claude-3-5-sonnet-20241022 (Claude 3.5 Sonnet)
-    # - claude-3-opus-20240229 (Claude 3 Opus)
+    # - claude-sonnet-4-5 (Claude 4.5 Sonnet)
+    # - claude-3.5-sonnet-20241022 (Claude 3.5 Sonnet)
+    # - claude-opus-4-5 (Claude 4.5 Opus)
     
-    MODEL_ID = "claude-3-7-sonnet-20250219"  # Update this if needed
+    MODEL_ID = "claude-sonnet-4-5"  # Update this if needed
     
     try:
         # Make request with web search enabled
@@ -157,4 +157,3 @@ if __name__ == "__main__":
     print("✅ No Google API setup needed")
     print("✅ Just send tools: ['web_search'] from your frontend")
     print("\n📖 See md/WEB_SEARCH_GUIDE.md for full documentation")
-

@@ -10,14 +10,14 @@ Before using, verify the Claude model ID in `models.py` is correct:
 
 1. Check [Anthropic's Models page](https://docs.anthropic.com/en/docs/about-claude/models) for the latest model ID
 2. Common model IDs (as of early 2025):
-   - `claude-3-7-sonnet-20250219` - Claude 3.7 Sonnet (latest)
-   - `claude-3-5-sonnet-20241022` - Claude 3.5 Sonnet
-   - `claude-3-opus-20240229` - Claude 3 Opus
+   - `claude-sonnet-4-5` - Claude 4.5 Sonnet (latest)
+   - `claude-3.5-sonnet-20241022` - Claude 3.5 Sonnet
+   - `claude-opus-4-5` - Claude 4.5 Opus
 
 3. Update `models.py` if needed:
 ```python
 "claude-sonnet-4-5": {
-    "id": "claude-3-7-sonnet-20250219",  # <-- Update this line
+    "id": "claude-sonnet-4-5",  # <-- Update this line
     ...
 }
 ```

@@ -1965,6 +1965,108 @@ def create_app():
             return result
         finally:
             request.get_json = original_json
+    
+    def _store_subscription_from_session(session_id: str | None) -> dict:
+        """
+        Fetch checkout session + subscription from Stripe and persist it server-side.
+        
+        Returns a result dict: {stored, user_id, subscription_id, error?}
+        Safe to call multiple times; save_user_subscription is idempotent.
+        """
+        outcome: dict[str, object | None] = {
+            "stored": False,
+            "user_id": None,
+            "subscription_id": None,
+            "error": None,
+        }
+
+        if not session_id:
+            outcome["error"] = "missing session_id"
+            return outcome
+
+        try:
+            from pinata import (
+                STRIPE_API_BASE,
+                get_subscription_from_stripe,
+                save_user_subscription,
+                stripe_httpx,
+            )
+
+            dbg_stripe(f"📤 Fetching checkout session for auto-store: {session_id}")
+            response = stripe_httpx.get(
+                f"{STRIPE_API_BASE}/checkout/sessions/{session_id}"
+            )
+            dbg_stripe(f"📥 Session fetch status: {response.status_code}")
+
+            if response.status_code != 200:
+                outcome["error"] = f"session_fetch_{response.status_code}"
+                elog_on_pinata(
+                    request.path,
+                    {"error": "failed to fetch session", "session_id": session_id},
+                )
+                return outcome
+
+            session = response.json()
+            user_id = (session.get("metadata") or {}).get("user_id")
+            subscription_id = session.get("subscription")
+            outcome["user_id"] = user_id
+            outcome["subscription_id"] = subscription_id
+
+            if not user_id or not subscription_id:
+                outcome["error"] = "missing user_id or subscription_id"
+                elog_on_pinata(
+                    request.path,
+                    {
+                        "error": "missing user or sub in session",
+                        "session_id": session_id,
+                        "user_id": user_id,
+                        "subscription_id": subscription_id,
+                    },
+                )
+                return outcome
+
+            dbg_stripe(f"💾 Fetching subscription details for {subscription_id}…")
+            subscription_details = get_subscription_from_stripe(subscription_id)
+            if not subscription_details:
+                outcome["error"] = "missing subscription_details"
+                elog_on_pinata(
+                    request.path,
+                    {
+                        "error": "missing subscription_details",
+                        "session_id": session_id,
+                        "user_id": user_id,
+                        "subscription_id": subscription_id,
+                    },
+                )
+                return outcome
+
+            save_user_subscription(
+                user_id=user_id,
+                subscription_id=subscription_id,
+                status=subscription_details.get("status"),
+                webhook_data=subscription_details,
+            )
+            outcome["stored"] = True
+            dbg_stripe(
+                "✅ Subscription stored via success flow",
+                {
+                    "user_id": user_id,
+                    "subscription_id": subscription_id,
+                    "session_id": session_id,
+                },
+            )
+        except Exception as e:
+            outcome["error"] = str(e)
+            elog_on_pinata(
+                request.path,
+                {
+                    "error": str(e),
+                    "session_id": session_id,
+                },
+            )
+            dbg_stripe("❌ Auto-store exception", str(e))
+
+        return outcome
 
     @app.get("/success")
     def checkout_success():
@@ -1978,106 +2080,52 @@ def create_app():
             f"🔍 Environment FLASK_DEBUG: {os.environ.get('FLASK_DEBUG', 'NOT_SET')}"
         )
 
-        # Auto-store subscription for localhost testing
-        if DEBUG and session_id:
-            dbg_stripe(f"🔄 Attempting auto-storage for session: {session_id}")
-            try:
-                from pinata import (
-                    STRIPE_API_BASE,
-                    get_subscription_from_stripe,
-                    save_user_subscription,
-                    stripe_httpx,
-                )
-
-                dbg_stripe(f"📤 Fetching session from Stripe...")
-                response = stripe_httpx.get(
-                    f"{STRIPE_API_BASE}/checkout/sessions/{session_id}"
-                )
-
-                dbg_stripe(f"📥 Session fetch response: {response.status_code}")
-
-                if response.status_code == 200:
-                    session = response.json()
-                    user_id = session["metadata"].get("user_id")
-                    subscription_id = session.get("subscription")
-
-                    dbg_stripe(
-                        f"📋 Session data - User: {user_id}, Subscription: {subscription_id}"
-                    )
-
-                    if user_id and subscription_id:
-                        dbg_stripe(f"💾 Fetching subscription details from Stripe...")
-
-                        subscription_details = get_subscription_from_stripe(
-                            subscription_id
-                        )
-                        dbg_stripe(
-                            f"📋 Subscription details: {subscription_details.get('status') if subscription_details else 'FAILED'}"
-                        )
-
-                        if subscription_details:
-                            dbg_stripe(f"💾 Saving to IPFS...")
-                            result = save_user_subscription(
-                                user_id=user_id,
-                                subscription_id=subscription_id,
-                                status=subscription_details["status"],
-                                webhook_data=subscription_details,
-                            )
-                            dbg_stripe(f"✅ IPFS save result: {result}")
-                        else:
-                            dbg_stripe(f"❌ Could not get subscription details")
-                            elog_on_pinata(
-                                request.path,
-                                {
-                                    "error": "missing subscription_details",
-                                    "user_id": user_id,
-                                    "subscription_id": subscription_id,
-                                    "session_id": session_id,
-                                },
-                            )
-                    else:
-                        dbg_stripe(
-                            f"⚠️ Missing data - User: {bool(user_id)}, Sub: {bool(subscription_id)}"
-                        )
-                        elog_on_pinata(
-                            request.path,
-                            {
-                                "error": "missing user_id or subscription_id",
-                                "user_id": user_id,
-                                "subscription_id": subscription_id,
-                                "session_id": session_id,
-                            },
-                        )
-                else:
-                    dbg_stripe(f"❌ Session fetch failed: {response.status_code}")
-                    elog_on_pinata(
-                        request.path,
-                        {
-                            "error": "failed to fetch session",
-                            "session_id": session_id,
-                        },
-                    )
-
-            except Exception as e:
-                dbg_stripe(f"❌ Auto-storage error: {str(e)}")
-
-                elog_on_pinata(
-                    request.path,
-                    {
-                        "error": str(e),
-                        "session_id": session_id,
-                    },
-                )
-
-                if DEBUG:
-                    import traceback
-
-                    dbg_stripe(f"🔍 Full traceback: {traceback.format_exc()}")
-        else:
+        store_result = _store_subscription_from_session(session_id)
+        if not session_id:
             elog_on_pinata(request.path, {"error": "missing session_id"})
-            dbg_stripe(f"⚠️ No session_id provided")
+            dbg_stripe("⚠️ No session_id provided")
 
-        return render_template("success.html", session_id=session_id)
+        return render_template(
+            "success.html",
+            session_id=session_id,
+            store_result=store_result,
+        )
+    
+    @app.get("/mobile/success-close")
+    def mobile_success_close():
+        """
+        Mobile-friendly success handler:
+        - Fetches and saves subscription using session_id (like desktop success flow)
+        - Immediately closes the in-app browser (or deep-links back to the app)
+        
+        Optional query params:
+            session_id: Stripe checkout session id (required for storing)
+            redirect:   Optional custom redirect URI (validated against allowlist)
+        """
+        session_id = request.args.get("session_id")
+        redirect_target = request.args.get("redirect")
+
+        if redirect_target and not validate_redirect_url(redirect_target):
+            dbg_stripe(f"❌ Invalid redirect for mobile close: {redirect_target}")
+            redirect_target = None
+
+        # Default: tell the app to close
+        redirect_target = redirect_target or "pryvapp://close"
+
+        store_result = _store_subscription_from_session(session_id)
+        status_code = 200 if store_result.get("stored") else 202
+        if store_result.get("error") == "missing session_id":
+            status_code = 400
+
+        return (
+            render_template(
+                "mobile_success_close.html",
+                session_id=session_id,
+                redirect_url=redirect_target,
+                result=store_result,
+            ),
+            status_code,
+        )
 
     @app.get("/cancel")
     def checkout_cancel():
@@ -2721,6 +2769,7 @@ def create_app():
         user_id = json_data.get("userId")
         provided_subscription_id = json_data.get("subscriptionId")
         return_url = json_data.get("returnUrl")
+        user_subscription = None
 
         if return_url:
             if not validate_redirect_url(return_url):
@@ -2749,8 +2798,20 @@ def create_app():
                 subscription_id = user_subscription.get("subscription_id")
 
             # Fetch subscription details to get the customer id
-            stripe_subscription = get_subscription_from_stripe(subscription_id)
-            customer_id = stripe_subscription.get("customer")
+            stripe_subscription = None
+            try:
+                stripe_subscription = get_subscription_from_stripe(subscription_id)
+            except Exception as e:
+                # Surface the reason for easier debugging and fall back to IPFS data
+                dbg_stripe(
+                    "⚠️ Failed to fetch subscription from Stripe for portal session",
+                    {"subscription_id": subscription_id, "error": str(e)},
+                )
+
+            customer_id = (stripe_subscription or {}).get("customer")
+            if not customer_id and user_subscription:
+                customer_id = user_subscription.get("customer_id")
+
             if not customer_id:
                 error_details = {"error": "Stripe subscription has no customer id."}
 

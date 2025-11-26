@@ -33,6 +33,7 @@ This guide explains how to pass images, PDFs, and trigger web search for each AI
 | `grok-4` | xAI | ✅ | ✅** | ✅ | **Converts PDFs to images (8 pages max) |
 | `grok-4-fast-reasoning` | xAI | ✅ | ✅** | ✅ | **Converts PDFs to images (8 pages max) |
 | `claude-sonnet-4-5` | Anthropic | ✅ | ✅ | ✅ | Native PDF support (best for PDFs) |
+| `claude-opus-4-5` | Anthropic | ✅ | ✅ | ✅ | Premium reasoning + native PDF support |
 | `gemini-2.5-pro` | Google | ✅ | ❌ | ✅ | Supports URL grounding |
 | `gemini-2.5-flash` | Google | ✅ | ❌ | ✅ | Supports URL grounding |
 | `gemini-3-pro-preview` | Google | ✅ | ✅ | ✅ | Supports URL grounding + advanced reasoning (see [Gemini 3 Guide](../GEMINI_3_OVERVIEW.md)) |
@@ -474,7 +475,7 @@ interface PDFRequest {
     role: "user";
     createdAt: number;
   };
-  modelId: "claude-sonnet-4-5" | "gemini-2.5-pro" | "gemini-2.5-flash" | "gemini-3-pro-preview" | "grok-3" | "grok-4" | "grok-4-fast-reasoning" | "gpt-5" | "gpt-5.1" | "gpt-5-pro";
+  modelId: "claude-sonnet-4-5" | "claude-opus-4-5" | "gemini-2.5-pro" | "gemini-2.5-flash" | "gemini-3-pro-preview" | "grok-3" | "grok-4" | "grok-4-fast-reasoning" | "gpt-5" | "gpt-5.1" | "gpt-5-pro";
   userId: string;
   chatId: string;
   pdfs?: Array<{
