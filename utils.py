@@ -9,7 +9,9 @@ import base64
 from typing import List, Tuple, Any
 
 DEBUG = os.environ.get("FLASK_DEBUG", "0") == "1"
+DISABLE_DEBUG_LOGS = os.environ.get("DISABLE_DEBUG_LOGS", "0") == "1"
 DISABLE_STRIPE_LOGS = os.environ.get("DISABLE_STRIPE_LOGS", "0") == "1"
+DEBUG_LOGS_ENABLED = DEBUG and not DISABLE_DEBUG_LOGS
 
 MONTH_MILLISECONDS = 2_592_000_000
 MAX_USER_PROMPT_LENGTH = 4000  # OpenAI API allows up to 4096 (may vary per model)
@@ -30,7 +32,7 @@ SUMMARY_SYSTEM_PROMPT = os.environ.get(
     "SUMMARY_SYSTEM_PROMPT", DEFAULT_SUMMARY_SYSTEM_PROMPT
 )
 #
-if DEBUG:
+if DEBUG_LOGS_ENABLED:
     print(
         f"Using SYSTEM_PROMPT: {SYSTEM_PROMPT[:50]}[.....]{SYSTEM_PROMPT[-50:]}",
     )
@@ -42,8 +44,17 @@ if DEBUG:
     )
 
 
-dbg = (lambda *a, **k: print("[DEBUG]", *a, **k)) if DEBUG else (lambda *a, **k: None)
-dbg_stripe = dbg if not DISABLE_STRIPE_LOGS else (lambda *a, **k: None)
+dbg = (
+    (lambda *a, **k: print("[DEBUG]", *a, **k))
+    if DEBUG_LOGS_ENABLED
+    else (lambda *a, **k: None)
+)
+stripe_logs_enabled = DEBUG_LOGS_ENABLED and not DISABLE_STRIPE_LOGS
+dbg_stripe = (
+    (lambda *a, **k: print("[DEBUG]", *a, **k))
+    if stripe_logs_enabled
+    else (lambda *a, **k: None)
+)
 
 
 def now():

@@ -1,6 +1,7 @@
 import hashlib
 from web3.auto import w3
 from eth_account.messages import encode_defunct
+from utils import DEBUG_LOGS_ENABLED
 
 
 def verify_signature(message: str, signature: str, claimed_address: str) -> bool:
@@ -14,14 +15,15 @@ def verify_signature(message: str, signature: str, claimed_address: str) -> bool
             signature=signature,
         )
     except Exception as e:
-        print(f"[CRYPTO] Signature recovery failed: {type(e).__name__}: {e}")
-        print(f"[CRYPTO] Signature length: {len(signature)}")
-        print(f"[CRYPTO] Message: {message}")
+        if DEBUG_LOGS_ENABLED:
+            print(f"[CRYPTO] Signature recovery failed: {type(e).__name__}: {e}")
+            print(f"[CRYPTO] Signature length: {len(signature)}")
+            print(f"[CRYPTO] Message: {message}")
         return False
 
     # Step 3: Compare (normalize both addresses to lowercase)
     match = recovered_address.lower() == claimed_address.lower()
-    if not match:
+    if not match and DEBUG_LOGS_ENABLED:
         print(f"[CRYPTO] Address mismatch: recovered={recovered_address}, claimed={claimed_address}")
     return match
 
