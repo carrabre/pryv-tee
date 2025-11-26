@@ -63,6 +63,7 @@ from utils import (
     MIN_USER_ID_LENGTH,
     MIN_UUID_LENGTH,
     MONTH_MILLISECONDS,
+    DEBUG_LOGS_ENABLED,
     camelize_json,
     dbg,
     dbg_stripe,
@@ -89,7 +90,8 @@ def check_tesseract():
             check=True,
             timeout=5
         )
-        print(f"[STARTUP] Tesseract OK: {result.stdout.decode()[:50]}")
+        if DEBUG_LOGS_ENABLED:
+            print(f"[STARTUP] Tesseract OK: {result.stdout.decode()[:50]}")
     except Exception as e:
         print(f"[STARTUP ERROR] Tesseract OCR not found: {e}")
         print("[INSTALL] macOS: brew install tesseract")
