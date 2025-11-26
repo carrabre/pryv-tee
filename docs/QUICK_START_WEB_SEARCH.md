@@ -20,7 +20,7 @@ That's it! 🎉
 
 Open `models.py` and check line 100:
 ```python
-"id": "claude-3-7-sonnet-20250219",  # Update if needed
+"id": "claude-sonnet-4-5",  # Update if needed
 ```
 
 Visit https://docs.anthropic.com/en/docs/about-claude/models to get the latest model ID.
@@ -96,4 +96,3 @@ Look for errors related to:
 ---
 
 **That's all! Your web search is ready to use! 🚀**
-

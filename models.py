@@ -14,8 +14,9 @@ ModelId = Literal[
     "grok-3",
     "grok-4",
     "grok-4-fast-reasoning",
-    # Anthropic identifier (single supported model)
+    # Anthropic identifiers
     "claude-sonnet-4-5",
+    "claude-opus-4-5",
     # Google Gemini models
     "gemini-2.5-pro",
     "gemini-2.5-flash",
@@ -111,10 +112,8 @@ models: dict[ModelId, Model] = {
         "supports_web_search": True,
     },
     "claude-sonnet-4-5": {
-        # NOTE: Update this ID to match Anthropic's latest model
-        # Check https://docs.anthropic.com/en/docs/about-claude/models
-        # Common IDs: claude-3-7-sonnet-20250219, claude-3-5-sonnet-20241022
-        "id": "claude-3-7-sonnet-20250219",
+        # Use the Anthropic API name directly (no version suffix)
+        "id": "claude-sonnet-4-5",
         "name": "Claude Sonnet 4.5",
         "description": "Anthropic Sonnet 4.5 (web search + vision)",
         "provider": "anthropic",
@@ -122,6 +121,18 @@ models: dict[ModelId, Model] = {
         "api_key": CLAUDE_API_KEY,
         "input_price": 3,   # $3 per 1M input tokens
         "output_price": 15, # $15 per 1M output tokens
+        "supports_web_search": True,
+    },
+    "claude-opus-4-5": {
+        # Use the Anthropic API name directly (no version suffix)
+        "id": "claude-opus-4-5",
+        "name": "Claude Opus 4.5",
+        "description": "Anthropic Opus 4.5 (premium reasoning, web search + vision)",
+        "provider": "anthropic",
+        "base_url": None,
+        "api_key": CLAUDE_API_KEY,
+        "input_price": 15,  # $15 per 1M input tokens (parity with prior Opus)
+        "output_price": 75, # $75 per 1M output tokens
         "supports_web_search": True,
     },
     # Google Gemini models (prices are per 1M tokens; adjust to your plan)

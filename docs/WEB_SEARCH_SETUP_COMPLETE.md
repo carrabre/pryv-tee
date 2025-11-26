@@ -18,7 +18,7 @@ Your code uses Anthropic's built-in `web_search_20250305` tool, which means:
 **`models.py` (line 96-109):**
 ```python
 "claude-sonnet-4-5": {
-    "id": "claude-3-7-sonnet-20250219",  # Anthropic API model ID
+    "id": "claude-sonnet-4-5",  # Anthropic API model ID
     "supports_web_search": True,          # Web search enabled!
     ...
 }
@@ -84,12 +84,12 @@ const response = await fetch('/api/prompt', {
 Verify the model ID in `models.py` matches Anthropic's latest:
 
 1. Visit: https://docs.anthropic.com/en/docs/about-claude/models
-2. Find the latest model ID (e.g., `claude-3-7-sonnet-20250219`)
+2. Find the latest model ID (e.g., `claude-sonnet-4-5`)
 3. Update `models.py` if needed:
 
 ```python
 "claude-sonnet-4-5": {
-    "id": "claude-3-7-sonnet-20250219",  # <-- Update if needed
+    "id": "claude-sonnet-4-5",  # <-- Update if needed
     ...
 }
 ```
