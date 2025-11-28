@@ -218,7 +218,7 @@ data_url = f"data:image/png;base64,{b64}"
 payload = {
     "userId": "test_user_id_12345",
     "chatId": "test_chat_id_67890",
-    "modelId": "gpt-5",  # or grok-3, claude-sonnet-4-5, gemini-2.5-pro
+    "modelId": "gpt-5",  # or grok-4-fast-reasoning, claude-sonnet-4-5, gemini-2.5-pro
     "message": {
         "id": "test_msg_id",
         "content": "What text do you see in this image?",
@@ -345,7 +345,7 @@ data_url = f"data:image/png;base64,{b64}"
 
 providers = [
     "gpt-5",              # OpenAI
-    "grok-3",             # xAI
+    "grok-4-fast-reasoning",  # xAI
     "claude-sonnet-4-5",  # Anthropic
     "gemini-2.5-pro"      # Google Gemini
 ]
@@ -663,4 +663,3 @@ After testing:
 3. Test with real-world images from your application
 4. Monitor server logs for any redaction errors in production
 5. Consider adding automated tests to your CI/CD pipeline
-

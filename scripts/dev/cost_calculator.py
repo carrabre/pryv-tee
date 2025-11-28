@@ -27,7 +27,6 @@ MODEL_PRICES = {
     "o3": {"input": 2.00, "output": 8.00, "provider": "openai"},
     "o3-mini": {"input": 1.10, "output": 4.40, "provider": "openai"},
     "grok-2-1212": {"input": 2.00, "output": 10.00, "provider": "xai"},
-    "grok-3": {"input": 3.00, "output": 15.00, "provider": "xai"},
     "grok-3-mini": {"input": 0.30, "output": 0.50, "provider": "xai"},
     "grok-4": {"input": 3.00, "output": 15.00, "provider": "xai"},
     "grok-4-fast-reasoning": {"input": 3.00, "output": 15.00, "provider": "xai"},

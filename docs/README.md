@@ -124,7 +124,7 @@ for await (const event of response) {
 - **Endpoints used**:
   - `POST /chat/completions` via `OpenAI.chat.completions.create` and `.stream` for Grok chat responses when `provider == "xai"`.
   - `POST /tokenize-text` for server-side token counting when calculating usage costs.
-- **Models**: `grok-3`, `grok-4-fast-reasoning` – defined in `models.py` with per-model pricing and plan metadata.
+- **Models**: `grok-4`, `grok-4-1-fast-reasoning`, `grok-4-fast-reasoning` – defined in `models.py` with per-model pricing and plan metadata.
 - **Streaming behaviour**: chunks are converted into word arrays before being sent to the client to support incremental billing and budget enforcement inside `stream_ai_response`.
 
 ### Anthropic (Messages API)
@@ -264,7 +264,7 @@ Notes:
 
 ### 🧩 PII Redaction & Titles/Summaries
 - Prompts are analyzed with Microsoft Presidio and placeholders like `<EMAIL_ADDRESS_1>` are inserted. Placeholders are deterministically merged across the chat and reinserted into outputs.
-- Title and summary generation use dedicated models (`grok-3` for titles, `gpt-5` for summaries) with swappable prompts via environment variables.
+- Title and summary generation use dedicated models (`grok-4-fast-reasoning` for titles, `gpt-5` for summaries) with swappable prompts via environment variables.
 
 ## 📦 Deployment Notes
 - **Gunicorn**: `Dockerfile` installs model dependencies (SpaCy `en_core_web_lg`) and serves via `gunicorn wsgi:app` with threaded workers.

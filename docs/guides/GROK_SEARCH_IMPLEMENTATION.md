@@ -44,8 +44,8 @@ response_text = getattr(response, "output_text", None) or ""
 
 ### 3. `models.py` - Documentation
 Added comments clarifying which models support Responses API search tools:
-- ❌ `grok-3` - Does NOT support search tools
 - ✅ `grok-4` - Supports `web_search` + `x_search` via Responses API
+- ✅ `grok-4-1-fast-reasoning` - Supports `web_search` + `x_search` via Responses API
 - ✅ `grok-4-fast-reasoning` - Supports `web_search` + `x_search` via Responses API
 
 ## How It Works
@@ -80,10 +80,8 @@ When the search flag is enabled:
 
 ### With Search Tools:
 - **grok-4** - Reasoning model with `web_search` + `x_search` (Responses API)
+- **grok-4-1-fast-reasoning** - Reasoning model with `web_search` + `x_search` (Responses API)
 - **grok-4-fast-reasoning** - Fast reasoning model with `web_search` + `x_search` (Responses API)
-
-### Without Search Tools:
-- **grok-3** - Base model (no search support)
 
 ## Testing
 
@@ -176,4 +174,3 @@ See the [xAI Search Tools Documentation](https://docs.x.ai/docs/guides/search) f
 
 - [xAI Search Tools Documentation](https://docs.x.ai/docs/guides/search)
 - [xAI Responses API](https://docs.x.ai/docs)
-

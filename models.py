@@ -11,8 +11,8 @@ ModelId = Literal[
     "gpt-5",
     "gpt-5-pro",
     "gpt-5.1",
-    "grok-3",
     "grok-4",
+    "grok-4-1-fast-reasoning",
     "grok-4-fast-reasoning",
     # Anthropic identifiers
     "claude-sonnet-4-5",
@@ -74,19 +74,6 @@ models: dict[ModelId, Model] = {
         "output_price": 15.00,
         "supports_web_search": True,
     },
-    "grok-3": {
-        "id": "grok-3",
-        "name": "Grok 3",
-        "description": "Latest model from xAI",
-        "provider": "xai",
-        "base_url": "https://api.x.ai/v1",
-        "api_key": XAI_API_KEY,
-        "input_price": 3,
-        "output_price": 15,
-        # NOTE: grok-3 does not support Responses API search tools
-        # Only reasoning models (grok-4, grok-4-fast-reasoning) support search tools
-        "supports_web_search": False,
-    },
     "grok-4": {
         "id": "grok-4",
         "name": "Grok 4",
@@ -97,6 +84,18 @@ models: dict[ModelId, Model] = {
         "input_price": 3,
         "output_price": 15,
         # Search tools enabled via Responses API: [{"type": "web_search"}, {"type": "x_search"}]
+        "supports_web_search": True,
+    },
+    "grok-4-1-fast-reasoning": {
+        "id": "grok-4-1-fast-reasoning",
+        "name": "Grok 4.1 Fast Reasoning",
+        "description": "Latest reasoning model from xAI (Grok 4.1)",
+        "provider": "xai",
+        "base_url": "https://api.x.ai/v1",
+        "api_key": XAI_API_KEY,
+        "input_price": 3,
+        "output_price": 15,
+        # Supports web + X search tools via Responses API
         "supports_web_search": True,
     },
     "grok-4-fast-reasoning": {

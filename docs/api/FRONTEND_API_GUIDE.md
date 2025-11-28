@@ -29,8 +29,8 @@ This guide explains how to pass images, PDFs, and trigger web search for each AI
 | `gpt-5` | OpenAI | ✅ | ❌* | ✅ | *Use `attachmentIds` for PDFs (not yet available) |
 | `gpt-5.1` | OpenAI | ✅ | ❌* | ✅ | *Use `attachmentIds` for PDFs (not yet available) |
 | `gpt-5-pro` | OpenAI | ✅ | ❌* | ✅ | *Use `attachmentIds` for PDFs (not yet available) |
-| `grok-3` | xAI | ✅ | ✅** | ❌ | **Converts PDFs to images (8 pages max) |
 | `grok-4` | xAI | ✅ | ✅** | ✅ | **Converts PDFs to images (8 pages max) |
+| `grok-4-1-fast-reasoning` | xAI | ✅ | ✅** | ✅ | **Converts PDFs to images (8 pages max) |
 | `grok-4-fast-reasoning` | xAI | ✅ | ✅** | ✅ | **Converts PDFs to images (8 pages max) |
 | `claude-sonnet-4-5` | Anthropic | ✅ | ✅ | ✅ | Native PDF support (best for PDFs) |
 | `claude-opus-4-5` | Anthropic | ✅ | ✅ | ✅ | Premium reasoning + native PDF support |
@@ -460,8 +460,8 @@ const response = await fetch('/prompt', {
 | `gemini-2.5-pro` | ✅ **Native** | Inline base64 | Full PDF analysis (15MB limit) |
 | `gemini-2.5-flash` | ✅ **Native** | Inline base64 | Fast PDF analysis (15MB limit) |
 | `gemini-3-pro-preview` | ✅ **Native** | Inline base64 | Advanced PDF reasoning (15MB limit) |
-| `grok-3` | ✅ Converted | Pages → JPEG images | Quick previews (8 pages) |
 | `grok-4` | ✅ Converted | Pages → JPEG images | Quick previews (8 pages) |
+| `grok-4-1-fast-reasoning` | ✅ Converted | Pages → JPEG images | Quick previews (8 pages) |
 | `grok-4-fast-reasoning` | ✅ Converted | Pages → JPEG images | Quick previews (8 pages) |
 | `gpt-5` / `gpt-5.1` / `gpt-5-pro` | ✅ **Native** | Inline base64 | Full PDF analysis |
 
@@ -475,7 +475,7 @@ interface PDFRequest {
     role: "user";
     createdAt: number;
   };
-  modelId: "claude-sonnet-4-5" | "claude-opus-4-5" | "gemini-2.5-pro" | "gemini-2.5-flash" | "gemini-3-pro-preview" | "grok-3" | "grok-4" | "grok-4-fast-reasoning" | "gpt-5" | "gpt-5.1" | "gpt-5-pro";
+  modelId: "claude-sonnet-4-5" | "claude-opus-4-5" | "gemini-2.5-pro" | "gemini-2.5-flash" | "gemini-3-pro-preview" | "grok-4" | "grok-4-1-fast-reasoning" | "grok-4-fast-reasoning" | "gpt-5" | "gpt-5.1" | "gpt-5-pro";
   userId: string;
   chatId: string;
   pdfs?: Array<{
@@ -628,8 +628,8 @@ const response = await fetch('/prompt', {
 | `gpt-5` | ✅ | OpenAI Responses API tools |
 | `gpt-5.1` | ✅ | OpenAI Responses API tools |
 | `gpt-5-pro` | ✅ | OpenAI Responses API tools |
-| `grok-3` | ❌ | Not supported |
 | `grok-4` | ✅ | `web_search` + `x_search` (Twitter/X) |
+| `grok-4-1-fast-reasoning` | ✅ | `web_search` + `x_search` (Twitter/X) |
 | `grok-4-fast-reasoning` | ✅ | `web_search` + `x_search` (Twitter/X) |
 | `claude-sonnet-4-5` | ✅ | Native `web_search_20250305` (max 5 uses) |
 | `gemini-2.5-pro` | ✅ | Google Search grounding + optional URL context |
@@ -746,7 +746,7 @@ const response = await fetch('/prompt', {
 - `x_search`: Searches X/Twitter (keyword search, semantic search, user search, thread retrieval)
 - Model autonomously chooses which tool(s) to use
 
-⚠️ **Note**: `grok-3` does NOT support server-side search tools. Only reasoning models (grok-4, grok-4-fast-reasoning) support web search.
+⚠️ **Note**: Grok reasoning models (`grok-4`, `grok-4-1-fast-reasoning`, `grok-4-fast-reasoning`) support server-side web/X search tools.
 
 ---
 
@@ -1232,16 +1232,16 @@ function validatePDFRequest(pdfs: Array<{base64: string}>) {
 **For image analysis:**
 - **General vision tasks**: `gpt-5`, `gpt-5.1`, `claude-sonnet-4-5`, `gemini-2.5-pro`, or `gemini-3-pro-preview`
 - **Fast image analysis**: `gemini-2.5-flash`
-- **With X/Twitter search**: `grok-4` or `grok-4-fast-reasoning`
+- **With X/Twitter search**: `grok-4`, `grok-4-1-fast-reasoning`, or `grok-4-fast-reasoning`
 
 **For PDF analysis:**
 - **Best choice**: `claude-sonnet-4-5` (native PDF support, up to 100 pages)
-- **Quick preview** (≤8 pages): `grok-3`, `grok-4`, or `grok-4-fast-reasoning`
+- **Quick preview** (≤8 pages): `grok-4`, `grok-4-1-fast-reasoning`, or `grok-4-fast-reasoning`
 - **OpenAI**: Not yet supported (use file upload API when available)
 
 **For web search:**
-- **General web search**: Any model except `grok-3`
-- **X/Twitter search**: `grok-4` or `grok-4-fast-reasoning` only
+- **General web search**: Grok reasoning models (`grok-4`, `grok-4-1-fast-reasoning`, `grok-4-fast-reasoning`) plus GPT-5/Gemini/Claude
+- **X/Twitter search**: `grok-4`, `grok-4-1-fast-reasoning`, or `grok-4-fast-reasoning` only
 - **URL grounding**: `gemini-2.5-pro`, `gemini-2.5-flash`, or `gemini-3-pro-preview`
 
 See the [Gemini 3 Guide](../GEMINI_3_OVERVIEW.md) for advanced configuration options, thought signatures, and media resolution controls for the latest Google model.

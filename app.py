@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
@@ -7,6 +8,7 @@ import shutil
 import logging
 import subprocess
 import sys
+from urllib.parse import urlparse
 
 from flask import (
     Flask,
@@ -115,6 +117,9 @@ ALLOWED_REDIRECT_PREFIXES = (
     "com.pryv.xyz://",
     "https://pryv.xyz",
     "https://app.pryv.xyz",
+    "https://pryv.ai",
+    "https://app.pryv.ai",
+    "https://hostedapp.work",
     "http://127.0.0.1",
     "http://localhost",
 )
@@ -127,7 +132,20 @@ def validate_redirect_url(url: str | None) -> bool:
     if not url or not isinstance(url, str):
         return False
 
-    return any(url.startswith(prefix) for prefix in ALLOWED_REDIRECT_PREFIXES)
+    if any(url.startswith(prefix) for prefix in ALLOWED_REDIRECT_PREFIXES):
+        return True
+
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            return False
+        host = parsed.hostname or ""
+        return any(
+            host == domain or host.endswith(f".{domain}")
+            for domain in ("pryv.xyz", "pryv.ai", "hostedapp.work")
+        )
+    except Exception:
+        return False
 
 
 def create_app():
@@ -172,10 +190,26 @@ def create_app():
     allowed_origins = [
         "http://localhost:8743",
         "http://127.0.0.1:8743",
+        "https://pryv.xyz",
+        "https://pryv.ai",
     ]
+    allowed_origin_patterns = [
+        re.compile(r"^https://([a-zA-Z0-9-]+\.)*pryv\.xyz$"),
+        re.compile(r"^https://([a-zA-Z0-9-]+\.)*pryv\.ai$"),
+        re.compile(r"^https://([a-zA-Z0-9-]+\.)*hostedapp\.work$"),
+    ]
+
+    def origin_is_allowed(origin: str | None) -> bool:
+        if not origin or not isinstance(origin, str):
+            return False
+        if origin in allowed_origins:
+            return True
+        return any(pattern.match(origin) for pattern in allowed_origin_patterns)
+
+    allowed_cors_origins = allowed_origins + allowed_origin_patterns
     CORS(
         app,
-        origins=allowed_origins,
+        origins=allowed_cors_origins,
         methods=["GET", "POST", "OPTIONS"],
         allow_headers=["Content-Type", "Authorization", "X-Request-Id", "Cache-Control"],
         expose_headers=["X-Accel-Buffering", "Cache-Control", "X-Error-Code", "X-Error-Details"],
@@ -452,7 +486,7 @@ def create_app():
         # Explicit preflight handler for browsers
         origin = request.headers.get("Origin")
         resp = Response("", status=204)
-        if origin in allowed_origins:
+        if origin_is_allowed(origin):
             resp.headers["Access-Control-Allow-Origin"] = origin
             resp.headers["Vary"] = "Origin"
         resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
@@ -1487,7 +1521,7 @@ def create_app():
         )
         try:
             origin = request.headers.get("Origin")
-            if origin in allowed_origins:
+            if origin_is_allowed(origin):
                 resp.headers["Access-Control-Allow-Origin"] = origin
                 resp.headers["Vary"] = "Origin"
                 resp.headers["Access-Control-Expose-Headers"] = "X-Accel-Buffering, Cache-Control, X-Error-Code, X-Error-Details"
