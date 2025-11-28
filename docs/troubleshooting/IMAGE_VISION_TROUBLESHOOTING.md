@@ -4,7 +4,7 @@ Audience: Frontend teams integrating with Pryv server (no backend access require
 
 ### Supported models
 - Use `gpt-5`, `gpt-5.1`, or `gpt-5-pro` for prompts that include images.
-- Do not send images with xAI models (`grok-3`, `grok-4-fast-reasoning`); the server will reject with `400 { code: "MODEL_NOT_VISION_CAPABLE" }`.
+- Do not send images with xAI models (`grok-4`, `grok-4-fast-reasoning`, `grok-4-1-fast-reasoning`); the server will reject with `400 { code: "MODEL_NOT_VISION_CAPABLE" }`.
 
 ### Request shape (POST /prompt)
 Send camelCase JSON. The server normalizes it.
@@ -31,7 +31,7 @@ Send camelCase JSON. The server normalizes it.
 ### Choosing a model
 ```ts
 const wantsVision = (body.images?.length ?? 0) > 0;
-const modelId = wantsVision ? 'gpt-5.1' : 'grok-3';
+const modelId = wantsVision ? 'gpt-5.1' : 'grok-4-fast-reasoning';
 await streamPrompt(baseUrl, { ...body, modelId });
 ```
 
@@ -91,7 +91,7 @@ export function estimateDataUriBytes(dataUri: string): number {
 
 export function pickModelId(images?: Array<{ url: string }>): string {
   const hasImages = !!images && images.length > 0;
-  return hasImages ? 'gpt-5.1' : 'grok-3';
+  return hasImages ? 'gpt-5.1' : 'grok-4-fast-reasoning';
 }
 ```
 
@@ -107,4 +107,3 @@ curl -N -H 'Content-Type: application/json' -X POST \
     "images": [{"url": "data:image/png;base64,AAAA..."}]
   }'
 ```
-

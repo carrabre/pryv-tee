@@ -20,7 +20,7 @@ from utils import (
     CONTEXT_TOKEN_BUDGET,
 )
 
-TITLE_MODEL_ID: ModelId = "grok-3"  # Restricted set
+TITLE_MODEL_ID: ModelId = "grok-4-fast-reasoning"  # Restricted set
 SUMMARY_MODEL_ID: ModelId = "gpt-5"  # Restricted set
 
 # Set up the engine, loads the NLP module (spaCy model by default)
