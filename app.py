@@ -264,6 +264,29 @@ def create_app():
             pass
         return response
 
+    @app.after_request
+    def _ensure_cors_headers(response):
+        """Apply CORS headers for all routes using the shared allow list."""
+        try:
+            origin = request.headers.get("Origin")
+            if origin_is_allowed(origin):
+                response.headers["Access-Control-Allow-Origin"] = origin
+                response.headers["Vary"] = "Origin"
+                response.headers["Access-Control-Expose-Headers"] = (
+                    "X-Accel-Buffering, Cache-Control, X-Error-Code, X-Error-Details"
+                )
+            if request.method == "OPTIONS":
+                requested_headers = request.headers.get(
+                    "Access-Control-Request-Headers",
+                    "Content-Type, Authorization, X-Request-Id, Cache-Control",
+                )
+                response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+                response.headers["Access-Control-Allow-Headers"] = requested_headers
+                response.headers["Access-Control-Max-Age"] = "600"
+        except Exception:
+            pass
+        return response
+
     # Return JSON on too-large requests
     @app.errorhandler(413)
     def request_entity_too_large(e):
