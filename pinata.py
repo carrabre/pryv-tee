@@ -2,6 +2,8 @@ import io
 import json
 import os
 import time
+import functools
+import random
 
 from flask import current_app
 import time
@@ -32,6 +34,116 @@ import threading
 from collections import defaultdict, deque
 import hmac
 import hashlib
+
+
+# =============================================================================
+# TTL Cache for Pinata API responses (reduces rate limiting)
+# =============================================================================
+class TTLCache:
+    """Simple TTL cache to reduce Pinata API calls."""
+    
+    def __init__(self, ttl_seconds: int = 10, max_size: int = 500):
+        self._cache: dict[str, tuple[float, any]] = {}
+        self._ttl = ttl_seconds
+        self._max_size = max_size
+        self._lock = threading.Lock()
+    
+    def get(self, key: str):
+        with self._lock:
+            if key in self._cache:
+                expires_at, value = self._cache[key]
+                if time.time() < expires_at:
+                    return value
+                else:
+                    del self._cache[key]
+            return None
+    
+    def set(self, key: str, value: any):
+        with self._lock:
+            # Evict oldest if at capacity
+            if len(self._cache) >= self._max_size:
+                oldest_key = min(self._cache.keys(), key=lambda k: self._cache[k][0])
+                del self._cache[oldest_key]
+            self._cache[key] = (time.time() + self._ttl, value)
+    
+    def invalidate(self, key: str):
+        with self._lock:
+            self._cache.pop(key, None)
+    
+    def invalidate_prefix(self, prefix: str):
+        """Invalidate all keys starting with prefix."""
+        with self._lock:
+            keys_to_delete = [k for k in self._cache.keys() if k.startswith(prefix)]
+            for k in keys_to_delete:
+                del self._cache[k]
+
+
+# Global caches for different Pinata endpoints
+_subscription_cache = TTLCache(ttl_seconds=10, max_size=200)
+_user_cache = TTLCache(ttl_seconds=10, max_size=200)
+_chat_history_cache = TTLCache(ttl_seconds=5, max_size=100)
+
+
+def retry_with_backoff(max_retries: int = 3, base_delay: float = 0.5, max_delay: float = 5.0):
+    """
+    Decorator for retrying functions with exponential backoff.
+    Useful for handling Pinata rate limits.
+    """
+    def decorator(func):
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):
+            last_exception = None
+            for attempt in range(max_retries):
+                try:
+                    return func(*args, **kwargs)
+                except Exception as e:
+                    last_exception = e
+                    error_str = str(e).lower()
+                    # Only retry on rate limits or transient errors
+                    if 'rate' in error_str or '429' in error_str or 'timeout' in error_str or 'connection' in error_str:
+                        delay = min(base_delay * (2 ** attempt) + random.uniform(0, 0.5), max_delay)
+                        dbg(f"⏳ Retry {attempt + 1}/{max_retries} for {func.__name__} after {delay:.2f}s: {e}")
+                        time.sleep(delay)
+                    else:
+                        # Non-retryable error, raise immediately
+                        raise
+            # All retries exhausted
+            dbg(f"❌ All {max_retries} retries exhausted for {func.__name__}")
+            raise last_exception
+        return wrapper
+    return decorator
+
+
+def safe_pinata_response(res, context: str = ""):
+    """
+    Safely parse Pinata API response, handling rate limits and errors gracefully.
+    Returns (files_list, error_message) tuple.
+    """
+    try:
+        data = res.json()
+        
+        # Check for error response
+        if "error" in data:
+            error_msg = data.get("error", {}).get("message", str(data["error"]))
+            dbg(f"⚠️ Pinata API error ({context}): {error_msg}")
+            return None, error_msg
+        
+        # Check for rate limit (429)
+        if res.status_code == 429:
+            dbg(f"⚠️ Pinata rate limited ({context})")
+            return None, "rate_limited"
+        
+        # Normal response
+        if "data" in data and "files" in data["data"]:
+            return data["data"]["files"], None
+        
+        # Unexpected response structure
+        dbg(f"⚠️ Unexpected Pinata response structure ({context}): {list(data.keys())}")
+        return None, "unexpected_response"
+        
+    except Exception as e:
+        dbg(f"❌ Failed to parse Pinata response ({context}): {e}")
+        return None, str(e)
 
 # In-process guards for write serialization and idempotency
 _subscription_write_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
@@ -274,7 +386,12 @@ def get_chat(user_id: str, chat_id: str) -> tuple[Chat, str | None]:
         },
     )
 
-    files = res.json()["data"]["files"]
+    # Use safe response parsing
+    files, error = safe_pinata_response(res, f"get_chat({user_id}, {chat_id})")
+    if error:
+        dbg(f"❌ get_chat error: {error}")
+        return ({"messages": [], "pii_parameters": {}}, None)
+    
     dbg(f"💬 get_chat: Found {len(files)} files for user_id={user_id}, chat_id={chat_id}")
 
     main_file_count = 1
@@ -314,7 +431,12 @@ def delete_chat(user_id: str, chat_id: str):
             "order": "DESC",
         },
     )
-    files = get_res.json()["data"]["files"]
+    
+    # Use safe response parsing
+    files, error = safe_pinata_response(get_res, f"delete_chat({user_id}, {chat_id})")
+    if error:
+        dbg(f"❌ delete_chat error: {error}")
+        return
 
     dbg(f"Found {len(files)} chat message files for deletion.")
 
@@ -392,6 +514,8 @@ def update_chat_history(
                 form_data=form_data,
                 old_file_id=file["id"],
             )
+            # Invalidate chat history cache after update
+            _chat_history_cache.invalidate(f"chat_history:{user_id}")
             dbg(f"🔄 update_chat_history: Updated existing chat in history for user_id={user_id}, total chats={existing_count}")
         # Otherwise, add a whole new entry
         if not chat_history_item:
@@ -407,6 +531,8 @@ def update_chat_history(
                 form_data=form_data,
                 old_file_id=file["id"],
             )
+            # Invalidate chat history cache after update
+            _chat_history_cache.invalidate(f"chat_history:{user_id}")
             dbg(f"➕ update_chat_history: Added new chat to history for user_id={user_id}, total chats now={existing_count + 1}")
 
 
@@ -428,8 +554,16 @@ def get_chat_history(user_id: str):
     return chat_history
 
 
-def get_chat_history_file(user_id: str):
+def get_chat_history_file(user_id: str, bypass_cache: bool = False):
     validate_user_id(user_id)
+    
+    # Check cache first
+    cache_key = f"chat_history:{user_id}"
+    if not bypass_cache:
+        cached = _chat_history_cache.get(cache_key)
+        if cached is not None:
+            dbg(f"📁 get_chat_history_file: Cache hit for user_id={user_id}")
+            return cached if cached != "__NONE__" else None
     
     dbg(f"📁 get_chat_history_file: Querying IPFS for user_id={user_id}")
 
@@ -446,10 +580,16 @@ def get_chat_history_file(user_id: str):
         dbg(f"❌ get_chat_history_file transport error for user_id={user_id}: {e}")
         return None
 
-    files = res.json()["data"]["files"]
+    # Use safe response parsing
+    files, error = safe_pinata_response(res, f"get_chat_history_file({user_id})")
+    if error:
+        dbg(f"❌ get_chat_history_file error for user_id={user_id}: {error}")
+        return None
+    
     dbg(f"📁 get_chat_history_file: Found {len(files)} files for user_id={user_id}")
 
     if len(files) == 0:
+        _chat_history_cache.set(cache_key, "__NONE__")
         return None
 
     if len(files) > 1:
@@ -458,6 +598,7 @@ def get_chat_history_file(user_id: str):
         )
 
     file = files[0]
+    _chat_history_cache.set(cache_key, file)
     return file
 
 
@@ -486,6 +627,9 @@ def remove_from_chat_history(user_id: str, chat_id: str):
         },
         old_file_id=file["id"],
     )
+    
+    # Invalidate chat history cache after removal
+    _chat_history_cache.invalidate(f"chat_history:{user_id}")
 
 
 def delete_chat_history(user_id: str):
@@ -511,6 +655,9 @@ def delete_chat_history(user_id: str):
         f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file['id']}"
     )
     dbg("Delete chat history", delete_res.status_code)
+    
+    # Invalidate chat history cache after deletion
+    _chat_history_cache.invalidate(f"chat_history:{user_id}")
 
 
 # ============================================================================
@@ -552,18 +699,104 @@ def find_user_id_by_subscription_id(subscription_id: str) -> Optional[str]:
     return None
 
 
+def find_user_id_by_original_transaction_id(original_transaction_id: str) -> Optional[str]:
+    """Try to locate the userId for an Apple subscription by original_transaction_id.
+    Used by ASSN webhooks to map notifications back to users.
+    """
+    try:
+        res = pinata_httpx.get(
+            f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+            params={
+                "limit": 999,
+                "group": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
+                "order": "DESC",
+            },
+        )
+        files = res.json().get("data", {}).get("files", [])
+    except Exception:
+        files = []
+
+    for file in files:
+        try:
+            cid = file.get("cid")
+            if not cid:
+                continue
+            data = get_json_from_cid(cid)
+            if isinstance(data, dict) and data.get("original_transaction_id") == original_transaction_id:
+                kv = file.get("keyvalues") or {}
+                uid = kv.get("user_id")
+                if uid and isinstance(uid, str) and len(uid) >= MIN_USER_ID_LENGTH:
+                    return uid
+        except Exception:
+            continue
+    return None
+
+
+def find_user_id_by_app_account_token(app_account_token: str) -> Optional[str]:
+    """Try to locate the userId for an Apple subscription by app_account_token.
+    Used by ASSN webhooks to map notifications back to users.
+    """
+    try:
+        res = pinata_httpx.get(
+            f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+            params={
+                "limit": 999,
+                "group": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
+                "order": "DESC",
+            },
+        )
+        files = res.json().get("data", {}).get("files", [])
+    except Exception:
+        files = []
+
+    for file in files:
+        try:
+            cid = file.get("cid")
+            if not cid:
+                continue
+            data = get_json_from_cid(cid)
+            if isinstance(data, dict):
+                apple_data = data.get("apple") or {}
+                if apple_data.get("app_account_token") == app_account_token:
+                    kv = file.get("keyvalues") or {}
+                    uid = kv.get("user_id")
+                    if uid and isinstance(uid, str) and len(uid) >= MIN_USER_ID_LENGTH:
+                        return uid
+        except Exception:
+            continue
+    return None
+
+
 def save_user_subscription(
     user_id: str,
     subscription_id: str,
     status: str,
     webhook_data: dict | None = None,
+    provider: str = "stripe",
+    original_transaction_id: str | None = None,
+    tier: str | None = None,
+    plan_id: str | None = None,
 ):
-    """Save/update user subscription mapping on IPFS with per-user locking and idempotency."""
+    """Save/update user subscription mapping on IPFS with per-user locking and idempotency.
+    
+    Supports both Stripe and Apple subscriptions:
+    - provider: "stripe" (default) or "apple"
+    - original_transaction_id: Apple's stable subscription identifier
+    - tier: Subscription tier (basic/pro) - used when plan_id lookup isn't available
+    - plan_id: Product/price ID from the payment provider
+    """
     if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
         raise ValueError("Invalid user_id")
 
-    if not isinstance(subscription_id, str) or not subscription_id.startswith("sub_"):
-        raise ValueError("Invalid subscription_id")
+    # Validate subscription_id based on provider
+    if provider == "stripe":
+        if not isinstance(subscription_id, str) or not subscription_id.startswith("sub_"):
+            raise ValueError("Invalid subscription_id for Stripe")
+    elif provider == "apple":
+        if not isinstance(subscription_id, str) or len(subscription_id) < 1:
+            raise ValueError("Invalid subscription_id for Apple")
+    else:
+        raise ValueError(f"Invalid provider: {provider}")
 
     now_ms = now()
 
@@ -611,22 +844,39 @@ def save_user_subscription(
                 "subscription_id": subscription_id,
                 "status": status,
                 "updated_at": now_ms,
+                "provider": provider,
             }
         )
+        
+        # Add Apple-specific fields
+        if provider == "apple":
+            if original_transaction_id:
+                subscription_record["original_transaction_id"] = original_transaction_id
+            if tier:
+                subscription_record["tier"] = tier
+            if plan_id:
+                subscription_record["plan_id"] = plan_id
 
         user_hash = salt_wallet_address(user_id)
         (user, old_user_file_id) = get_user(user_hash)
 
         # Add webhook data if provided
         if webhook_data:
-            plan_id = (
-                webhook_data.get("items", {})
-                .get("data", [{}])[0]
-                .get("price", {})
-                .get("id")
-                if webhook_data.get("items", {}).get("data")
-                else None
-            )
+            # For Stripe, extract plan_id from nested structure
+            # For Apple, plan_id is passed directly as parameter
+            extracted_plan_id = None
+            if provider == "stripe":
+                extracted_plan_id = (
+                    webhook_data.get("items", {})
+                    .get("data", [{}])[0]
+                    .get("price", {})
+                    .get("id")
+                    if webhook_data.get("items", {}).get("data")
+                    else None
+                )
+            elif provider == "apple":
+                # For Apple, use the plan_id passed as parameter
+                extracted_plan_id = plan_id
 
             # Prefer top-level period fields from Stripe subscription object (seconds)
             has_cps = "current_period_start" in webhook_data
@@ -648,6 +898,9 @@ def save_user_subscription(
 
             # Customer id (useful for portal and reconciliation)
             customer_id = webhook_data.get("customer")
+            
+            # Wallet address for token minting (stored for renewal webhooks)
+            wallet_address = webhook_data.get("wallet_address")
 
             # Transform times to milliseconds (only if present)
             if has_cps:
@@ -667,19 +920,28 @@ def save_user_subscription(
             dbg("current_period_end", current_period_end if has_cpe else "<unchanged>")
 
             # Determine current tier from plan_id, and detect plan changes
-            current_plan = get_plan_by_id(plan_id) if plan_id else None
+            # For Stripe, look up plan by ID; for Apple, use the tier passed as parameter
+            current_plan = get_plan_by_id(extracted_plan_id) if extracted_plan_id else None
+            current_tier = None
+            if current_plan:
+                current_tier = current_plan["tier"]
+            elif provider == "apple" and tier:
+                # For Apple subscriptions, use the tier passed directly
+                current_tier = tier
+            
             previous_plan_id = (existing_data or {}).get("plan_id")
             previous_plan = get_plan_by_id(previous_plan_id) if previous_plan_id else None
+            previous_tier = (existing_data or {}).get("tier")
 
-            if current_plan:
+            if current_tier:
                 # Always include current tier for UI convenience
-                subscription_record["tier"] = current_plan["tier"]
+                subscription_record["tier"] = current_tier
 
             # Detect plan change (upgrade/downgrade) and record metadata
-            if plan_id and previous_plan_id and plan_id != previous_plan_id:
+            if extracted_plan_id and previous_plan_id and extracted_plan_id != previous_plan_id:
                 tier_rank = {"free": 0, "basic": 1, "pro": 2}
-                prev_tier = (previous_plan or {}).get("tier")
-                curr_tier = (current_plan or {}).get("tier")
+                prev_tier = (previous_plan or {}).get("tier") or previous_tier
+                curr_tier = current_tier
                 change_type = None
                 if prev_tier and curr_tier:
                     if tier_rank.get(curr_tier, -1) > tier_rank.get(prev_tier, -1):
@@ -705,8 +967,8 @@ def save_user_subscription(
                 )
 
             # Merge fields, only overwriting when webhook provided the value
-            if plan_id:
-                subscription_record["plan_id"] = plan_id
+            if extracted_plan_id:
+                subscription_record["plan_id"] = extracted_plan_id
             if has_cps:
                 subscription_record["current_period_start"] = current_period_start
             if has_cpe:
@@ -723,44 +985,67 @@ def save_user_subscription(
                 subscription_record["pending_update"] = pending_update
             if customer_id:
                 subscription_record["customer_id"] = customer_id
+            
+            # Store wallet address for minting on renewals
+            if wallet_address:
+                subscription_record["wallet_address"] = wallet_address
+            
+            # Handle Apple-specific metadata
+            if provider == "apple":
+                apple_metadata = {
+                    "environment": webhook_data.get("environment"),
+                    "recent_notification_type": webhook_data.get("recent_notification_type"),
+                    "last_signed_transaction": webhook_data.get("last_signed_transaction"),
+                    "app_account_token": webhook_data.get("app_account_token"),
+                }
+                # Only store non-None values
+                apple_metadata = {k: v for k, v in apple_metadata.items() if v is not None}
+                if apple_metadata:
+                    subscription_record["apple"] = apple_metadata
 
-            plan = get_plan_by_id(plan_id)
-            if plan:
+            # Update user tier
+            effective_tier = current_tier
+            if current_plan:
+                effective_tier = current_plan["tier"]
+            
+            if effective_tier:
                 # Update tier only; preserve monthly usage so prior consumption counts post-upgrade
-                user["tier"] = plan["tier"]
-                # Preserve existing period start; if missing, initialize from Stripe period start when available
+                user["tier"] = effective_tier
+                # Preserve existing period start; if missing, initialize from period start when available
                 if not user.get("period_begin_time") and subscription_record.get("current_period_start"):
                     user["period_begin_time"] = subscription_record.get("current_period_start")  # type: ignore
                 dbg_stripe(f"Saving updated user (plan change, preserving usage)", user)
 
                 save_user(user, user_hash, old_user_file_id)
             else:
-                if plan_id:
-                    dbg_stripe(f"[ERROR] Did not find plan with plan_id: {plan_id}")
+                if extracted_plan_id:
+                    dbg_stripe(f"[ERROR] Did not find plan with plan_id: {extracted_plan_id}")
 
         # Fallback: if critical timeline fields are missing, fetch fresh from Stripe once
-        try:
-            need_periods = not subscription_record.get("current_period_end") or not subscription_record.get("current_period_start")
-            need_tier = not subscription_record.get("plan_id") and not subscription_record.get("tier")
-            if (need_periods or need_tier) and STRIPE_SECRET_KEY:
-                fresh = get_subscription_from_stripe(subscription_id)
-                if isinstance(fresh, dict):
-                    # Re-run minimal merge with fresh data without clobbering existing
-                    fresh_items = (fresh.get("items") or {}).get("data") or []
-                    fresh_plan_id = None
-                    if fresh_items:
-                        fresh_plan_id = ((fresh_items[0] or {}).get("price") or {}).get("id")
-                    if fresh_plan_id and not subscription_record.get("plan_id"):
-                        subscription_record["plan_id"] = fresh_plan_id
-                        fresh_plan = get_plan_by_id(fresh_plan_id)
-                        if fresh_plan:
-                            subscription_record["tier"] = fresh_plan["tier"]
-                    if not subscription_record.get("current_period_start") and fresh.get("current_period_start"):
-                        subscription_record["current_period_start"] = int(fresh["current_period_start"]) * 1000
-                    if not subscription_record.get("current_period_end") and fresh.get("current_period_end"):
-                        subscription_record["current_period_end"] = int(fresh["current_period_end"]) * 1000
-        except Exception as _:
-            pass
+        # Only applies to Stripe subscriptions
+        if provider == "stripe":
+            try:
+                need_periods = not subscription_record.get("current_period_end") or not subscription_record.get("current_period_start")
+                need_tier = not subscription_record.get("plan_id") and not subscription_record.get("tier")
+                if (need_periods or need_tier) and STRIPE_SECRET_KEY:
+                    fresh = get_subscription_from_stripe(subscription_id)
+                    if isinstance(fresh, dict):
+                        # Re-run minimal merge with fresh data without clobbering existing
+                        fresh_items = (fresh.get("items") or {}).get("data") or []
+                        fresh_plan_id = None
+                        if fresh_items:
+                            fresh_plan_id = ((fresh_items[0] or {}).get("price") or {}).get("id")
+                        if fresh_plan_id and not subscription_record.get("plan_id"):
+                            subscription_record["plan_id"] = fresh_plan_id
+                            fresh_plan = get_plan_by_id(fresh_plan_id)
+                            if fresh_plan:
+                                subscription_record["tier"] = fresh_plan["tier"]
+                        if not subscription_record.get("current_period_start") and fresh.get("current_period_start"):
+                            subscription_record["current_period_start"] = int(fresh["current_period_start"]) * 1000
+                        if not subscription_record.get("current_period_end") and fresh.get("current_period_end"):
+                            subscription_record["current_period_end"] = int(fresh["current_period_end"]) * 1000
+            except Exception as _:
+                pass
 
         # If no meaningful changes vs existing_data, skip write
         try:
@@ -781,6 +1066,9 @@ def save_user_subscription(
                         "pending_update",
                         "tier",
                         "customer_id",
+                        "provider",
+                        "original_transaction_id",
+                        "wallet_address",  # For minting on renewals
                     ]
                 }
 
@@ -834,6 +1122,9 @@ def save_user_subscription(
         except Exception:
             pass
 
+        # Invalidate cache after successful save
+        _subscription_cache.invalidate(f"subscription:{user_id}")
+        
         return subscription_record
 
 
@@ -859,23 +1150,40 @@ def get_user_subscription(user_id: str):
     return subscription_data
 
 
-def get_user_subscription_file(user_id: str):
+def get_user_subscription_file(user_id: str, bypass_cache: bool = False):
     """Get the IPFS file containing user's subscription."""
     if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
         raise ValueError("Invalid user_id")
 
-    res = pinata_httpx.get(
-        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
-        params={
-            "group": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
-            "keyvalues[user_id]": user_id,
-            "order": "DESC",
-        },
-    )
+    # Check cache first
+    cache_key = f"subscription:{user_id}"
+    if not bypass_cache:
+        cached = _subscription_cache.get(cache_key)
+        if cached is not None:
+            dbg_stripe(f"📦 Subscription cache hit for {user_id}")
+            return cached if cached != "__NONE__" else None
 
-    files = res.json()["data"]["files"]
+    try:
+        res = pinata_httpx.get(
+            f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+            params={
+                "group": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
+                "keyvalues[user_id]": user_id,
+                "order": "DESC",
+            },
+        )
+    except Exception as e:
+        dbg_stripe(f"❌ get_user_subscription_file transport error: {e}")
+        return None
+
+    # Use safe response parsing
+    files, error = safe_pinata_response(res, f"get_user_subscription_file({user_id})")
+    if error:
+        dbg_stripe(f"❌ get_user_subscription_file error for {user_id}: {error}")
+        return None
 
     if len(files) == 0:
+        _subscription_cache.set(cache_key, "__NONE__")
         return None
 
     if len(files) > 1:
@@ -883,7 +1191,9 @@ def get_user_subscription_file(user_id: str):
             f"Multiple subscription files found for user {user_id}, using latest"
         )
 
-    return files[0]  # Most recent
+    result = files[0]  # Most recent
+    _subscription_cache.set(cache_key, result)
+    return result
 
 
 def get_subscription_from_stripe(subscription_id: str):
@@ -900,7 +1210,11 @@ def get_subscription_from_stripe(subscription_id: str):
 
 
 def check_user_has_active_subscription(user_id: str):
-    """Check if user has an active subscription."""
+    """Check if user has an active subscription.
+    
+    Supports both Stripe and Apple subscriptions. Returns provider-specific
+    metadata and refreshes stale Apple subscriptions from App Store Server API.
+    """
 
     if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
         dbg_stripe(f"❌ Invalid user_id validation failed")
@@ -911,13 +1225,29 @@ def check_user_has_active_subscription(user_id: str):
 
     if not user_subscription:
         dbg_stripe(f"📭 No subscription found, returning false")
-        return {"has_subscription": False, "status": None, "tier": "free", "ui_state": "free"}
+        return {"has_subscription": False, "status": None, "tier": "free", "ui_state": "free", "provider": None}
 
-    # Backfill period fields if missing by fetching fresh data from Stripe once
+    # Determine provider (default to stripe for backwards compatibility)
+    provider = user_subscription.get("provider") or "stripe"
+    dbg_stripe(f"📱 Provider: {provider}")
+
+    # Backfill/refresh period fields based on provider
     try:
         need_periods = not user_subscription.get("current_period_end") or not user_subscription.get("current_period_start")
         subscription_id = user_subscription.get("subscription_id")
-        if need_periods and subscription_id and STRIPE_SECRET_KEY:
+        
+        # Check if Apple subscription data is stale (>6 hours old)
+        is_stale = False
+        if provider == "apple":
+            current_period_end = user_subscription.get("current_period_end")
+            updated_at = user_subscription.get("updated_at")
+            now_ms = now()
+            six_hours_ms = 6 * 60 * 60 * 1000
+            if updated_at and (now_ms - updated_at) > six_hours_ms:
+                is_stale = True
+                dbg_stripe(f"🔄 Apple subscription data is stale (>6h old)")
+        
+        if provider == "stripe" and need_periods and subscription_id and STRIPE_SECRET_KEY:
             fresh = get_subscription_from_stripe(subscription_id)
             # Persist enriched data (conversion to ms handled inside save_user_subscription)
             save_user_subscription(
@@ -925,9 +1255,47 @@ def check_user_has_active_subscription(user_id: str):
                 subscription_id=subscription_id,
                 status=fresh.get("status"),
                 webhook_data=fresh,
+                provider="stripe",
             )
             # Reload to reflect updated fields
             user_subscription = get_user_subscription(user_id) or user_subscription
+        elif provider == "apple" and (need_periods or is_stale):
+            # Refresh Apple subscription from App Store Server API
+            original_transaction_id = user_subscription.get("original_transaction_id")
+            apple_metadata = user_subscription.get("apple") or {}
+            environment = apple_metadata.get("environment", "Production")
+            
+            if original_transaction_id:
+                try:
+                    from apple_iap import fetch_latest_apple_entitlement
+                    
+                    dbg_stripe(f"🍎 Refreshing Apple subscription: {original_transaction_id}")
+                    entitlement = fetch_latest_apple_entitlement(original_transaction_id, environment)
+                    
+                    if entitlement:
+                        dbg_stripe(f"🍎 Got fresh entitlement: status={entitlement.status}, tier={entitlement.tier}")
+                        save_user_subscription(
+                            user_id=user_id,
+                            subscription_id=entitlement.subscription_id,
+                            status=entitlement.status,
+                            webhook_data={
+                                "current_period_start": entitlement.current_period_start_ms,
+                                "current_period_end": entitlement.current_period_end_ms,
+                                "environment": entitlement.environment,
+                                "recent_notification_type": "REFRESH",
+                                "last_signed_transaction": entitlement.raw_signed_transaction,
+                            },
+                            provider="apple",
+                            original_transaction_id=entitlement.original_transaction_id,
+                            tier=entitlement.tier,
+                            plan_id=entitlement.product_id,
+                        )
+                        # Reload to reflect updated fields
+                        user_subscription = get_user_subscription(user_id) or user_subscription
+                except ImportError:
+                    dbg_stripe("⚠️ apple_iap module not available for refresh")
+                except Exception as e:
+                    dbg_stripe(f"⚠️ Apple subscription refresh failed: {e}")
     except Exception as e:
         dbg_stripe(f"⚠️ Backfill of period fields failed: {e}")
 
@@ -987,7 +1355,16 @@ def check_user_has_active_subscription(user_id: str):
         "plan_changed_at": plan_changed_at,
         "current_period_end": current_period_end,
         "current_period_start": user_subscription.get("current_period_start"),
+        "provider": provider,
     }
+    
+    # Include Apple-specific metadata if present
+    if provider == "apple":
+        apple_metadata = user_subscription.get("apple") or {}
+        result["apple"] = {
+            "environment": apple_metadata.get("environment"),
+            "original_transaction_id": user_subscription.get("original_transaction_id"),
+        }
 
     dbg_stripe(f"✅ Final subscription check result: {result}")
     return result
@@ -1205,8 +1582,16 @@ def get_user(user_id: str) -> tuple[User, str | None]:
     return (user, file["id"])
 
 
-def get_user_file(user_id: str):
+def get_user_file(user_id: str, bypass_cache: bool = False):
     validate_user_id(user_id)
+
+    # Check cache first
+    cache_key = f"user:{user_id}"
+    if not bypass_cache:
+        cached = _user_cache.get(cache_key)
+        if cached is not None:
+            dbg(f"📦 User cache hit for {user_id}")
+            return cached if cached != "__NONE__" else None
 
     try:
         res = pinata_httpx.get(
@@ -1221,15 +1606,21 @@ def get_user_file(user_id: str):
         dbg(f"get_user_file transport error: {e}")
         return None
 
-    files = res.json()["data"]["files"]
+    # Use safe response parsing
+    files, error = safe_pinata_response(res, f"get_user_file({user_id})")
+    if error:
+        dbg(f"❌ get_user_file error for {user_id}: {error}")
+        return None
 
     if len(files) == 0:
+        _user_cache.set(cache_key, "__NONE__")
         return None
 
     if len(files) > 1:
         dbg(f"There should not be more than one file for user, found {len(files)}")
 
     file = files[0]
+    _user_cache.set(cache_key, file)
     return file
 
 
@@ -1244,7 +1635,7 @@ def save_user(user: User, user_id: str, old_file_id: str = None):
 
     dbg(f"Replacing user file on IPFS")
 
-    return replace_json(
+    result = replace_json(
         json_data=user,
         form_data={
             "network": PNT_NETWORK,
@@ -1254,6 +1645,11 @@ def save_user(user: User, user_id: str, old_file_id: str = None):
         },
         old_file_id=old_file_id,
     )
+    
+    # Invalidate user cache after successful save
+    _user_cache.invalidate(f"user:{user_id}")
+    
+    return result
 
 
 def delete_user(user_id: str):
@@ -1266,6 +1662,196 @@ def delete_user(user_id: str):
 
     delete_res = pinata_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file['id']}")
     dbg("Delete user", delete_res.status_code)
+    
+    # Invalidate user cache after deletion
+    _user_cache.invalidate(f"user:{user_id}")
+
+
+def delete_user_account(user_id: str) -> dict:
+    """
+    Completely delete a user account and all associated data.
+    
+    This function performs a comprehensive deletion of:
+    - All chat messages and conversations
+    - Chat history file
+    - User subscription records
+    - User profile/account data
+    - All related caches
+    
+    Args:
+        user_id: The user ID to delete (must be hashed user ID, not raw wallet)
+        
+    Returns:
+        dict with deletion summary:
+        {
+            "success": bool,
+            "deleted": {
+                "chats": int,
+                "chat_history": bool,
+                "subscription": bool,
+                "user": bool
+            },
+            "errors": list[str]
+        }
+        
+    Raises:
+        ValueError: If user_id is invalid
+    """
+    validate_user_id(user_id)
+    
+    dbg(f"🗑️ Starting complete account deletion for user_id={user_id[:16]}...")
+    
+    result = {
+        "success": True,
+        "deleted": {
+            "chats": 0,
+            "chat_history": False,
+            "subscription": False,
+            "user": False
+        },
+        "errors": []
+    }
+    
+    # Step 1: Delete all chats and chat history
+    try:
+        file = get_chat_history_file(user_id, bypass_cache=True)
+        if file:
+            # Get chat count before deletion
+            try:
+                chat_history: ChatHistory = get_json_from_cid(file["cid"])
+                if isinstance(chat_history, list):
+                    result["deleted"]["chats"] = len(chat_history)
+            except Exception as e:
+                dbg(f"⚠️ Could not count chats before deletion: {e}")
+            
+            # Delete all individual chats first
+            try:
+                chat_history: ChatHistory = get_json_from_cid(file["cid"])
+                for chat in chat_history:
+                    chat_id = chat.get("id") if isinstance(chat, dict) else chat
+                    if not chat_id:
+                        continue
+                    try:
+                        delete_chat(user_id, chat_id)
+                    except Exception as e:
+                        error_msg = f"Failed to delete chat {chat_id}: {e}"
+                        dbg(f"⚠️ {error_msg}")
+                        result["errors"].append(error_msg)
+                        result["success"] = False
+            except Exception as e:
+                error_msg = f"Failed to load chat history for deletion: {e}"
+                dbg(f"⚠️ {error_msg}")
+                result["errors"].append(error_msg)
+            
+            # Delete the chat history file
+            try:
+                delete_res = pinata_httpx.delete(
+                    f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file['id']}"
+                )
+                if delete_res.status_code in (200, 204):
+                    result["deleted"]["chat_history"] = True
+                    dbg(f"✅ Deleted chat history file for user_id={user_id[:16]}...")
+                else:
+                    error_msg = f"Chat history deletion returned {delete_res.status_code}"
+                    dbg(f"⚠️ {error_msg}")
+                    result["errors"].append(error_msg)
+                    result["success"] = False
+            except Exception as e:
+                error_msg = f"Failed to delete chat history file: {e}"
+                dbg(f"⚠️ {error_msg}")
+                result["errors"].append(error_msg)
+                result["success"] = False
+        else:
+            dbg(f"ℹ️ No chat history file found for user_id={user_id[:16]}...")
+            result["deleted"]["chat_history"] = True  # Already deleted/non-existent
+    except Exception as e:
+        error_msg = f"Error during chat history deletion: {e}"
+        dbg(f"❌ {error_msg}")
+        result["errors"].append(error_msg)
+        result["success"] = False
+    
+    # Step 2: Delete subscription
+    try:
+        subscription_file = get_user_subscription_file(user_id, bypass_cache=True)
+        if subscription_file:
+            try:
+                delete_res = pinata_httpx.delete(
+                    f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{subscription_file['id']}"
+                )
+                if delete_res.status_code in (200, 204):
+                    result["deleted"]["subscription"] = True
+                    dbg(f"✅ Deleted subscription for user_id={user_id[:16]}...")
+                else:
+                    error_msg = f"Subscription deletion returned {delete_res.status_code}"
+                    dbg(f"⚠️ {error_msg}")
+                    result["errors"].append(error_msg)
+                    result["success"] = False
+            except Exception as e:
+                error_msg = f"Failed to delete subscription: {e}"
+                dbg(f"⚠️ {error_msg}")
+                result["errors"].append(error_msg)
+                result["success"] = False
+        else:
+            dbg(f"ℹ️ No subscription found for user_id={user_id[:16]}...")
+            result["deleted"]["subscription"] = True  # Already deleted/non-existent
+    except Exception as e:
+        error_msg = f"Error during subscription deletion: {e}"
+        dbg(f"❌ {error_msg}")
+        result["errors"].append(error_msg)
+        result["success"] = False
+    
+    # Step 3: Delete user profile/account
+    try:
+        user_file = get_user_file(user_id, bypass_cache=True)
+        if user_file:
+            try:
+                delete_res = pinata_httpx.delete(
+                    f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{user_file['id']}"
+                )
+                if delete_res.status_code in (200, 204):
+                    result["deleted"]["user"] = True
+                    dbg(f"✅ Deleted user profile for user_id={user_id[:16]}...")
+                else:
+                    error_msg = f"User deletion returned {delete_res.status_code}"
+                    dbg(f"⚠️ {error_msg}")
+                    result["errors"].append(error_msg)
+                    result["success"] = False
+            except Exception as e:
+                error_msg = f"Failed to delete user profile: {e}"
+                dbg(f"⚠️ {error_msg}")
+                result["errors"].append(error_msg)
+                result["success"] = False
+        else:
+            dbg(f"ℹ️ No user profile found for user_id={user_id[:16]}...")
+            result["deleted"]["user"] = True  # Already deleted/non-existent
+    except Exception as e:
+        error_msg = f"Error during user profile deletion: {e}"
+        dbg(f"❌ {error_msg}")
+        result["errors"].append(error_msg)
+        result["success"] = False
+    
+    # Step 4: Invalidate all caches
+    try:
+        _chat_history_cache.invalidate(f"chat_history:{user_id}")
+        _subscription_cache.invalidate(f"subscription:{user_id}")
+        _user_cache.invalidate(f"user:{user_id}")
+        # Also invalidate by prefix in case there are other cached entries
+        _chat_history_cache.invalidate_prefix(f"chat_history:{user_id}")
+        _subscription_cache.invalidate_prefix(f"subscription:{user_id}")
+        _user_cache.invalidate_prefix(f"user:{user_id}")
+        dbg(f"✅ Invalidated all caches for user_id={user_id[:16]}...")
+    except Exception as e:
+        error_msg = f"Error invalidating caches: {e}"
+        dbg(f"⚠️ {error_msg}")
+        result["errors"].append(error_msg)
+        # Don't mark as failed for cache issues
+    
+    if result["success"]:
+        dbg(f"✅ Complete account deletion successful for user_id={user_id[:16]}...")
+    else:
+        dbg(f"⚠️ Account deletion completed with errors for user_id={user_id[:16]}...")
+    
+    return result
 
 
 # =============================================================================
@@ -1439,8 +2025,12 @@ def get_all_files(group_name: str = None):
         },
     )
 
-    data = res.json()["data"]["files"]
-    return data
+    # Use safe response parsing
+    files, error = safe_pinata_response(res, f"get_all_files({group_name})")
+    if error:
+        dbg(f"❌ get_all_files error: {error}")
+        return []
+    return files
 
 
 def delete_all_files():

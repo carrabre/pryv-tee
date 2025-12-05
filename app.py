@@ -148,6 +148,26 @@ def validate_redirect_url(url: str | None) -> bool:
         return False
 
 
+def is_valid_eth_address(address: str | None) -> bool:
+    """
+    Check if string is a valid Ethereum address format.
+    
+    Valid format: 0x followed by 40 hexadecimal characters (42 total).
+    Example: 0x817312E75736A5301e44BbD1A5d5377729890a18
+    """
+    if not address or not isinstance(address, str):
+        return False
+    if not address.startswith('0x') and not address.startswith('0X'):
+        return False
+    if len(address) != 42:
+        return False
+    try:
+        int(address, 16)  # Check it's valid hexadecimal
+        return True
+    except ValueError:
+        return False
+
+
 def create_app():
     # Verify Tesseract is available before starting app
     check_tesseract()
@@ -210,7 +230,7 @@ def create_app():
     CORS(
         app,
         origins=allowed_cors_origins,
-        methods=["GET", "POST", "OPTIONS"],
+        methods=["GET", "POST", "DELETE", "OPTIONS"],
         allow_headers=["Content-Type", "Authorization", "X-Request-Id", "Cache-Control"],
         expose_headers=["X-Accel-Buffering", "Cache-Control", "X-Error-Code", "X-Error-Details"],
         supports_credentials=False,
@@ -280,7 +300,7 @@ def create_app():
                     "Access-Control-Request-Headers",
                     "Content-Type, Authorization, X-Request-Id, Cache-Control",
                 )
-                response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+                response.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
                 response.headers["Access-Control-Allow-Headers"] = requested_headers
                 response.headers["Access-Control-Max-Age"] = "600"
         except Exception:
@@ -413,6 +433,11 @@ def create_app():
     @app.get("/user")
     def get_u():
         user_hash = request.args.get("userHash")
+        
+        # If userHash looks like a wallet address, hash it to match stored user format
+        if user_hash and user_hash.startswith("0x") and len(user_hash) == 42:
+            user_hash = salt_wallet_address(user_hash.lower())
+        
         (user, _) = get_user(user_hash)
 
         public_user = {}
@@ -451,6 +476,90 @@ def create_app():
         resp.headers["Pragma"] = "no-cache"
         resp.headers["Expires"] = "0"
         return resp, 200
+
+    @app.delete("/account")
+    @proper_casings
+    def delete_account(json_data: dict):
+        """
+        Completely delete a user account and all associated data.
+        
+        This endpoint performs a comprehensive deletion of:
+        - All chat messages and conversations
+        - Chat history
+        - User subscription records
+        - User profile/account data
+        
+        Required fields:
+            - userId: Hashed user ID (not raw wallet address)
+        
+        Optional fields:
+            - confirm: Must be "DELETE" to confirm deletion (safety measure)
+        
+        Returns:
+            - 200: Deletion summary with details
+            - 400: Invalid request (missing userId, invalid format, etc.)
+            - 500: Server error during deletion
+        """
+        from pinata import delete_user_account
+        
+        user_id = json_data.get("user_id") or json_data.get("userId")
+        confirm = json_data.get("confirm", "")
+        
+        # If userId looks like a wallet address, hash it to match stored format
+        if user_id and user_id.startswith("0x") and len(user_id) == 42:
+            user_id = salt_wallet_address(user_id.lower())
+            dbg(f"🔄 Converted wallet address to hashed user_id for account deletion")
+        
+        if not user_id or not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
+            dbg(f"❌ DELETE /account: Missing or invalid userId")
+            return {"error": "userId is required and must be a valid user ID"}, 400
+        
+        # Optional confirmation check (can be removed if not needed)
+        if confirm and confirm != "DELETE":
+            dbg(f"❌ DELETE /account: Invalid confirmation value")
+            return {
+                "error": "To confirm deletion, set 'confirm' field to 'DELETE'",
+                "hint": "This is a safety measure to prevent accidental deletions"
+            }, 400
+        
+        dbg(f"🗑️ DELETE /account: Starting account deletion for user_id={user_id[:16]}...")
+        
+        try:
+            result = delete_user_account(user_id)
+            
+            if result["success"]:
+                dbg(f"✅ DELETE /account: Successfully deleted account for user_id={user_id[:16]}...")
+                return {
+                    "success": True,
+                    "message": "Account and all associated data have been deleted",
+                    "deleted": result["deleted"]
+                }, 200
+            else:
+                dbg(f"⚠️ DELETE /account: Deletion completed with errors for user_id={user_id[:16]}...")
+                return {
+                    "success": False,
+                    "message": "Account deletion completed with some errors",
+                    "deleted": result["deleted"],
+                    "errors": result["errors"]
+                }, 200  # Still return 200 as partial deletion may have occurred
+                
+        except ValueError as e:
+            dbg(f"❌ DELETE /account: Validation error: {e}")
+            return {"error": str(e)}, 400
+        except Exception as e:
+            dbg(f"❌ DELETE /account: Unexpected error: {e}")
+            elog_on_pinata(
+                request.path,
+                {
+                    "error": str(e),
+                    "user_id": user_id[:16] + "..." if user_id else None,
+                    "operation": "delete_account"
+                }
+            )
+            return {
+                "error": "An error occurred while deleting the account",
+                "details": str(e) if DEBUG else "Internal server error"
+            }, 500
 
     # =========================================================================
     # region Chat
@@ -1579,6 +1688,11 @@ def create_app():
     def get_c(*args, **kwargs):
         user_id = request.args.get("userId")
         chat_id = request.args.get("chatId")
+        
+        # If userId looks like a wallet address, hash it to match stored format
+        if user_id and user_id.startswith("0x") and len(user_id) == 42:
+            user_id = salt_wallet_address(user_id.lower())
+        
         dbg(f"💬 GET /chat called for user_id={user_id}, chat_id={chat_id}")
         try:
             (chat, _) = get_chat(user_id, chat_id)
@@ -1603,6 +1717,10 @@ def create_app():
         user_id = json_data.get("user_id")
         chat_id = json_data.get("chat_id")
 
+        # If userId looks like a wallet address, hash it to match stored format
+        if user_id and user_id.startswith("0x") and len(user_id) == 42:
+            user_id = salt_wallet_address(user_id.lower())
+
         if (
             not isinstance(user_id, str)
             or not isinstance(chat_id, str)
@@ -1619,6 +1737,11 @@ def create_app():
     @app.get("/chat-history")
     def get_ch():
         user_id = request.args.get("userId")
+        
+        # If userId looks like a wallet address, hash it to match stored format
+        if user_id and user_id.startswith("0x") and len(user_id) == 42:
+            user_id = salt_wallet_address(user_id.lower())
+        
         dbg(f"📚 GET /chat-history called for user_id={user_id}")
         try:
             chat_history = get_chat_history(user_id)
@@ -1661,6 +1784,10 @@ def create_app():
     @proper_casings
     def delete_ch(json_data: dict):
         user_id = json_data.get("user_id")
+
+        # If userId looks like a wallet address, hash it to match stored format
+        if user_id and user_id.startswith("0x") and len(user_id) == 42:
+            user_id = salt_wallet_address(user_id.lower())
 
         if not isinstance(user_id, str):
             return {"error": "Missing or invalid parameters."}, 400
@@ -1724,11 +1851,16 @@ def create_app():
         """Check if user has active subscription."""
         user_id = request.args.get("userId")
 
-        dbg_stripe(f"🔍 Subscription status check for: {user_id}")
-
         if not user_id:
             dbg_stripe(f"❌ No userId provided")
             return {"error": "userId is required."}, 400
+
+        # If userId looks like a wallet address, hash it to match stored subscription format
+        if user_id.startswith("0x") and len(user_id) == 42:
+            user_id = salt_wallet_address(user_id.lower())
+            dbg_stripe(f"🔍 Converted wallet to user_id: {user_id[:16]}...")
+
+        dbg_stripe(f"🔍 Subscription status check for: {user_id}")
 
         def log_status_line(uid: str, status_obj: dict):
             try:
@@ -1757,6 +1889,10 @@ def create_app():
         if not user_id:
             return {"error": "userId is required."}, 400
 
+        # If userId looks like a wallet address, hash it to match stored subscription format
+        if user_id.startswith("0x") and len(user_id) == 42:
+            user_id = salt_wallet_address(user_id.lower())
+
         try:
             user_subscription = get_user_subscription(user_id)
             if not user_subscription:
@@ -1770,22 +1906,311 @@ def create_app():
         except Exception as e:
             return {"error": str(e)}, 400
 
+    # -------------------------------------------------------------------------
+    # Apple IAP Endpoints
+    # -------------------------------------------------------------------------
+
+    @app.post("/apple-iap/verify")
+    def verify_apple_iap():
+        """
+        Verify an Apple IAP transaction and store the subscription.
+        
+        Called by iOS client after StoreKit purchase or restore.
+        Returns the same shape as /subscription-status.
+        
+        Required fields:
+            - userId: Hashed user ID (for account lookup)
+            - signedTransaction: JWS from StoreKit
+            - productId: Apple product ID (e.g., pryv.pro)
+        
+        Optional fields:
+            - walletAddress: Raw ETH address for token minting (recommended)
+            - environment: "Sandbox" or "Production" (default: Production)
+            - appAccountToken: UUID for webhook resolution
+        """
+        import os
+        from apple_iap import (
+            APPLE_IAP_ENABLED,
+            normalize_from_signed_transaction,
+            dbg_apple,
+        )
+        
+        if not APPLE_IAP_ENABLED:
+            dbg_apple("❌ Apple IAP is disabled")
+            return {"error": "Apple IAP not enabled"}, 503
+        
+        body = request.get_json(force=True) or {}
+        user_id = body.get("userId")
+        wallet_address = body.get("walletAddress")  # For minting
+        signed_tx = body.get("signedTransaction")
+        product_id = body.get("productId")
+        environment = body.get("environment") or "Production"
+        app_account_token = body.get("appAccountToken")
+        
+        dbg_apple(f"🍎 Verify request: user={user_id[:16] if user_id else None}..., "
+                  f"wallet={wallet_address}, product={product_id}, env={environment}")
+        
+        if not all([user_id, signed_tx, product_id]):
+            dbg_apple("❌ Missing required fields")
+            return {"error": "userId, signedTransaction, and productId are required"}, 400
+        
+        # Validate wallet address format if provided
+        if wallet_address and not is_valid_eth_address(wallet_address):
+            dbg_apple(f"❌ Invalid wallet address format: {wallet_address}")
+            return {"error": "Invalid walletAddress format. Must be 0x followed by 40 hex characters."}, 400
+        
+        try:
+            # Normalize the signed transaction to an entitlement
+            entitlement = normalize_from_signed_transaction(
+                signed_tx,
+                product_id,
+                environment,
+            )
+            
+            dbg_apple(f"✅ Entitlement: status={entitlement.status}, tier={entitlement.tier}, tx={entitlement.subscription_id}")
+            
+            # Save the subscription (include wallet_address for minting on renewals)
+            save_user_subscription(
+                user_id=user_id,
+                subscription_id=entitlement.subscription_id,
+                status=entitlement.status,
+                webhook_data={
+                    "current_period_start": entitlement.current_period_start_ms,
+                    "current_period_end": entitlement.current_period_end_ms,
+                    "environment": entitlement.environment,
+                    "recent_notification_type": "INITIAL_BUY",
+                    "last_signed_transaction": entitlement.raw_signed_transaction,
+                    "app_account_token": app_account_token,
+                    "wallet_address": wallet_address,  # Store for renewal minting
+                },
+                provider="apple",
+                original_transaction_id=entitlement.original_transaction_id,
+                tier=entitlement.tier,
+                plan_id=entitlement.product_id,
+            )
+            
+            # Get the full subscription status
+            status = check_user_has_active_subscription(user_id)
+            
+            # Trigger minting for new Apple subscription
+            if entitlement.status == "active":
+                if wallet_address:
+                    try:
+                        tier = entitlement.tier
+                        period_end_ms = entitlement.current_period_end_ms
+                        
+                        dbg_apple(f"🎁 Triggering minting: tier={tier}, wallet={wallet_address}")
+                        result = process_subscription_award(
+                            wallet_address=wallet_address,  # Use real wallet, not hash
+                            tier=tier,
+                            period_end=period_end_ms,
+                            subscription_id=entitlement.subscription_id,
+                        )
+                        dbg_apple(f"🎁 Minting result: {result}")
+                    except Exception as e:
+                        dbg_apple(f"⚠️ Minting failed (non-fatal): {e}")
+                else:
+                    dbg_apple("⚠️ No walletAddress provided, skipping minting")
+            
+            dbg_apple(f"✅ Verification complete for {user_id[:16]}...")
+            return status, 200
+            
+        except ValueError as e:
+            dbg_apple(f"❌ Verification failed: {e}")
+            return {"error": str(e)}, 400
+        except Exception as e:
+            dbg_apple(f"❌ Unexpected error: {e}")
+            return {"error": str(e)}, 500
+
+    @app.post("/apple-iap/notifications")
+    def apple_iap_notifications():
+        """
+        Handle App Store Server Notifications v2 (ASSN).
+        
+        Apple sends notifications for subscription lifecycle events like
+        renewals, cancellations, billing retries, etc.
+        """
+        import os
+        from apple_iap import (
+            APPLE_IAP_ENABLED,
+            verify_notification_secret,
+            decode_notification_payload,
+            decode_jws_payload_unsafe,
+            normalize_from_signed_transaction,
+            fetch_latest_apple_entitlement,
+            find_user_by_app_account_token,
+            find_user_by_original_transaction_id,
+            is_renewal_notification,
+            dbg_apple,
+        )
+        
+        if not APPLE_IAP_ENABLED:
+            dbg_apple("❌ Apple IAP is disabled, ignoring notification")
+            return {"ok": True}, 200  # Return 200 so Apple doesn't retry
+        
+        # Verify the notification secret
+        provided_secret = request.headers.get("X-Apple-Notification-Secret", "")
+        if not verify_notification_secret(provided_secret):
+            dbg_apple("❌ Invalid notification secret")
+            return {"error": "Invalid notification secret"}, 401
+        
+        body = request.get_json(force=True) or {}
+        signed_payload = body.get("signedPayload")
+        
+        if not signed_payload:
+            dbg_apple("❌ Missing signedPayload in notification")
+            return {"error": "signedPayload is required"}, 400
+        
+        try:
+            # Decode the notification payload
+            notification = decode_notification_payload(signed_payload)
+            
+            notification_type = notification.get("notificationType", "")
+            subtype = notification.get("subtype", "")
+            data = notification.get("data", {})
+            
+            dbg_apple(f"📬 Notification: type={notification_type}, subtype={subtype}")
+            
+            # Extract transaction info
+            signed_transaction_info = data.get("signedTransactionInfo")
+            app_account_token = data.get("appAccountToken")
+            
+            # Decode the transaction to get originalTransactionId
+            original_transaction_id = None
+            environment = data.get("environment", "Production")
+            
+            if signed_transaction_info:
+                try:
+                    tx_payload = decode_jws_payload_unsafe(signed_transaction_info)
+                    original_transaction_id = tx_payload.get("originalTransactionId")
+                except Exception as e:
+                    dbg_apple(f"⚠️ Failed to decode transaction info: {e}")
+            
+            dbg_apple(f"📬 Transaction: original_id={original_transaction_id}, app_token={app_account_token}")
+            
+            # Resolve the user_id
+            user_id = None
+            
+            # Try app_account_token first
+            if app_account_token:
+                user_id = find_user_by_app_account_token(app_account_token)
+                if user_id:
+                    dbg_apple(f"✅ Found user by app_account_token: {user_id[:16]}...")
+            
+            # Fallback to original_transaction_id
+            if not user_id and original_transaction_id:
+                user_id = find_user_by_original_transaction_id(original_transaction_id)
+                if user_id:
+                    dbg_apple(f"✅ Found user by original_transaction_id: {user_id[:16]}...")
+            
+            if not user_id:
+                dbg_apple(f"⚠️ Could not resolve user for notification: {notification_type}")
+                # Return 200 so Apple doesn't retry - we can't process without a user
+                return {"ok": True, "warning": "user not found"}, 200
+            
+            # Get wallet_address from stored subscription for minting
+            wallet_address = None
+            try:
+                stored_sub = get_user_subscription(user_id)
+                wallet_address = (stored_sub or {}).get("wallet_address")
+                dbg_apple(f"📋 Retrieved stored wallet_address: {wallet_address}")
+            except Exception as e:
+                dbg_apple(f"⚠️ Could not retrieve stored subscription: {e}")
+            
+            # Fetch the latest entitlement from Apple
+            entitlement = None
+            if original_transaction_id:
+                entitlement = fetch_latest_apple_entitlement(original_transaction_id, environment)
+            
+            if not entitlement and signed_transaction_info:
+                # Fall back to parsing the signed transaction from the notification
+                try:
+                    entitlement = normalize_from_signed_transaction(
+                        signed_transaction_info,
+                        product_id="",  # Will be extracted from payload
+                        environment=environment,
+                    )
+                except Exception as e:
+                    dbg_apple(f"⚠️ Failed to normalize transaction: {e}")
+            
+            if entitlement:
+                dbg_apple(f"📝 Saving updated entitlement: status={entitlement.status}, tier={entitlement.tier}")
+                
+                # Save the updated subscription (preserve wallet_address if we have it)
+                save_user_subscription(
+                    user_id=user_id,
+                    subscription_id=entitlement.subscription_id,
+                    status=entitlement.status,
+                    webhook_data={
+                        "current_period_start": entitlement.current_period_start_ms,
+                        "current_period_end": entitlement.current_period_end_ms,
+                        "environment": entitlement.environment,
+                        "recent_notification_type": notification_type,
+                        "last_signed_transaction": entitlement.raw_signed_transaction,
+                        "app_account_token": app_account_token,
+                        "wallet_address": wallet_address,  # Preserve stored wallet
+                    },
+                    provider="apple",
+                    original_transaction_id=entitlement.original_transaction_id,
+                    tier=entitlement.tier,
+                    plan_id=entitlement.product_id,
+                )
+                
+                # Trigger minting for renewal notifications
+                if is_renewal_notification(notification_type) and entitlement.status == "active":
+                    if wallet_address:
+                        try:
+                            dbg_apple(f"🎁 Triggering minting for {notification_type} to {wallet_address}")
+                            result = process_subscription_award(
+                                wallet_address=wallet_address,  # Use stored wallet, not hash
+                                tier=entitlement.tier,
+                                period_end=entitlement.current_period_end_ms,
+                                subscription_id=entitlement.subscription_id,
+                            )
+                            dbg_apple(f"🎁 Minting result: {result}")
+                        except Exception as e:
+                            dbg_apple(f"⚠️ Minting failed (non-fatal): {e}")
+                    else:
+                        dbg_apple(f"⚠️ No wallet_address stored for user, skipping minting")
+            else:
+                # Handle cancellation/expiration without entitlement
+                if notification_type in ["EXPIRED", "REVOKE", "REFUND"]:
+                    dbg_apple(f"🗑️ Handling {notification_type} - removing subscription")
+                    remove_user_subscription(user_id)
+            
+            dbg_apple(f"✅ Notification processed: {notification_type}")
+            return {"ok": True}, 200
+            
+        except Exception as e:
+            dbg_apple(f"❌ Notification processing failed: {e}")
+            # Return 200 anyway to prevent Apple from retrying
+            return {"ok": True, "error": str(e)}, 200
+
     @app.post("/stripe/create-checkout-session")
     def create_checkout_session():
         """Create a Stripe checkout session securely on the server"""
         from pinata import STRIPE_API_BASE, stripe_httpx
 
         json_data = request.get_json(silent=True) or {}
+        
+        # Extract wallet address for minting (optional but recommended)
+        wallet_address = json_data.get("walletAddress")
 
         # Force debug logging to see what's happening
         dbg_stripe(
-            f"🛒 Creating checkout session for user: {json_data.get('userId')}, price: {json_data.get('priceId')}"
+            f"🛒 Creating checkout session for user: {json_data.get('userId')}, "
+            f"wallet: {wallet_address}, price: {json_data.get('priceId')}"
         )
 
         # Accept either explicit priceId or tier to resolve server-side
         if "userId" not in json_data or not ("priceId" in json_data or "tier" in json_data):
             dbg_stripe(f"❌ Missing required fields: {json_data}")
             return {"error": "userId and (priceId or tier) are required."}, 400
+        
+        # Validate wallet address format if provided
+        if wallet_address and not is_valid_eth_address(wallet_address):
+            dbg_stripe(f"❌ Invalid wallet address format: {wallet_address}")
+            return {"error": "Invalid walletAddress format. Must be 0x followed by 40 hex characters."}, 400
 
         try:
             # Resolve/validate price id against server-configured plans
@@ -1838,6 +2263,11 @@ def create_app():
                 "cancel_url": cancel_url,
                 "metadata[user_id]": json_data["userId"],
             }
+            
+            # Store wallet address in metadata for minting on webhook
+            if wallet_address:
+                session_data["metadata[wallet_address]"] = wallet_address
+                dbg_stripe(f"💰 Wallet address will be stored for minting: {wallet_address}")
 
             dbg_stripe(f"📤 Sending request to Stripe (success: {success_url[:50]}...)")
 
@@ -1980,6 +2410,9 @@ def create_app():
         Example: {"walletAddress": "0x...", "tier": "basic", 
                   "successRedirect": "pryvapp://payment/success?session_id={CHECKOUT_SESSION_ID}",
                   "cancelRedirect": "pryvapp://chat"}
+        
+        The walletAddress is used both to derive the userId (hashed) AND stored
+        in Stripe metadata for token minting on subscription events.
         """
         json_data = request.get_json(silent=True) or {}
         wallet_address = json_data.get("walletAddress")
@@ -1990,15 +2423,21 @@ def create_app():
         if not wallet_address:
             return {"error": "walletAddress is required."}, 400
         
-        # Normalize and convert to hashed user ID (same as desktop)
-        wallet_address = wallet_address.lower()
-        user_id = salt_wallet_address(wallet_address)
+        # Validate wallet address format
+        if not is_valid_eth_address(wallet_address):
+            return {"error": "Invalid walletAddress format. Must be 0x followed by 40 hex characters."}, 400
+        
+        # Normalize wallet address (lowercase for consistent hashing)
+        wallet_address_normalized = wallet_address.lower()
+        user_id = salt_wallet_address(wallet_address_normalized)
         
         dbg_stripe(f"🔑 Converted wallet to user_id: {user_id[:16]}...")
         
         # Convert mobile format to server format
+        # Pass BOTH userId (hash) and walletAddress (raw) for minting
         server_request = {
-            "userId": user_id,  # Use hashed user ID, not raw wallet
+            "userId": user_id,  # Hashed user ID for account lookup
+            "walletAddress": wallet_address,  # Raw address for minting (preserve original case)
             "tier": tier
         }
         
@@ -2273,11 +2712,13 @@ def create_app():
                 session = event["data"]["object"]
                 # Support both server-side checkout (metadata.user_id) and pricing table (client_reference_id)
                 user_id = session["metadata"].get("user_id") or session.get("client_reference_id")
+                # Get wallet address for minting (stored in metadata during checkout creation)
+                wallet_address = session["metadata"].get("wallet_address")
 
                 if user_id and session["mode"] == "subscription":
                     dbg_stripe(
                         "💳 Processing completed checkout for subscription",
-                        {"user_id": user_id, "session_id": session["id"]},
+                        {"user_id": user_id, "wallet": wallet_address, "session_id": session["id"]},
                     )
 
                     # Get the subscription ID from the session
@@ -2295,52 +2736,68 @@ def create_app():
                                 try:
                                     from pinata import STRIPE_API_BASE, stripe_httpx
 
+                                    # Also copy wallet_address to subscription metadata
+                                    update_data = {"metadata[user_id]": user_id, "expand[]": "metadata"}
+                                    if wallet_address:
+                                        update_data["metadata[wallet_address]"] = wallet_address
+                                    
                                     stripe_httpx.post(
                                         f"{STRIPE_API_BASE}/subscriptions/{subscription_id}",
-                                        data={"metadata[user_id]": user_id, "expand[]": "metadata"},
+                                        data=update_data,
                                     )
                                 except Exception as _:
                                     pass
 
+                            # Include wallet_address in webhook_data for storage
+                            subscription_details_with_wallet = dict(subscription_details)
+                            if wallet_address:
+                                subscription_details_with_wallet["wallet_address"] = wallet_address
+                            
                             save_user_subscription(
                                 user_id=user_id,
                                 subscription_id=subscription_id,
                                 status=subscription_details["status"],
-                                webhook_data=subscription_details,
+                                webhook_data=subscription_details_with_wallet,
                             )
                             dbg_stripe(
                                 "✅ Subscription immediately saved to IPFS",
                                 {
                                     "user_id": user_id,
                                     "subscription_id": subscription_id,
+                                    "wallet_stored": bool(wallet_address),
                                 },
                             )
                             
                             # Trigger minting for new subscription
                             if is_minting_configured():
-                                try:
-                                    tier = get_tier_from_subscription(subscription_details)
-                                    period_end_seconds = subscription_details.get('current_period_end', 0)
-                                    period_end_ms = period_end_seconds * 1000 if period_end_seconds else 0
+                                if wallet_address:
+                                    try:
+                                        tier = get_tier_from_subscription(subscription_details)
+                                        period_end_seconds = subscription_details.get('current_period_end', 0)
+                                        period_end_ms = period_end_seconds * 1000 if period_end_seconds else 0
 
-                                    result = process_subscription_award(
-                                        wallet_address=user_id,
-                                        tier=tier,
-                                        period_end=period_end_ms,
-                                        subscription_id=subscription_id,
-                                    )
-                                    dbg_stripe("✅ Minting completed", result)
-                                except Exception as e:
-                                    # Log but don't fail webhook
-                                    elog_on_pinata(
-                                        request.path,
-                                        {
-                                            'minting_error': str(e),
-                                            'user_id': user_id,
-                                            'subscription_id': subscription_id,
-                                        },
-                                    )
-                                    dbg_stripe("⚠️ Minting failed", str(e))
+                                        dbg_stripe(f"🎁 Minting to wallet: {wallet_address}")
+                                        result = process_subscription_award(
+                                            wallet_address=wallet_address,  # Use real wallet, not hash
+                                            tier=tier,
+                                            period_end=period_end_ms,
+                                            subscription_id=subscription_id,
+                                        )
+                                        dbg_stripe("✅ Minting completed", result)
+                                    except Exception as e:
+                                        # Log but don't fail webhook
+                                        elog_on_pinata(
+                                            request.path,
+                                            {
+                                                'minting_error': str(e),
+                                                'user_id': user_id,
+                                                'wallet_address': wallet_address,
+                                                'subscription_id': subscription_id,
+                                            },
+                                        )
+                                        dbg_stripe("⚠️ Minting failed", str(e))
+                                else:
+                                    dbg_stripe("⚠️ No wallet_address in metadata, skipping minting")
                             else:
                                 try:
                                     from minting_config import get_tier_nft_config, get_pryv_config
@@ -2571,6 +3028,8 @@ def create_app():
                             subscription_id
                         )
                         user_id = (subscription_details.get("metadata") or {}).get("user_id")
+                        # Get wallet_address from Stripe metadata
+                        wallet_address = (subscription_details.get("metadata") or {}).get("wallet_address")
 
                         if not user_id:
                             try:
@@ -2579,12 +3038,21 @@ def create_app():
                                 user_id = find_user_id_by_subscription_id(subscription_id) or user_id
                             except Exception:
                                 pass
+                        
+                        # If wallet_address not in Stripe metadata, try to get from stored subscription
+                        if not wallet_address and user_id:
+                            try:
+                                stored_sub = get_user_subscription(user_id)
+                                wallet_address = (stored_sub or {}).get("wallet_address")
+                            except Exception:
+                                pass
 
                         if user_id:
                             dbg_stripe(
                                 "💰 Processing successful payment for subscription",
                                 {
                                     "user_id": user_id,
+                                    "wallet": wallet_address,
                                     "subscription_id": subscription_id,
                                 },
                             )
@@ -2601,26 +3069,31 @@ def create_app():
                             
                             # Trigger minting for recurring payment
                             if is_minting_configured():
-                                try:
-                                    tier = get_tier_from_subscription(subscription_details)
-                                    period_end_seconds = subscription_details.get('current_period_end', 0)
-                                    period_end_ms = period_end_seconds * 1000 if period_end_seconds else 0
-                                    
-                                    result = process_subscription_award(
-                                        wallet_address=user_id,
-                                        tier=tier,
-                                        period_end=period_end_ms,
-                                        subscription_id=subscription_id
-                                    )
-                                    dbg_stripe("✅ Minting completed", result)
-                                except Exception as e:
-                                    # Log but don't fail webhook
-                                    elog_on_pinata(request.path, {
-                                        'minting_error': str(e),
-                                        'user_id': user_id,
-                                        'subscription_id': subscription_id
-                                    })
-                                    dbg_stripe("⚠️ Minting failed", str(e))
+                                if wallet_address:
+                                    try:
+                                        tier = get_tier_from_subscription(subscription_details)
+                                        period_end_seconds = subscription_details.get('current_period_end', 0)
+                                        period_end_ms = period_end_seconds * 1000 if period_end_seconds else 0
+                                        
+                                        dbg_stripe(f"🎁 Minting renewal to wallet: {wallet_address}")
+                                        result = process_subscription_award(
+                                            wallet_address=wallet_address,  # Use real wallet, not hash
+                                            tier=tier,
+                                            period_end=period_end_ms,
+                                            subscription_id=subscription_id
+                                        )
+                                        dbg_stripe("✅ Minting completed", result)
+                                    except Exception as e:
+                                        # Log but don't fail webhook
+                                        elog_on_pinata(request.path, {
+                                            'minting_error': str(e),
+                                            'user_id': user_id,
+                                            'wallet_address': wallet_address,
+                                            'subscription_id': subscription_id
+                                        })
+                                        dbg_stripe("⚠️ Minting failed", str(e))
+                                else:
+                                    dbg_stripe("⚠️ No wallet_address found for renewal, skipping minting")
                             else:
                                 try:
                                     from minting_config import get_tier_nft_config, get_pryv_config
@@ -2794,6 +3267,11 @@ def create_app():
     def get_user_stripe_data(user_id):
         """Get complete Stripe data for a user from IPFS."""
         dbg_stripe(f"🔍 Getting user data for: {user_id}")
+
+        # If user_id looks like a wallet address, hash it to match stored subscription format
+        if user_id.startswith("0x") and len(user_id) == 42:
+            user_id = salt_wallet_address(user_id.lower())
+            dbg_stripe(f"🔍 Converted wallet to user_id: {user_id[:16]}...")
 
         try:
             subscription_data = get_user_subscription(user_id)
