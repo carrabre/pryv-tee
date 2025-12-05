@@ -206,7 +206,70 @@ The server now defaults `returnUrl` to `https://pryv.xyz/manage` and validates a
 Typical UI pattern:
 1. On app load, fetch `subscription-status`.
 2. If `has_subscription` is false, show the checkout CTA.
-3. If true, hide checkout and expose the portal button plus plan metadata (maybe call `/stripe/price-details` to show what “Pro” includes).
+3. If true, hide checkout and expose the portal button plus plan metadata (maybe call `/stripe/price-details` to show what "Pro" includes).
+
+## ⚠️ API Polling Best Practices
+
+The backend caches subscription and user data for **10 seconds** to reduce load on the underlying Pinata/IPFS storage. Excessive polling can trigger rate limits.
+
+### Recommended Polling Intervals
+
+| Endpoint | Recommended Interval | Notes |
+|----------|---------------------|-------|
+| `/subscription-status` | **10+ seconds** | Cached server-side; polling faster provides no benefit |
+| `/subscription-details` | **30+ seconds** | Live Stripe call, use sparingly |
+| `/user` | **10+ seconds** | Cached server-side |
+
+### Post-Checkout Polling Pattern
+
+After a successful Stripe checkout, the webhook may take a few seconds to process. Use exponential backoff:
+
+```typescript
+async function pollSubscriptionStatus(
+  userId: string,
+  maxAttempts = 5,
+  initialDelay = 2000
+) {
+  for (let i = 0; i < maxAttempts; i++) {
+    const status = await getSubscriptionStatus(userId)
+    if (status.has_subscription) {
+      return status
+    }
+    // Exponential backoff: 2s, 4s, 8s, 16s, 32s
+    const delay = initialDelay * Math.pow(2, i)
+    await new Promise(r => setTimeout(r, delay))
+  }
+  throw new Error('Subscription not found after checkout')
+}
+```
+
+### Don't Do This ❌
+
+```typescript
+// BAD: Polling every 500ms will overwhelm the API
+setInterval(() => getSubscriptionStatus(userId), 500)
+
+// BAD: Multiple simultaneous status checks
+Promise.all([
+  getSubscriptionStatus(userId),
+  getSubscriptionDetails(userId),
+  getUserData(userId)
+])
+```
+
+### Do This ✅
+
+```typescript
+// GOOD: Single request on page load, cache locally
+const [status, setStatus] = useState(null)
+
+useEffect(() => {
+  getSubscriptionStatus(userId).then(setStatus)
+}, [userId])
+
+// GOOD: Refresh on user action (not timer)
+const handleRefresh = () => getSubscriptionStatus(userId).then(setStatus)
+```
 
 ## Webhooks & local testing
 - Production webhooks hit `POST /stripe/webhook` and store subscriptions via `save_user_subscription`.

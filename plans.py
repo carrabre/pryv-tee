@@ -44,5 +44,35 @@ plans: dict[UserTier, Plan] = {
 }
 
 
+# Apple In-App Purchase product ID to tier mapping
+# These match the product IDs configured in App Store Connect
+# Supports multiple billing periods (weekly, monthly, yearly) for each tier
+APPLE_PRODUCT_TIER_MAP: dict[str, UserTier] = {
+    # Weekly subscriptions
+    "pryv.basic.weekly": "basic",
+    "pryv.pro.weekly": "pro",
+    # Monthly subscriptions (default)
+    "pryv.basic": "basic",
+    "pryv.pro": "pro",
+    # Yearly subscriptions (if added later)
+    "pryv.basic.yearly": "basic",
+    "pryv.pro.yearly": "pro",
+}
+
+
 def get_plan_by_id(plan_id: str):
+    """Get plan by Stripe price ID."""
     return next((plan for plan in plans.values() if plan["plan_id"] == plan_id), None)
+
+
+def get_tier_by_apple_product(product_id: str) -> UserTier:
+    """
+    Get tier by Apple product ID.
+    
+    Args:
+        product_id: Apple product identifier (e.g., "pryv.basic", "pryv.pro")
+        
+    Returns:
+        UserTier ("basic" or "pro"), defaults to "basic" if not found
+    """
+    return APPLE_PRODUCT_TIER_MAP.get(product_id, "basic")

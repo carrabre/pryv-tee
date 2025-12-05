@@ -7,3 +7,18 @@ __pycache__/
 .gitignore
 README.md
 Caddyfile
+
+# Virtual environment (big!)
+venv/
+.venv/
+
+# Test files and outputs
+test_outputs/
+test_data/
+tests/
+
+# Documentation
+docs/
+
+# Development scripts
+scripts/
