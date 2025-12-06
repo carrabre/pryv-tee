@@ -1087,43 +1087,56 @@ def save_user_subscription(
         )
 
         saved_file_id = None
-        if existing_file:
-            # Update existing record
-            saved_file_id = replace_json(
-                subscription_record,
-                form_data={
-                    "network": PNT_NETWORK,
-                    "group_id": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
-                    "keyvalues": json.dumps({"user_id": user_id}),
-                    "name": PNT_STRIPE_SUB_FILE_NAME,
-                },
-                old_file_id=existing_file["id"],
-            )
-        else:
-            # Create new record
-            res_id = save_json(
-                subscription_record,
-                form_data={
-                    "network": PNT_NETWORK,
-                    "group_id": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
-                    "keyvalues": json.dumps({"user_id": user_id}),
-                    "name": PNT_STRIPE_SUB_FILE_NAME,
-                },
-            )
-            try:
-                # save_json returns response; extract id if possible for cleanup
-                saved_file_id = res_id.json()["data"]["id"]
-            except Exception:
-                saved_file_id = None
-
-        # Best-effort cleanup of older duplicates
         try:
-            remove_older_subscription_files(user_id, keep_file_id=saved_file_id)
-        except Exception:
-            pass
+            if existing_file:
+                # Update existing record
+                dbg_stripe(f"📝 Updating existing subscription file: {existing_file['id']}")
+                saved_file_id = replace_json(
+                    subscription_record,
+                    form_data={
+                        "network": PNT_NETWORK,
+                        "group_id": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
+                        "keyvalues": json.dumps({"user_id": user_id}),
+                        "name": PNT_STRIPE_SUB_FILE_NAME,
+                    },
+                    old_file_id=existing_file["id"],
+                )
+                dbg_stripe(f"✅ Subscription updated successfully: file_id={saved_file_id}")
+            else:
+                # Create new record
+                dbg_stripe(f"📝 Creating new subscription file")
+                res_id = save_json(
+                    subscription_record,
+                    form_data={
+                        "network": PNT_NETWORK,
+                        "group_id": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
+                        "keyvalues": json.dumps({"user_id": user_id}),
+                        "name": PNT_STRIPE_SUB_FILE_NAME,
+                    },
+                )
+                try:
+                    # save_json returns response; extract id if possible for cleanup
+                    saved_file_id = res_id.json()["data"]["id"]
+                    dbg_stripe(f"✅ Subscription created successfully: file_id={saved_file_id}")
+                except Exception as e:
+                    dbg_stripe(f"⚠️ Could not extract file_id from save response: {e}")
+                    saved_file_id = None
 
-        # Invalidate cache after successful save
-        _subscription_cache.invalidate(f"subscription:{user_id}")
+            # Best-effort cleanup of older duplicates
+            try:
+                remove_older_subscription_files(user_id, keep_file_id=saved_file_id)
+            except Exception as e:
+                dbg_stripe(f"⚠️ Failed to clean up old subscription files: {e}")
+
+            # Invalidate cache after successful save
+            _subscription_cache.invalidate(f"subscription:{user_id}")
+            dbg_stripe(f"✅ Subscription saved and cache invalidated for user: {user_id[:16]}...")
+            
+        except Exception as e:
+            dbg_stripe(f"❌ CRITICAL: Failed to save subscription to IPFS: {e}")
+            dbg_stripe(f"   User: {user_id[:16]}..., Subscription: {subscription_id}, Status: {status}")
+            # Re-raise to let caller handle the error
+            raise
         
         return subscription_record
 
@@ -1265,7 +1278,23 @@ def check_user_has_active_subscription(user_id: str):
             apple_metadata = user_subscription.get("apple") or {}
             environment = apple_metadata.get("environment", "Production")
             
-            if original_transaction_id:
+            # If stored transaction ID is invalid (e.g., "0"), try to extract from stored JWS
+            if not original_transaction_id or original_transaction_id == "0":
+                last_signed_tx = apple_metadata.get("last_signed_transaction")
+                if last_signed_tx:
+                    try:
+                        from apple_iap import extract_transaction_id_from_jws
+                        extracted_id = extract_transaction_id_from_jws(last_signed_tx)
+                        if extracted_id and extracted_id != "0":
+                            dbg_stripe(f"🔧 Extracted valid transaction ID from stored JWS: {extracted_id}")
+                            original_transaction_id = extracted_id
+                        else:
+                            dbg_stripe(f"⚠️ Cannot refresh: stored transaction ID is invalid and couldn't extract from JWS")
+                    except Exception as e:
+                        dbg_stripe(f"⚠️ Failed to extract transaction ID from stored JWS: {e}")
+            
+            # Only attempt refresh if we have a valid transaction ID
+            if original_transaction_id and original_transaction_id != "0" and len(original_transaction_id) >= 10:
                 try:
                     from apple_iap import fetch_latest_apple_entitlement
                     
@@ -1274,6 +1303,12 @@ def check_user_has_active_subscription(user_id: str):
                     
                     if entitlement:
                         dbg_stripe(f"🍎 Got fresh entitlement: status={entitlement.status}, tier={entitlement.tier}")
+                        
+                        # Preserve important fields from existing subscription
+                        existing_apple_metadata = user_subscription.get("apple") or {}
+                        existing_wallet_address = user_subscription.get("wallet_address")
+                        existing_app_account_token = existing_apple_metadata.get("app_account_token")
+                        
                         save_user_subscription(
                             user_id=user_id,
                             subscription_id=entitlement.subscription_id,
@@ -1284,12 +1319,15 @@ def check_user_has_active_subscription(user_id: str):
                                 "environment": entitlement.environment,
                                 "recent_notification_type": "REFRESH",
                                 "last_signed_transaction": entitlement.raw_signed_transaction,
+                                "app_account_token": existing_app_account_token,  # Preserve from existing
+                                "wallet_address": existing_wallet_address,  # Preserve for minting
                             },
                             provider="apple",
                             original_transaction_id=entitlement.original_transaction_id,
                             tier=entitlement.tier,
                             plan_id=entitlement.product_id,
                         )
+                        dbg_stripe(f"✅ Subscription refreshed and saved with preserved wallet_address: {existing_wallet_address is not None}")
                         # Reload to reflect updated fields
                         user_subscription = get_user_subscription(user_id) or user_subscription
                 except ImportError:
@@ -1356,6 +1394,7 @@ def check_user_has_active_subscription(user_id: str):
         "current_period_end": current_period_end,
         "current_period_start": user_subscription.get("current_period_start"),
         "provider": provider,
+        "updated_at": user_subscription.get("updated_at"),  # Timestamp when subscription was last updated
     }
     
     # Include Apple-specific metadata if present

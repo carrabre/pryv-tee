@@ -1927,6 +1927,11 @@ def create_app():
             - walletAddress: Raw ETH address for token minting (recommended)
             - environment: "Sandbox" or "Production" (default: Production)
             - appAccountToken: UUID for webhook resolution
+        
+        Notes:
+            - Google sign-in users can purchase if they don't have an active Stripe subscription
+            - If walletAddress is not provided, minting will be skipped (subscription still works)
+            - Users with active Stripe subscriptions cannot purchase via Apple IAP (prevents duplicates)
         """
         import os
         from apple_iap import (
@@ -1958,6 +1963,31 @@ def create_app():
         if wallet_address and not is_valid_eth_address(wallet_address):
             dbg_apple(f"❌ Invalid wallet address format: {wallet_address}")
             return {"error": "Invalid walletAddress format. Must be 0x followed by 40 hex characters."}, 400
+        
+        # Check if user already has an active Stripe subscription
+        # If so, prevent Apple IAP purchase to avoid duplicate subscriptions
+        try:
+            from pinata import get_user_subscription
+            existing_subscription = get_user_subscription(user_id)
+            if existing_subscription:
+                existing_provider = existing_subscription.get("provider") or "stripe"
+                existing_status = existing_subscription.get("status")
+                
+                # If user has active Stripe subscription, prevent Apple IAP purchase
+                if existing_provider == "stripe" and existing_status in ["active", "trialing"]:
+                    dbg_apple(f"⚠️ User already has active Stripe subscription (status: {existing_status})")
+                    return {
+                        "error": "You already have an active subscription. Please cancel your existing Stripe subscription before purchasing through Apple.",
+                        "existing_provider": "stripe",
+                        "existing_status": existing_status,
+                    }, 409  # 409 Conflict
+                
+                # If user already has Apple subscription, allow update/restore
+                if existing_provider == "apple":
+                    dbg_apple(f"ℹ️ User already has Apple subscription, allowing update/restore")
+        except Exception as e:
+            dbg_apple(f"⚠️ Error checking existing subscription: {e}")
+            # Continue with verification if check fails (non-blocking)
         
         try:
             # Normalize the signed transaction to an entitlement
@@ -2460,6 +2490,51 @@ def create_app():
         
         try:
             result = create_checkout_session()
+            return result
+        finally:
+            request.get_json = original_json
+
+    @app.post("/api/mobile/create-portal-session")
+    def mobile_create_portal_session():
+        """Mobile-friendly billing portal session creation (accepts walletAddress)
+        
+        Accepts walletAddress instead of userId, converts it internally.
+        Example: {"walletAddress": "0x...", "returnUrl": "pryvapp://settings"}
+        """
+        json_data = request.get_json(silent=True) or {}
+        wallet_address = json_data.get("walletAddress")
+        return_url = json_data.get("returnUrl")
+        
+        dbg_stripe(f"📱 Mobile portal request for wallet: {wallet_address}")
+        
+        if not wallet_address:
+            return {"error": "walletAddress is required."}, 400
+        
+        # Validate wallet address format
+        if not is_valid_eth_address(wallet_address):
+            return {"error": "Invalid walletAddress format. Must be 0x followed by 40 hex characters."}, 400
+        
+        # Normalize wallet address (lowercase for consistent hashing)
+        wallet_address_normalized = wallet_address.lower()
+        user_id = salt_wallet_address(wallet_address_normalized)
+        
+        dbg_stripe(f"🔑 Converted wallet to user_id: {user_id[:16]}...")
+        
+        # Convert mobile format to server format
+        server_request = {
+            "userId": user_id
+        }
+        
+        # Pass through returnUrl if provided
+        if return_url:
+            server_request["returnUrl"] = return_url
+        
+        # Temporarily replace request data
+        original_json = request.get_json
+        request.get_json = lambda silent=True: server_request
+        
+        try:
+            result = create_portal_session()
             return result
         finally:
             request.get_json = original_json
