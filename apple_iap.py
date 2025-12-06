@@ -311,7 +311,40 @@ def verify_jws_and_decode(signed_transaction: str, allow_unsafe_fallback: bool =
     if kid is None:
         dbg_apple(f"❌ CRITICAL: JWS header missing 'kid' field. Full header: {json.dumps(header, indent=2)}")
         dbg_apple(f"❌ This may indicate a malformed transaction or unsupported JWS format")
-        raise ValueError("JWS header missing 'kid' (key ID) field. Transaction cannot be verified. This may indicate a malformed transaction from the client.")
+        dbg_apple(f"❌ Transaction preview (first 200 chars): {signed_transaction[:200]}...")
+        
+        # Check if this might be a restore transaction or old format
+        # Some restore operations might send transactions in different formats
+        if x5c:
+            dbg_apple(f"⚠️ Header has x5c (certificate chain) but no kid - might be legacy format")
+            # Try to use x5c for verification if available (though this is unusual)
+            dbg_apple(f"⚠️ Attempting to handle transaction with x5c but no kid")
+        
+        # Check for common configuration issues
+        dbg_apple(f"🔍 Troubleshooting checklist:")
+        dbg_apple(f"   - Are products configured in App Store Connect?")
+        dbg_apple(f"   - Are products approved and available for purchase?")
+        dbg_apple(f"   - Is the bundle ID correct? (Expected: {APPLE_APP_BUNDLE_ID})")
+        dbg_apple(f"   - Is the client using StoreKit 2 (not StoreKit 1)?")
+        dbg_apple(f"   - Is the environment correct? (Sandbox vs Production)")
+        
+        error_msg = (
+            "JWS header missing 'kid' (key ID) field. Transaction cannot be verified.\n\n"
+            "Common causes:\n"
+            "1. Products not configured/approved in App Store Connect\n"
+            "2. Using StoreKit 1 format instead of StoreKit 2\n"
+            "3. Bundle ID mismatch between app and App Store Connect\n"
+            "4. Products not available in the current environment (Sandbox/Production)\n"
+            "5. Malformed transaction from the client\n"
+            "6. Restore operation using unsupported format\n\n"
+            "Troubleshooting steps:\n"
+            "- Verify products exist and are approved in App Store Connect\n"
+            "- Ensure bundle ID matches: {}\n"
+            "- Check that client is using StoreKit 2 APIs\n"
+            "- Verify environment matches (Sandbox vs Production)\n"
+            "- Check server logs for full transaction header details"
+        ).format(APPLE_APP_BUNDLE_ID or "not configured")
+        raise ValueError(error_msg)
     
     # Check for Xcode sandbox key - this key is local to Xcode and can't be verified server-side
     is_xcode_sandbox = kid == "Apple_Xcode_Key"
@@ -525,6 +558,25 @@ def _get_api_base_url(environment: str = "Production") -> str:
     return APPLE_PRODUCTION_URL
 
 
+def extract_transaction_id_from_jws(signed_transaction: str) -> Optional[str]:
+    """
+    Extract originalTransactionId from a stored JWS without full verification.
+    Useful for recovering transaction IDs from stored transactions.
+    
+    Args:
+        signed_transaction: JWS string
+        
+    Returns:
+        originalTransactionId if found, None otherwise
+    """
+    try:
+        payload = decode_jws_payload_unsafe(signed_transaction)
+        return payload.get("originalTransactionId") or payload.get("transactionId")
+    except Exception as e:
+        dbg_apple(f"⚠️ Failed to extract transaction ID from JWS: {e}")
+        return None
+
+
 def fetch_latest_apple_entitlement(
     original_transaction_id: str,
     environment: str = "Production",
@@ -539,6 +591,11 @@ def fetch_latest_apple_entitlement(
     Returns:
         AppleEntitlement if found, None otherwise
     """
+    # Validate transaction ID - "0" is not a valid Apple transaction ID
+    if not original_transaction_id or original_transaction_id == "0" or len(original_transaction_id) < 10:
+        dbg_apple(f"⚠️ Invalid original_transaction_id: {original_transaction_id}")
+        return None
+    
     if not APPLE_IAP_KEY_ID or not APPLE_IAP_ISSUER_ID or not APPLE_IAP_PRIVATE_KEY:
         dbg_apple("⚠️ App Store Server API credentials not configured")
         return None
