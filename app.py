@@ -2,6 +2,7 @@ import json
 import os
 import re
 import time
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 import shutil
@@ -103,6 +104,186 @@ def check_tesseract():
 
 PROMPT_FETCH_WORKERS = int(os.environ.get("PROMPT_FETCH_WORKERS", "4"))
 PROMPT_FETCH_EXECUTOR = ThreadPoolExecutor(max_workers=PROMPT_FETCH_WORKERS)
+
+# Post-stream executor: used for background persistence so Pinata doesn't block UI readiness.
+PROMPT_POST_WORKERS = int(os.environ.get("PROMPT_POST_WORKERS", "2"))
+PROMPT_POST_EXECUTOR = ThreadPoolExecutor(max_workers=PROMPT_POST_WORKERS)
+
+# In-memory overlay so GET /chat can reflect completed turns immediately after the
+# stream finishes (even if Pinata persistence is still in flight).
+#
+# Keyed by (user_id, chat_id), value is dict of assistant_message_id -> payload.
+_CHAT_OVERLAY_LOCK = threading.Lock()
+_CHAT_OVERLAY: dict[tuple[str, str], dict[str, dict]] = {}
+_CHAT_OVERLAY_TTL_MS = int(os.environ.get("CHAT_OVERLAY_TTL_MS", str(30 * 60 * 1000)))  # 30 minutes
+
+
+def _chat_overlay_cleanup(now_ms: int | None = None) -> None:
+    now_ms = int(now_ms if isinstance(now_ms, int) else now())
+    with _CHAT_OVERLAY_LOCK:
+        dead_keys: list[tuple[str, str]] = []
+        for key, items in _CHAT_OVERLAY.items():
+            # items: {message_id: {"ts": int, "assistant_message": dict}}
+            to_del: list[str] = []
+            for mid, payload in items.items():
+                ts = payload.get("ts")
+                if not isinstance(ts, int) or (now_ms - ts) > _CHAT_OVERLAY_TTL_MS:
+                    to_del.append(mid)
+            for mid in to_del:
+                items.pop(mid, None)
+            if not items:
+                dead_keys.append(key)
+        for key in dead_keys:
+            _CHAT_OVERLAY.pop(key, None)
+
+
+def _chat_overlay_add(user_id: str, chat_id: str, assistant_message: dict) -> None:
+    try:
+        msg_id = assistant_message.get("id")
+        if not isinstance(msg_id, str) or not msg_id:
+            return
+        payload = {"ts": now(), "assistant_message": assistant_message}
+        with _CHAT_OVERLAY_LOCK:
+            bucket = _CHAT_OVERLAY.get((user_id, chat_id))
+            if bucket is None:
+                bucket = {}
+                _CHAT_OVERLAY[(user_id, chat_id)] = bucket
+            bucket[msg_id] = payload
+    except Exception:
+        pass
+
+
+def _chat_overlay_remove(user_id: str, chat_id: str, assistant_message_id: str) -> None:
+    with _CHAT_OVERLAY_LOCK:
+        bucket = _CHAT_OVERLAY.get((user_id, chat_id))
+        if not bucket:
+            return
+        bucket.pop(assistant_message_id, None)
+        if not bucket:
+            _CHAT_OVERLAY.pop((user_id, chat_id), None)
+
+
+def _chat_overlay_list(user_id: str, chat_id: str) -> list[dict]:
+    _chat_overlay_cleanup()
+    with _CHAT_OVERLAY_LOCK:
+        bucket = _CHAT_OVERLAY.get((user_id, chat_id)) or {}
+        # Return messages sorted by created_at if available, else by overlay ts.
+        def _sort_key(item: tuple[str, dict]):
+            payload = item[1] or {}
+            msg = payload.get("assistant_message") or {}
+            ca = msg.get("created_at")
+            if isinstance(ca, int):
+                return ca
+            ts = payload.get("ts")
+            return ts if isinstance(ts, int) else 0
+
+        msgs = []
+        for (_mid, payload) in sorted(bucket.items(), key=_sort_key):
+            am = (payload or {}).get("assistant_message")
+            if isinstance(am, dict):
+                msgs.append(am)
+        return msgs
+
+
+def _persist_assistant_turn_with_retries(
+    user_id: str,
+    chat_id: str,
+    assistant_message: dict,
+    clean_prompt: str | None,
+    pii_parameters: dict | None,
+    max_retries: int = 5,
+    base_delay_s: float = 0.5,
+    max_delay_s: float = 8.0,
+) -> None:
+    """
+    Persist a completed assistant turn to Pinata in the background.
+
+    Implementation notes:
+    - We re-fetch the latest chat at save-time to avoid overwriting newer turns.
+    - On success, remove the overlay entry for this assistant message.
+    - Retries are best-effort and run in the worker thread.
+    """
+    msg_id = assistant_message.get("id") if isinstance(assistant_message, dict) else None
+    if not isinstance(msg_id, str) or not msg_id:
+        return
+
+    attempt = 0
+    last_err: str | None = None
+    while attempt < max_retries:
+        attempt += 1
+        try:
+            (latest_chat, latest_file_id) = get_chat(user_id, chat_id)
+            if not isinstance(latest_chat, dict):
+                latest_chat = {"messages": [], "pii_parameters": {}}
+            msgs = latest_chat.get("messages")
+            if not isinstance(msgs, list):
+                msgs = []
+                latest_chat["messages"] = msgs
+
+            already = False
+            for m in msgs:
+                if isinstance(m, dict) and m.get("id") == msg_id:
+                    already = True
+                    break
+            if not already:
+                msgs.append(assistant_message)
+
+            save_chat(latest_chat, user_id, chat_id, latest_file_id)
+
+            # Verify persistence before clearing overlay (Pinata may be misconfigured or transiently failing).
+            try:
+                (verify_chat, _) = get_chat(user_id, chat_id)
+                vmsgs = verify_chat.get("messages", []) if isinstance(verify_chat, dict) else []
+                found = False
+                if isinstance(vmsgs, list):
+                    for m in vmsgs:
+                        if isinstance(m, dict) and m.get("id") == msg_id:
+                            found = True
+                            break
+                if not found:
+                    raise RuntimeError("assistant message not visible after save_chat")
+            except Exception as e:
+                raise RuntimeError(f"post-save verification failed: {e}")
+
+            # Update chat history (best-effort)
+            try:
+                if isinstance(clean_prompt, str) and clean_prompt and isinstance(pii_parameters, dict):
+                    update_chat_history(
+                        user_id,
+                        chat_id,
+                        clean_context=clean_prompt,
+                        pii_parameters=pii_parameters,
+                    )
+            except Exception as e:
+                dbg("async_update_chat_history_failed", str(e))
+
+            # Success: clear overlay entry
+            _chat_overlay_remove(user_id, chat_id, msg_id)
+            try:
+                dbg("async_chat_persist_ok", {"user_id": user_id[:16], "chat_id": chat_id[:16], "assistantMessageId": msg_id, "attempt": attempt})
+            except Exception:
+                pass
+            return
+        except Exception as e:
+            last_err = str(e)
+            try:
+                dbg("async_chat_persist_failed", {"user_id": user_id[:16], "chat_id": chat_id[:16], "assistantMessageId": msg_id, "attempt": attempt, "error": last_err})
+            except Exception:
+                pass
+            try:
+                # Log to Pinata error log too (best-effort)
+                elog_on_pinata("/prompt", {"error": last_err, "stage": "async_persist", "attempt": attempt, "chat_id": chat_id, "user_id": user_id})
+            except Exception:
+                pass
+            # Backoff then retry
+            delay = min(base_delay_s * (2 ** (attempt - 1)), max_delay_s)
+            time.sleep(delay)
+
+    # Exhausted retries; keep overlay so GET /chat remains consistent for a while.
+    try:
+        dbg("async_chat_persist_gave_up", {"user_id": user_id[:16], "chat_id": chat_id[:16], "assistantMessageId": msg_id, "error": last_err})
+    except Exception:
+        pass
 
 
 def _run_with_app_context(app, func, *args, **kwargs):
@@ -720,6 +901,20 @@ def create_app():
         model_id = json_data["model_id"]
         user_id = json_data["user_id"]
         chat_id = json_data["chat_id"]
+
+        # Backward compatibility: map legacy Gemini 2.5 model IDs to Gemini 3
+        # (we no longer advertise/allowlist Gemini 2.5 in `models.py`).
+        legacy_model_id = None
+        if model_id in ("gemini-2.5-pro", "gemini-2.5-flash"):
+            legacy_model_id = model_id
+            model_id = "gemini-3-pro-preview"
+            try:
+                dbg(
+                    "model_id_legacy_alias",
+                    {"from": legacy_model_id, "to": model_id, "endpoint": "/prompt"},
+                )
+            except Exception:
+                pass
 
         # Parse skipPiiRedaction parameter (frontend-controlled PII redaction toggle)
         # Supports both boolean (skip all) or object format { text?: bool, pdf?: bool, image?: bool }
@@ -1421,6 +1616,7 @@ def create_app():
             # Correlation ID: accept from header or generate
             request_id = request.headers.get("X-Request-Id") or generate_uuid()
             yielded_still_working = False
+            async_chat_persist = os.environ.get("ASYNC_CHAT_PERSIST", "1") == "1"
 
             try:
                 yield json.dumps(
@@ -1504,97 +1700,11 @@ def create_app():
                     elog_on_pinata(request.path, {"error": str(e), "stage": "stream"})
                 except Exception:
                     dbg("elog_on_pinata failed during stream error")
-            finally:
-                # If client disconnected or streaming failed, persist usage (input only) and skip heavy post-stream work
-                if has_user_exited or stream_error is not None:
-                    try:
-                        user["usd_spent_in_period"] += input_price
-                        spent_on_model = user["spent_on_model"].get(model_id, 0)
-                        user["spent_on_model"][model_id] = spent_on_model + input_price
-                        requests_made = user["requests_by_model"].get(model_id, 0)
-                        user["requests_by_model"][model_id] = requests_made + 1
-                        if is_new_period:
-                            user["period_begin_time"] = now()
-                            user["usd_spent_in_period"] = input_price
-                            user["spent_on_model"] = {model_id: input_price}
-                            user["requests_by_model"] = {model_id: 1}
-                        save_user(user, user_id, old_user_file_id)
-                    except Exception as e:
-                        dbg("save_user failed after early termination", e)
-                    # Do not return here; allow final error/complete emission below
-
-                # Make the complete message with PII
-                clean_message = " ".join(assistant_message_parts)
-                message_with_pii = multireplace(
-                    text=clean_message,
-                    rep=pii_parameters,
-                )
-
-                clean_summary = clean_message
-                if len(clean_message) >= MIN_MESSAGE_LENGTH_FOR_SUMMARY:
-                    try:
-                        clean_summary = generate_summary(clean_message)
-                    except Exception as e:
-                        dbg("generate_summary failed", e)
-
-                assistant_message = {
-                    "id": assistant_message_id,
-                    "content": message_with_pii,
-                    "summary": clean_summary,
-                    "model_id": model_id,
-                    "role": "assistant",
-                    "created_at": now(),
-                }
-
-                # Save the new assistant message onto IPFS
-                if not no_save:
-                    t_save_assistant0 = time.time()
-                    try:
-                        chat["messages"].append(assistant_message)
-                        save_chat(
-                            chat,
-                            user_id,
-                            chat_id,
-                            old_chat_file_id,
-                        )
-                    except Exception as e:
-                        dbg("save_chat failed", e)
-                    dbg("/prompt phase", "save_assistant_ms", int((time.time() - t_save_assistant0) * 1000))
-
-                # Make or update a chat history entry
+            # If client disconnected, do not do post-stream work besides persisting spend.
+            if has_user_exited:
                 try:
-                    t_hist0 = time.time()
-                    update_chat_history(
-                        user_id,
-                        chat_id,
-                        clean_context=clean_prompt,
-                        pii_parameters=pii_parameters,
-                    )
-                except Exception as e:
-                    dbg("update_chat_history failed", e)
-                else:
-                    dbg("/prompt phase", "update_history_ms", int((time.time() - t_hist0) * 1000))
-
-                # Calculate price for assistant message
-                try:
-                    if limit_reached_midstream:
-                        output_price = output_price_so_far
-                    else:
-                        output_price = calculate_price_for_text(
-                            message_with_pii,
-                            "output",
-                            model_id,
-                        )
-                except Exception as e:
-                    dbg("output_price calculation failed, defaulting to 0", e)
-                    output_price = 0.0
-                dbg(f"output_price ${output_price:8f}")
-
-                total_price = input_price + output_price
-                dbg("total_price", f"{total_price:8f}")
-
-                # Update user
-                try:
+                    # Charge what was actually streamed (best effort).
+                    total_price = float(input_price) + float(output_price_so_far)
                     user["usd_spent_in_period"] += total_price
                     spent_on_model = user["spent_on_model"].get(model_id, 0)
                     user["spent_on_model"][model_id] = spent_on_model + total_price
@@ -1605,47 +1715,151 @@ def create_app():
                         user["usd_spent_in_period"] = total_price
                         user["spent_on_model"] = {model_id: total_price}
                         user["requests_by_model"] = {model_id: 1}
-
                     save_user(user, user_id, old_user_file_id)
                 except Exception as e:
-                    dbg("save_user failed", e)
+                    dbg("save_user failed after client disconnect", e)
+                return
 
-            if not has_user_exited and stream_error is None:
-                complete_payload = {
-                    "complete": True,
-                    "assistantMessage": assistant_message,
-                    "limitReached": limit_reached_midstream,
-                    "requestId": request_id,
-                }
-                # Attach Gemini metadata on final line when present
+            # If streaming failed, persist spend and emit an error line.
+            if stream_error is not None:
                 try:
-                    model_info = models.get(model_id, {})
-                    if model_info.get("provider") == "google":
-                        gm = get_gemini_metadata(request_id)
-                        if gm:
-                            complete_payload["geminiMetadata"] = gm
-                except Exception:
-                    pass
-                yield json.dumps(
-                    complete_payload
-                ) + "\n"
-            elif stream_error is not None and not has_user_exited:
-                # Emit a final structured error line for the client
+                    total_price = float(input_price) + float(output_price_so_far)
+                    user["usd_spent_in_period"] += total_price
+                    spent_on_model = user["spent_on_model"].get(model_id, 0)
+                    user["spent_on_model"][model_id] = spent_on_model + total_price
+                    requests_made = user["requests_by_model"].get(model_id, 0)
+                    user["requests_by_model"][model_id] = requests_made + 1
+                    if is_new_period:
+                        user["period_begin_time"] = now()
+                        user["usd_spent_in_period"] = total_price
+                        user["spent_on_model"] = {model_id: total_price}
+                        user["requests_by_model"] = {model_id: 1}
+                    save_user(user, user_id, old_user_file_id)
+                except Exception as e:
+                    dbg("save_user failed after stream error", e)
+
                 try:
                     err_code = "OPENAI_STREAM_ERROR"
                     msg = str(stream_error)
-                    # Heuristic mapping for rate-limit/timeouts
                     low = msg.lower()
                     if "rate limit" in low or "429" in low:
                         err_code = "OPENAI_RATE_LIMIT"
                     elif "timeout" in low or "timed out" in low:
                         err_code = "UPSTREAM_TIMEOUT"
-                    yield json.dumps({
-                        "error": {"code": err_code, "message": msg},
-                        "requestId": request_id,
-                    }) + "\n"
+                    yield json.dumps({"error": {"code": err_code, "message": msg}, "requestId": request_id}) + "\n"
                 except Exception:
                     pass
+                return
+
+            # Normal completion (including limitReached midstream).
+            clean_message = " ".join(assistant_message_parts)
+            message_with_pii = multireplace(text=clean_message, rep=pii_parameters)
+
+            clean_summary = clean_message
+            if len(clean_message) >= MIN_MESSAGE_LENGTH_FOR_SUMMARY:
+                try:
+                    clean_summary = generate_summary(clean_message)
+                except Exception as e:
+                    dbg("generate_summary failed", e)
+
+            assistant_message = {
+                "id": assistant_message_id,
+                "content": message_with_pii,
+                "summary": clean_summary,
+                "model_id": model_id,
+                "role": "assistant",
+                "created_at": now(),
+            }
+
+            # Calculate price for assistant message
+            try:
+                if limit_reached_midstream:
+                    output_price = output_price_so_far
+                else:
+                    output_price = calculate_price_for_text(message_with_pii, "output", model_id)
+            except Exception as e:
+                dbg("output_price calculation failed, defaulting to 0", e)
+                output_price = 0.0
+
+            total_price = float(input_price) + float(output_price)
+
+            # Update and persist user spend synchronously (strict enforcement)
+            try:
+                user["usd_spent_in_period"] += total_price
+                spent_on_model = user["spent_on_model"].get(model_id, 0)
+                user["spent_on_model"][model_id] = spent_on_model + total_price
+                requests_made = user["requests_by_model"].get(model_id, 0)
+                user["requests_by_model"][model_id] = requests_made + 1
+                if is_new_period:
+                    user["period_begin_time"] = now()
+                    user["usd_spent_in_period"] = total_price
+                    user["spent_on_model"] = {model_id: total_price}
+                    user["requests_by_model"] = {model_id: 1}
+                save_user(user, user_id, old_user_file_id)
+            except Exception as e:
+                dbg("save_user failed", e)
+
+            # Persist chat/history without blocking the client, while keeping GET /chat consistent.
+            persistence_status = None
+            if no_save:
+                persistence_status = "skipped"
+            else:
+                if async_chat_persist:
+                    persistence_status = "pending"
+                    _chat_overlay_add(user_id, chat_id, assistant_message)
+                    try:
+                        app_ref = current_app._get_current_object()
+                        PROMPT_POST_EXECUTOR.submit(
+                            _run_with_app_context,
+                            app_ref,
+                            _persist_assistant_turn_with_retries,
+                            user_id,
+                            chat_id,
+                            assistant_message,
+                            clean_prompt,
+                            pii_parameters,
+                        )
+                    except Exception as e:
+                        dbg("async_persist_submit_failed", str(e))
+                else:
+                    persistence_status = "saved"
+                    # Sync fallback (legacy)
+                    try:
+                        chat["messages"].append(assistant_message)
+                        save_chat(chat, user_id, chat_id, old_chat_file_id)
+                    except Exception as e:
+                        dbg("save_chat failed", e)
+                    try:
+                        update_chat_history(
+                            user_id,
+                            chat_id,
+                            clean_context=clean_prompt,
+                            pii_parameters=pii_parameters,
+                        )
+                    except Exception as e:
+                        dbg("update_chat_history failed", e)
+
+            complete_payload = {
+                "complete": True,
+                "assistantMessage": assistant_message,
+                "limitReached": limit_reached_midstream,
+                "requestId": request_id,
+            }
+            if persistence_status:
+                complete_payload["persistence"] = {"status": persistence_status}
+
+            # Attach Gemini metadata on final line when present
+            try:
+                model_info = models.get(model_id, {})
+                if model_info.get("provider") == "google":
+                    gm = get_gemini_metadata(request_id)
+                    if gm:
+                        complete_payload["geminiMetadata"] = gm
+            except Exception:
+                pass
+
+            yield json.dumps(complete_payload) + "\n"
+            return
 
         resp = Response(
             stream_with_context(ndjson_response()),
@@ -1696,6 +1910,37 @@ def create_app():
         dbg(f"💬 GET /chat called for user_id={user_id}, chat_id={chat_id}")
         try:
             (chat, _) = get_chat(user_id, chat_id)
+            # Merge any pending in-memory assistant turns so reads are consistent immediately
+            # after stream completion (even if Pinata persistence is still in flight).
+            try:
+                if isinstance(chat, dict) and isinstance(user_id, str) and isinstance(chat_id, str):
+                    overlay_msgs = _chat_overlay_list(user_id, chat_id)
+                    if overlay_msgs:
+                        msgs = chat.get("messages")
+                        if not isinstance(msgs, list):
+                            msgs = []
+                            chat["messages"] = msgs
+                        existing_ids = set()
+                        for m in msgs:
+                            if isinstance(m, dict):
+                                mid = m.get("id")
+                                if isinstance(mid, str):
+                                    existing_ids.add(mid)
+                        appended = 0
+                        for am in overlay_msgs:
+                            mid = am.get("id") if isinstance(am, dict) else None
+                            if isinstance(mid, str) and mid and mid not in existing_ids:
+                                msgs.append(am)
+                                existing_ids.add(mid)
+                                appended += 1
+                            elif isinstance(mid, str) and mid:
+                                # Already persisted; clean overlay opportunistically.
+                                _chat_overlay_remove(user_id, chat_id, mid)
+                        if appended:
+                            dbg("chat_overlay_merged", {"user_id": user_id[:16], "chat_id": chat_id[:16], "appended": appended})
+            except Exception as e:
+                dbg("chat_overlay_merge_failed", str(e))
+
             message_count = len(chat.get("messages", [])) if isinstance(chat, dict) else 0
             dbg(f"💬 GET /chat returning chat with {message_count} messages for user_id={user_id}, chat_id={chat_id}")
             resp = Response(

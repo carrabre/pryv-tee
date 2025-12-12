@@ -134,7 +134,7 @@ const response = await fetch('/prompt', {
   body: JSON.stringify({
     userId: "user_123",
     chatId: "chat_456",
-    modelId: "gpt-5",
+    modelId: "gpt-5.2",
     message: {
       id: "msg_789",
       content: "My email is john@example.com",
@@ -186,7 +186,7 @@ const response = await fetch('/prompt', {
   body: JSON.stringify({
     userId: "user_123",
     chatId: "chat_456",
-    modelId: "gpt-5",
+    modelId: "gpt-5.2",
     message: {
       id: "msg_789",
       content: "Contact: john@example.com, Phone: 555-1234, SSN: 123-45-6789",
@@ -211,7 +211,7 @@ const response = await fetch('/prompt', {
   body: JSON.stringify({
     userId: "user_123",
     chatId: "chat_456",
-    modelId: "gpt-5",
+    modelId: "gpt-5.2",
     message: {
       id: "msg_789",
       content: "Italian user data: Fiscal Code: ABC123..., Aadhaar: 1234...",
@@ -826,7 +826,7 @@ Send a test with PII to ensure default redaction is active:
 const testPayload = {
   userId: "test_user",
   chatId: "test_chat",
-  modelId: "gpt-5",
+  modelId: "gpt-5.2",
   message: {
     id: "test_msg",
     content: "My email is john@example.com and SSN is 123-45-6789",
@@ -854,7 +854,7 @@ Test that redaction can be disabled:
 const testPayload = {
   userId: "test_user",
   chatId: "test_chat",
-  modelId: "gpt-5",
+  modelId: "gpt-5.2",
   message: {
     id: "test_msg",
     content: "My email is john@example.com",
@@ -881,7 +881,7 @@ Test that `piiEntities` parameter works correctly:
 const testPayload = {
   userId: "test_user",
   chatId: "test_chat",
-  modelId: "gpt-5",
+  modelId: "gpt-5.2",
   message: {
     id: "test_msg",
     content: "Contact: john@example.com, Phone: 555-1234, SSN: 123-45-6789",

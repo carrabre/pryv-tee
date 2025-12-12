@@ -26,12 +26,9 @@ This guide explains how to pass images, PDFs, and trigger web search for each AI
 
 | Model ID | Provider | Images | PDFs | Web Search | Notes |
 |----------|----------|--------|------|------------|-------|
-| `gpt-5` | OpenAI | ✅ | ❌* | ✅ | *Use `attachmentIds` for PDFs (not yet available) |
 | `gpt-5.1` | OpenAI | ✅ | ❌* | ✅ | *Use `attachmentIds` for PDFs (not yet available) |
-| `gpt-5-pro` | OpenAI | ✅ | ❌* | ✅ | *Use `attachmentIds` for PDFs (not yet available) |
-| `grok-4` | xAI | ✅ | ✅** | ✅ | **Converts PDFs to images (8 pages max) |
+| `gpt-5.2` | OpenAI | ✅ | ❌* | ✅ | *Use `attachmentIds` for PDFs (not yet available) |
 | `grok-4-1-fast-reasoning` | xAI | ✅ | ✅** | ✅ | **Converts PDFs to images (8 pages max) |
-| `grok-4-fast-reasoning` | xAI | ✅ | ✅** | ✅ | **Converts PDFs to images (8 pages max) |
 | `claude-sonnet-4-5` | Anthropic | ✅ | ✅ | ✅ | Native PDF support (best for PDFs) |
 | `claude-opus-4-5` | Anthropic | ✅ | ✅ | ✅ | Premium reasoning + native PDF support |
 | `gemini-2.5-pro` | Google | ✅ | ❌ | ✅ | Supports URL grounding |
@@ -105,7 +102,7 @@ const response = await fetch('/prompt', {
       role: "user",
       createdAt: Date.now()
     },
-    modelId: "gpt-5",
+    modelId: "gpt-5.2",
     userId: userHash,
     chatId: chatId,
     skipPiiRedaction: true  // Email will NOT be redacted
@@ -152,7 +149,7 @@ const response = await fetch('/prompt', {
       role: "user",
       createdAt: Date.now()
     },
-    modelId: "gpt-5",
+    modelId: "gpt-5.2",
     userId: userHash,
     chatId: chatId,
     skipPiiRedaction: {
@@ -241,7 +238,7 @@ const response = await fetch('/prompt', {
       role: "user",
       createdAt: Date.now()
     },
-    modelId: "gpt-5",
+    modelId: "gpt-5.2",
     userId: userHash,
     chatId: chatId,
     piiEntities: ["CREDIT_CARD", "US_BANK_NUMBER", "IBAN_CODE"]
@@ -283,7 +280,7 @@ const response = await fetch('/prompt', {
       role: "user",
       createdAt: Date.now()
     },
-    modelId: "gpt-5",
+    modelId: "gpt-5.2",
     userId: userHash,
     chatId: chatId,
     pdfs: [{ base64: pdfBase64 }],
@@ -376,7 +373,7 @@ const response = await fetch('/prompt', {
       role: "user",
       createdAt: Date.now()
     },
-    modelId: "gpt-5",
+    modelId: "gpt-5.2",
     userId: userHash,
     chatId: chatId,
     images: [
@@ -460,10 +457,8 @@ const response = await fetch('/prompt', {
 | `gemini-2.5-pro` | ✅ **Native** | Inline base64 | Full PDF analysis (15MB limit) |
 | `gemini-2.5-flash` | ✅ **Native** | Inline base64 | Fast PDF analysis (15MB limit) |
 | `gemini-3-pro-preview` | ✅ **Native** | Inline base64 | Advanced PDF reasoning (15MB limit) |
-| `grok-4` | ✅ Converted | Pages → JPEG images | Quick previews (8 pages) |
 | `grok-4-1-fast-reasoning` | ✅ Converted | Pages → JPEG images | Quick previews (8 pages) |
-| `grok-4-fast-reasoning` | ✅ Converted | Pages → JPEG images | Quick previews (8 pages) |
-| `gpt-5` / `gpt-5.1` / `gpt-5-pro` | ✅ **Native** | Inline base64 | Full PDF analysis |
+| `gpt-5.1` / `gpt-5.2` | ✅ **Native** | Inline base64 | Full PDF analysis |
 
 ### Request Format
 
@@ -475,7 +470,7 @@ interface PDFRequest {
     role: "user";
     createdAt: number;
   };
-  modelId: "claude-sonnet-4-5" | "claude-opus-4-5" | "gemini-2.5-pro" | "gemini-2.5-flash" | "gemini-3-pro-preview" | "grok-4" | "grok-4-1-fast-reasoning" | "grok-4-fast-reasoning" | "gpt-5" | "gpt-5.1" | "gpt-5-pro";
+  modelId: "claude-sonnet-4-5" | "claude-opus-4-5" | "gemini-2.5-pro" | "gemini-2.5-flash" | "gemini-3-pro-preview" | "grok-4-1-fast-reasoning" | "gpt-5.1" | "gpt-5.2";
   userId: string;
   chatId: string;
   pdfs?: Array<{
@@ -518,7 +513,7 @@ interface PDFRequest {
 🤖 **OpenAI PDF Handling**: GPT-5 models support native PDF understanding via inline base64 format:
 - Full document processing with text and image extraction
 - PDFs are converted to OpenAI's file format on the server
-- Works with `gpt-5`, `gpt-5.1`, and `gpt-5-pro`
+- Works with `gpt-5.1` and `gpt-5.2`
 
 ✅ **Claude Recommendation**: For full PDF analysis with native document understanding, use `claude-sonnet-4-5`, Gemini models, or GPT-5 models.
 
@@ -603,7 +598,7 @@ const response = await fetch('/prompt', {
       role: "user",
       createdAt: Date.now()
     },
-    modelId: "grok-4",
+    modelId: "grok-4-1-fast-reasoning",
     userId: userHash,
     chatId: chatId,
     pdfs: [
@@ -625,12 +620,9 @@ const response = await fetch('/prompt', {
 
 | Model | Web Search | Implementation |
 |-------|------------|----------------|
-| `gpt-5` | ✅ | OpenAI Responses API tools |
 | `gpt-5.1` | ✅ | OpenAI Responses API tools |
-| `gpt-5-pro` | ✅ | OpenAI Responses API tools |
-| `grok-4` | ✅ | `web_search` + `x_search` (Twitter/X) |
+| `gpt-5.2` | ✅ | OpenAI Responses API tools |
 | `grok-4-1-fast-reasoning` | ✅ | `web_search` + `x_search` (Twitter/X) |
-| `grok-4-fast-reasoning` | ✅ | `web_search` + `x_search` (Twitter/X) |
 | `claude-sonnet-4-5` | ✅ | Native `web_search_20250305` (max 5 uses) |
 | `gemini-2.5-pro` | ✅ | Google Search grounding + optional URL context |
 | `gemini-2.5-flash` | ✅ | Google Search grounding + optional URL context |
@@ -691,7 +683,7 @@ tools: [{ type: "web_search" }]
 
 ### Provider-Specific Behavior
 
-#### OpenAI (gpt-5 family)
+#### OpenAI (gpt-5.1 / gpt-5.2)
 
 ```typescript
 const response = await fetch('/prompt', {
@@ -704,7 +696,7 @@ const response = await fetch('/prompt', {
       role: "user",
       createdAt: Date.now()
     },
-    modelId: "gpt-5",
+    modelId: "gpt-5.2",
     userId: userHash,
     chatId: chatId,
     tools: ["web_search"]
@@ -719,7 +711,7 @@ const response = await fetch('/prompt', {
 
 ---
 
-#### xAI Grok (grok-4, grok-4-fast-reasoning)
+#### xAI Grok (grok-4-1-fast-reasoning)
 
 ```typescript
 const response = await fetch('/prompt', {
@@ -732,7 +724,7 @@ const response = await fetch('/prompt', {
       role: "user",
       createdAt: Date.now()
     },
-    modelId: "grok-4",
+    modelId: "grok-4-1-fast-reasoning",
     userId: userHash,
     chatId: chatId,
     tools: ["web_search"]
@@ -746,7 +738,7 @@ const response = await fetch('/prompt', {
 - `x_search`: Searches X/Twitter (keyword search, semantic search, user search, thread retrieval)
 - Model autonomously chooses which tool(s) to use
 
-⚠️ **Note**: Grok reasoning models (`grok-4`, `grok-4-1-fast-reasoning`, `grok-4-fast-reasoning`) support server-side web/X search tools.
+⚠️ **Note**: Grok reasoning model `grok-4-1-fast-reasoning` supports server-side web/X search tools.
 
 ---
 
@@ -859,7 +851,7 @@ const metadata = await metadataResponse.json();
 ### Example 1: Image Analysis with Web Search
 
 ```typescript
-// Ask GPT-5 to analyze an image and search for context
+// Ask GPT-5.2 to analyze an image and search for context
 const response = await fetch('/prompt', {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
@@ -870,7 +862,7 @@ const response = await fetch('/prompt', {
       role: "user",
       createdAt: Date.now()
     },
-    modelId: "gpt-5",
+    modelId: "gpt-5.2",
     userId: userHash,
     chatId: chatId,
     images: [
@@ -910,7 +902,7 @@ const response = await fetch('/prompt', {
 ### Example 3: Multi-Image Comparison with Grok
 
 ```typescript
-// Compare multiple images with Grok-4 and web search
+// Compare multiple images with Grok-4.1 and web search
 const response = await fetch('/prompt', {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
@@ -921,7 +913,7 @@ const response = await fetch('/prompt', {
       role: "user",
       createdAt: Date.now()
     },
-    modelId: "grok-4",
+    modelId: "grok-4-1-fast-reasoning",
     userId: userHash,
     chatId: chatId,
     images: [
@@ -1073,7 +1065,7 @@ That keeps the UI responsive and lets the caller show the stop/limit badge as so
 
 | Error Code | HTTP Status | Reason | Solution |
 |------------|-------------|--------|----------|
-| `MODEL_NOT_VISION_CAPABLE` | 400 | Model doesn't support images | Use gpt-5, gpt-5.1, claude-sonnet-4-5, grok-*, or gemini-* |
+| `MODEL_NOT_VISION_CAPABLE` | 400 | Model doesn't support images | Use gpt-5.1, gpt-5.2, claude-sonnet-4-5, grok-4-1-fast-reasoning, or gemini-* |
 | `MODEL_NOT_PDF_CAPABLE` | 400 | Model doesn't support PDFs | Use claude-sonnet-4-5 or grok-* models |
 | `TOO_MANY_IMAGES` | 400 | More than 5 images | Reduce to 5 or fewer images |
 | `TOO_MANY_PDFS` | 400 | More than 3 PDFs | Reduce to 3 or fewer PDFs |
@@ -1114,7 +1106,7 @@ async function safePromptRequest(requestBody: any) {
       switch (errorData.code) {
         case 'MODEL_NOT_VISION_CAPABLE':
           console.error('This model does not support images');
-          // Suggest switching to gpt-5, gpt-5.1, or claude-sonnet-4-5
+          // Suggest switching to gpt-5.1, gpt-5.2, or claude-sonnet-4-5
           break;
           
         case 'MODEL_NOT_PDF_CAPABLE':
@@ -1230,18 +1222,18 @@ function validatePDFRequest(pdfs: Array<{base64: string}>) {
 ### Model Selection Guide
 
 **For image analysis:**
-- **General vision tasks**: `gpt-5`, `gpt-5.1`, `claude-sonnet-4-5`, `gemini-2.5-pro`, or `gemini-3-pro-preview`
+- **General vision tasks**: `gpt-5.1`, `gpt-5.2`, `claude-sonnet-4-5`, `gemini-2.5-pro`, or `gemini-3-pro-preview`
 - **Fast image analysis**: `gemini-2.5-flash`
-- **With X/Twitter search**: `grok-4`, `grok-4-1-fast-reasoning`, or `grok-4-fast-reasoning`
+- **With X/Twitter search**: `grok-4-1-fast-reasoning`
 
 **For PDF analysis:**
 - **Best choice**: `claude-sonnet-4-5` (native PDF support, up to 100 pages)
-- **Quick preview** (≤8 pages): `grok-4`, `grok-4-1-fast-reasoning`, or `grok-4-fast-reasoning`
+- **Quick preview** (≤8 pages): `grok-4-1-fast-reasoning`
 - **OpenAI**: Not yet supported (use file upload API when available)
 
 **For web search:**
-- **General web search**: Grok reasoning models (`grok-4`, `grok-4-1-fast-reasoning`, `grok-4-fast-reasoning`) plus GPT-5/Gemini/Claude
-- **X/Twitter search**: `grok-4`, `grok-4-1-fast-reasoning`, or `grok-4-fast-reasoning` only
+- **General web search**: `grok-4-1-fast-reasoning` plus OpenAI/Gemini/Claude
+- **X/Twitter search**: `grok-4-1-fast-reasoning` only
 - **URL grounding**: `gemini-2.5-pro`, `gemini-2.5-flash`, or `gemini-3-pro-preview`
 
 See the [Gemini 3 Guide](../GEMINI_3_OVERVIEW.md) for advanced configuration options, thought signatures, and media resolution controls for the latest Google model.

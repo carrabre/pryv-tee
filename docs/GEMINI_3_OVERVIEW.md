@@ -1,4 +1,4 @@
-# Gemini 3 Overview
+z# Gemini 3 Overview
 
 Gemini 3 is Google’s most intelligent model family to date, built on state-of-the-art reasoning and designed to master agentic workflows, autonomous coding, and complex multimodal tasks. Gemini 3 Pro uses dynamic (high) thinking by default; constrain the `thinking_level` to `low` when you want lower latency for simpler prompts.
 

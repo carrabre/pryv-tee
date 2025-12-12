@@ -487,8 +487,22 @@ def normalize_from_signed_transaction(
     dbg_apple(f"Decoded transaction payload: {json.dumps(payload, indent=2)[:500]}...")
     
     # Extract transaction fields
-    transaction_id = str(payload.get("transactionId", ""))
-    original_transaction_id = str(payload.get("originalTransactionId", transaction_id))
+    # Prefer Apple's stable transaction identifiers; avoid "0" placeholders from Xcode sandbox
+    transaction_id = str(
+        payload.get("transactionId")
+        or payload.get("webOrderLineItemId")
+        or payload.get("appTransactionId")
+        or ""
+    )
+    original_transaction_id = str(
+        payload.get("originalTransactionId")
+        or payload.get("appTransactionId")
+        or transaction_id
+        or ""
+    )
+    # If Apple sends "0" (seen in Xcode sandbox), fall back to the best available non-zero id
+    if original_transaction_id == "0" and transaction_id and transaction_id != "0":
+        original_transaction_id = transaction_id
     
     # Apple timestamps are in milliseconds
     purchase_date_ms = payload.get("purchaseDate", 0)

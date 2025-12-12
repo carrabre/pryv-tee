@@ -20,8 +20,8 @@ from utils import (
     CONTEXT_TOKEN_BUDGET,
 )
 
-TITLE_MODEL_ID: ModelId = "grok-4-fast-reasoning"  # Restricted set
-SUMMARY_MODEL_ID: ModelId = "gpt-5"  # Restricted set
+TITLE_MODEL_ID: ModelId = "grok-4-1-fast-reasoning"  # Restricted set
+SUMMARY_MODEL_ID: ModelId = "gpt-5.2"  # Restricted set
 
 # Set up the engine, loads the NLP module (spaCy model by default)
 # and other PII recognizers
@@ -396,7 +396,7 @@ def stream_ai_response(
         target_tokens = max(1, CONTEXT_TOKEN_BUDGET - 2000)
         try:
             if models[model_id]["provider"] == "openai":
-                enc = tiktoken.encoding_for_model("gpt-4o" if model_id in ("gpt-5", "gpt-5.1", "gpt-5-pro") else model_id)
+                enc = tiktoken.encoding_for_model("gpt-4o" if model_id in ("gpt-5.1", "gpt-5.2") else model_id)
                 tokens = enc.encode(context)
                 if len(tokens) > target_tokens:
                     tokens = tokens[-target_tokens:]

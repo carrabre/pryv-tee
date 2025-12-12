@@ -504,3 +504,4 @@ Ensure `Dockerfile`, `app.py`, and deployment manifests load these values just l
 
 Following this plan keeps the existing entitlement plumbing intact while adding Apple IAP as a first-class provider with parity to the current Stripe experience.
 
+

@@ -219,11 +219,11 @@ Your implementation also supports web search for:
 ### xAI (Grok)
 - Uses `search_parameters: {"mode": "auto"}`
 - Native xAI Live Search
-- Enabled for `grok-4` and `grok-4-fast-reasoning`
+- Enabled for `grok-4-1-fast-reasoning`
 
 ### OpenAI
 - Uses Responses API tools parameter
-- Enabled for `gpt-5`, `gpt-5.1`, and `gpt-5-pro`
+- Enabled for `gpt-5.1` and `gpt-5.2`
 
 ## Testing
 

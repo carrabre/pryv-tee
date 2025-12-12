@@ -191,12 +191,12 @@ Your implementation also supports web search for:
 - Vision: ✅ Supported (inline_data format)
 
 ### xAI (Grok)
-- Models: `grok-4`, `grok-4-fast-reasoning`
+- Models: `grok-4-1-fast-reasoning`
 - Tool: `search_parameters: {"mode": "auto"}`
 - Status: ✅ Enabled
 
 ### OpenAI
-- Models: `gpt-5`, `gpt-5.1`, `gpt-5-pro`
+- Models: `gpt-5.1`, `gpt-5.2`
 - Tool: Responses API tools parameter
 - Status: ✅ Enabled
 

@@ -3,8 +3,8 @@
 Audience: Frontend teams integrating with Pryv server (no backend access required).
 
 ### Supported models
-- Use `gpt-5`, `gpt-5.1`, or `gpt-5-pro` for prompts that include images.
-- Do not send images with xAI models (`grok-4`, `grok-4-fast-reasoning`, `grok-4-1-fast-reasoning`); the server will reject with `400 { code: "MODEL_NOT_VISION_CAPABLE" }`.
+- Use `gpt-5.1` or `gpt-5.2` for prompts that include images.
+- Do not send images with xAI models (`grok-4-1-fast-reasoning`); the server will reject with `400 { code: "MODEL_NOT_VISION_CAPABLE" }`.
 
 ### Request shape (POST /prompt)
 Send camelCase JSON. The server normalizes it.
@@ -12,7 +12,7 @@ Send camelCase JSON. The server normalizes it.
 ```json
 {
   "message": {"id": "uuid", "content": "Describe this", "role": "user", "createdAt": 1730000000000},
-  "modelId": "gpt-5",
+  "modelId": "gpt-5.2",
   "userId": "user-hash",
   "chatId": "chat-uuid",
   "images": [
@@ -31,7 +31,7 @@ Send camelCase JSON. The server normalizes it.
 ### Choosing a model
 ```ts
 const wantsVision = (body.images?.length ?? 0) > 0;
-const modelId = wantsVision ? 'gpt-5.1' : 'grok-4-fast-reasoning';
+const modelId = wantsVision ? 'gpt-5.2' : 'grok-4-1-fast-reasoning';
 await streamPrompt(baseUrl, { ...body, modelId });
 ```
 
@@ -53,7 +53,7 @@ Your parser should handle these line by line:
 
 ### Error codes you may see
 - Validation
-  - `MODEL_NOT_VISION_CAPABLE`: Use `gpt-5`, `gpt-5.1`, or `gpt-5-pro` for images.
+  - `MODEL_NOT_VISION_CAPABLE`: Use `gpt-5.1` or `gpt-5.2` for images.
   - `TOO_MANY_IMAGES`: Max 5 images.
   - `MISSING_IMAGE_URL`, `INVALID_IMAGE_ITEM`, `INVALID_IMAGE_DETAIL`.
   - `UNSUPPORTED_IMAGE_URL_SCHEME`: Only `data:` or `https:`.
@@ -91,7 +91,7 @@ export function estimateDataUriBytes(dataUri: string): number {
 
 export function pickModelId(images?: Array<{ url: string }>): string {
   const hasImages = !!images && images.length > 0;
-  return hasImages ? 'gpt-5.1' : 'grok-4-fast-reasoning';
+  return hasImages ? 'gpt-5.2' : 'grok-4-1-fast-reasoning';
 }
 ```
 
@@ -101,7 +101,7 @@ curl -N -H 'Content-Type: application/json' -X POST \
   "$BASE_URL/prompt" \
   -d '{
     "message": {"id": "123", "content": "Describe this", "role": "user", "createdAt": 1730000000000},
-    "modelId": "gpt-5",
+    "modelId": "gpt-5.2",
     "userId": "user-abc12345",
     "chatId": "chat-abc12345",
     "images": [{"url": "data:image/png;base64,AAAA..."}]

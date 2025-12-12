@@ -84,6 +84,55 @@ _user_cache = TTLCache(ttl_seconds=10, max_size=200)
 _chat_history_cache = TTLCache(ttl_seconds=5, max_size=100)
 
 
+def _normalize_user_hash(user_id: str) -> str:
+    """
+    Normalize any user identifier to the stored user hash.
+    
+    Accepts either a raw wallet address (0x...) or an already-salted user hash.
+    Wallet addresses are salted once; pre-hashed values are returned unchanged.
+    """
+    try:
+        if isinstance(user_id, str) and user_id.startswith("0x") and len(user_id) == 42:
+            return salt_wallet_address(user_id.lower())
+    except Exception:
+        pass
+    return user_id
+
+
+def _sync_user_tier_with_subscription(user_id: str, subscription_result: dict):
+    """Keep the user document tier aligned with the latest subscription entitlement."""
+    try:
+        user_hash = _normalize_user_hash(user_id)
+        (user, old_user_file_id) = get_user(user_hash)
+
+        has_subscription = bool(subscription_result.get("has_subscription"))
+        desired_tier = subscription_result.get("tier") if has_subscription else "free"
+        desired_tier = desired_tier or "free"
+
+        if has_subscription:
+            if user.get("tier") != desired_tier:
+                user["tier"] = desired_tier
+                # Ensure period tracking exists; keep existing usage to avoid erasing history
+                if not user.get("period_begin_time"):
+                    user["period_begin_time"] = now()
+                save_user(user, user_hash, old_user_file_id)
+        else:
+            if user.get("tier") != "free":
+                defaults = create_new_user()
+                user.update(
+                    {
+                        "tier": "free",
+                        "usd_spent_in_period": defaults["usd_spent_in_period"],
+                        "period_begin_time": defaults["period_begin_time"],
+                        "spent_on_model": defaults["spent_on_model"],
+                        "requests_by_model": defaults["requests_by_model"],
+                    }
+                )
+                save_user(user, user_hash, old_user_file_id)
+    except Exception as e:
+        dbg_stripe(f"⚠️ Failed to sync user tier with subscription: {e}")
+
+
 def retry_with_backoff(max_retries: int = 3, base_delay: float = 0.5, max_delay: float = 5.0):
     """
     Decorator for retrying functions with exponential backoff.
@@ -376,6 +425,12 @@ def get_chat(user_id: str, chat_id: str) -> tuple[Chat, str | None]:
 
     dbg(f"💬 get_chat: Looking up chat for user_id={user_id}, chat_id={chat_id}")
 
+    # Ensure Pinata group configuration is present before making the request
+    if not current_app.config.get("PNT_CHATS_GROUP_ID"):
+        if not ensure_pinata_groups_initialized():
+            dbg("Pinata not configured; returning empty chat from get_chat")
+            return ({"messages": [], "pii_parameters": {}}, None)
+
     res = pinata_httpx.get(
         f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
         params={
@@ -420,6 +475,11 @@ def delete_chat(user_id: str, chat_id: str):
         or len(chat_id) < MIN_UUID_LENGTH
     ):
         raise ValueError("Invalid parameters.")
+
+    if not current_app.config.get("PNT_CHATS_GROUP_ID"):
+        if not ensure_pinata_groups_initialized():
+            dbg("Pinata not configured; skipping delete_chat")
+            return
 
     # Get all files associated with chat
     get_res = pinata_httpx.get(
@@ -788,6 +848,9 @@ def save_user_subscription(
     if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
         raise ValueError("Invalid user_id")
 
+    # Normalize wallet addresses to the stored user hash to avoid double-salting
+    user_id = _normalize_user_hash(user_id)
+
     # Validate subscription_id based on provider
     if provider == "stripe":
         if not isinstance(subscription_id, str) or not subscription_id.startswith("sub_"):
@@ -857,7 +920,7 @@ def save_user_subscription(
             if plan_id:
                 subscription_record["plan_id"] = plan_id
 
-        user_hash = salt_wallet_address(user_id)
+        user_hash = _normalize_user_hash(user_id)
         (user, old_user_file_id) = get_user(user_hash)
 
         # Add webhook data if provided
@@ -992,6 +1055,41 @@ def save_user_subscription(
             
             # Handle Apple-specific metadata
             if provider == "apple":
+                # If the client passed an invalid original_transaction_id, try to recover it
+                if (not original_transaction_id or original_transaction_id == "0") and webhook_data.get("last_signed_transaction"):
+                    try:
+                        from apple_iap import extract_transaction_id_from_jws
+                        recovered_tx_id = extract_transaction_id_from_jws(webhook_data["last_signed_transaction"])
+                        if recovered_tx_id:
+                            original_transaction_id = recovered_tx_id
+                            subscription_record["original_transaction_id"] = recovered_tx_id
+                    except Exception:
+                        pass
+
+                # If we have a signed transaction, re-derive product/tier from the payload to avoid client mismatch
+                if webhook_data.get("last_signed_transaction"):
+                    try:
+                        from apple_iap import normalize_from_signed_transaction
+                        normalized = normalize_from_signed_transaction(
+                            webhook_data["last_signed_transaction"],
+                            product_id=plan_id or extracted_plan_id or tier or "",
+                            environment=webhook_data.get("environment", "Production"),
+                        )
+                        # Trust payload for product/tier
+                        subscription_record["plan_id"] = normalized.product_id
+                        subscription_record["tier"] = normalized.tier
+                        subscription_record["subscription_id"] = normalized.subscription_id
+                        subscription_record["original_transaction_id"] = normalized.original_transaction_id
+                        extracted_plan_id = normalized.product_id
+                        current_tier = normalized.tier
+                        # Update period bounds if missing
+                        if not subscription_record.get("current_period_start"):
+                            subscription_record["current_period_start"] = normalized.current_period_start_ms
+                        if not subscription_record.get("current_period_end"):
+                            subscription_record["current_period_end"] = normalized.current_period_end_ms
+                    except Exception as e:
+                        dbg_stripe(f"⚠️ Failed to re-normalize Apple transaction: {e}")
+
                 apple_metadata = {
                     "environment": webhook_data.get("environment"),
                     "recent_notification_type": webhook_data.get("recent_notification_type"),
@@ -1229,6 +1327,9 @@ def check_user_has_active_subscription(user_id: str):
     metadata and refreshes stale Apple subscriptions from App Store Server API.
     """
 
+    # Normalize wallet inputs to stored hash format to keep lookups consistent
+    user_id = _normalize_user_hash(user_id)
+
     if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
         dbg_stripe(f"❌ Invalid user_id validation failed")
         raise ValueError("Invalid user_id")
@@ -1249,6 +1350,45 @@ def check_user_has_active_subscription(user_id: str):
         need_periods = not user_subscription.get("current_period_end") or not user_subscription.get("current_period_start")
         subscription_id = user_subscription.get("subscription_id")
         
+        # Attempt to recover a missing/invalid Apple original_transaction_id from stored JWS
+        if provider == "apple":
+            original_transaction_id = user_subscription.get("original_transaction_id")
+            if (not original_transaction_id) or original_transaction_id == "0" or len(str(original_transaction_id)) < 10:
+                try:
+                    stored_apple = user_subscription.get("apple") or {}
+                    last_signed_tx = stored_apple.get("last_signed_transaction")
+                    if last_signed_tx:
+                        from apple_iap import extract_transaction_id_from_jws, normalize_from_signed_transaction
+                        recovered = extract_transaction_id_from_jws(last_signed_tx)
+                        if recovered:
+                            dbg_stripe(f"🔧 Recovered original_transaction_id from stored JWS: {recovered}")
+                            environment = stored_apple.get("environment", "Production")
+                            normalized = normalize_from_signed_transaction(last_signed_tx, product_id=user_subscription.get("plan_id") or "", environment=environment)
+                            # Persist recovered identifiers and normalized tier/plan
+                            save_user_subscription(
+                                user_id=user_id,
+                                subscription_id=normalized.subscription_id or subscription_id or "apple",
+                                status=normalized.status,
+                                webhook_data={
+                                    "current_period_start": normalized.current_period_start_ms,
+                                    "current_period_end": normalized.current_period_end_ms,
+                                    "environment": environment,
+                                    "recent_notification_type": "RECOVERED",
+                                    "last_signed_transaction": last_signed_tx,
+                                    "app_account_token": stored_apple.get("app_account_token"),
+                                    "wallet_address": user_subscription.get("wallet_address"),
+                                },
+                                provider="apple",
+                                original_transaction_id=recovered,
+                                tier=normalized.tier,
+                                plan_id=normalized.product_id,
+                            )
+                            # Reload to use the repaired record
+                            user_subscription = get_user_subscription(user_id) or user_subscription
+                            subscription_id = user_subscription.get("subscription_id")
+                except Exception as e:
+                    dbg_stripe(f"⚠️ Failed to recover Apple transaction id from stored JWS: {e}")
+
         # Check if Apple subscription data is stale (>6 hours old)
         is_stale = False
         if provider == "apple":
@@ -1406,6 +1546,10 @@ def check_user_has_active_subscription(user_id: str):
         }
 
     dbg_stripe(f"✅ Final subscription check result: {result}")
+
+    # Keep user.tier aligned with subscription entitlement to avoid client mismatches
+    _sync_user_tier_with_subscription(user_id, result)
+
     return result
 
 
@@ -1425,6 +1569,9 @@ def remove_user_subscription(user_id: str):
     if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
         raise ValueError("Invalid user_id")
 
+    # Normalize wallet input to stored hash format
+    user_id = _normalize_user_hash(user_id)
+
     file = get_user_subscription_file(user_id)
 
     if file:
@@ -1435,7 +1582,7 @@ def remove_user_subscription(user_id: str):
 
     # Update user data
     #
-    user_hash = salt_wallet_address(user_id)
+    user_hash = _normalize_user_hash(user_id)
     (user, old_user_file_id) = get_user(user_hash)
 
     user_defaults = create_new_user()
@@ -1985,12 +2132,29 @@ def save_json(json_data: dict, form_data: dict):
 
 def replace_json(json_data: dict, form_data: dict, old_file_id: str = None):
     save_file_id = None
+    save_res_ok = False
 
     # Upload the new JSON
     if json_data:  # Upload only non-empty JSONs
         t0 = time.time()
         save_res = save_json(json_data=json_data, form_data=form_data)
-        save_file_id: str = save_res.json()["data"]["id"]
+        try:
+            save_json_body = save_res.json()
+        except Exception as e:
+            dbg(f"❌ Failed to parse save_json response: {e}")
+            save_json_body = {}
+
+        if save_res.status_code != 200:
+            dbg(f"❌ save_json failed", {"status": save_res.status_code, "body": save_json_body})
+            return old_file_id  # Gracefully fall back without deleting previous file
+
+        save_data = save_json_body.get("data") if isinstance(save_json_body, dict) else None
+        if not save_data or "id" not in save_data:
+            dbg(f"⚠️ Unexpected save_json response structure", {"body": save_json_body})
+            return old_file_id  # Avoid crashing on unexpected structure
+
+        save_file_id = save_data["id"]
+        save_res_ok = True
         dbg(f"Save new json", save_res.status_code)
         try:
             dbg("pinata.replace_upload_ms", int((time.time() - t0) * 1000))
@@ -2004,7 +2168,7 @@ def replace_json(json_data: dict, form_data: dict, old_file_id: str = None):
         return save_file_id
 
     # Delete the old JSON
-    if (not json_data or save_res.status_code == 200) and old_file_id:
+    if (not json_data or save_res_ok) and old_file_id:
         tdel0 = time.time()
         delete_res = pinata_httpx.delete(
             f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{old_file_id}"
