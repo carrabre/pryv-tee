@@ -67,7 +67,7 @@ class Model(TypedDict):
 **Update model definitions:**
 ```python
 models: dict[ModelId, Model] = {
-    "gpt-5": {
+    "gpt-5.2": {
         # ... existing fields ...
         "capabilities": ["text", "vision", "tools"],
         "supports_web_search": True,
@@ -2537,7 +2537,7 @@ export const StructuredQuery: React.FC<StructuredQueryProps> = ({
     "role": "user",
     "createdAt": 1234567890
   },
-  "modelId": "gpt-5",
+  "modelId": "gpt-5.2",
   "userId": "user-hash",
   "chatId": "chat-uuid",
   "context": "optional-string",
@@ -2672,7 +2672,7 @@ Response:
 {
   "prompt": "Extract key information from this text: ...",
   "userId": "user-hash",
-  "modelId": "gpt-5",
+  "modelId": "gpt-5.2",
   "schema": {
     "name": "DataExtraction",
     "schema": {

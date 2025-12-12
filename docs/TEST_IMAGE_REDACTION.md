@@ -218,7 +218,7 @@ data_url = f"data:image/png;base64,{b64}"
 payload = {
     "userId": "test_user_id_12345",
     "chatId": "test_chat_id_67890",
-    "modelId": "gpt-5",  # or grok-4-fast-reasoning, claude-sonnet-4-5, gemini-2.5-pro
+    "modelId": "gpt-5.2",  # or grok-4-1-fast-reasoning, claude-sonnet-4-5, gemini-2.5-pro
     "message": {
         "id": "test_msg_id",
         "content": "What text do you see in this image?",
@@ -278,7 +278,7 @@ test_image_url = "https://via.placeholder.com/800x400.png?text=Email:test@exampl
 payload = {
     "userId": "test_user_id_12345",
     "chatId": "test_chat_id_67890",
-    "modelId": "gpt-5",
+    "modelId": "gpt-5.2",
     "message": {
         "id": "test_msg_id",
         "content": "What do you see in this image?",
@@ -344,8 +344,8 @@ b64 = base64.b64encode(buf.getvalue()).decode('ascii')
 data_url = f"data:image/png;base64,{b64}"
 
 providers = [
-    "gpt-5",              # OpenAI
-    "grok-4-fast-reasoning",  # xAI
+    "gpt-5.2",              # OpenAI
+    "grok-4-1-fast-reasoning",  # xAI
     "claude-sonnet-4-5",  # Anthropic
     "gemini-2.5-pro"      # Google Gemini
 ]
@@ -407,7 +407,7 @@ invalid_data_url = "data:image/png;base64,INVALID_BASE64_DATA!!!"
 payload = {
     "userId": "test_user_id_12345",
     "chatId": "test_chat_id_67890",
-    "modelId": "gpt-5",
+    "modelId": "gpt-5.2",
     "message": {
         "id": "test_msg_id",
         "content": "What do you see?",

@@ -44,7 +44,7 @@ def test_data_url():
     payload = {
         "userId": "test_user_redaction_12345",
         "chatId": "test_chat_redaction_67890",
-        "modelId": "gpt-5",
+        "modelId": "gpt-5.2",
         "message": {
             "id": "test_msg_redaction",
             "content": "What email address do you see in this image?",
@@ -112,11 +112,10 @@ def test_all_providers():
     data_url = create_test_image_with_pii()
     
     providers = [
-        ("gpt-5", "OpenAI"),
         ("gpt-5.1", "OpenAI GPT 5.1"),
-        ("grok-4-fast-reasoning", "xAI Grok 4 Fast Reasoning"),
+        ("gpt-5.2", "OpenAI GPT 5.2"),
+        ("grok-4-1-fast-reasoning", "xAI Grok 4.1 Fast Reasoning"),
         ("claude-sonnet-4-5", "Anthropic"),
-        ("gemini-2.5-pro", "Google Gemini"),
         ("gemini-3-pro-preview", "Google Gemini 3 Pro")
     ]
     
@@ -158,6 +157,38 @@ def test_all_providers():
             print(f"  ❌ {provider_name}: Error - {e}")
             results[provider_name] = False
     
+    # Backward compatibility: legacy Gemini 2.5 model IDs should still work by aliasing to Gemini 3.
+    print("\nTesting Google Gemini (legacy alias) (gemini-2.5-pro -> gemini-3-pro-preview)...")
+    legacy_payload = {
+        "userId": "test_user_multi",
+        "chatId": "test_chat_gemini_2_5_alias",
+        "modelId": "gemini-2.5-pro",
+        "message": {
+            "id": "test_msg_gemini_2_5_alias",
+            "content": "What text do you see?",
+            "role": "user",
+            "createdAt": int(time.time() * 1000)
+        },
+        "images": [{"url": data_url, "detail": "auto"}]
+    }
+    try:
+        legacy_response = requests.post(
+            f"{BASE_URL}/prompt",
+            json=legacy_payload,
+            headers={"Content-Type": "application/json"},
+            stream=True,
+            timeout=30
+        )
+        if legacy_response.status_code == 200:
+            print("  ✅ Legacy Gemini 2.5 modelId accepted (aliased to Gemini 3)")
+            results["Google Gemini (legacy alias)"] = True
+        else:
+            print(f"  ❌ Legacy Gemini 2.5 modelId failed ({legacy_response.status_code})")
+            results["Google Gemini (legacy alias)"] = False
+    except Exception as e:
+        print(f"  ❌ Legacy Gemini 2.5 modelId error - {e}")
+        results["Google Gemini (legacy alias)"] = False
+
     print("\n" + "=" * 60)
     print("SUMMARY:")
     print("=" * 60)

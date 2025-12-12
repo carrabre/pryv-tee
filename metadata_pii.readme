@@ -1,0 +1,41 @@
+# Metadata PII Controls
+
+Audience: reviewers needing to know how metadata PII (IP, forwarded IP headers, UA/device, geo, timestamps, request IDs, wallet IDs) is kept away from API surfaces and upstream providers.
+
+## Where metadata can enter
+- External surface: Flask app in `app.py` (mounted by `wsgi.py`; local `run_local.py`), reverse-proxied by Caddy.
+- Main path: `POST /prompt` (chat/inference). Other routes: chat CRUD (`/chat`, `/chat-history`), Stripe/Apple webhooks and portal/create session, user hash (`/user-hash`), prompt metadata (`/prompt/metadata`).
+- Rate limit helper reads IP from `request.environ[HTTP_X_FORWARDED_FOR|REMOTE_ADDR]` but does not persist it.
+
+## Metadata PII protections
+- **CORS allowlist**: `create_app()` restricts origins to pryv.{xyz,ai}, hostedapp.work, localhost; rejects others and mirrors Origin only when allowed.
+- **Request size cap**: 40 MiB limit prevents oversized payloads with hidden metadata.
+- **Header handling (inbound)**: code does not log request headers; only pulls `Origin` for CORS and `X-Request-Id` for response plumbing. No storage of UA/Referer/IP.
+- **IP handling**: used transiently for rate limiting; never written to Pinata/IPFS or logs (only dbg if enabled). Loopback normalized to real IP but still ephemeral.
+- **User identifiers**: wallet addresses salted via `salt_wallet_address` before storage/use in Pinata (`user_id`, chat keys); avoids raw addresses in persistence.
+- **Prompt PII redaction**: text/image/PDF redaction includes `IP_ADDRESS`, `LOCATION`, URLs, timestamps/dates and custom recognizers; JSON mode anonymizes string leaves when enabled. Skip is gated by `no_pii_redaction`/`skip_pii_*` (false by default).
+- **Media metadata stripping**: PDF path scrubs doc metadata, embeds, JS, form fields (`scrub_pdf_metadata`); images are re-encoded after redaction.
+- **Outbound transport hardening**: `SecureHTTPXClient` / `SecureHTTPSession` strip tracking headers (`Cookie`, `Referer`, `X-Forwarded-For`, `X-Real-IP`, etc.), disable cookies, set privacy headers (DNT, Sec-GPC), and enforce TLS with limited retries. This applies to OpenAI/Anthropic/Gemini calls and other HTTP fetches.
+- **Proxy guidance**: `docs/guides/network-hardening-playbook.md` documents nginx header scrubbing (clearing Cookie, Set-Cookie, User-Agent override, Accept-Language empty, hide Alt-Svc) for the TEE proxy layer.
+- **Prompt metadata endpoint**: `/prompt/metadata` returns cached Gemini model metadata only (no user/IP data), TTL 10 minutes.
+- **Stripe/Apple**: webhook verification uses shared secrets and does not log request headers; Apple/Stripe metadata stored in subscription records is business data (tier/env/ids) and not network metadata.
+
+## Storage posture
+- Chats/messages saved via Pinata contain placeholderized text and redacted media only; `pii_parameters` may hold placeholder→original maps but no network metadata.
+- No code path writes request headers, IPs, or UAs to persistence.
+
+## Config & env controls
+- PII: `PII_SCORE_THRESHOLD`, `PII_ENTITIES`, `PII_IMAGE_REDACTION`, `PII_JSON_MODE` (server-side redaction defaults on/aggressive).
+- Transport: privacy headers baked into `SecureHTTPXClient`/`SecureHTTPSession`; Caddyfile is pass-through (header scrubbing expected in TEE proxy per playbook).
+
+## Identified gaps / risks
+- Inbound IP and any proxy-added headers are accepted for rate limiting; if upstream infra logs requests before Flask, those logs could contain IP/UA. Mitigation: ensure edge/TEE proxy applies playbook header stripping and log minimization.
+- User-Agent/Referer from clients are not explicitly cleared at ingress; rely on proxy scrubbing to prevent passthrough to upstream logs/backends.
+- `no_pii_redaction`/`skip_pii_*` flags allow bypass; ensure they remain internal-only and not exposed to untrusted clients.
+
+## Recommendations
+- Enforce playbook header scrubbing in the deployed proxy (clear X-Forwarded-For/Real-IP, Referer, Cookie; override UA) and disable request logging or redact IPs at that layer.
+- Add a Flask before-request shim to explicitly drop tracking headers from `request.headers` copy if future code tries to log/forward them.
+- Consider rate-limiting via hashed IP (short-lived) to avoid retaining raw IP even transiently in memory or potential debug logs.
+- Keep `no_pii_redaction` off for all untrusted callers; monitor usage.
+

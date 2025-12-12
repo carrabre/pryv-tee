@@ -2,7 +2,7 @@
 
 ## ✅ Implementation Complete
 
-Grok models (grok-4 and grok-4-fast-reasoning) now use xAI's **Responses API** with separate `web_search` and `x_search` tools, exactly as shown in official xAI documentation.
+Grok model `grok-4-1-fast-reasoning` now uses xAI's **Responses API** with separate `web_search` and `x_search` tools, exactly as shown in official xAI documentation.
 
 ## What Changed
 
@@ -44,9 +44,7 @@ response_text = getattr(response, "output_text", None) or ""
 
 ### 3. `models.py` - Documentation
 Added comments clarifying which models support Responses API search tools:
-- ✅ `grok-4` - Supports `web_search` + `x_search` via Responses API
 - ✅ `grok-4-1-fast-reasoning` - Supports `web_search` + `x_search` via Responses API
-- ✅ `grok-4-fast-reasoning` - Supports `web_search` + `x_search` via Responses API
 
 ## How It Works
 
@@ -56,7 +54,7 @@ When the search flag is enabled:
 ```json
 {
   "message": "What are the latest posts from @elonmusk about xAI?",
-  "model": "grok-4",
+  "model": "grok-4-1-fast-reasoning",
   "tools": ["web_search"]
 }
 ```
@@ -79,9 +77,7 @@ When the search flag is enabled:
 ## Supported Models
 
 ### With Search Tools:
-- **grok-4** - Reasoning model with `web_search` + `x_search` (Responses API)
 - **grok-4-1-fast-reasoning** - Reasoning model with `web_search` + `x_search` (Responses API)
-- **grok-4-fast-reasoning** - Fast reasoning model with `web_search` + `x_search` (Responses API)
 
 ## Testing
 
@@ -92,7 +88,7 @@ curl -X POST http://localhost:5000/api/prompt \
   -H "Authorization: Bearer YOUR_TOKEN" \
   -d '{
     "message": "What are the latest developments in AI?",
-    "model": "grok-4",
+    "model": "grok-4-1-fast-reasoning",
     "tools": ["web_search"]
   }'
 ```
@@ -104,7 +100,7 @@ curl -X POST http://localhost:5000/api/prompt \
   -H "Authorization: Bearer YOUR_TOKEN" \
   -d '{
     "message": "What are @elonmusk recent tweets about xAI?",
-    "model": "grok-4",
+    "model": "grok-4-1-fast-reasoning",
     "tools": ["web_search"]
   }'
 ```
@@ -131,7 +127,7 @@ This implementation uses **xAI's Responses API** (`ai.responses`) which:
 **Example from xAI docs:**
 ```python
 payload = {
-    "model": "grok-4-fast",
+    "model": "grok-4-1-fast-reasoning",
     "input": [{"role": "user", "content": "What are the latest updates from xAI?"}],
     "tools": [
         {"type": "web_search"},
@@ -162,7 +158,7 @@ See the [xAI Search Tools Documentation](https://docs.x.ai/docs/guides/search) f
 
 ### Search not working?
 1. **Check API Key:** Ensure `XAI_API_KEY` environment variable is set
-2. **Verify Model:** Only grok-4 and grok-4-fast-reasoning support search
+2. **Verify Model:** Only `grok-4-1-fast-reasoning` supports search
 3. **Check Request Format:** Tools must be an array: `["web_search"]`
 
 ### X Search not returning results?

@@ -8,18 +8,13 @@ CLAUDE_API_KEY = os.environ.get("CLAUDE_API_KEY")
 GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY")
 
 ModelId = Literal[
-    "gpt-5",
-    "gpt-5-pro",
     "gpt-5.1",
-    "grok-4",
+    "gpt-5.2",
     "grok-4-1-fast-reasoning",
-    "grok-4-fast-reasoning",
     # Anthropic identifiers
     "claude-sonnet-4-5",
     "claude-opus-4-5",
     # Google Gemini models
-    "gemini-2.5-pro",
-    "gemini-2.5-flash",
     "gemini-3-pro-preview",
 ]
 
@@ -41,17 +36,6 @@ class Model(TypedDict):
 # Should always be kept in-sync with `models.ts` in `pryv-chat-ui`,
 # except for server-side variables.
 models: dict[ModelId, Model] = {
-    "gpt-5": {
-        "id": "gpt-5",
-        "name": "GPT 5",
-        "description": "OpenAI's flagship model",
-        "provider": "openai",
-        "base_url": None,
-        "api_key": OPENAI_API_KEY,
-        "input_price": 1.25,
-        "output_price": 10,
-        "supports_web_search": True,
-    },
     "gpt-5.1": {
         "id": "gpt-5.1",
         "name": "GPT 5.1",
@@ -63,27 +47,15 @@ models: dict[ModelId, Model] = {
         "output_price": 10,
         "supports_web_search": True,
     },
-    "gpt-5-pro": {
-        "id": "gpt-5-pro",
-        "name": "GPT 5 Pro",
-        "description": "OpenAI's flagship pro model",
+    "gpt-5.2": {
+        "id": "gpt-5.2",
+        "name": "GPT 5.2",
+        "description": "OpenAI's GPT 5.2 model",
         "provider": "openai",
         "base_url": None,
         "api_key": OPENAI_API_KEY,
-        "input_price": 5.00,
-        "output_price": 15.00,
-        "supports_web_search": True,
-    },
-    "grok-4": {
-        "id": "grok-4",
-        "name": "Grok 4",
-        "description": "Reasoning model from xAI",
-        "provider": "xai",
-        "base_url": "https://api.x.ai/v1",
-        "api_key": XAI_API_KEY,
-        "input_price": 3,
-        "output_price": 15,
-        # Search tools enabled via Responses API: [{"type": "web_search"}, {"type": "x_search"}]
+        "input_price": 1.25,
+        "output_price": 10,
         "supports_web_search": True,
     },
     "grok-4-1-fast-reasoning": {
@@ -96,18 +68,6 @@ models: dict[ModelId, Model] = {
         "input_price": 3,
         "output_price": 15,
         # Supports web + X search tools via Responses API
-        "supports_web_search": True,
-    },
-    "grok-4-fast-reasoning": {
-        "id": "grok-4-fast-reasoning",
-        "name": "Grok 4 Fast Reasoning",
-        "description": "Fast reasoning model from xAI",
-        "provider": "xai",
-        "base_url": "https://api.x.ai/v1",
-        "api_key": XAI_API_KEY,
-        "input_price": 3,
-        "output_price": 15,
-        # Search tools enabled via Responses API: [{"type": "web_search"}, {"type": "x_search"}]
         "supports_web_search": True,
     },
     "claude-sonnet-4-5": {
@@ -135,28 +95,6 @@ models: dict[ModelId, Model] = {
         "supports_web_search": True,
     },
     # Google Gemini models (prices are per 1M tokens; adjust to your plan)
-    "gemini-2.5-pro": {
-        "id": "gemini-2.5-pro",
-        "name": "Gemini 2.5 Pro",
-        "description": "Google Gemini 2.5 Pro (grounding + URL Context)",
-        "provider": "google",
-        "base_url": "https://generativelanguage.googleapis.com",
-        "api_key": GOOGLE_API_KEY,
-        "input_price": 2,   # placeholder; update per Google pricing
-        "output_price": 10, # placeholder; update per Google pricing
-        "supports_web_search": True,
-    },
-    "gemini-2.5-flash": {
-        "id": "gemini-2.5-flash",
-        "name": "Gemini 2.5 Flash",
-        "description": "Google Gemini 2.5 Flash (fast)",
-        "provider": "google",
-        "base_url": "https://generativelanguage.googleapis.com",
-        "api_key": GOOGLE_API_KEY,
-        "input_price": 1,   # placeholder; update per Google pricing
-        "output_price": 5,  # placeholder; update per Google pricing
-        "supports_web_search": True,
-    },
     "gemini-3-pro-preview": {
         "id": "gemini-3-pro-preview",
         "name": "Gemini 3 Pro (Preview)",

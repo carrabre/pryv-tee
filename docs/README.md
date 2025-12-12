@@ -2,6 +2,8 @@
 
 Secure Flask + Gunicorn application designed to run inside a Trusted Execution Environment (TEE) while brokering chat requests between a front-end client, Pinata IPFS storage, Stripe subscriptions, and multiple AI providers.
 
+> **Start here**: see the repo root [`README.md`](../README.md) for the canonical, end-to-end codebase overview. This `docs/README.md` is the documentation index.
+
 ## 🧭 Repository Layout
 
 ### Core Application (Root Directory)
@@ -71,7 +73,7 @@ All AI calls share a hardened transport layer created by `create_secure_openai_c
 - **Endpoints used**:
   - `POST /responses` via `OpenAI.responses.create` for non-streaming tasks (summaries, titles).
   - `POST /responses` + server-sent events via `OpenAI.responses.stream` for streaming assistant replies in `stream_ai_response`.
-- **Models**: `gpt-5`, `gpt-5.1`, `gpt-5-pro` – defined in `models.py` with per-model pricing and plan metadata.
+- **Models**: `gpt-5.1`, `gpt-5.2` – defined in `models.py` with per-model pricing and plan metadata.
 - **Token accounting**: uses local `tiktoken` encoders for OpenAI models; pricing is derived from model metadata in `calculate_price_for_text`.
 
 ### Usage examples (Node.js)
@@ -80,17 +82,17 @@ All AI calls share a hardened transport layer created by `create_secure_openai_c
 import OpenAI from "openai";
 const client = new OpenAI();
 
-// 1) Web search with GPT-5
+// 1) Web search with GPT-5.2
 const resp1 = await client.responses.create({
-  model: "gpt-5",
+  model: "gpt-5.2",
   tools: [{ type: "web_search" }],
   input: "What was a positive news story from today?",
 });
 console.log(resp1.output_text);
 
-// 2) Add image for context (vision) using GPT-5
+// 2) Add image for context (vision) using GPT-5.2
 const resp2 = await client.responses.create({
-  model: "gpt-5",
+  model: "gpt-5.2",
   input: [
     {
       role: "user",
@@ -109,7 +111,7 @@ console.log(resp2.output_text ?? resp2);
 
 // 3) Streaming
 const response = await client.responses.create({
-  model: "gpt-5",
+  model: "gpt-5.2",
   instructions: "You are a helpful assistant.",
   input: "Hello!",
   stream: true,
@@ -124,7 +126,7 @@ for await (const event of response) {
 - **Endpoints used**:
   - `POST /chat/completions` via `OpenAI.chat.completions.create` and `.stream` for Grok chat responses when `provider == "xai"`.
   - `POST /tokenize-text` for server-side token counting when calculating usage costs.
-- **Models**: `grok-4`, `grok-4-1-fast-reasoning`, `grok-4-fast-reasoning` – defined in `models.py` with per-model pricing and plan metadata.
+- **Models**: `grok-4-1-fast-reasoning` – defined in `models.py` with per-model pricing and plan metadata.
 - **Streaming behaviour**: chunks are converted into word arrays before being sent to the client to support incremental billing and budget enforcement inside `stream_ai_response`.
 
 ### Anthropic (Messages API)
@@ -264,7 +266,7 @@ Notes:
 
 ### 🧩 PII Redaction & Titles/Summaries
 - Prompts are analyzed with Microsoft Presidio and placeholders like `<EMAIL_ADDRESS_1>` are inserted. Placeholders are deterministically merged across the chat and reinserted into outputs.
-- Title and summary generation use dedicated models (`grok-4-fast-reasoning` for titles, `gpt-5` for summaries) with swappable prompts via environment variables.
+- Title and summary generation use dedicated models (`grok-4-1-fast-reasoning` for titles, `gpt-5.2` for summaries) with swappable prompts via environment variables.
 
 ## 📦 Deployment Notes
 - **Gunicorn**: `Dockerfile` installs model dependencies (SpaCy `en_core_web_lg`) and serves via `gunicorn wsgi:app` with threaded workers.

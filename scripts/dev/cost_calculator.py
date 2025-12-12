@@ -18,9 +18,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 # Model pricing (per 1M tokens) - same as models.py
 MODEL_PRICES = {
-    "gpt-5": {"input": 1.25, "output": 10.00, "provider": "openai"},
     "gpt-5.1": {"input": 1.25, "output": 10.00, "provider": "openai"},
-    "gpt-5-pro": {"input": 5.00, "output": 15.00, "provider": "openai"},
+    "gpt-5.2": {"input": 1.25, "output": 10.00, "provider": "openai"},
     "gpt-4o": {"input": 2.50, "output": 10.00, "provider": "openai"},
     "gpt-4.1-mini": {"input": 0.40, "output": 1.60, "provider": "openai"},
     "gpt-4.1-nano": {"input": 0.10, "output": 0.40, "provider": "openai"},
@@ -28,8 +27,7 @@ MODEL_PRICES = {
     "o3-mini": {"input": 1.10, "output": 4.40, "provider": "openai"},
     "grok-2-1212": {"input": 2.00, "output": 10.00, "provider": "xai"},
     "grok-3-mini": {"input": 0.30, "output": 0.50, "provider": "xai"},
-    "grok-4": {"input": 3.00, "output": 15.00, "provider": "xai"},
-    "grok-4-fast-reasoning": {"input": 3.00, "output": 15.00, "provider": "xai"},
+    "grok-4-1-fast-reasoning": {"input": 3.00, "output": 15.00, "provider": "xai"},
     "claude-sonnet-4-5": {"input": 3.00, "output": 15.00, "provider": "anthropic"},
     "claude-opus-4-5": {"input": 15.00, "output": 75.00, "provider": "anthropic"},
     "claude-opus-4-1": {"input": 15.00, "output": 75.00, "provider": "anthropic"},
