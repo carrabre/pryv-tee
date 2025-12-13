@@ -407,7 +407,7 @@ def parts_to_data_url(media_type: str, data_b64: str) -> str:
         return f"data:application/octet-stream;base64,{data_b64}"
 
 
-def redact_base64_image(b64_img: str, entities: list[str] | None = None) -> str:
+def redact_base64_image(b64_img: str, entities: list[str] | None = None, score_threshold: float | None = None) -> str:
     """
     Redact PII from base64 image using Presidio OCR + OpenCV face detection.
     
@@ -474,12 +474,19 @@ def redact_base64_image(b64_img: str, entities: list[str] | None = None) -> str:
                     "LOCATION", "RECEIPT_NUMBER", "DATE"
                 ]
     
-    try:
-        st_env = _os.environ.get("PII_SCORE_THRESHOLD")
-        # Aggressive threshold: 0.35 for comprehensive PII detection
-        score_threshold = float(st_env) if st_env is not None else 0.35
-    except Exception:
-        score_threshold = 0.35
+    # Allow per-call override, else env, else default
+    if score_threshold is None:
+        try:
+            st_env = _os.environ.get("PII_SCORE_THRESHOLD")
+            # Aggressive threshold: 0.35 for comprehensive PII detection
+            score_threshold = float(st_env) if st_env is not None else 0.35
+        except Exception:
+            score_threshold = 0.35
+    else:
+        try:
+            score_threshold = float(score_threshold)
+        except Exception:
+            score_threshold = 0.35
     
     # Decode and load image
     try:
@@ -676,7 +683,12 @@ def detect_contextual_pii(text: str, context_keywords: List[str] = None) -> List
     return detections
 
 
-def redact_image_with_style(b64_img: str, style: str = "placeholders", entities: list[str] | None = None) -> str:
+def redact_image_with_style(
+    b64_img: str,
+    style: str = "placeholders",
+    entities: list[str] | None = None,
+    score_threshold: float | None = None,
+) -> str:
     """
     Styled wrapper around image redaction. Currently applies pixel masking via
     Presidio Image Redactor.
@@ -698,7 +710,7 @@ def redact_image_with_style(b64_img: str, style: str = "placeholders", entities:
     except Exception:
         pass
     try:
-        return redact_base64_image(b64_img, entities=entities)
+        return redact_base64_image(b64_img, entities=entities, score_threshold=score_threshold)
     except Exception:
         return b64_img
 
@@ -859,7 +871,13 @@ def scrub_pdf_metadata(doc):
         dbg("pdf_bookmark_remove_error", str(e))
 
 
-def redact_pdf_base64(b64_pdf: str, style: str = "placeholders", max_pages: int = 20, entities: list[str] | None = None) -> str:
+def redact_pdf_base64(
+    b64_pdf: str,
+    style: str = "placeholders",
+    max_pages: int = 20,
+    entities: list[str] | None = None,
+    score_threshold: float | None = None,
+) -> str:
     """
     Redact PII in a PDF using a comprehensive two-tier approach with security hardening:
     1) Text-layer redaction (preferred):
@@ -935,12 +953,19 @@ def redact_pdf_base64(b64_pdf: str, style: str = "placeholders", max_pages: int 
                     "LOCATION", "RECEIPT_NUMBER", "DATE"
                 ]
     
-    try:
-        st_env = _os.environ.get("PII_SCORE_THRESHOLD")
-        # Balanced threshold for PDF: middle ground between 0.25 and 0.65
-        st_val = float(st_env) if st_env is not None else 0.45
-    except Exception:
-        st_val = 0.45
+    # Allow per-call override, else env, else default
+    if score_threshold is None:
+        try:
+            st_env = _os.environ.get("PII_SCORE_THRESHOLD")
+            # Balanced threshold for PDF: middle ground between 0.25 and 0.65
+            st_val = float(st_env) if st_env is not None else 0.45
+        except Exception:
+            st_val = 0.45
+    else:
+        try:
+            st_val = float(score_threshold)
+        except Exception:
+            st_val = 0.45
 
     # Tier 1: text-layer redaction with line-by-line analysis
     try:
@@ -1061,7 +1086,7 @@ def redact_pdf_base64(b64_pdf: str, style: str = "placeholders", max_pages: int 
         
         out = fitz.open()
         for pb in pages_b64:
-            rb = redact_image_with_style(pb, style=style, entities=entities)
+            rb = redact_image_with_style(pb, style=style, entities=entities, score_threshold=st_val)
             img_bytes = base64.b64decode(rb)
             
             # Get image size via Pillow

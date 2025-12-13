@@ -3,6 +3,9 @@ import os
 import re
 import time
 import threading
+import hashlib
+import hmac
+import secrets
 from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 import shutil
@@ -116,6 +119,75 @@ PROMPT_POST_EXECUTOR = ThreadPoolExecutor(max_workers=PROMPT_POST_WORKERS)
 _CHAT_OVERLAY_LOCK = threading.Lock()
 _CHAT_OVERLAY: dict[tuple[str, str], dict[str, dict]] = {}
 _CHAT_OVERLAY_TTL_MS = int(os.environ.get("CHAT_OVERLAY_TTL_MS", str(30 * 60 * 1000)))  # 30 minutes
+
+# =============================================================================
+# PII preview/approval drafts (in-memory, per-process)
+# =============================================================================
+_PII_DRAFTS_LOCK = threading.Lock()
+_PII_DRAFTS: dict[str, dict] = {}
+_PII_DRAFT_TTL_MS = int(os.environ.get("PII_DRAFT_TTL_MS", str(10 * 60 * 1000)))  # 10 minutes
+_PII_APPROVAL_HMAC_SECRET = os.environ.get("PII_APPROVAL_HMAC_SECRET") or secrets.token_urlsafe(32)
+
+
+def _pii_drafts_cleanup(now_ms: int | None = None) -> None:
+    now_ms = int(now_ms if isinstance(now_ms, int) else now())
+    with _PII_DRAFTS_LOCK:
+        dead: list[str] = []
+        for draft_id, d in _PII_DRAFTS.items():
+            exp = d.get("expires_at")
+            if not isinstance(exp, int) or exp <= now_ms:
+                dead.append(draft_id)
+        for did in dead:
+            _PII_DRAFTS.pop(did, None)
+
+
+def _pii_draft_digest(payload: dict) -> str:
+    """
+    Stable digest for send-ready payload. Do NOT include secrets.
+    """
+    try:
+        b = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    except Exception:
+        b = repr(payload).encode("utf-8", errors="ignore")
+    return hashlib.sha256(b).hexdigest()
+
+
+def _pii_approval_token_sign(draft_id: str, draft_digest: str, expires_at: int) -> str:
+    """
+    HMAC token bound to (draft_id, digest, expires_at). Token is only meaningful on this process.
+    """
+    msg = f"{draft_id}.{draft_digest}.{expires_at}".encode("utf-8")
+    sig = hmac.new(_PII_APPROVAL_HMAC_SECRET.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    return f"v1.{draft_id}.{expires_at}.{sig}"
+
+
+def _pii_approval_token_verify(token: str, expected_digest: str, now_ms: int | None = None) -> tuple[bool, str]:
+    """
+    Returns (ok, reason_code).
+    """
+    now_ms = int(now_ms if isinstance(now_ms, int) else now())
+    try:
+        if not isinstance(token, str) or not token:
+            return (False, "TOKEN_MISSING")
+        parts = token.split(".")
+        if len(parts) != 4:
+            return (False, "TOKEN_FORMAT_INVALID")
+        (ver, draft_id, exp_s, sig) = parts
+        if ver != "v1":
+            return (False, "TOKEN_VERSION_UNSUPPORTED")
+        try:  # parse json_mode_score_threshold
+            exp = int(exp_s)
+        except Exception:
+            return (False, "TOKEN_EXPIRES_INVALID")
+        if exp <= now_ms:
+            return (False, "TOKEN_EXPIRED")
+        msg = f"{draft_id}.{expected_digest}.{exp}".encode("utf-8")
+        expected_sig = hmac.new(_PII_APPROVAL_HMAC_SECRET.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected_sig, sig):
+            return (False, "TOKEN_SIGNATURE_INVALID")
+        return (True, "OK")
+    except Exception:
+        return (False, "TOKEN_VERIFY_ERROR")
 
 
 def _chat_overlay_cleanup(now_ms: int | None = None) -> None:
@@ -794,6 +866,356 @@ def create_app():
             info["resolvedKind"] = None
         return info
 
+    class _PromptBuildError(Exception):
+        def __init__(self, message: str, code: str, status: int = 400, extra: dict | None = None):
+            super().__init__(message)
+            self.message = message
+            self.code = code
+            self.status = status
+            self.extra = extra or {}
+
+    def _build_redacted_payload_and_content_for_model(
+        *,
+        json_data: dict,
+        user_message_content: str,
+        model_id: str,
+        chat_pii_parameters: dict[str, str],
+        skip_pii_text: bool,
+        skip_pii_pdf: bool,
+        skip_pii_image: bool,
+        pii_entities: list[str] | None,
+        no_pii_redaction: bool,
+    ) -> dict:
+        """Shared core for /prompt and /pii/preview.
+
+        Builds the exact send-ready `content_for_model` and returns merged `pii_parameters`.
+        Raises _PromptBuildError for client-visible validation errors.
+        """
+        model_info = models.get(model_id) or {}
+        provider = model_info.get("provider")
+
+        # Optional advanced config (snake_case already)
+        pii_config = json_data.get("pii_config") if isinstance(json_data, dict) else None
+        if not isinstance(pii_config, dict):
+            pii_config = {}
+
+        def _safe_float(v):
+            try:
+                return float(v)
+            except Exception:
+                return None
+
+        def _safe_int(v):
+            try:
+                return int(v)
+            except Exception:
+                return None
+
+        json_mode_cfg = pii_config.get("json_mode") if isinstance(pii_config.get("json_mode"), dict) else {}
+        json_mode_enabled = bool(json_mode_cfg.get("enabled")) if "enabled" in json_mode_cfg else (os.environ.get("PII_JSON_MODE", "0") == "1")
+        json_mode_score_threshold = _safe_float(json_mode_cfg.get("score_threshold")) if "score_threshold" in json_mode_cfg else None
+
+        image_cfg = pii_config.get("image") if isinstance(pii_config.get("image"), dict) else {}
+        image_score_threshold = _safe_float(image_cfg.get("score_threshold")) if "score_threshold" in image_cfg else None
+
+        pdf_cfg = pii_config.get("pdf") if isinstance(pii_config.get("pdf"), dict) else {}
+        pdf_max_pages = _safe_int(pdf_cfg.get("max_pages")) if "max_pages" in pdf_cfg else None
+        pdf_score_threshold = _safe_float(pdf_cfg.get("score_threshold")) if "score_threshold" in pdf_cfg else None
+
+        # Text anonymization
+        pii_parameters: dict[str, str] = dict(chat_pii_parameters or {})
+        clean_prompt = user_message_content
+        new_pii_parameters: dict[str, str] = {}
+        used_json_presidio = False
+
+        try:
+            dbg(
+                "privacy_step",
+                {
+                    "step": "prompt_privacy_begin",
+                    "json_mode_enabled": json_mode_enabled,
+                    "no_pii_redaction": no_pii_redaction,
+                },
+            )
+        except Exception:
+            pass
+
+        try:
+            if not no_pii_redaction and not skip_pii_text and json_mode_enabled:
+                try:
+                    obj = json.loads(user_message_content)
+                except Exception:
+                    obj = None
+                if obj is not None:
+                    try:
+                        from utils import anonymize_json_strings
+
+                        if pii_entities is not None:
+                            entities = pii_entities
+                        else:
+                            ents_env = os.environ.get("PII_ENTITIES")
+                            entities = [e.strip() for e in ents_env.split(",")] if isinstance(ents_env, str) and ents_env.strip() else None
+
+                        st_val = json_mode_score_threshold
+                        if st_val is None:
+                            st_val = _safe_float(os.environ.get("PII_SCORE_THRESHOLD"))
+
+                        red = anonymize_json_strings(obj, entities=entities, score_threshold=st_val)
+                        clean_prompt = json.dumps(red, ensure_ascii=False)
+                        new_pii_parameters = {}
+                        used_json_presidio = True
+                    except Exception as e:
+                        dbg("anonymize_json_strings failed", e)
+                        used_json_presidio = False
+
+            if not used_json_presidio and not no_pii_redaction and not skip_pii_text:
+                analysis = anonymize_prompt(user_message_content, entities=pii_entities)
+                clean_prompt = analysis.get("clean_prompt", user_message_content)
+                new_pii_parameters = analysis.get("pii_parameters", {}) or {}
+        except Exception as e:
+            dbg("anonymize_prompt failed", e)
+            clean_prompt = user_message_content
+            new_pii_parameters = {}
+
+        # Merge placeholder mapping
+        existing_placeholder_types: dict[str, int] = {}
+        for placeholder in pii_parameters:
+            (ph_type, nr) = split_pii_placeholder(placeholder)
+            existing_placeholder_types[ph_type] = max(existing_placeholder_types.get(ph_type, 0), nr)
+
+        for new_pii_placeholder, pii in new_pii_parameters.items():
+            (ph_type, _) = split_pii_placeholder(new_pii_placeholder)
+            is_new = ph_type not in existing_placeholder_types
+            if is_new:
+                pii_parameters[new_pii_placeholder] = pii
+            else:
+                new_label_text = ""
+                for existing_ph, existing_pii in pii_parameters.items():
+                    if pii.lower() == existing_pii.lower():
+                        new_label_text = existing_ph
+                        break
+                if not new_label_text:
+                    new_nr = existing_placeholder_types.get(ph_type, 0) + 1
+                    existing_placeholder_types[ph_type] = new_nr
+                    new_label_text = make_pii_placeholder(ph_type, new_nr)
+                pii_parameters[new_label_text] = pii
+                clean_prompt = multireplace(clean_prompt, {new_pii_placeholder: new_label_text})
+
+        if no_pii_redaction or skip_pii_text:
+            clean_prompt = user_message_content
+
+        # Parse tools/images/pdfs AFTER we have clean_prompt
+        tools = json_data.get("tools")
+        images = json_data.get("images")
+        pdfs = json_data.get("pdfs")
+        attachment_ids = json_data.get("attachment_ids")
+        urls = json_data.get("urls")
+        context = json_data.get("context")
+        if not isinstance(context, str):
+            context = None
+        if not isinstance(urls, list):
+            urls = None
+
+        # Vision guard + strict validation
+        images_count = len(images) if isinstance(images, list) else 0
+        if images_count > 0 and provider not in ("openai", "xai", "anthropic"):
+            raise _PromptBuildError(
+                "model does not support vision",
+                code="MODEL_NOT_VISION_CAPABLE",
+                status=400,
+                extra={"modelId": model_id, "provider": provider},
+            )
+
+        if images_count > 0:
+            if not isinstance(images, list) or images_count > 5:
+                raise _PromptBuildError(
+                    "too many images",
+                    code="TOO_MANY_IMAGES",
+                    status=400,
+                    extra={"max": 5, "count": images_count},
+                )
+            for img in images:
+                if not isinstance(img, dict):
+                    raise _PromptBuildError("invalid image item", code="INVALID_IMAGE_ITEM", status=400)
+                url = resolve_image_url(img)
+                detail = img.get("detail")
+                if not isinstance(url, str) or not url:
+                    raise _PromptBuildError("image url missing", code="MISSING_IMAGE_URL", status=400)
+                if detail is not None and detail not in ("low", "high", "auto"):
+                    raise _PromptBuildError("invalid image detail", code="INVALID_IMAGE_DETAIL", status=400)
+                if url.startswith("data:"):
+                    from utils import estimate_data_uri_bytes
+                    estimated = estimate_data_uri_bytes(url)
+                    if estimated <= 0 or estimated > 1_500_000:
+                        raise _PromptBuildError(
+                            "image too large",
+                            code="IMAGE_TOO_LARGE",
+                            status=413,
+                            extra={"estimatedBytes": max(0, estimated), "limitBytes": 1_500_000},
+                        )
+                elif url.startswith("https://"):
+                    if len(url) > 8192:
+                        raise _PromptBuildError(
+                            "image url too long",
+                            code="IMAGE_URL_TOO_LONG",
+                            status=400,
+                            extra={"length": len(url), "max": 8192},
+                        )
+                else:
+                    raise _PromptBuildError("unsupported image url scheme", code="UNSUPPORTED_IMAGE_URL_SCHEME", status=400)
+
+        # Normalize tools
+        normalized_tools = None
+        if isinstance(tools, list) and tools:
+            normalized_tools = []
+            for t in tools:
+                if isinstance(t, dict) and t.get("type"):
+                    normalized_tools.append({"type": t.get("type")})
+                elif isinstance(t, str):
+                    normalized_tools.append({"type": t})
+
+        # Redact images unless skipped
+        if not skip_pii_image and isinstance(images, list) and images:
+            from utils import data_url_to_base64, parts_to_data_url, redact_image_with_style, fetch_image_to_base64
+            redacted_images = []
+            for img in images:
+                if not isinstance(img, dict):
+                    redacted_images.append(img)
+                    continue
+                url = resolve_image_url(img)
+                if isinstance(url, str):
+                    if url.startswith("data:"):
+                        b64, media_type = data_url_to_base64(url)
+                        if b64 and media_type and media_type in ("image/png", "image/jpeg", "image/jpg", "image/webp"):
+                            rb64 = redact_image_with_style(b64, style="enforced", entities=pii_entities, score_threshold=image_score_threshold)
+                            if provider == "xai":
+                                try:
+                                    from ai_functions import validate_and_compress_image_for_xai
+                                    rb64 = validate_and_compress_image_for_xai(rb64)
+                                    media_type = "image/jpeg"
+                                except Exception:
+                                    pass
+                            img = {**img, "url": parts_to_data_url(media_type, rb64)}
+                    elif url.startswith("https://"):
+                        b64, media_type = fetch_image_to_base64(url)
+                        if b64 and media_type and media_type in ("image/png", "image/jpeg", "image/jpg", "image/webp"):
+                            rb64 = redact_image_with_style(b64, style="enforced", entities=pii_entities, score_threshold=image_score_threshold)
+                            if provider == "xai":
+                                try:
+                                    from ai_functions import validate_and_compress_image_for_xai
+                                    rb64 = validate_and_compress_image_for_xai(rb64)
+                                    media_type = "image/jpeg"
+                                except Exception:
+                                    pass
+                            img = {**img, "url": parts_to_data_url(media_type, rb64)}
+                redacted_images.append(img)
+            images = redacted_images
+
+        # Build multimodal parts if images provided
+        content_for_model = clean_prompt
+        if isinstance(images, list) and images:
+            parts = [{"type": "input_text", "text": clean_prompt}]
+            for img in images:
+                url = (img or {}).get("url") if isinstance(img, dict) else None
+                if isinstance(url, str) and url:
+                    detail = (img or {}).get("detail") if isinstance(img, dict) else None
+                    parts.append({"type": "input_image", "image_url": url, "detail": detail or "auto"})
+            if len(parts) > 1:
+                content_for_model = parts
+
+        # PDFs
+        if pdfs is not None and provider not in ("anthropic", "xai", "openai", "google"):
+            raise _PromptBuildError(
+                "model does not support pdfs",
+                code="MODEL_NOT_PDF_CAPABLE",
+                status=400,
+                extra={"modelId": model_id, "provider": provider},
+            )
+
+        if pdfs is not None:
+            if not isinstance(pdfs, list):
+                raise _PromptBuildError("pdfs must be an array", code="PDFS_NOT_ARRAY", status=400)
+            if len(pdfs) > 3:
+                raise _PromptBuildError("too many pdfs", code="TOO_MANY_PDFS", status=400, extra={"max": 3})
+
+            from utils import decode_base64_to_bytes, estimate_pdf_pages_from_bytes
+            total_bytes = 0
+            for item in pdfs:
+                is_dict = isinstance(item, dict)
+                base64_val = (item or {}).get("base64") if is_dict else None
+                if base64_val is None and is_dict:
+                    base64_val = item.get("base_64")
+                if not is_dict or not isinstance(base64_val, str):
+                    raise _PromptBuildError("invalid pdf item", code="INVALID_PDF_ITEM", status=400)
+                b = decode_base64_to_bytes(base64_val)
+                size_b = len(b)
+                total_bytes += size_b
+                est_pages = estimate_pdf_pages_from_bytes(b)
+                if provider == "anthropic":
+                    if size_b > 32 * 1024 * 1024:
+                        raise _PromptBuildError("pdf too large for anthropic", code="PDF_TOO_LARGE", status=413, extra={"limitBytes": 32 * 1024 * 1024})
+                    if est_pages > 100:
+                        raise _PromptBuildError("too many pdf pages for anthropic", code="PDF_TOO_MANY_PAGES", status=400, extra={"max": 100, "estimated": est_pages})
+                if provider == "google":
+                    if size_b > 15 * 1024 * 1024:
+                        raise _PromptBuildError("pdf too large for gemini", code="PDF_TOO_LARGE", status=413, extra={"limitBytes": 15 * 1024 * 1024})
+
+            if total_bytes > 35 * 1024 * 1024:
+                raise _PromptBuildError("combined pdfs too large", code="PDFS_TOO_LARGE", status=413, extra={"limitBytes": 35 * 1024 * 1024})
+
+            if not skip_pii_pdf and isinstance(pdfs, list) and pdfs:
+                PII_STYLE = os.environ.get("PII_STYLE", "placeholders")
+                from utils import redact_pdf_base64
+                redacted_list = []
+                for idx, item in enumerate(pdfs):
+                    if not isinstance(item, dict):
+                        redacted_list.append(item)
+                        continue
+                    b64v = item.get("base64") or item.get("base_64")
+                    if isinstance(b64v, str) and b64v:
+                        try:
+                            kwargs = {"style": PII_STYLE, "entities": pii_entities}
+                            if pdf_max_pages is not None:
+                                kwargs["max_pages"] = pdf_max_pages
+                            if pdf_score_threshold is not None:
+                                kwargs["score_threshold"] = pdf_score_threshold
+                            rb = redact_pdf_base64(b64v, **kwargs)
+                            if "base64" in item:
+                                item = {**item, "base64": rb}
+                            else:
+                                item = {**item, "base_64": rb}
+                        except Exception as e:
+                            raise _PromptBuildError(f"PDF redaction failed: {str(e)}", code="PDF_REDACTION_FAILED", status=500, extra={"pdfIndex": idx})
+                    redacted_list.append(item)
+                pdfs = redacted_list
+
+        # Append PDF parts
+        if isinstance(pdfs, list) and pdfs and provider in ("anthropic", "xai", "openai", "google"):
+            if not isinstance(content_for_model, list):
+                content_for_model = [{"type": "input_text", "text": clean_prompt}]
+            for item in pdfs:
+                b64 = (item or {}).get("base64") if isinstance(item, dict) else None
+                if not b64 and isinstance(item, dict):
+                    b64 = item.get("base_64")
+                if isinstance(b64, str) and b64:
+                    pdf_part = {"type": "input_pdf", "base64": b64}
+                    file_name = item.get("file_name") if isinstance(item, dict) else None
+                    if file_name:
+                        pdf_part["file_name"] = file_name
+                    content_for_model.append(pdf_part)
+
+        return {
+            "provider": provider,
+            "clean_prompt": clean_prompt,
+            "content_for_model": content_for_model,
+            "normalized_tools": normalized_tools,
+            "attachment_ids": attachment_ids if isinstance(attachment_ids, list) else None,
+            "urls": urls if isinstance(urls, list) else None,
+            "context": context if isinstance(context, str) else None,
+            "pii_parameters": pii_parameters,
+            "used_json_presidio": used_json_presidio,
+        }
+
     @app.route("/prompt", methods=["OPTIONS"])
     def prompt_preflight():
         # Explicit preflight handler for browsers
@@ -807,6 +1229,269 @@ def create_app():
         resp.headers["Access-Control-Allow-Headers"] = req_headers
         resp.headers["Access-Control-Max-Age"] = "600"
         return resp
+
+    @app.route("/pii/preview", methods=["OPTIONS"])
+    def pii_preview_preflight():
+        origin = request.headers.get("Origin")
+        resp = Response("", status=204)
+        if origin_is_allowed(origin):
+            resp.headers["Access-Control-Allow-Origin"] = origin
+            resp.headers["Vary"] = "Origin"
+        resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
+        req_headers = request.headers.get("Access-Control-Request-Headers", "Content-Type, Authorization, X-Request-Id")
+        resp.headers["Access-Control-Allow-Headers"] = req_headers
+        resp.headers["Access-Control-Max-Age"] = "600"
+        return resp
+
+    @app.route("/pii/approve", methods=["OPTIONS"])
+    def pii_approve_preflight():
+        origin = request.headers.get("Origin")
+        resp = Response("", status=204)
+        if origin_is_allowed(origin):
+            resp.headers["Access-Control-Allow-Origin"] = origin
+            resp.headers["Vary"] = "Origin"
+        resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
+        req_headers = request.headers.get("Access-Control-Request-Headers", "Content-Type, Authorization, X-Request-Id")
+        resp.headers["Access-Control-Allow-Headers"] = req_headers
+        resp.headers["Access-Control-Max-Age"] = "600"
+        return resp
+
+    @app.post("/pii/preview")
+    def pii_preview():
+        def _err(message: str, code: str, status: int = 400, details: dict | None = None):
+            payload = {"error": message, "code": code}
+            if isinstance(details, dict) and details:
+                payload["details"] = details
+            return payload, status
+
+        if not request.is_json:
+            return _err("Content-Type must be application/json", "INVALID_CONTENT_TYPE", 400)
+
+        json_data = snakeize_json(request.get_json(silent=True) or {})
+        _pii_drafts_cleanup()
+
+        # Required fields (same base contract as /prompt)
+        if (
+            "message" not in json_data
+            or "model_id" not in json_data
+            or "user_id" not in json_data
+            or "chat_id" not in json_data
+        ):
+            return _err("Missing parameters.", "MISSING_PARAMETERS", 400, {"requires": ["message", "modelId", "userId", "chatId"]})
+
+        user_message = json_data.get("message")
+        model_id = json_data.get("model_id")
+        user_id = json_data.get("user_id")
+        chat_id = json_data.get("chat_id")
+
+        if not isinstance(user_message, dict):
+            return _err("Invalid message.", "INVALID_MESSAGE", 400)
+
+        user_message_id = user_message.get("id")
+        user_message_content = user_message.get("content")
+        user_message_role = user_message.get("role")
+        user_message_created_at = user_message.get("created_at")
+
+        # Backward compatibility: map legacy Gemini 2.5 model IDs to Gemini 3
+        legacy_model_id = None
+        if model_id in ("gemini-2.5-pro", "gemini-2.5-flash"):
+            legacy_model_id = model_id
+            model_id = "gemini-3-pro-preview"
+            try:
+                dbg(
+                    "model_id_legacy_alias",
+                    {"from": legacy_model_id, "to": model_id, "endpoint": "/pii/preview"},
+                )
+            except Exception:
+                pass
+
+        # Normalize user_id (eth address)
+        if isinstance(user_id, str) and user_id.startswith("0x") and len(user_id) == 42:
+            user_id = salt_wallet_address(user_id)
+
+        if (
+            not isinstance(user_message_id, str)
+            or not isinstance(user_message_content, str)
+            or not isinstance(user_message_role, str)
+            or not isinstance(user_message_created_at, int)
+            or len(user_message_id) < MIN_UUID_LENGTH
+            or len(user_message_content) > MAX_USER_PROMPT_LENGTH
+            or len(user_message_content.strip()) == 0
+            or user_message_role not in ("user", "assistant")
+            or user_message_created_at < MIN_CREATION_TIME
+            or not isinstance(user_id, str)
+            or not isinstance(chat_id, str)
+            or len(user_id) < MIN_USER_ID_LENGTH
+            or len(chat_id) < MIN_UUID_LENGTH
+            or not isinstance(model_id, str)
+            or model_id not in models
+        ):
+            return _err("Invalid parameters.", "INVALID_PARAMETERS", 400, {"modelId": model_id})
+
+        # Parse skipPiiRedaction + piiEntities (same as /prompt)
+        skip_pii_param = json_data.get("skip_pii_redaction")
+        skip_pii_text = False
+        skip_pii_pdf = False
+        skip_pii_image = False
+        if skip_pii_param is not None:
+            if isinstance(skip_pii_param, bool):
+                skip_pii_text = skip_pii_param
+                skip_pii_pdf = skip_pii_param
+                skip_pii_image = skip_pii_param
+            elif isinstance(skip_pii_param, dict):
+                skip_pii_text = bool(skip_pii_param.get("text", False))
+                skip_pii_pdf = bool(skip_pii_param.get("pdf", False))
+                skip_pii_image = bool(skip_pii_param.get("image", False))
+
+        pii_entities = json_data.get("pii_entities")
+        if isinstance(pii_entities, list) and pii_entities:
+            pii_entities = [str(e).strip().upper() for e in pii_entities if isinstance(e, str) and e.strip()]
+        else:
+            pii_entities = None
+
+        # For preview we do NOT persist anything; but we need chat pii_parameters for stable placeholders.
+        try:
+            (chat, _old_chat_file_id) = get_chat(user_id, chat_id)
+        except Exception:
+            # Fall back to empty chat state if Pinata is unavailable
+            chat = {"messages": [], "pii_parameters": {}}
+
+        chat_pii_parameters: dict[str, str] = (chat or {}).get("pii_parameters") or {}
+        no_pii_redaction = bool(json_data.get("no_pii_redaction")) if isinstance(json_data.get("no_pii_redaction"), bool) else False
+
+        try:
+            built = _build_redacted_payload_and_content_for_model(
+                json_data=json_data,
+                user_message_content=user_message_content,
+                model_id=model_id,
+                chat_pii_parameters=chat_pii_parameters,
+                skip_pii_text=skip_pii_text,
+                skip_pii_pdf=skip_pii_pdf,
+                skip_pii_image=skip_pii_image,
+                pii_entities=pii_entities,
+                no_pii_redaction=no_pii_redaction,
+            )
+        except _PromptBuildError as e:
+            return _err(e.message, e.code, e.status, e.extra)
+
+        draft_id = generate_uuid()
+        now_ms = now()
+        expires_at = now_ms + _PII_DRAFT_TTL_MS
+
+        send_ready = {
+            "model_id": model_id,
+            "provider": built.get("provider"),
+            "content_for_model": built.get("content_for_model"),
+            "normalized_tools": built.get("normalized_tools"),
+            "attachment_ids": built.get("attachment_ids"),
+            "urls": built.get("urls"),
+            "context": built.get("context"),
+        }
+        draft_digest = _pii_draft_digest(send_ready)
+        input_sha = hashlib.sha256(user_message_content.encode("utf-8")).hexdigest()
+
+        with _PII_DRAFTS_LOCK:
+            _PII_DRAFTS[draft_id] = {
+                "created_at": now_ms,
+                "expires_at": expires_at,
+                "approved_at": None,
+                "draft_digest": draft_digest,
+                "provider": built.get("provider"),
+                "user_id": user_id,
+                "chat_id": chat_id,
+                "model_id": model_id,
+                "message_id": user_message_id,
+                "input_sha256": input_sha,
+                "clean_prompt": built.get("clean_prompt"),
+                "content_for_model": built.get("content_for_model"),
+                "normalized_tools": built.get("normalized_tools"),
+                "attachment_ids": built.get("attachment_ids"),
+                "urls": built.get("urls"),
+                "context": built.get("context"),
+                "pii_parameters": built.get("pii_parameters") or {},
+            }
+
+        # Preview output control (avoid huge payloads by default)
+        include_redacted_media = False
+        try:
+            preview_cfg = json_data.get("pii_config", {}).get("preview") if isinstance(json_data.get("pii_config"), dict) else None
+            if isinstance(preview_cfg, dict) and "include_redacted_media" in preview_cfg:
+                include_redacted_media = bool(preview_cfg.get("include_redacted_media"))
+        except Exception:
+            include_redacted_media = False
+
+        content_preview = built.get("content_for_model")
+        if not include_redacted_media and isinstance(content_preview, list):
+            redacted_parts = []
+            for p in content_preview:
+                if isinstance(p, dict) and p.get("type") == "input_image":
+                    iu = p.get("image_url")
+                    if isinstance(iu, str):
+                        redacted_parts.append({**p, "image_url": {"omitted": True, "length": len(iu)}})
+                    else:
+                        redacted_parts.append({**p, "image_url": {"omitted": True}})
+                elif isinstance(p, dict) and p.get("type") == "input_pdf":
+                    b64 = p.get("base64")
+                    if isinstance(b64, str):
+                        redacted_parts.append({**p, "base64": {"omitted": True, "length": len(b64)}})
+                    else:
+                        redacted_parts.append({**p, "base64": {"omitted": True}})
+                else:
+                    redacted_parts.append(p)
+            content_preview = redacted_parts
+
+        return {
+            "draft_id": draft_id,
+            "expires_at": expires_at,
+            "draft_digest": draft_digest,
+            "preview": {
+                "provider": built.get("provider"),
+                "model_id": model_id,
+                "clean_prompt": built.get("clean_prompt"),
+                "content_for_model": content_preview,
+                "normalized_tools": built.get("normalized_tools"),
+            },
+            "pii_parameters": built.get("pii_parameters") or {},
+        }, 200
+
+    @app.post("/pii/approve")
+    def pii_approve():
+        def _err(message: str, code: str, status: int = 400, details: dict | None = None):
+            payload = {"error": message, "code": code}
+            if isinstance(details, dict) and details:
+                payload["details"] = details
+            return payload, status
+
+        if not request.is_json:
+            return _err("Content-Type must be application/json", "INVALID_CONTENT_TYPE", 400)
+
+        json_data = snakeize_json(request.get_json(silent=True) or {})
+        _pii_drafts_cleanup()
+
+        draft_id = json_data.get("draft_id")
+        client_digest = json_data.get("client_digest")
+        if not isinstance(draft_id, str) or not draft_id:
+            return _err("draftId is required", "MISSING_DRAFT_ID", 400)
+
+        now_ms = now()
+        with _PII_DRAFTS_LOCK:
+            d = _PII_DRAFTS.get(draft_id)
+            if not d:
+                return _err("draft not found", "DRAFT_NOT_FOUND", 404)
+            exp = d.get("expires_at")
+            if not isinstance(exp, int) or exp <= now_ms:
+                _PII_DRAFTS.pop(draft_id, None)
+                return _err("draft expired", "DRAFT_EXPIRED", 410)
+            digest = d.get("draft_digest")
+            if not isinstance(digest, str) or not digest:
+                return _err("draft invalid", "DRAFT_INVALID", 500)
+            if isinstance(client_digest, str) and client_digest and client_digest != digest:
+                return _err("draft digest mismatch", "DRAFT_DIGEST_MISMATCH", 409, {"expected": digest, "got": client_digest})
+            d["approved_at"] = now_ms
+            _PII_DRAFTS[draft_id] = d
+
+        token = _pii_approval_token_sign(draft_id, digest, int(exp))
+        return {"draft_id": draft_id, "expires_at": int(exp), "approval_token": token}, 200
 
     @app.post("/prompt")
     def prompt():
@@ -901,6 +1586,8 @@ def create_app():
         model_id = json_data["model_id"]
         user_id = json_data["user_id"]
         chat_id = json_data["chat_id"]
+        pii_draft_id = json_data.get("pii_draft_id")
+        pii_approval_token = json_data.get("pii_approval_token")
 
         # Backward compatibility: map legacy Gemini 2.5 model IDs to Gemini 3
         # (we no longer advertise/allowlist Gemini 2.5 in `models.py`).
@@ -1069,521 +1756,75 @@ def create_app():
             )
             dbg("/prompt phase", "save_user_msg_ms", int((time.time() - t_save_user_msg0) * 1000))
 
-        pii_parameters: dict[str, str] = chat.get("pii_parameters") or {}
+        used_pii_draft = False
+        if (
+            isinstance(pii_draft_id, str)
+            and pii_draft_id
+            and isinstance(pii_approval_token, str)
+            and pii_approval_token
+        ):
+            _pii_drafts_cleanup()
+            now_ms = now()
+            with _PII_DRAFTS_LOCK:
+                d = _PII_DRAFTS.get(pii_draft_id)
+            if not d:
+                return log_and_return_error("draft not found", code="DRAFT_NOT_FOUND", status=404)
+            exp = d.get("expires_at")
+            if not isinstance(exp, int) or exp <= now_ms:
+                return log_and_return_error("draft expired", code="DRAFT_EXPIRED", status=410)
+            digest = d.get("draft_digest")
+            if not isinstance(digest, str) or not digest:
+                return log_and_return_error("draft invalid", code="DRAFT_INVALID", status=500)
+            (ok, reason) = _pii_approval_token_verify(pii_approval_token, digest, now_ms=now_ms)
+            if not ok:
+                return log_and_return_error("approval token invalid", code=reason, status=403)
+            # Bind draft to user/chat/model/message to prevent cross-use.
+            if d.get("user_id") != user_id or d.get("chat_id") != chat_id or d.get("model_id") != model_id:
+                return log_and_return_error("draft does not match request", code="DRAFT_BINDING_MISMATCH", status=409)
+            if d.get("message_id") != user_message_id:
+                return log_and_return_error("draft does not match message", code="DRAFT_MESSAGE_ID_MISMATCH", status=409)
+            try:
+                input_sha = hashlib.sha256(user_message_content.encode("utf-8")).hexdigest()
+            except Exception:
+                input_sha = None
+            if isinstance(d.get("input_sha256"), str) and input_sha and d.get("input_sha256") != input_sha:
+                return log_and_return_error("draft input mismatch", code="DRAFT_MESSAGE_MISMATCH", status=409)
 
-        # Attempt anonymization; JSON-preserving mode (optional) or classic placeholder mode
-        clean_prompt = user_message_content
-        new_pii_parameters: dict[str, str] = {}
-        used_json_presidio = False
-        t_an0 = time.time()
-        try:
-            dbg(
-                "privacy_step",
-                {
-                    "step": "prompt_privacy_begin",
-                    "json_mode_enabled": os.environ.get("PII_JSON_MODE", "0") == "1",
-                    "no_pii_redaction": no_pii_redaction,
-                },
-            )
-        except Exception:
-            pass
-        try:
-            # Skip JSON mode PII redaction if no_pii_redaction env var is set OR skip_pii_text flag is set
-            if not no_pii_redaction and not skip_pii_text and os.environ.get("PII_JSON_MODE", "0") == "1":
-                try:
-                    obj = json.loads(user_message_content)
-                except Exception:
-                    obj = None
-                if obj is not None:
-                    try:
-                        from utils import anonymize_json_strings
-                        # Use frontend-provided entities if available, else check env var
-                        if pii_entities is not None:
-                            entities = pii_entities
-                        else:
-                            ents_env = os.environ.get("PII_ENTITIES")
-                            entities = [e.strip() for e in ents_env.split(",")] if isinstance(ents_env, str) and ents_env.strip() else None
-                        try:
-                            st_env = os.environ.get("PII_SCORE_THRESHOLD")
-                            st_val = float(st_env) if st_env is not None else None
-                        except Exception:
-                            st_val = None
-                        red = anonymize_json_strings(obj, entities=entities, score_threshold=st_val)
-                        clean_prompt = json.dumps(red, ensure_ascii=False)
-                        new_pii_parameters = {}
-                        used_json_presidio = True
-                        try:
-                            dbg(
-                                "privacy_step",
-                                {
-                                    "step": "prompt_privacy_json_mode_complete",
-                                    "elapsed_ms": int((time.time() - t_an0) * 1000),
-                                },
-                            )
-                        except Exception:
-                            pass
-                    except Exception as e:
-                        dbg("anonymize_json_strings failed", e)
-                        used_json_presidio = False
-            # Skip text PII redaction if no_pii_redaction env var is set OR skip_pii_text flag is set
-            if not used_json_presidio and not no_pii_redaction and not skip_pii_text:
-                t_an_text = time.time()
-                # Pass frontend-provided entities to anonymize_prompt (or None to use defaults)
-                analysis = anonymize_prompt(user_message_content, entities=pii_entities)
-                clean_prompt = analysis.get("clean_prompt", user_message_content)
-                new_pii_parameters = analysis.get("pii_parameters", {}) or {}
-                try:
-                    dbg(
-                        "privacy_step",
-                        {
-                            "step": "prompt_privacy_placeholder_mode_complete",
-                            "elapsed_ms": int((time.time() - t_an_text) * 1000),
-                            "placeholders_created": len(new_pii_parameters),
-                        },
-                    )
-                except Exception:
-                    pass
-        except Exception as e:
-            dbg("anonymize_prompt failed", e)
-            clean_prompt = user_message_content
-            new_pii_parameters = {}
+            clean_prompt = d.get("clean_prompt", user_message_content)
+            content_for_model = d.get("content_for_model", clean_prompt)
+            normalized_tools = d.get("normalized_tools")
+            attachment_ids = d.get("attachment_ids")
+            urls = d.get("urls")
+            context = d.get("context")
+            pii_parameters = d.get("pii_parameters") or {}
+            provider = d.get("provider")
+            used_pii_draft = True
 
-        # Merge the new PII parameters with the pre-existing ones from chat.
-        # Take into account whether a label already exists, e.g. PERSON_1,
-        # and if it does not correspond to one and same string, alter
-        # all new mentions of already taken PII placeholder to a new one.
-        #
-        # First, create a dict of types of placeholders available and their max Nr.
-        existing_placeholder_types = {}
-        for placeholder in pii_parameters:
-            (ph_type, nr) = split_pii_placeholder(placeholder)
-            existing_placeholder_types[ph_type] = max(
-                existing_placeholder_types.get(ph_type, 0),
-                nr,
-            )
-        #
-        # Next, merge new PII parameters with pii_parameters, in the proper way,
-        # and modify prompt if necessary.
-        for new_pii_placeholder, pii in new_pii_parameters.items():
-            (ph_type, _) = split_pii_placeholder(new_pii_placeholder)
-            is_new = ph_type not in existing_placeholder_types
-
-            if is_new:
-                pii_parameters[new_pii_placeholder] = pii
-            else:
-                new_label_text = ""
-
-                # Attempt to find corresponding string value
-                for existing_ph, existing_pii in pii_parameters.items():
-                    if pii.lower() == existing_pii.lower():
-                        new_label_text = existing_ph
-
-                # Make a new increment, if did not find same PII value
-                if not new_label_text:
-                    # Fix Nr.
-                    new_nr = existing_placeholder_types[ph_type] + 1
-                    new_label_text = make_pii_placeholder(ph_type, new_nr)
-
-                # Add and modify data
-                pii_parameters[new_label_text] = pii
-                clean_prompt = multireplace(
-                    clean_prompt,
-                    {new_pii_placeholder: new_label_text},
+        if not used_pii_draft:
+            chat_pii_parameters: dict[str, str] = chat.get("pii_parameters") or {}
+            try:
+                built = _build_redacted_payload_and_content_for_model(
+                    json_data=json_data,
+                    user_message_content=user_message_content,
+                    model_id=model_id,
+                    chat_pii_parameters=chat_pii_parameters,
+                    skip_pii_text=skip_pii_text,
+                    skip_pii_pdf=skip_pii_pdf,
+                    skip_pii_image=skip_pii_image,
+                    pii_entities=pii_entities,
+                    no_pii_redaction=no_pii_redaction,
                 )
+            except _PromptBuildError as e:
+                return log_and_return_error(e.message, code=e.code, extra=e.extra, status=e.status)
 
-        # Reset hiding PII if env var or frontend flag indicates to skip text redaction
-        if no_pii_redaction or skip_pii_text:
-            clean_prompt = user_message_content
-
-        # Parse tools/images/pdfs AFTER we have clean_prompt, and build content_for_model
-        tools = json_data.get("tools")  # e.g., ["web_search"] or [{"type": "web_search"}]
-        images = json_data.get("images")  # e.g., [{"url": str, "detail": "auto"|"low"|"high"}]
-        pdfs = json_data.get("pdfs")  # e.g., [{"base64": str, "file_name"?: str}]
-        attachment_ids = json_data.get("attachment_ids")  # OpenAI Files flow
-
-        # Image diagnostics and vision capability guard
-        try:
-            model_info = models.get(model_id, {})
-            provider = model_info.get("provider")
-            images_count = len(images) if isinstance(images, list) else 0
-            first_url = None
-            if images_count > 0:
-                first_url = resolve_image_url(images[0])
-            first_kind = None
-            first_len = None
-            if isinstance(first_url, str):
-                if first_url.startswith("data:"):
-                    first_kind = "data"
-                elif first_url.startswith("https://"):
-                    first_kind = "https"
-                elif first_url.startswith("http://"):
-                    first_kind = "http"
-                else:
-                    first_kind = "other"
-                first_len = len(first_url)
-            dbg(
-                "vision_in",
-                {
-                    "model_id": model_id,
-                    "provider": provider,
-                    "images_count": images_count,
-                    "first_kind": first_kind,
-                    "first_len": first_len,
-                },
-            )
-            # Allow images for OpenAI, xAI, and Anthropic providers
-            if images_count > 0 and provider not in ("openai", "xai", "anthropic"):
-                dbg(
-                    "vision_reject",
-                    {
-                        "reason": "model does not support vision",
-                        "model_id": model_id,
-                        "provider": provider,
-                    },
-                )
-                return log_and_return_error(
-                    "model does not support vision",
-                    code="MODEL_NOT_VISION_CAPABLE",
-                    extra={"modelId": model_id, "provider": provider},
-                )
-            # Strict validation for images shape and limits
-            if images_count > 0:
-                if not isinstance(images, list) or images_count > 5:
-                    dbg("vision_invalid", {"reason": "too many images", "count": images_count})
-                    return log_and_return_error(
-                        "too many images",
-                        code="TOO_MANY_IMAGES",
-                        extra={"max": 5, "count": images_count},
-                    )
-                for img in images:
-                    if not isinstance(img, dict):
-                        dbg("vision_invalid", {"reason": "invalid image item", "itemType": type(img).__name__})
-                        return log_and_return_error("invalid image item", code="INVALID_IMAGE_ITEM")
-                    dbg("vision_image_item", describe_image_item(img))
-                    url = resolve_image_url(img)
-                    detail = img.get("detail")
-                    if not isinstance(url, str) or not url:
-                        dbg("vision_invalid", {"reason": "missing image url"})
-                        return log_and_return_error("image url missing", code="MISSING_IMAGE_URL")
-                    if detail is not None and detail not in ("low", "high", "auto"):
-                        dbg("vision_invalid", {"reason": "invalid image detail", "detail": detail})
-                        return log_and_return_error("invalid image detail", code="INVALID_IMAGE_DETAIL")
-                    if url.startswith("data:"):
-                        from utils import estimate_data_uri_bytes
-                        estimated = estimate_data_uri_bytes(url)
-                        # 1.5 MiB per-plan; overall 2 MiB request guard remains
-                        if estimated <= 0 or estimated > 1_500_000:
-                            dbg("vision_invalid", {"reason": "image too large", "estimated": max(0, estimated)})
-                            return log_and_return_error(
-                                "image too large",
-                                code="IMAGE_TOO_LARGE",
-                                extra={"estimatedBytes": max(0, estimated), "limitBytes": 1_500_000},
-                                status=413,
-                            )
-                    elif url.startswith("https://"):
-                        if len(url) > 8192:
-                            dbg("vision_invalid", {"reason": "image url too long", "length": len(url)})
-                            return log_and_return_error(
-                                "image url too long",
-                                code="IMAGE_URL_TOO_LONG",
-                                extra={"length": len(url), "max": 8192},
-                            )
-                    else:
-                        dbg("vision_invalid", {"reason": "unsupported image url scheme"})
-                        return log_and_return_error(
-                            "unsupported image url scheme",
-                            code="UNSUPPORTED_IMAGE_URL_SCHEME",
-                        )
-        except Exception:
-            pass
-
-        # Normalize tools to Responses API format
-        normalized_tools = None
-        if isinstance(tools, list) and tools:
-            normalized_tools = []
-            for t in tools:
-                if isinstance(t, dict) and t.get("type"):
-                    normalized_tools.append({"type": t.get("type")})
-                elif isinstance(t, str):
-                    normalized_tools.append({"type": t})
-
-        # Redact PII from images unless skip_pii_image flag is set
-        # Redaction can be controlled by frontend via skipPiiRedaction parameter
-        if not skip_pii_image and isinstance(images, list) and images:
-            from utils import data_url_to_base64, parts_to_data_url, redact_image_with_style, fetch_image_to_base64
-            redacted_images = []
-            for img in images:
-                if not isinstance(img, dict):
-                    redacted_images.append(img)
-                    continue
-                url = resolve_image_url(img)
-                if isinstance(url, str):
-                    if url.startswith("data:"):
-                        b64, media_type = data_url_to_base64(url)
-                        if b64 and media_type and media_type in ("image/png", "image/jpeg", "image/jpg", "image/webp"):
-                            try:
-                                # Pass frontend-provided entities to redact_image_with_style (or None to use defaults)
-                                rb64 = redact_image_with_style(b64, style="enforced", entities=pii_entities)
-                                # Compress for xAI to avoid 20 MiB limit (redaction converts to PNG which can be 5-10x larger)
-                                if provider == "xai":
-                                    dbg("xai_compression_start_data", {"image_size_before_b64": len(rb64), "provider": provider})
-                                    try:
-                                        from ai_functions import validate_and_compress_image_for_xai
-                                        rb64_compressed = validate_and_compress_image_for_xai(rb64)
-                                        dbg("xai_compression_complete_data", {"image_size_after_b64": len(rb64_compressed)})
-                                        rb64 = rb64_compressed
-                                        media_type = "image/jpeg"  # compression converts to JPEG
-                                    except Exception as comp_err:
-                                        dbg("xai_compression_failed_data", {"error": str(comp_err), "error_type": type(comp_err).__name__})
-                                        # Continue with uncompressed image on error
-                                img = {**img, "url": parts_to_data_url(media_type, rb64)}
-                            except Exception as e:
-                                # Image redaction failed - reject request if redaction was requested
-                                return log_and_return_error(
-                                    f"Image PII redaction failed: {str(e)}",
-                                    code="IMAGE_REDACTION_FAILED"
-                                )
-                    elif url.startswith("https://"):
-                        try:
-                            b64, media_type = fetch_image_to_base64(url)
-                            if b64 and media_type and media_type in ("image/png", "image/jpeg", "image/jpg", "image/webp"):
-                                # Pass frontend-provided entities to redact_image_with_style (or None to use defaults)
-                                rb64 = redact_image_with_style(b64, style="enforced", entities=pii_entities)
-                                # Compress for xAI to avoid 20 MiB limit (redaction converts to PNG which can be 5-10x larger)
-                                if provider == "xai":
-                                    dbg("xai_compression_start_https", {"image_size_before_b64": len(rb64), "provider": provider})
-                                    try:
-                                        from ai_functions import validate_and_compress_image_for_xai
-                                        rb64_compressed = validate_and_compress_image_for_xai(rb64)
-                                        dbg("xai_compression_complete_https", {"image_size_after_b64": len(rb64_compressed)})
-                                        rb64 = rb64_compressed
-                                        media_type = "image/jpeg"  # compression converts to JPEG
-                                    except Exception as comp_err:
-                                        dbg("xai_compression_failed_https", {"error": str(comp_err), "error_type": type(comp_err).__name__})
-                                        # Continue with uncompressed image on error
-                                img = {**img, "url": parts_to_data_url(media_type, rb64)}
-                        except Exception as e:
-                            return log_and_return_error(
-                                f"Image fetch/redaction failed: {str(e)}",
-                                code="IMAGE_REDACTION_FAILED"
-                            )
-                redacted_images.append(img)
-            images = redacted_images
-
-        # Build multimodal content parts when images provided; will augment with PDFs below
-        content_for_model = clean_prompt
-        if isinstance(images, list) and images:
-            parts = [{"type": "input_text", "text": clean_prompt}]
-            for img in images:
-                url = (img or {}).get("url") if isinstance(img, dict) else None
-                if isinstance(url, str) and url:
-                    detail = (img or {}).get("detail") if isinstance(img, dict) else None
-                    parts.append({
-                        "type": "input_image",
-                        "image_url": url,
-                        "detail": detail or "auto",
-                    })
-            # Only switch to content parts if we added at least one image
-            if len(parts) > 1:
-                content_for_model = parts
-
-        # Validate and normalize PDFs
-        try:
-            model_info = models.get(model_id, {})
-            provider = model_info.get("provider")
-            dbg("pdfs_inbound", {
-                "present": isinstance(pdfs, list),
-                "count": (len(pdfs) if isinstance(pdfs, list) else 0),
-                "provider": provider,
-            })
-            # OpenAI now supports inline PDFs via input_file format (converted in ai_functions.py)
-            if pdfs is not None and provider not in ("anthropic", "xai", "openai", "google"):
-                return log_and_return_error(
-                    "model does not support pdfs",
-                    code="MODEL_NOT_PDF_CAPABLE",
-                    extra={"modelId": model_id, "provider": provider},
-                )
-
-
-            # Basic shape validation
-            if pdfs is not None:
-                if not isinstance(pdfs, list):
-                    return log_and_return_error("pdfs must be an array", code="PDFS_NOT_ARRAY")
-                if len(pdfs) > 3:
-                    return log_and_return_error("too many pdfs", code="TOO_MANY_PDFS", extra={"max": 3})
-                from utils import decode_base64_to_bytes, estimate_pdf_pages_from_bytes
-                total_bytes = 0
-                items_meta = []
-                pdfs_diag: list[dict] = []
-                for item in pdfs:
-                    is_dict = isinstance(item, dict)
-                    base64_val = (item or {}).get("base64") if is_dict else None
-                    # Accept snakeized key as fallback (compat with snakeize_json)
-                    if base64_val is None and is_dict:
-                        base64_val = item.get("base_64")
-                    is_str = isinstance(base64_val, str)
-                    # Quick heuristics to aid debugging, without logging content
-                    looks_like_data_url = False
-                    b64_len = 0
-                    try:
-                        if is_str and isinstance(base64_val, str):
-                            s = base64_val.strip()
-                            looks_like_data_url = s.lower().startswith("data:") or ("base64," in s[:128])
-                            b64_len = len(s)
-                    except Exception:
-                        pass
-                    if not is_dict or not is_str:
-                        try:
-                            pdfs_diag.append({
-                                "isDict": is_dict,
-                                "hasBase64": bool(base64_val is not None),
-                                "isString": is_str,
-                                "dataUrlPrefix": looks_like_data_url,
-                                "base64Len": b64_len,
-                            })
-                        except Exception:
-                            pass
-                        return log_and_return_error(
-                            "invalid pdf item",
-                            code="INVALID_PDF_ITEM",
-                            extra={"pdfsDiag": pdfs_diag[:3]},
-                        )
-                    b = decode_base64_to_bytes(base64_val)  # may raise
-                    size_b = len(b)
-                    total_bytes += size_b
-                    est_pages = estimate_pdf_pages_from_bytes(b)
-                    items_meta.append({"sizeBytes": size_b, "estimatedPages": est_pages})
-                    try:
-                        pdfs_diag.append({
-                            "isDict": True,
-                            "hasBase64": True,
-                            "isString": True,
-                            "dataUrlPrefix": looks_like_data_url,
-                            "base64Len": b64_len,
-                            "decodedBytes": size_b,
-                            "estimatedPages": est_pages,
-                        })
-                    except Exception:
-                        pass
-                    if provider == "anthropic":
-                        # Guardrails per Anthropic limits
-                        if size_b > 32 * 1024 * 1024:
-                            dbg("pdfs_anthropic_too_large", {"sizeBytes": size_b})
-                            return log_and_return_error(
-                                "pdf too large for anthropic",
-                                code="PDF_TOO_LARGE",
-                                extra={"limitBytes": 32 * 1024 * 1024},
-                                status=413,
-                            )
-                        if est_pages > 100:
-                            dbg("pdfs_anthropic_too_many_pages", {"estimatedPages": est_pages})
-                            return log_and_return_error(
-                                "too many pdf pages for anthropic",
-                                code="PDF_TOO_MANY_PAGES",
-                                extra={"max": 100, "estimated": est_pages},
-                            )
-                    if provider == "google":
-                        # Gemini has a 20MB total request limit; base64 adds ~33% overhead
-                        # Enforce ~15MB raw PDF limit to stay within bounds
-                        if size_b > 15 * 1024 * 1024:
-                            dbg("pdfs_gemini_too_large", {"sizeBytes": size_b})
-                            return log_and_return_error(
-                                "pdf too large for gemini",
-                                code="PDF_TOO_LARGE",
-                                extra={"limitBytes": 15 * 1024 * 1024},
-                                status=413,
-                            )
-                # Also respect request cap (app MAX_CONTENT_LENGTH is higher now)
-                if total_bytes > 35 * 1024 * 1024:
-                    dbg("pdfs_combined_too_large", {"totalBytes": total_bytes})
-                    return log_and_return_error(
-                        "combined pdfs too large",
-                        code="PDFS_TOO_LARGE",
-                        extra={"limitBytes": 35 * 1024 * 1024},
-                        status=413,
-                    )
-                dbg("pdfs_validated", {"count": len(pdfs), "totalBytes": total_bytes, "items": items_meta})
-                try:
-                    dbg("pdfs_diag", pdfs_diag)
-                except Exception:
-                    pass
-
-                # Apply PDF redaction before use unless skip_pii_pdf flag is set
-                # Redaction can be controlled by frontend via skipPiiRedaction parameter
-                if not skip_pii_pdf and isinstance(pdfs, list) and pdfs:
-                    PII_STYLE = os.environ.get("PII_STYLE", "placeholders")
-                    from utils import redact_pdf_base64
-                    redacted_list = []
-                    for idx, item in enumerate(pdfs):
-                        if not isinstance(item, dict):
-                            redacted_list.append(item)
-                            continue
-                        b64v = item.get("base64") or item.get("base_64")
-                        if isinstance(b64v, str) and b64v:
-                            try:
-                                # Pass frontend-provided entities to redact_pdf_base64 (or None to use defaults)
-                                rb = redact_pdf_base64(b64v, style=PII_STYLE, entities=pii_entities)
-                                # Preserve original key casing if present
-                                if "base64" in item:
-                                    item = {**item, "base64": rb}
-                                else:
-                                    item = {**item, "base_64": rb}
-                            except Exception as e:
-                                # PDF redaction failed - reject request if redaction was requested
-                                dbg("pdf_redaction_failed", {"error": str(e), "pdf_index": idx})
-                                return log_and_return_error(
-                                    f"PDF redaction failed: {str(e)}",
-                                    code="PDF_REDACTION_FAILED",
-                                    extra={"pdfIndex": idx},
-                                    status=500,
-                                )
-                        redacted_list.append(item)
-                    pdfs = redacted_list
-        except Exception:
-            pass
-
-        # Append PDFs into content_for_model for supported providers
-        try:
-            model_info = models.get(model_id, {})
-            provider = model_info.get("provider")
-            if isinstance(pdfs, list) and pdfs:
-                if provider in ("anthropic", "xai", "openai", "google"):
-                    # Ensure we are in multimodal parts form
-                    if not isinstance(content_for_model, list):
-                        content_for_model = [{"type": "input_text", "text": clean_prompt}]
-                    appended = 0
-                    for item in pdfs:
-                        b64 = (item or {}).get("base64") if isinstance(item, dict) else None
-                        if not b64 and isinstance(item, dict):
-                            b64 = item.get("base_64")
-                        if isinstance(b64, str) and b64:
-                            # Add as provider-agnostic pdf part; downstream mapper will translate
-                            # OpenAI: converted to input_file in ai_functions.py
-                            # Anthropic: converted to document block in ai_functions.py
-                            # xAI: converted to JPEG images in ai_functions.py
-                            # Google: converted to inline_data in ai_functions.py
-                            pdf_part = {"type": "input_pdf", "base64": b64}
-                            file_name = item.get("file_name")
-                            if file_name:
-                                pdf_part["file_name"] = file_name
-                            content_for_model.append(pdf_part)
-                            appended += 1
-                    dbg("pdfs_appended_parts", {"appended": appended, "provider": provider})
-        except Exception:
-            pass
-
-        # Report whether we switched to multimodal content and how many parts
-        try:
-            used_multimodal = isinstance(content_for_model, list)
-            dbg(
-                "vision_build",
-                {
-                    "used_multimodal": used_multimodal,
-                    "parts_count": (len(content_for_model) if used_multimodal else 0),
-                },
-            )
-        except Exception:
-            pass
+            provider = built.get("provider")
+            clean_prompt = built.get("clean_prompt", user_message_content)
+            content_for_model = built.get("content_for_model", clean_prompt)
+            normalized_tools = built.get("normalized_tools")
+            attachment_ids = built.get("attachment_ids")
+            urls = built.get("urls")
+            context = built.get("context")
+            pii_parameters = built.get("pii_parameters") or {}
 
         # Calculate price for prompt (text-only). Vision/PDFs may add provider-side cost, but we conservatively price based on text here.
         t_price0 = time.time()

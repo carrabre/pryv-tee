@@ -22,6 +22,8 @@ Secure Flask + Gunicorn application designed to run inside a Trusted Execution E
 - **docs/api/** – API guides and specifications
   - `FRONTEND_API_GUIDE.md` – comprehensive frontend integration guide
   - `RESPONSES_API_IMPLEMENTATION_GUIDE.md` – OpenAI Responses API implementation details
+- **PII Preview/Approval**
+  - `FRONTEND_PII_REDACTION_INTEGRATION.md` – PII controls + preview/approve workflow
 - **docs/guides/** – implementation and feature guides
   - `network-hardening-playbook.md` – reference checklist the HTTP client wrappers implement
   - `chat-retrieval-guide.md` – chat history and retrieval patterns
