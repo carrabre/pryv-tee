@@ -93,6 +93,69 @@ See [FRONTEND_API_GUIDE.md](./api/FRONTEND_API_GUIDE.md) for complete details.
 
 ---
 
+## PII Preview + Approval Workflow (recommended)
+
+If the user needs to **verify exactly what is redacted before any upstream model call**, use the preview flow:
+
+1. `POST /pii/preview` → server returns what will be sent upstream + a short-lived `draftId`
+2. Frontend shows the preview and lets the user adjust `skipPiiRedaction`, `piiEntities`, and `piiConfig`
+3. `POST /pii/approve` → server returns `approvalToken`
+4. `POST /prompt` with `piiDraftId` + `piiApprovalToken` → server sends **exactly** the previewed payload
+
+### Quick example (TypeScript)
+
+```typescript
+// 1) Preview
+const preview = await fetch("/pii/preview", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({
+    userId,
+    chatId,
+    modelId,
+    message,
+    piiEntities: ["EMAIL_ADDRESS", "PHONE_NUMBER"],
+    piiConfig: {
+      jsonMode: { enabled: true, scoreThreshold: 0.45 },
+      image: { scoreThreshold: 0.55 },
+      pdf: { scoreThreshold: 0.5, maxPages: 10 },
+      preview: { includeRedactedMedia: false },
+    },
+  }),
+}).then(r => r.json());
+
+// 2) Approve
+const approve = await fetch("/pii/approve", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ draftId: preview.draftId, clientDigest: preview.draftDigest }),
+}).then(r => r.json());
+
+// 3) Send (stream) using the approved draft
+const streamResp = await fetch("/prompt", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({
+    userId,
+    chatId,
+    modelId,
+    message,
+    piiDraftId: approve.draftId,
+    piiApprovalToken: approve.approvalToken,
+  }),
+});
+```
+
+### Presidio strictness knobs (scoreThreshold)
+
+These affect what Presidio considers “good enough” to redact:
+
+- **JSON-mode text**: `piiConfig.jsonMode.scoreThreshold`
+- **Images**: `piiConfig.image.scoreThreshold`
+- **PDFs**: `piiConfig.pdf.scoreThreshold`
+
+---
+
 ## Quick Start
 
 ### Example 1: Default Automatic Redaction

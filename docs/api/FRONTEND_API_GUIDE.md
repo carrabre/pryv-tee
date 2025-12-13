@@ -12,6 +12,7 @@ This guide explains how to pass images, PDFs, and trigger web search for each AI
 1. [Quick Reference](#quick-reference)
 2. [PII Redaction Control](#pii-redaction-control)
 3. [Granular PII Entity Control](#granular-pii-entity-control)
+4. [PII Preview + Approval Workflow](#pii-preview--approval-workflow)
 4. [Images API](#images-api)
 5. [PDFs API](#pdfs-api)
 6. [Web Search API](#web-search-api)
@@ -223,6 +224,89 @@ You can request these via the `piiEntities` parameter:
 - **Finland**: `FI_PERSONAL_IDENTITY_CODE` (Henkilötunnus)
 
 **Total**: 39+ entity types available via `piiEntities` parameter
+
+---
+
+## PII Preview + Approval Workflow
+
+If you want the user to **review and tune redaction before any upstream provider call**, use:
+
+- `POST /pii/preview` → returns a `draftId` + `draftDigest` and a **preview** of what will be sent upstream
+- `POST /pii/approve` → returns an `approvalToken`
+- `POST /prompt` → include `piiDraftId` + `piiApprovalToken` to send **exactly the previewed payload**
+
+### Request shape (preview)
+
+`/pii/preview` accepts the same fields as `/prompt` (camelCase), plus optional `piiConfig`.
+
+```typescript
+type PiiConfig = {
+  // Strictness / thresholds
+  jsonMode?: { enabled?: boolean; scoreThreshold?: number };
+  image?: { scoreThreshold?: number };
+  pdf?: { scoreThreshold?: number; maxPages?: number };
+  preview?: { includeRedactedMedia?: boolean };
+};
+
+type PreviewRequest = {
+  userId: string;
+  chatId: string;
+  modelId: string;
+  message: { id: string; content: string; role: "user" | "assistant"; createdAt: number };
+
+  skipPiiRedaction?: boolean | { text?: boolean; pdf?: boolean; image?: boolean };
+  piiEntities?: string[];
+  piiConfig?: PiiConfig;
+};
+```
+
+### Response shape (preview)
+
+```typescript
+type PreviewResponse = {
+  draftId: string;
+  expiresAt: number;
+  draftDigest: string;
+  preview: {
+    provider: string | null;
+    modelId: string;
+    cleanPrompt: string;
+    contentForModel: string | any[];
+    normalizedTools: { type: string }[] | null;
+  };
+  piiParameters: Record<string, string>; // placeholder -> original text
+};
+```
+
+### Approve
+
+```typescript
+// POST /pii/approve
+type ApproveRequest = { draftId: string; clientDigest?: string };
+type ApproveResponse = { draftId: string; expiresAt: number; approvalToken: string };
+```
+
+### Send (stream) using an approved draft
+
+```typescript
+// POST /prompt
+type PromptRequest = PreviewRequest & {
+  piiDraftId: string;
+  piiApprovalToken: string;
+};
+```
+
+### Presidio strictness knobs (scoreThreshold)
+
+- **JSON-mode text**: `piiConfig.jsonMode.scoreThreshold`
+- **Image redaction**: `piiConfig.image.scoreThreshold`
+- **PDF redaction**: `piiConfig.pdf.scoreThreshold`
+
+Higher values (e.g., `0.6`) are **stricter** (fewer detections); lower values (e.g., `0.3`) are **more aggressive** (more detections + more false positives).
+
+### Operational note (important)
+
+Drafts are stored **in-memory per server process**. If you run multiple instances behind a load balancer, you must ensure `/pii/preview` → `/pii/approve` → `/prompt` hit the **same instance** (sticky sessions) or you may see `DRAFT_NOT_FOUND`.
 
 ### Examples
 
