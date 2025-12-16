@@ -89,6 +89,12 @@ if DEBUG:
 
 def check_tesseract():
     """Check if Tesseract OCR binary is available for image PII redaction."""
+    # Unit tests / local environments may not have Tesseract installed.
+    # Allow explicitly skipping this hard requirement.
+    if os.environ.get("SKIP_TESSERACT_CHECK", "0") == "1":
+        if DEBUG_LOGS_ENABLED:
+            print("[STARTUP] SKIP_TESSERACT_CHECK=1 (skipping tesseract probe)")
+        return
     try:
         result = subprocess.run(
             ["tesseract", "--version"],
@@ -1136,6 +1142,9 @@ def create_app():
                 elif isinstance(t, str):
                     normalized_tools.append({"type": t})
 
+        # Debug collection for request-level images (must be defined regardless of branches)
+        image_debug = [] if collect_debug_meta else None
+
         # Redact images unless skipped (and not disabled server-wide)
         image_redaction_enabled = os.environ.get("PII_IMAGE_REDACTION", "1") != "0"
         if not image_redaction_enabled:
@@ -1147,7 +1156,6 @@ def create_app():
         if image_redaction_enabled and not skip_pii_image and isinstance(images, list) and images:
             from utils import data_url_to_base64, parts_to_data_url, redact_image_with_style, fetch_image_to_base64
             redacted_images = []
-            image_debug = [] if collect_debug_meta else None
             for img in images:
                 if not isinstance(img, dict):
                     redacted_images.append(img)

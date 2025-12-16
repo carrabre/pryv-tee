@@ -9,6 +9,8 @@ class TestPiiPreviewApproval(unittest.TestCase):
     def setUpClass(cls):
         # Ensure Flask debug isn't required for imports
         os.environ.setdefault("FLASK_DEBUG", "0")
+        # Avoid requiring a local Tesseract binary for unit tests.
+        os.environ.setdefault("SKIP_TESSERACT_CHECK", "1")
 
     def _make_app(self):
         # Import here so tests fail fast if app.py has syntax issues
@@ -138,6 +140,30 @@ class TestPiiPreviewApproval(unittest.TestCase):
             r3 = client.post("/prompt", json=prompt_payload)
             # /prompt streams NDJSON; status 200 indicates draft accepted and stream started
             self.assertEqual(r3.status_code, 200, r3.data[:200])
+
+    def test_preview_debug_does_not_crash_without_request_images(self):
+        """
+        Regression: /pii/preview in debug mode should not crash when no request-level
+        images are provided (image_debug must be defined regardless of branches).
+        """
+        flask_app = self._make_app()
+        flask_app.debug = True
+
+        import app as app_module
+        original_get_chat = app_module.get_chat
+        app_module.get_chat = lambda user_id, chat_id: ({"messages": [], "pii_parameters": {}}, None)
+        self.addCleanup(lambda: setattr(app_module, "get_chat", original_get_chat))
+
+        payload = self._base_payload()
+        payload["skipPiiRedaction"] = {"image": True, "pdf": True, "text": True}
+        payload["piiConfig"] = {"preview": {"includeRedactedMedia": False}}
+
+        with flask_app.test_client() as client:
+            r = client.post("/pii/preview", json=payload)
+            self.assertEqual(r.status_code, 200, r.data[:300])
+            data = r.get_json()
+            self.assertIn("draftId", data)
+            self.assertIn("preview", data)
 
     def test_approve_expired_draft(self):
         flask_app = self._make_app()
