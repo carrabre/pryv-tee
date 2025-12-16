@@ -240,10 +240,36 @@ If you want the user to **review and tune redaction before any upstream provider
 `/pii/preview` accepts the same fields as `/prompt` (camelCase), plus optional `piiConfig`.
 
 ```typescript
+type FaceConfig = {
+  // Toggle face blurring within image redaction
+  blur?: boolean; // default: true
+
+  // Detection method:
+  // - "auto": prefer face_recognition if available, else OpenCV Haar
+  // - "face_recognition": require face_recognition (otherwise no face blur)
+  // - "opencv": require opencv-python (otherwise no face blur)
+  method?: "auto" | "opencv" | "face_recognition"; // default: "auto"
+
+  // Coverage (expands the detected face box before blurring)
+  facePaddingPx?: number; // default: 0
+
+  // Shared
+  minFaceSizePx?: number; // default: 40
+
+  // face_recognition knobs (stronger detection = higher upsample and/or model="cnn")
+  upsample?: number; // default: 0
+  model?: "hog" | "cnn"; // default: "hog"
+
+  // OpenCV Haar knobs (stronger detection often = lower minNeighbors / smaller scaleFactor)
+  scaleFactor?: number; // default: 1.1
+  minNeighbors?: number; // default: 5
+  confidenceThreshold?: number; // optional; only used when supported by OpenCV build
+};
+
 type PiiConfig = {
   // Strictness / thresholds
   jsonMode?: { enabled?: boolean; scoreThreshold?: number };
-  image?: { scoreThreshold?: number };
+  image?: { scoreThreshold?: number; faces?: FaceConfig };
   pdf?: { scoreThreshold?: number; maxPages?: number };
   preview?: { includeRedactedMedia?: boolean };
 };
@@ -273,6 +299,11 @@ type PreviewResponse = {
     cleanPrompt: string;
     contentForModel: string | any[];
     normalizedTools: { type: string }[] | null;
+
+    // DEV-only (present only when server runs in debug mode)
+    debug?: {
+      images?: Array<{ kind: "data" | "https"; meta: any }>;
+    };
   };
   piiParameters: Record<string, string>; // placeholder -> original text
 };
