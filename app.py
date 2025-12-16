@@ -885,6 +885,7 @@ def create_app():
         skip_pii_image: bool,
         pii_entities: list[str] | None,
         no_pii_redaction: bool,
+        collect_debug_meta: bool = False,
     ) -> dict:
         """Shared core for /prompt and /pii/preview.
 
@@ -917,6 +918,67 @@ def create_app():
 
         image_cfg = pii_config.get("image") if isinstance(pii_config.get("image"), dict) else {}
         image_score_threshold = _safe_float(image_cfg.get("score_threshold")) if "score_threshold" in image_cfg else None
+
+        # ---- Image face controls (request-level) ----
+        # Parsed from: piiConfig.image.faces.* (camelCase) → pii_config.image.faces.* (snake_case)
+        faces_cfg_in = image_cfg.get("faces") if isinstance(image_cfg.get("faces"), dict) else {}
+
+        def _safe_str(v):
+            try:
+                return str(v)
+            except Exception:
+                return None
+
+        def _clamp_int(v, *, default: int, lo: int | None = None, hi: int | None = None) -> int:
+            iv = _safe_int(v)
+            if iv is None:
+                iv = default
+            if lo is not None and iv < lo:
+                iv = lo
+            if hi is not None and iv > hi:
+                iv = hi
+            return iv
+
+        def _clamp_float(v, *, default: float, lo: float | None = None, hi: float | None = None) -> float:
+            fv = _safe_float(v)
+            if fv is None:
+                fv = default
+            if lo is not None and fv < lo:
+                fv = lo
+            if hi is not None and fv > hi:
+                fv = hi
+            return fv
+
+        faces_method = _safe_str(faces_cfg_in.get("method"))
+        faces_method = (faces_method or "auto").strip().lower()
+        if faces_method not in ("auto", "opencv", "face_recognition"):
+            faces_method = "auto"
+
+        fr_model = _safe_str(faces_cfg_in.get("model"))
+        fr_model = (fr_model or "hog").strip().lower()
+        if fr_model not in ("hog", "cnn"):
+            fr_model = "hog"
+
+        opencv_scale_factor = _clamp_float(faces_cfg_in.get("scale_factor"), default=1.1, lo=1.01, hi=2.0)
+        opencv_min_neighbors = _clamp_int(faces_cfg_in.get("min_neighbors"), default=5, lo=0, hi=50)
+
+        opencv_conf_threshold = _safe_float(faces_cfg_in.get("confidence_threshold"))
+        if opencv_conf_threshold is not None and opencv_conf_threshold < 0:
+            opencv_conf_threshold = None
+
+        faces_cfg = {
+            "blur": bool(faces_cfg_in.get("blur", True)),
+            "method": faces_method,  # auto|opencv|face_recognition
+            "face_padding_px": _clamp_int(faces_cfg_in.get("face_padding_px"), default=0, lo=0, hi=512),
+            "min_face_size_px": _clamp_int(faces_cfg_in.get("min_face_size_px"), default=40, lo=0, hi=4096),
+            # face_recognition knobs
+            "upsample": _clamp_int(faces_cfg_in.get("upsample"), default=0, lo=0, hi=5),
+            "model": fr_model,  # hog|cnn
+            # OpenCV Haar knobs
+            "scale_factor": opencv_scale_factor,
+            "min_neighbors": opencv_min_neighbors,
+            "confidence_threshold": opencv_conf_threshold,
+        }
 
         pdf_cfg = pii_config.get("pdf") if isinstance(pii_config.get("pdf"), dict) else {}
         pdf_max_pages = _safe_int(pdf_cfg.get("max_pages")) if "max_pages" in pdf_cfg else None
@@ -1074,10 +1136,18 @@ def create_app():
                 elif isinstance(t, str):
                     normalized_tools.append({"type": t})
 
-        # Redact images unless skipped
-        if not skip_pii_image and isinstance(images, list) and images:
+        # Redact images unless skipped (and not disabled server-wide)
+        image_redaction_enabled = os.environ.get("PII_IMAGE_REDACTION", "1") != "0"
+        if not image_redaction_enabled:
+            try:
+                dbg("privacy_step", {"step": "image_redaction_disabled_env", "PII_IMAGE_REDACTION": os.environ.get("PII_IMAGE_REDACTION")})
+            except Exception:
+                pass
+
+        if image_redaction_enabled and not skip_pii_image and isinstance(images, list) and images:
             from utils import data_url_to_base64, parts_to_data_url, redact_image_with_style, fetch_image_to_base64
             redacted_images = []
+            image_debug = [] if collect_debug_meta else None
             for img in images:
                 if not isinstance(img, dict):
                     redacted_images.append(img)
@@ -1087,7 +1157,18 @@ def create_app():
                     if url.startswith("data:"):
                         b64, media_type = data_url_to_base64(url)
                         if b64 and media_type and media_type in ("image/png", "image/jpeg", "image/jpg", "image/webp"):
-                            rb64 = redact_image_with_style(b64, style="enforced", entities=pii_entities, score_threshold=image_score_threshold)
+                            dbg_meta = {} if collect_debug_meta else None
+                            rb64 = redact_image_with_style(
+                                b64,
+                                style="enforced",
+                                entities=pii_entities,
+                                score_threshold=image_score_threshold,
+                                faces_cfg=faces_cfg,
+                                debug=collect_debug_meta,
+                                debug_meta=dbg_meta,
+                            )
+                            if image_debug is not None:
+                                image_debug.append({"kind": "data", "meta": dbg_meta or {}})
                             if provider == "xai":
                                 try:
                                     from ai_functions import validate_and_compress_image_for_xai
@@ -1099,7 +1180,18 @@ def create_app():
                     elif url.startswith("https://"):
                         b64, media_type = fetch_image_to_base64(url)
                         if b64 and media_type and media_type in ("image/png", "image/jpeg", "image/jpg", "image/webp"):
-                            rb64 = redact_image_with_style(b64, style="enforced", entities=pii_entities, score_threshold=image_score_threshold)
+                            dbg_meta = {} if collect_debug_meta else None
+                            rb64 = redact_image_with_style(
+                                b64,
+                                style="enforced",
+                                entities=pii_entities,
+                                score_threshold=image_score_threshold,
+                                faces_cfg=faces_cfg,
+                                debug=collect_debug_meta,
+                                debug_meta=dbg_meta,
+                            )
+                            if image_debug is not None:
+                                image_debug.append({"kind": "https", "meta": dbg_meta or {}})
                             if provider == "xai":
                                 try:
                                     from ai_functions import validate_and_compress_image_for_xai
@@ -1214,6 +1306,7 @@ def create_app():
             "context": context if isinstance(context, str) else None,
             "pii_parameters": pii_parameters,
             "used_json_presidio": used_json_presidio,
+            "debug_meta": {"images": image_debug} if collect_debug_meta and image_debug is not None else None,
         }
 
     @app.route("/prompt", methods=["OPTIONS"])
@@ -1257,17 +1350,16 @@ def create_app():
         return resp
 
     @app.post("/pii/preview")
-    def pii_preview():
+    @proper_casings
+    def pii_preview(json_data: dict | None = None):
         def _err(message: str, code: str, status: int = 400, details: dict | None = None):
             payload = {"error": message, "code": code}
             if isinstance(details, dict) and details:
                 payload["details"] = details
             return payload, status
 
-        if not request.is_json:
+        if not isinstance(json_data, dict):
             return _err("Content-Type must be application/json", "INVALID_CONTENT_TYPE", 400)
-
-        json_data = snakeize_json(request.get_json(silent=True) or {})
         _pii_drafts_cleanup()
 
         # Required fields (same base contract as /prompt)
@@ -1359,6 +1451,9 @@ def create_app():
         chat_pii_parameters: dict[str, str] = (chat or {}).get("pii_parameters") or {}
         no_pii_redaction = bool(json_data.get("no_pii_redaction")) if isinstance(json_data.get("no_pii_redaction"), bool) else False
 
+        # DEV-only preview debug metadata (never enabled in production)
+        collect_debug_meta = bool(current_app.debug)
+
         try:
             built = _build_redacted_payload_and_content_for_model(
                 json_data=json_data,
@@ -1370,6 +1465,7 @@ def create_app():
                 skip_pii_image=skip_pii_image,
                 pii_entities=pii_entities,
                 no_pii_redaction=no_pii_redaction,
+                collect_debug_meta=collect_debug_meta,
             )
         except _PromptBuildError as e:
             return _err(e.message, e.code, e.status, e.extra)
@@ -1450,23 +1546,22 @@ def create_app():
                 "clean_prompt": built.get("clean_prompt"),
                 "content_for_model": content_preview,
                 "normalized_tools": built.get("normalized_tools"),
+                **({"debug": built.get("debug_meta")} if collect_debug_meta and built.get("debug_meta") else {}),
             },
             "pii_parameters": built.get("pii_parameters") or {},
         }, 200
 
     @app.post("/pii/approve")
-    def pii_approve():
+    @proper_casings
+    def pii_approve(json_data: dict | None = None):
         def _err(message: str, code: str, status: int = 400, details: dict | None = None):
             payload = {"error": message, "code": code}
             if isinstance(details, dict) and details:
                 payload["details"] = details
             return payload, status
 
-        if not request.is_json:
+        if not isinstance(json_data, dict):
             return _err("Content-Type must be application/json", "INVALID_CONTENT_TYPE", 400)
-
-        json_data = snakeize_json(request.get_json(silent=True) or {})
-        _pii_drafts_cleanup()
 
         draft_id = json_data.get("draft_id")
         client_digest = json_data.get("client_digest")

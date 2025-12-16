@@ -33,6 +33,60 @@ class TestPiiPreviewApproval(unittest.TestCase):
             "piiEntities": ["EMAIL_ADDRESS"],
         }
 
+    def test_preview_accepts_face_knobs_and_emits_debug_in_debug_mode(self):
+        """
+        Ensure request-level piiConfig.image.faces knobs are accepted, and that
+        preview debug metadata can be returned in debug mode.
+        """
+        flask_app = self._make_app()
+        flask_app.debug = True
+
+        # Patch get_chat to avoid Pinata dependency for preview
+        import app as app_module
+        original_get_chat = app_module.get_chat
+        app_module.get_chat = lambda user_id, chat_id: ({"messages": [], "pii_parameters": {}}, None)
+        self.addCleanup(lambda: setattr(app_module, "get_chat", original_get_chat))
+
+        # 1x1 PNG data URI (tiny)
+        tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO6n1l0AAAAASUVORK5CYII="
+        tiny_png_data_url = f"data:image/png;base64,{tiny_png_b64}"
+
+        payload = self._base_payload()
+        payload["skipPiiRedaction"] = {"image": False, "pdf": True, "text": True}  # only exercise image pipeline
+        payload["images"] = [{"url": tiny_png_data_url, "detail": "low"}]
+        payload["piiConfig"] = {
+            "preview": {"includeRedactedMedia": False},
+            "image": {
+                "faces": {
+                    "blur": True,
+                    "method": "face_recognition",  # may fall back depending on deps
+                    "facePaddingPx": 12,
+                    "minFaceSizePx": 10,
+                    "upsample": 1,
+                    "model": "hog",
+                    "scaleFactor": 1.05,
+                    "minNeighbors": 3,
+                }
+            },
+        }
+
+        with flask_app.test_client() as client:
+            r = client.post("/pii/preview", json=payload)
+            self.assertEqual(r.status_code, 200, r.data[:300])
+            data = r.get_json()
+            self.assertIn("preview", data)
+            # Debug object is DEV-only; in this test it should be present
+            self.assertIn("debug", data["preview"])
+            dbg = data["preview"]["debug"]
+            self.assertIn("images", dbg)
+            self.assertIsInstance(dbg["images"], list)
+            self.assertEqual(len(dbg["images"]), 1)
+
+            img_meta = dbg["images"][0].get("meta") if isinstance(dbg["images"][0], dict) else None
+            if isinstance(img_meta, dict) and isinstance(img_meta.get("faces_cfg"), dict):
+                # If redaction reached utils.redact_base64_image, it echoes faces_cfg.
+                self.assertIn(img_meta["faces_cfg"].get("method"), ("auto", "opencv", "face_recognition"))
+
     def test_preview_then_approve_then_prompt_rejected_without_provider_calls(self):
         """
         This test validates the preview/approve roundtrip and that /prompt accepts the draft token.

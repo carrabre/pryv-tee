@@ -154,6 +154,18 @@ These affect what Presidio considers “good enough” to redact:
 - **Images**: `piiConfig.image.scoreThreshold`
 - **PDFs**: `piiConfig.pdf.scoreThreshold`
 
+### Face redaction knobs (images)
+
+You can control face blurring per request under `piiConfig.image.faces`:
+
+- `piiConfig.image.faces.blur` (default `true`): toggle face blurring inside image redaction
+- `piiConfig.image.faces.method` (default `"auto"`): `"auto" | "face_recognition" | "opencv"`
+  - `"auto"` prefers `face_recognition` if installed, otherwise falls back to OpenCV Haar cascades
+- `piiConfig.image.faces.facePaddingPx` (default `0`): expand detected face boxes before blurring (best “coverage” knob)
+- `piiConfig.image.faces.minFaceSizePx` (default `40`): ignore very small detections
+- `piiConfig.image.faces.upsample` / `piiConfig.image.faces.model` (`"hog"|"cnn"`): `face_recognition` detection knobs
+- `piiConfig.image.faces.scaleFactor` / `piiConfig.image.faces.minNeighbors`: OpenCV Haar detection knobs
+
 ---
 
 ## Quick Start

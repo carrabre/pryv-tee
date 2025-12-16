@@ -407,13 +407,307 @@ def parts_to_data_url(media_type: str, data_b64: str) -> str:
         return f"data:application/octet-stream;base64,{data_b64}"
 
 
-def redact_base64_image(b64_img: str, entities: list[str] | None = None, score_threshold: float | None = None) -> str:
+def _odd_kernel_at_most(max_k: int, span: int) -> int:
+    """Return an odd blur kernel size <= span (min 3)."""
+    try:
+        k = int(max_k)
+        s = int(span)
+    except Exception:
+        return 3
+    if s <= 3:
+        return 3
+    if k > s:
+        k = s
+    if k % 2 == 0:
+        k -= 1
+    if k < 3:
+        k = 3
+    return k
+
+
+def _expand_xyxy(x1: int, y1: int, x2: int, y2: int, *, w: int, h: int, padding: int) -> tuple[int, int, int, int]:
+    try:
+        p = int(padding)
+    except Exception:
+        p = 0
+    if p <= 0:
+        return (max(0, x1), max(0, y1), min(w, x2), min(h, y2))
+    return (max(0, x1 - p), max(0, y1 - p), min(w, x2 + p), min(h, y2 + p))
+
+
+def apply_face_blur(pil_image, faces_cfg: dict | None = None, debug_meta: dict | None = None):
     """
-    Redact PII from base64 image using Presidio OCR + OpenCV face detection.
+    Apply optional face detection + blurring to a PIL image.
+
+    Supported methods:
+      - face_recognition (if installed)
+      - opencv Haar cascade (if installed)
+      - auto: prefer face_recognition, else opencv
+    """
+    meta = {
+        "enabled": True,
+        "method_requested": None,
+        "method_used": None,
+        "faces_detected": 0,
+        "faces_blurred": 0,
+        "fallback_reason": None,
+        "params_used": {},
+    }
+
+    cfg = faces_cfg if isinstance(faces_cfg, dict) else {}
+    blur_enabled = bool(cfg.get("blur", True))
+    if not blur_enabled:
+        meta["enabled"] = False
+        if isinstance(debug_meta, dict):
+            debug_meta["faces"] = meta
+        return pil_image, meta
+
+    method = str(cfg.get("method", "auto") or "auto").strip().lower()
+    if method not in ("auto", "opencv", "face_recognition"):
+        method = "auto"
+    meta["method_requested"] = method
+
+    face_padding_px = int(cfg.get("face_padding_px", 0) or 0)
+    min_face_size_px = int(cfg.get("min_face_size_px", 40) or 40)
+    if min_face_size_px < 0:
+        min_face_size_px = 0
+
+    # Common params
+    meta["params_used"].update(
+        {
+            "method": method,
+            "face_padding_px": face_padding_px,
+            "min_face_size_px": min_face_size_px,
+        }
+    )
+
+    # Imports are optional; choose method based on availability.
+    face_recognition = None
+    cv2 = None
+    np = None
+    try:
+        import numpy as _np
+
+        np = _np
+    except Exception:
+        np = None
+
+    try:
+        import cv2 as _cv2
+
+        cv2 = _cv2
+    except Exception:
+        cv2 = None
+
+    try:
+        import face_recognition as _fr
+
+        face_recognition = _fr
+    except Exception:
+        face_recognition = None
+
+    chosen = method
+    if chosen == "auto":
+        chosen = "face_recognition" if face_recognition is not None else "opencv"
+
+    if chosen == "face_recognition" and face_recognition is None:
+        if method == "face_recognition":
+            meta["fallback_reason"] = "face_recognition_not_installed"
+            meta["method_used"] = None
+            if isinstance(debug_meta, dict):
+                debug_meta["faces"] = meta
+            return pil_image, meta
+        chosen = "opencv"
+        meta["fallback_reason"] = "face_recognition_not_installed_fallback_to_opencv"
+
+    if chosen == "opencv" and cv2 is None:
+        meta["fallback_reason"] = "opencv_not_installed"
+        meta["method_used"] = None
+        if isinstance(debug_meta, dict):
+            debug_meta["faces"] = meta
+        return pil_image, meta
+
+    # If we need arrays but numpy isn't available, skip safely.
+    if np is None:
+        meta["fallback_reason"] = "numpy_not_installed"
+        meta["method_used"] = None
+        if isinstance(debug_meta, dict):
+            debug_meta["faces"] = meta
+        return pil_image, meta
+
+    # Convert image to array once.
+    try:
+        arr = np.array(pil_image)
+        height = int(arr.shape[0])
+        width = int(arr.shape[1])
+    except Exception as e:
+        meta["fallback_reason"] = f"array_convert_failed:{e}"
+        meta["method_used"] = None
+        if isinstance(debug_meta, dict):
+            debug_meta["faces"] = meta
+        return pil_image, meta
+
+    def _blur_box_xyxy(x1: int, y1: int, x2: int, y2: int):
+        nonlocal arr
+        x1c, y1c, x2c, y2c = _expand_xyxy(x1, y1, x2, y2, w=width, h=height, padding=face_padding_px)
+        if x2c <= x1c or y2c <= y1c:
+            return
+        roi = arr[y1c:y2c, x1c:x2c]
+        if roi.size == 0:
+            return
+
+        # Prefer OpenCV blur if available, else fall back to PIL.
+        if cv2 is not None:
+            kx = _odd_kernel_at_most(45, int(x2c - x1c))
+            ky = _odd_kernel_at_most(45, int(y2c - y1c))
+            try:
+                blurred = cv2.GaussianBlur(roi, (kx, ky), 0)
+                arr[y1c:y2c, x1c:x2c] = blurred
+                meta["faces_blurred"] += 1
+                return
+            except Exception:
+                pass
+
+        try:
+            from PIL import ImageFilter, Image
+
+            pil_roi = Image.fromarray(roi)
+            pil_roi = pil_roi.filter(ImageFilter.GaussianBlur(radius=15))
+            arr[y1c:y2c, x1c:x2c] = np.array(pil_roi)
+            meta["faces_blurred"] += 1
+        except Exception:
+            return
+
+    try:
+        if chosen == "face_recognition":
+            fr_model = str(cfg.get("model", "hog") or "hog").strip().lower()
+            if fr_model not in ("hog", "cnn"):
+                fr_model = "hog"
+            upsample = int(cfg.get("upsample", 0) or 0)
+            if upsample < 0:
+                upsample = 0
+            if upsample > 10:
+                upsample = 10
+
+            meta["method_used"] = "face_recognition"
+            meta["params_used"].update({"model": fr_model, "upsample": upsample})
+
+            face_locs = face_recognition.face_locations(
+                arr,
+                number_of_times_to_upsample=upsample,
+                model=fr_model,
+            )
+            meta["faces_detected"] = int(len(face_locs))
+            for (top, right, bottom, left) in face_locs:
+                # Filter tiny boxes if requested.
+                bw = int(right - left)
+                bh = int(bottom - top)
+                if min_face_size_px and (bw < min_face_size_px or bh < min_face_size_px):
+                    continue
+                _blur_box_xyxy(int(left), int(top), int(right), int(bottom))
+
+        elif chosen == "opencv":
+            meta["method_used"] = "opencv"
+            scale_factor = float(cfg.get("scale_factor", 1.1) or 1.1)
+            if scale_factor < 1.01:
+                scale_factor = 1.01
+            if scale_factor > 2.0:
+                scale_factor = 2.0
+            min_neighbors = int(cfg.get("min_neighbors", 5) or 5)
+            if min_neighbors < 0:
+                min_neighbors = 0
+            if min_neighbors > 50:
+                min_neighbors = 50
+            conf_thr = cfg.get("confidence_threshold")
+            try:
+                conf_thr = float(conf_thr) if conf_thr is not None else None
+            except Exception:
+                conf_thr = None
+            if conf_thr is not None and conf_thr < 0:
+                conf_thr = None
+
+            meta["params_used"].update(
+                {
+                    "scale_factor": scale_factor,
+                    "min_neighbors": min_neighbors,
+                    "confidence_threshold": conf_thr,
+                }
+            )
+
+            gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+            cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+            min_size = (max(0, int(min_face_size_px)), max(0, int(min_face_size_px)))
+
+            rects = None
+            weights = None
+            try:
+                if hasattr(cascade, "detectMultiScale2"):
+                    rects, _reject_levels, level_weights = cascade.detectMultiScale2(
+                        gray,
+                        scaleFactor=scale_factor,
+                        minNeighbors=min_neighbors,
+                        minSize=min_size,
+                    )
+                    weights = level_weights
+                else:
+                    rects = cascade.detectMultiScale(
+                        gray,
+                        scaleFactor=scale_factor,
+                        minNeighbors=min_neighbors,
+                        minSize=min_size,
+                    )
+            except Exception as e:
+                meta["fallback_reason"] = f"opencv_detect_failed:{e}"
+                rects = None
+
+            faces = rects if rects is not None else []
+            meta["faces_detected"] = int(len(faces))
+
+            for idx, (x, y, w, h) in enumerate(faces):
+                if weights is not None and conf_thr is not None:
+                    try:
+                        if float(weights[idx]) < float(conf_thr):
+                            continue
+                    except Exception:
+                        pass
+                _blur_box_xyxy(int(x), int(y), int(x + w), int(y + h))
+
+        else:
+            meta["fallback_reason"] = f"unknown_method:{chosen}"
+            meta["method_used"] = None
+    except Exception as e:
+        meta["fallback_reason"] = f"face_blur_error:{e}"
+
+    # Convert back to PIL Image.
+    try:
+        from PIL import Image
+
+        out = Image.fromarray(arr)
+    except Exception:
+        out = pil_image
+
+    if isinstance(debug_meta, dict):
+        debug_meta["faces"] = meta
+    return out, meta
+
+
+def redact_base64_image(
+    b64_img: str,
+    entities: list[str] | None = None,
+    score_threshold: float | None = None,
+    *,
+    faces_cfg: dict | None = None,
+    debug: bool = False,
+    debug_meta: dict | None = None,
+) -> str:
+    """
+    Redact PII from base64 image using Presidio OCR + optional face blurring.
     
     Args:
         b64_img: Base64-encoded image content
         entities: Optional list of specific PII entity types to redact. If None, uses default list.
+        faces_cfg: Optional face controls (method/params/padding).
+        debug: If True, populate debug_meta with face pipeline info (best effort).
     
     Raises RuntimeError if core dependencies missing (strict privacy enforcement).
     """
@@ -429,21 +723,7 @@ def redact_base64_image(b64_img: str, entities: list[str] | None = None, score_t
     except ImportError as e:
         raise RuntimeError(f"Core PII redaction dependencies missing: {e}")
     
-    # Try import OpenCV (optional - warn if missing)
-    face_detection_available = False
-    try:
-        import cv2
-        face_detection_available = True
-    except ImportError:
-        dbg("opencv_missing", "Face detection disabled - install opencv-python for face blurring")
-    
-    # Try import face_recognition (optional enhancement)
-    face_recognition_available = False
-    try:
-        import face_recognition
-        face_recognition_available = True
-    except ImportError:
-        pass  # Silent fallback to OpenCV only
+    # Face-related deps are optional; face pipeline picks what it can use.
     
     # Read config from environment or use provided entities
     import os as _os
@@ -534,39 +814,19 @@ def redact_base64_image(b64_img: str, entities: list[str] | None = None, score_t
     except Exception as e:
         raise RuntimeError(f"OCR-based PII redaction failed: {e}")
     
-    # Face detection and blurring (optional but recommended)
-    if face_detection_available:
+    # Face detection + blur (optional, controlled by faces_cfg)
+    try:
+        if debug and isinstance(debug_meta, dict):
+            debug_meta.setdefault("faces_cfg", faces_cfg if isinstance(faces_cfg, dict) else None)
+        redacted, _face_meta = apply_face_blur(redacted, faces_cfg=faces_cfg, debug_meta=debug_meta if debug else None)
+    except Exception as e:
         try:
-            arr = np.array(redacted)
-            
-            # Try face_recognition first (more accurate)
-            if face_recognition_available:
-                try:
-                    face_locs = face_recognition.face_locations(arr)
-                    for (top, right, bottom, left) in face_locs:
-                        roi = arr[top:bottom, left:right]
-                        # Face blur kernel: 45x45 for privacy
-                        roi = cv2.GaussianBlur(roi, (45, 45), 0)
-                        arr[top:bottom, left:right] = roi
-                except Exception:
-                    face_recognition_available = False  # Fallback to OpenCV
-            
-            # Fallback to OpenCV Haar Cascades
-            if not face_recognition_available:
-                gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
-                cascade = cv2.CascadeClassifier(
-                    cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-                )
-                faces = cascade.detectMultiScale(gray, 1.1, 5, minSize=(40, 40))
-                for (x, y, w, h) in faces:
-                    roi = arr[y:y+h, x:x+w]
-                    # Face blur kernel: 45x45 for privacy
-                    roi = cv2.GaussianBlur(roi, (45, 45), 0)
-                    arr[y:y+h, x:x+w] = roi
-            
-            redacted = Image.fromarray(arr)
-        except Exception as e:
             dbg("face_detection_error", f"Face blurring failed but continuing: {e}")
+        except Exception:
+            pass
+        if debug and isinstance(debug_meta, dict):
+            debug_meta.setdefault("faces", {})
+            debug_meta["faces"]["fallback_reason"] = f"face_blur_error:{e}"
     
     # Re-encode as PNG (lossless)
     buf = BytesIO()
@@ -574,12 +834,12 @@ def redact_base64_image(b64_img: str, entities: list[str] | None = None, score_t
     output_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     
     try:
-        dbg("privacy_step", {
+        payload = {
             "step": "redact_base64_image_complete",
             "elapsed_ms": int((time.time() - t0) * 1000),
             "entities_checked": len(entities),
-            "face_detection": face_detection_available,
-        })
+        }
+        dbg("privacy_step", payload)
     except Exception:
         pass
     
@@ -688,6 +948,10 @@ def redact_image_with_style(
     style: str = "placeholders",
     entities: list[str] | None = None,
     score_threshold: float | None = None,
+    *,
+    faces_cfg: dict | None = None,
+    debug: bool = False,
+    debug_meta: dict | None = None,
 ) -> str:
     """
     Styled wrapper around image redaction. Currently applies pixel masking via
@@ -710,8 +974,17 @@ def redact_image_with_style(
     except Exception:
         pass
     try:
-        return redact_base64_image(b64_img, entities=entities, score_threshold=score_threshold)
+        return redact_base64_image(
+            b64_img,
+            entities=entities,
+            score_threshold=score_threshold,
+            faces_cfg=faces_cfg,
+            debug=debug,
+            debug_meta=debug_meta,
+        )
     except Exception:
+        if debug and isinstance(debug_meta, dict):
+            debug_meta.setdefault("error", "image_redaction_failed")
         return b64_img
 
 
