@@ -642,13 +642,23 @@ def apply_face_blur(pil_image, faces_cfg: dict | None = None, debug_meta: dict |
             weights = None
             try:
                 if hasattr(cascade, "detectMultiScale2"):
-                    rects, _reject_levels, level_weights = cascade.detectMultiScale2(
+                    res = cascade.detectMultiScale2(
                         gray,
                         scaleFactor=scale_factor,
                         minNeighbors=min_neighbors,
                         minSize=min_size,
                     )
-                    weights = level_weights
+                    # OpenCV return signature varies by version/build:
+                    # - (rects, rejectLevels, levelWeights)
+                    # - (rects, levelWeights)
+                    if isinstance(res, tuple) and len(res) == 3:
+                        (rects, _reject_levels, level_weights) = res
+                        weights = level_weights
+                    elif isinstance(res, tuple) and len(res) == 2:
+                        (rects, level_weights) = res
+                        weights = level_weights
+                    else:
+                        rects = res
                 else:
                     rects = cascade.detectMultiScale(
                         gray,
