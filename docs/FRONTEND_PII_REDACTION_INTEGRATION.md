@@ -159,12 +159,45 @@ These affect what Presidio considers “good enough” to redact:
 You can control face blurring per request under `piiConfig.image.faces`:
 
 - `piiConfig.image.faces.blur` (default `true`): toggle face blurring inside image redaction
+- `piiConfig.image.faces.detectionStrength` (0–1): high-level detection sensitivity (higher = finds more faces, more false positives)
+- `piiConfig.image.faces.blurStrength` (0–1): high-level blur intensity (higher = stronger anonymization)
+- If either strength knob is provided, the backend **ignores** low-level tuning knobs (`scaleFactor`, `minNeighbors`, `minFaceSizePx`, `upsample`, `model`, etc.).
 - `piiConfig.image.faces.method` (default `"auto"`): `"auto" | "face_recognition" | "opencv"`
   - `"auto"` prefers `face_recognition` if installed, otherwise falls back to OpenCV Haar cascades
 - `piiConfig.image.faces.facePaddingPx` (default `0`): expand detected face boxes before blurring (best “coverage” knob)
 - `piiConfig.image.faces.minFaceSizePx` (default `40`): ignore very small detections
 - `piiConfig.image.faces.upsample` / `piiConfig.image.faces.model` (`"hog"|"cnn"`): `face_recognition` detection knobs
 - `piiConfig.image.faces.scaleFactor` / `piiConfig.image.faces.minNeighbors`: OpenCV Haar detection knobs
+
+Example (frontend TypeScript):
+
+```typescript
+await fetch("/pii/preview", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({
+    userId,
+    chatId,
+    modelId: "gpt-5.2",
+    message: { id: crypto.randomUUID(), content: "What’s in this image?", role: "user", createdAt: Date.now() },
+    images: [{ url: imageDataUrl, detail: "low" }],
+    skipPiiRedaction: { text: true, pdf: true, image: false },
+    piiConfig: {
+      preview: { includeRedactedMedia: false },
+      image: {
+        scoreThreshold: 0.35, // OCR/PII strictness (Presidio)
+        faces: {
+          method: "auto",
+          detectionStrength: 0.85,
+          blurStrength: 0.9,
+          // optional extra coverage:
+          facePaddingPx: 20,
+        },
+      },
+    },
+  }),
+});
+```
 
 ---
 

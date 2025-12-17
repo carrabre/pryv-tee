@@ -972,18 +972,37 @@ def create_app():
         if opencv_conf_threshold is not None and opencv_conf_threshold < 0:
             opencv_conf_threshold = None
 
+        # Strength knobs (0..1). If present, low-level face params are ignored.
+        def _clamp_01(v):
+            fv = _safe_float(v)
+            if fv is None:
+                return None
+            if fv < 0.0:
+                return 0.0
+            if fv > 1.0:
+                return 1.0
+            return float(fv)
+
+        detection_strength = _clamp_01(faces_cfg_in.get("detection_strength"))
+        blur_strength = _clamp_01(faces_cfg_in.get("blur_strength"))
+        strength_mode = detection_strength is not None or blur_strength is not None
+
         faces_cfg = {
             "blur": bool(faces_cfg_in.get("blur", True)),
             "method": faces_method,  # auto|opencv|face_recognition
-            "face_padding_px": _clamp_int(faces_cfg_in.get("face_padding_px"), default=0, lo=0, hi=512),
-            "min_face_size_px": _clamp_int(faces_cfg_in.get("min_face_size_px"), default=40, lo=0, hi=4096),
+            # High-level tuning knobs (if present)
+            "detection_strength": detection_strength,
+            "blur_strength": blur_strength,
+            # Low-level knobs are ignored when strength knobs are present
+            "face_padding_px": None if strength_mode else _clamp_int(faces_cfg_in.get("face_padding_px"), default=0, lo=0, hi=512),
+            "min_face_size_px": None if strength_mode else _clamp_int(faces_cfg_in.get("min_face_size_px"), default=40, lo=0, hi=4096),
             # face_recognition knobs
-            "upsample": _clamp_int(faces_cfg_in.get("upsample"), default=0, lo=0, hi=5),
-            "model": fr_model,  # hog|cnn
+            "upsample": None if strength_mode else _clamp_int(faces_cfg_in.get("upsample"), default=0, lo=0, hi=5),
+            "model": None if strength_mode else fr_model,  # hog|cnn
             # OpenCV Haar knobs
-            "scale_factor": opencv_scale_factor,
-            "min_neighbors": opencv_min_neighbors,
-            "confidence_threshold": opencv_conf_threshold,
+            "scale_factor": None if strength_mode else opencv_scale_factor,
+            "min_neighbors": None if strength_mode else opencv_min_neighbors,
+            "confidence_threshold": None if strength_mode else opencv_conf_threshold,
         }
 
         pdf_cfg = pii_config.get("pdf") if isinstance(pii_config.get("pdf"), dict) else {}

@@ -244,6 +244,11 @@ type FaceConfig = {
   // Toggle face blurring within image redaction
   blur?: boolean; // default: true
 
+  // High-level tuning knobs (0..1).
+  // If either is provided, low-level knobs (below) are ignored by the backend.
+  detectionStrength?: number; // 0.0 (weak) .. 1.0 (strong)
+  blurStrength?: number; // 0.0 (mild blur) .. 1.0 (strong blur)
+
   // Detection method:
   // - "auto": prefer face_recognition if available, else OpenCV Haar
   // - "face_recognition": require face_recognition (otherwise no face blur)
