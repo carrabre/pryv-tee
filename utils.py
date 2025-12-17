@@ -455,6 +455,23 @@ def apply_face_blur(pil_image, faces_cfg: dict | None = None, debug_meta: dict |
     }
 
     cfg = faces_cfg if isinstance(faces_cfg, dict) else {}
+
+    # ---- Strength knobs (0..1) ----
+    # If either is present, we derive detection/blur parameters and ignore low-level params.
+    def _clamp_01(v):
+        try:
+            fv = float(v)
+        except Exception:
+            return None
+        if fv < 0.0:
+            return 0.0
+        if fv > 1.0:
+            return 1.0
+        return fv
+
+    detection_strength = _clamp_01(cfg.get("detection_strength"))
+    blur_strength = _clamp_01(cfg.get("blur_strength"))
+    strength_mode = detection_strength is not None or blur_strength is not None
     blur_enabled = bool(cfg.get("blur", True))
     if not blur_enabled:
         meta["enabled"] = False
@@ -467,10 +484,28 @@ def apply_face_blur(pil_image, faces_cfg: dict | None = None, debug_meta: dict |
         method = "auto"
     meta["method_requested"] = method
 
-    face_padding_px = int(cfg.get("face_padding_px", 0) or 0)
-    min_face_size_px = int(cfg.get("min_face_size_px", 40) or 40)
+    # Slightly-stronger defaults when no knobs provided
+    default_face_padding_px = 10
+    default_min_face_size_px = 35
+
+    face_padding_px = int(cfg.get("face_padding_px", default_face_padding_px) or default_face_padding_px)
+    min_face_size_px = int(cfg.get("min_face_size_px", default_min_face_size_px) or default_min_face_size_px)
     if min_face_size_px < 0:
         min_face_size_px = 0
+
+    # Derived params from strength knobs (override/ignore low-level params when provided)
+    derived = {}
+    if strength_mode:
+        ds = detection_strength if detection_strength is not None else 0.6
+        bs = blur_strength if blur_strength is not None else 0.7
+        derived["detection_strength"] = ds
+        derived["blur_strength"] = bs
+        # Coverage: make padding scale a bit with detection strength
+        face_padding_px = int(round(10 + ds * 20))
+        # Detection: shrink min face size as strength increases
+        min_face_size_px = int(round(60 - ds * 40))
+        if min_face_size_px < 0:
+            min_face_size_px = 0
 
     # Common params
     meta["params_used"].update(
@@ -478,6 +513,8 @@ def apply_face_blur(pil_image, faces_cfg: dict | None = None, debug_meta: dict |
             "method": method,
             "face_padding_px": face_padding_px,
             "min_face_size_px": min_face_size_px,
+            **({"detection_strength": detection_strength} if detection_strength is not None else {}),
+            **({"blur_strength": blur_strength} if blur_strength is not None else {}),
         }
     )
 
@@ -558,8 +595,14 @@ def apply_face_blur(pil_image, faces_cfg: dict | None = None, debug_meta: dict |
 
         # Prefer OpenCV blur if available, else fall back to PIL.
         if cv2 is not None:
-            kx = _odd_kernel_at_most(45, int(x2c - x1c))
-            ky = _odd_kernel_at_most(45, int(y2c - y1c))
+            # Blur strength: scale kernel cap (odd). Default is slightly stronger than before.
+            if strength_mode:
+                bs = derived.get("blur_strength", 0.7)
+                kcap = int(round(15 + bs * 60))  # ~15..75
+            else:
+                kcap = 51
+            kx = _odd_kernel_at_most(kcap, int(x2c - x1c))
+            ky = _odd_kernel_at_most(kcap, int(y2c - y1c))
             try:
                 blurred = cv2.GaussianBlur(roi, (kx, ky), 0)
                 arr[y1c:y2c, x1c:x2c] = blurred
@@ -580,10 +623,15 @@ def apply_face_blur(pil_image, faces_cfg: dict | None = None, debug_meta: dict |
 
     try:
         if chosen == "face_recognition":
-            fr_model = str(cfg.get("model", "hog") or "hog").strip().lower()
+            if strength_mode:
+                ds = derived.get("detection_strength", 0.6)
+                fr_model = "cnn" if ds >= 0.75 else "hog"
+                upsample = int(round(ds * 2))
+            else:
+                fr_model = str(cfg.get("model", "hog") or "hog").strip().lower()
+                upsample = int(cfg.get("upsample", 0) or 0)
             if fr_model not in ("hog", "cnn"):
                 fr_model = "hog"
-            upsample = int(cfg.get("upsample", 0) or 0)
             if upsample < 0:
                 upsample = 0
             if upsample > 10:
@@ -608,17 +656,22 @@ def apply_face_blur(pil_image, faces_cfg: dict | None = None, debug_meta: dict |
 
         elif chosen == "opencv":
             meta["method_used"] = "opencv"
-            scale_factor = float(cfg.get("scale_factor", 1.1) or 1.1)
+            if strength_mode:
+                ds = derived.get("detection_strength", 0.6)
+                scale_factor = 1.2 - ds * 0.15  # 1.2..1.05
+                min_neighbors = int(round(8 - ds * 6))  # 8..2
+            else:
+                scale_factor = float(cfg.get("scale_factor", 1.1) or 1.1)
+                min_neighbors = int(cfg.get("min_neighbors", 4) or 4)
             if scale_factor < 1.01:
                 scale_factor = 1.01
             if scale_factor > 2.0:
                 scale_factor = 2.0
-            min_neighbors = int(cfg.get("min_neighbors", 5) or 5)
             if min_neighbors < 0:
                 min_neighbors = 0
             if min_neighbors > 50:
                 min_neighbors = 50
-            conf_thr = cfg.get("confidence_threshold")
+            conf_thr = None if strength_mode else cfg.get("confidence_threshold")
             try:
                 conf_thr = float(conf_thr) if conf_thr is not None else None
             except Exception:

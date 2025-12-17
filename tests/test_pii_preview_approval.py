@@ -62,6 +62,8 @@ class TestPiiPreviewApproval(unittest.TestCase):
                 "faces": {
                     "blur": True,
                     "method": "face_recognition",  # may fall back depending on deps
+                    "detectionStrength": 0.9,
+                    "blurStrength": 0.8,
                     "facePaddingPx": 12,
                     "minFaceSizePx": 10,
                     "upsample": 1,
