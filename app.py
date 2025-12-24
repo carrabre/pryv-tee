@@ -19,6 +19,7 @@ from flask import (
     Response,
     current_app,
     redirect,
+    jsonify,
     render_template,
     request,
     send_file,
@@ -38,13 +39,23 @@ from crypto_functions import salt_wallet_address, verify_signature
 from models import models
 from minting_config import is_minting_configured
 from minting_service import process_subscription_award, get_tier_from_subscription
+from api_auth import require_api_key
+from rate_limiter import RateLimiter
+from api_key_functions import generate_api_key
+from wallet_auth import verify_wallet_auth_message
 from pinata import (
+    apply_api_balance_delta,
     check_user_has_active_subscription,
     delete_chat,
     delete_chat_history,
     get_available_price_ids,
     get_chat,
     get_chat_history,
+    get_api_account,
+    get_api_ledger,
+    get_api_keys_by_user,
+    revoke_api_key,
+    save_api_key,
     get_subscription_from_stripe,
     get_user,
     get_user_subscription,
@@ -499,6 +510,8 @@ def create_app():
 
     with app.app_context():
         setup_pinata()
+
+    public_rate_limiter = RateLimiter()
     # Presidio dependency checks (spaCy model and Tesseract OCR)
     try:
         pres_deps = {
@@ -3523,6 +3536,37 @@ def create_app():
                                 "event_type": event_type,
                             },
                         )
+                elif user_id and session.get("mode") == "payment" and (session.get("metadata") or {}).get("kind") == "api_credits":
+                    # Prepaid credits purchase for public API
+                    meta = session.get("metadata") or {}
+                    try:
+                        credit_microusd = int(meta.get("credit_microusd") or "0")
+                    except Exception:
+                        credit_microusd = 0
+                    if credit_microusd <= 0:
+                        dbg_stripe("⚠️ api_credits checkout missing credit_microusd; skipping credit", {"user_id": user_id, "session_id": session.get("id")})
+                    else:
+                        try:
+                            ym = time.strftime("%Y-%m", time.gmtime(now() / 1000.0))
+                            entries, _ = get_api_ledger(user_id, ym)
+                            already = False
+                            for e in entries:
+                                if isinstance(e, dict) and e.get("stripe_event_id") == event.get("id"):
+                                    already = True
+                                    break
+                            if already:
+                                dbg_stripe("⏭️ Duplicate api_credits webhook event; skipping", {"event_id": event.get("id")})
+                            else:
+                                apply_api_balance_delta(
+                                    user_id=user_id,
+                                    delta_microusd=credit_microusd,
+                                    reason="purchase",
+                                    stripe_event_id=event.get("id"),
+                                    stripe_payment_intent=session.get("payment_intent"),
+                                )
+                                dbg_stripe("✅ Credited api_credits purchase", {"user_id": user_id, "credit_microusd": credit_microusd, "event_id": event.get("id")})
+                        except Exception as e:
+                            elog_on_pinata(request.path, {"error": str(e), "event_type": event_type, "kind": "api_credits"})
                 else:
                     elog_on_pinata(
                         request.path,
@@ -4111,6 +4155,1006 @@ def create_app():
     # =========================================================================
     # region Dev
     # =========================================================================
+
+    # =========================================================================
+    # region Public API Key Mgmt + Billing (wallet-auth, anti-replay)
+    # =========================================================================
+
+    def _wallet_auth_from_request(*, expected_action: str, expected_key_id: str | None = None):
+        """
+        Wallet-auth for /api/v1/* endpoints. Supports:
+        - POST/DELETE: JSON body fields walletAddress/message/signature
+        - GET: query params walletAddress/message/signature
+        """
+        body = request.get_json(silent=True) or {}
+        src = body if isinstance(body, dict) else {}
+        wallet_address = src.get("walletAddress") or request.args.get("walletAddress")
+        message = src.get("message") or request.args.get("message")
+        signature = src.get("signature") or request.args.get("signature")
+
+        if not isinstance(wallet_address, str) or not isinstance(message, str) or not isinstance(signature, str):
+            return None, ({"error": {"message": "Missing wallet auth fields", "code": "missing_wallet_auth"}}, 401)
+
+        res = verify_wallet_auth_message(
+            wallet_address=wallet_address,
+            message=message,
+            signature=signature,
+            expected_action=expected_action,
+            expected_key_id=expected_key_id,
+        )
+        if not res.ok:
+            return None, ({"error": {"message": "Invalid wallet auth", "code": res.code}}, 403)
+
+        user_id = salt_wallet_address(wallet_address.lower())
+        return user_id, None
+
+    def _load_credit_packs() -> list[dict]:
+        """
+        Credit packs config. Prefer env var:
+          API_CREDIT_PACKS_JSON='[{"id":"pack_10","stripe_price_id":"price_...","credit_microusd":10000000}, ...]'
+        """
+        raw = os.environ.get("API_CREDIT_PACKS_JSON")
+        if isinstance(raw, str) and raw.strip():
+            try:
+                packs = json.loads(raw)
+                if isinstance(packs, list):
+                    out = []
+                    for p in packs:
+                        if not isinstance(p, dict):
+                            continue
+                        pid = p.get("id")
+                        price_id = p.get("stripe_price_id") or p.get("stripePriceId")
+                        credit = p.get("credit_microusd") or p.get("creditMicrousd")
+                        if isinstance(pid, str) and isinstance(price_id, str):
+                            try:
+                                credit_i = int(credit)
+                            except Exception:
+                                credit_i = 0
+                            out.append(
+                                {
+                                    "id": pid,
+                                    "stripe_price_id": price_id,
+                                    "credit_microusd": max(0, int(credit_i)),
+                                }
+                            )
+                    if out:
+                        return out
+            except Exception:
+                pass
+
+        # Fallback defaults (require you to set matching Stripe price IDs via env)
+        return [
+            {"id": "pack_10", "stripe_price_id": os.environ.get("API_CREDIT_PRICE_ID_10"), "credit_microusd": 10_000_000},
+            {"id": "pack_50", "stripe_price_id": os.environ.get("API_CREDIT_PRICE_ID_50"), "credit_microusd": 50_000_000},
+            {"id": "pack_200", "stripe_price_id": os.environ.get("API_CREDIT_PRICE_ID_200"), "credit_microusd": 200_000_000},
+        ]
+
+    @app.get("/api/v1/billing/credit-packs")
+    def api_v1_credit_packs():
+        packs = _load_credit_packs()
+        # Do not require wallet auth just to display pricing.
+        visible = []
+        for p in packs:
+            if not p.get("stripe_price_id"):
+                continue
+            visible.append({"id": p["id"], "creditMicrousd": p["credit_microusd"]})
+        return {"packs": visible}, 200
+
+    @app.post("/api/v1/billing/checkout")
+    def api_v1_billing_checkout():
+        from pinata import STRIPE_API_BASE, stripe_httpx
+
+        user_id, err = _wallet_auth_from_request(expected_action="checkout")
+        if err is not None:
+            return err
+
+        body = request.get_json(silent=True) or {}
+        # Option B: allow arbitrary amount purchases (recommended).
+        # Accept either `usdAmount` / `amountUsd` / `amount_usd`, otherwise fall back to packId.
+        usd_amount = (
+            (body or {}).get("usdAmount")
+            or (body or {}).get("amountUsd")
+            or (body or {}).get("amount_usd")
+        )
+        pack_id = (body or {}).get("packId") or (body or {}).get("pack_id")
+
+        unit_amount_cents = None
+        credit_microusd = None
+        resolved_pack_id = None
+
+        if usd_amount is not None:
+            try:
+                usd_f = float(usd_amount)
+            except Exception:
+                return {"error": "usdAmount must be a number"}, 400
+            min_usd = float(os.environ.get("API_CREDIT_MIN_USD", "1.00"))
+            max_usd = float(os.environ.get("API_CREDIT_MAX_USD", "500.00"))
+            if usd_f < min_usd or usd_f > max_usd:
+                return {"error": "usdAmount out of range", "minUsd": min_usd, "maxUsd": max_usd}, 400
+            # Stripe uses integer cents. Derive credits from cents to avoid drift:
+            # 1 cent = $0.01 = 10,000 microusd.
+            unit_amount_cents = int(round(usd_f * 100))
+            if unit_amount_cents <= 0:
+                return {"error": "usdAmount too small"}, 400
+            credit_microusd = unit_amount_cents * 10_000
+            resolved_pack_id = "custom"
+        else:
+            # Legacy: pack-based purchase using configured Stripe price ids.
+            if not isinstance(pack_id, str) or not pack_id:
+                return {"error": "usdAmount or packId is required"}, 400
+            packs = _load_credit_packs()
+            pack = next((p for p in packs if p.get("id") == pack_id), None)
+            if not pack or not pack.get("stripe_price_id"):
+                return {"error": "Unknown packId or missing Stripe price id"}, 400
+            resolved_pack_id = pack_id
+            credit_microusd = int(pack.get("credit_microusd") or 0)
+
+        # Optional redirects (validated)
+        custom_success_url = body.get("successRedirect")
+        custom_cancel_url = body.get("cancelRedirect")
+        if custom_success_url and not validate_redirect_url(custom_success_url):
+            return {"error": "Invalid successRedirect URL"}, 400
+        if custom_cancel_url and not validate_redirect_url(custom_cancel_url):
+            return {"error": "Invalid cancelRedirect URL"}, 400
+
+        success_url = custom_success_url or f"{request.host_url}api/v1/billing/success?session_id={{CHECKOUT_SESSION_ID}}"
+        cancel_url = custom_cancel_url or f"{request.host_url}api/v1/billing/cancel"
+
+        session_data = {
+            "payment_method_types[0]": "card",
+            "line_items[0][quantity]": "1",
+            "mode": "payment",
+            "success_url": success_url,
+            "cancel_url": cancel_url,
+            "metadata[user_id]": user_id,
+            "metadata[kind]": "api_credits",
+            "metadata[pack_id]": str(resolved_pack_id),
+            "metadata[credit_microusd]": str(int(credit_microusd or 0)),
+        }
+
+        if unit_amount_cents is not None:
+            # Custom amount purchase via dynamic price_data
+            session_data.update(
+                {
+                    "line_items[0][price_data][currency]": "usd",
+                    "line_items[0][price_data][unit_amount]": str(int(unit_amount_cents)),
+                    "line_items[0][price_data][product_data][name]": "Pryv API Credits",
+                    "metadata[unit_amount_cents]": str(int(unit_amount_cents)),
+                }
+            )
+        else:
+            # Pack purchase via fixed Stripe price id
+            session_data["line_items[0][price]"] = pack["stripe_price_id"]
+
+        resp = stripe_httpx.post(f"{STRIPE_API_BASE}/checkout/sessions", data=session_data)
+        if resp.status_code != 200:
+            return {"error": "Failed to create checkout session", "details": resp.text}, 400
+        sess = resp.json()
+        return {"sessionId": sess.get("id"), "url": sess.get("url")}, 200
+
+    @app.get("/api/v1/billing/success")
+    def api_v1_billing_success():
+        # Credits are applied via webhook; this page is informational.
+        return (
+            """
+            <html>
+              <head><title>Credits Purchased</title></head>
+              <body style='font-family: sans-serif; max-width: 720px; margin: 40px auto;'>
+                <h1>Credits purchased</h1>
+                <p>Your prepaid credits will be available shortly.</p>
+                <p>You can now close this page.</p>
+              </body>
+            </html>
+            """,
+            200,
+        )
+
+    @app.get("/api/v1/billing/cancel")
+    def api_v1_billing_cancel():
+        return (
+            """
+            <html>
+              <head><title>Purchase Cancelled</title></head>
+              <body style='font-family: sans-serif; max-width: 720px; margin: 40px auto;'>
+                <h1>Purchase cancelled</h1>
+                <p>No credits were added.</p>
+                <p>You can close this page.</p>
+              </body>
+            </html>
+            """,
+            200,
+        )
+
+    @app.get("/api/v1/billing/balance")
+    def api_v1_billing_balance():
+        user_id, err = _wallet_auth_from_request(expected_action="balance")
+        if err is not None:
+            return err
+        account, _ = get_api_account(user_id)
+        return {"balanceMicrousd": int(account.get("balance_microusd") or 0)}, 200
+
+    @app.get("/api/v1/billing/ledger")
+    def api_v1_billing_ledger():
+        user_id, err = _wallet_auth_from_request(expected_action="ledger")
+        if err is not None:
+            return err
+        ym = request.args.get("yearMonth") or request.args.get("year_month")
+        if not isinstance(ym, str) or not ym:
+            ym = time.strftime("%Y-%m", time.gmtime(now() / 1000.0))
+        entries, _ = get_api_ledger(user_id, ym)
+        return {"yearMonth": ym, "entries": entries}, 200
+
+    @app.post("/api/v1/keys")
+    def api_v1_keys_create():
+        user_id, err = _wallet_auth_from_request(expected_action="create")
+        if err is not None:
+            return err
+
+        body = request.get_json(silent=True) or {}
+        name = (body or {}).get("name") or "API Key"
+        if not isinstance(name, str) or not name.strip():
+            return {"error": "name is required"}, 400
+
+        rate_limit_rpm = body.get("rate_limit_rpm") or body.get("rateLimitRpm") or 60
+        rate_limit_tpm = body.get("rate_limit_tpm") or body.get("rateLimitTpm") or 100_000
+        daily_spend_limit_usd = body.get("daily_spend_limit_usd") or body.get("dailySpendLimitUsd")
+        try:
+            rate_limit_rpm = int(rate_limit_rpm)
+            rate_limit_tpm = int(rate_limit_tpm)
+        except Exception:
+            return {"error": "Invalid rate limits"}, 400
+
+        plain_key, key_index_hash, key_bcrypt_hash = generate_api_key()
+        key_id = generate_uuid()
+        ts = now()
+
+        record = {
+            "key_id": key_id,
+            "key_index_hash": key_index_hash,
+            "key_bcrypt_hash": key_bcrypt_hash,
+            "account_user_id": user_id,
+            "name": name.strip(),
+            "created_at": ts,
+            "last_used_at": None,
+            "rate_limit_rpm": rate_limit_rpm,
+            "rate_limit_tpm": rate_limit_tpm,
+            "daily_spend_limit_usd": float(daily_spend_limit_usd) if daily_spend_limit_usd is not None else None,
+            "is_active": True,
+            "metadata": {},
+        }
+
+        save_api_key(record, old_file_id=None)
+        return {"api_key": plain_key, "key_id": key_id, "created_at": ts}, 200
+
+    @app.get("/api/v1/keys")
+    def api_v1_keys_list():
+        user_id, err = _wallet_auth_from_request(expected_action="list")
+        if err is not None:
+            return err
+        keys = get_api_keys_by_user(user_id)
+        # Never return key hashes publicly
+        sanitized = []
+        for k in keys:
+            if not isinstance(k, dict):
+                continue
+            sanitized.append(
+                {
+                    "key_id": k.get("key_id"),
+                    "name": k.get("name"),
+                    "created_at": k.get("created_at"),
+                    "last_used_at": k.get("last_used_at"),
+                    "rate_limit_rpm": k.get("rate_limit_rpm"),
+                    "rate_limit_tpm": k.get("rate_limit_tpm"),
+                    "daily_spend_limit_usd": k.get("daily_spend_limit_usd"),
+                    "is_active": k.get("is_active"),
+                    "metadata": k.get("metadata") or {},
+                }
+            )
+        return {"keys": sanitized}, 200
+
+    @app.delete("/api/v1/keys/<key_id>")
+    def api_v1_keys_revoke(key_id: str):
+        user_id, err = _wallet_auth_from_request(expected_action="revoke", expected_key_id=key_id)
+        if err is not None:
+            return err
+        ok = revoke_api_key(user_id, key_id)
+        return {"success": bool(ok)}, 200
+
+    # -------------------------------------------------------------------------
+    # DEV helpers (DEBUG only): seed key + credit balance without Stripe
+    # -------------------------------------------------------------------------
+
+    def _require_dev_admin_secret() -> bool:
+        secret = os.environ.get("DEV_ADMIN_SECRET")
+        if not isinstance(secret, str) or not secret:
+            return False
+        provided = request.headers.get("X-Dev-Admin-Secret")
+        return isinstance(provided, str) and hmac.compare_digest(provided, secret)
+
+    @app.post("/api/v1/dev/seed-key")
+    def api_v1_dev_seed_key():
+        if not DEBUG:
+            return {"error": "Not found"}, 404
+        if not _require_dev_admin_secret():
+            return {"error": "Unauthorized"}, 401
+
+        body = request.get_json(silent=True) or {}
+        user_id = body.get("userId")
+        if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
+            return {"error": "userId is required"}, 400
+
+        name = body.get("name") or "Dev Key"
+        if not isinstance(name, str) or not name.strip():
+            name = "Dev Key"
+
+        rpm = body.get("rate_limit_rpm") or body.get("rateLimitRpm") or 60
+        tpm = body.get("rate_limit_tpm") or body.get("rateLimitTpm") or 100_000
+        try:
+            rpm = int(rpm)
+            tpm = int(tpm)
+        except Exception:
+            return {"error": "Invalid rate limits"}, 400
+
+        plain_key, key_index_hash, key_bcrypt_hash = generate_api_key()
+        key_id = generate_uuid()
+        ts = now()
+
+        record = {
+            "key_id": key_id,
+            "key_index_hash": key_index_hash,
+            "key_bcrypt_hash": key_bcrypt_hash,
+            "account_user_id": user_id,
+            "name": name.strip(),
+            "created_at": ts,
+            "last_used_at": None,
+            "rate_limit_rpm": rpm,
+            "rate_limit_tpm": tpm,
+            "daily_spend_limit_usd": None,
+            "is_active": True,
+            "metadata": {"dev_seeded": True},
+        }
+
+        save_api_key(record, old_file_id=None)
+        return {"api_key": plain_key, "key_id": key_id, "created_at": ts}, 200
+
+    @app.post("/api/v1/dev/credit")
+    def api_v1_dev_credit():
+        if not DEBUG:
+            return {"error": "Not found"}, 404
+        if not _require_dev_admin_secret():
+            return {"error": "Unauthorized"}, 401
+
+        body = request.get_json(silent=True) or {}
+        user_id = body.get("userId")
+        amount = body.get("amountMicrousd") or body.get("amount_microusd")
+        if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
+            return {"error": "userId is required"}, 400
+        try:
+            amt = int(amount)
+        except Exception:
+            return {"error": "amountMicrousd must be int"}, 400
+        if amt == 0:
+            return {"error": "amountMicrousd must be non-zero"}, 400
+
+        account, entry = apply_api_balance_delta(
+            user_id=user_id,
+            delta_microusd=amt,
+            reason="admin_adjust",
+            stripe_event_id=None,
+            stripe_payment_intent=None,
+        )
+        return {"balanceMicrousd": int(account.get("balance_microusd") or 0), "entry": entry}, 200
+
+    # =========================================================================
+    # region Public API (OpenAI-compatible, API-key auth)
+    # =========================================================================
+
+    def _openai_error(message: str, code: str, http_status: int = 400, extra: dict | None = None):
+        payload = {"error": {"message": message, "type": "invalid_request_error", "code": code}}
+        if extra:
+            payload["error"]["details"] = extra
+        return jsonify(payload), http_status
+
+    def _attach_rate_headers(resp: Response, info: dict) -> Response:
+        try:
+            rpm = info.get("rpm") or {}
+            tpm = info.get("tpm") or {}
+            resp.headers["X-RateLimit-Limit-RPM"] = str(rpm.get("limit", ""))
+            resp.headers["X-RateLimit-Remaining-RPM"] = str(rpm.get("remaining", ""))
+            resp.headers["X-RateLimit-Reset-RPM"] = str(rpm.get("reset", ""))
+            resp.headers["X-RateLimit-Limit-TPM"] = str(tpm.get("limit", ""))
+            resp.headers["X-RateLimit-Remaining-TPM"] = str(tpm.get("remaining", ""))
+            resp.headers["X-RateLimit-Reset-TPM"] = str(tpm.get("reset", ""))
+        except Exception:
+            pass
+        return resp
+
+    def _rate_limit_check(tokens_estimate: int = 0) -> tuple[dict, Response | None]:
+        try:
+            ctx = getattr(request, "api_key_ctx", None) or {}
+            key_id = ctx.get("key_id")
+            rpm_limit = int(ctx.get("rate_limit_rpm") or 60)
+            tpm_limit = int(ctx.get("rate_limit_tpm") or 100_000)
+            allowed, info = public_rate_limiter.check_rate_limit(
+                key_id=key_id,
+                rpm_limit=rpm_limit,
+                tpm_limit=tpm_limit,
+                tokens=int(tokens_estimate or 0),
+            )
+            if allowed:
+                return info, None
+            retry_after = info.get("retry_after_s") or 1
+            resp = jsonify(
+                {
+                    "error": {
+                        "message": "Rate limit exceeded",
+                        "type": "rate_limit_error",
+                        "code": info.get("code") or "rate_limit_exceeded",
+                    }
+                }
+            )
+            resp.status_code = 429
+            resp.headers["Retry-After"] = str(int(retry_after))
+            return info, _attach_rate_headers(resp, info)
+        except Exception:
+            resp = jsonify(
+                {
+                    "error": {
+                        "message": "Rate limit exceeded",
+                        "type": "rate_limit_error",
+                        "code": "rate_limit_exceeded",
+                    }
+                }
+            )
+            resp.status_code = 429
+            resp.headers["Retry-After"] = "1"
+            return {}, resp
+
+    def _openai_models_list() -> dict:
+        data = []
+        for mid in models.keys():
+            data.append(
+                {
+                    "id": mid,
+                    "object": "model",
+                    "created": 1677610602,
+                    "owned_by": "pryv",
+                }
+            )
+        return {"object": "list", "data": data}
+
+    def _microusd_from_usd(usd: float, *, margin_multiplier: float) -> int:
+        """
+        Convert provider USD cost to customer micro-USD with margin, rounding up.
+        """
+        try:
+            import math
+
+            v = float(usd)
+            if v <= 0:
+                return 0
+            m = float(margin_multiplier)
+            if m <= 0:
+                m = 1.25
+            return int(math.ceil(v * m * 1_000_000))
+        except Exception:
+            return 0
+
+    @app.get("/v1/models")
+    @require_api_key
+    def v1_models():
+        info, rl = _rate_limit_check(0)
+        if rl is not None:
+            return rl
+        resp = jsonify(_openai_models_list())
+        return _attach_rate_headers(resp, info)
+
+    @app.get("/v1/models/<model_id>")
+    @require_api_key
+    def v1_model(model_id: str):
+        info, rl = _rate_limit_check(0)
+        if rl is not None:
+            return rl
+        if model_id not in models:
+            return _openai_error("Unknown model", "invalid_model", 404)
+        resp = jsonify(
+            {
+                "id": model_id,
+                "object": "model",
+                "created": 1677610602,
+                "owned_by": "pryv",
+            }
+        )
+        return _attach_rate_headers(resp, info)
+
+    def _coerce_text_content(msg_content) -> str:
+        # OpenAI schema allows either string or array of parts; we support text parts.
+        if isinstance(msg_content, str):
+            return msg_content
+        if isinstance(msg_content, list):
+            parts = []
+            for p in msg_content:
+                if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str):
+                    parts.append(p["text"])
+            return "\n".join(parts).strip()
+        return ""
+
+    def _extract_images_from_messages(messages: list[dict]) -> list[dict]:
+        images: list[dict] = []
+        for m in messages:
+            c = m.get("content")
+            if isinstance(c, list):
+                for p in c:
+                    if not isinstance(p, dict):
+                        continue
+                    if p.get("type") != "image_url":
+                        continue
+                    iu = p.get("image_url") or {}
+                    if isinstance(iu, dict) and isinstance(iu.get("url"), str):
+                        images.append(
+                            {
+                                "url": iu.get("url"),
+                                "detail": iu.get("detail") or "auto",
+                            }
+                        )
+        return images
+
+    @app.post("/v1/chat/completions")
+    @require_api_key
+    def v1_chat_completions():
+        json_data = request.get_json(silent=True) or {}
+        if not isinstance(json_data, dict):
+            return _openai_error("Invalid JSON body", "invalid_params", 400)
+
+        model_id = json_data.get("model")
+        messages = json_data.get("messages")
+        stream = bool(json_data.get("stream", False))
+        max_tokens = json_data.get("max_tokens")
+
+        if not isinstance(model_id, str) or model_id not in models:
+            return _openai_error("Invalid model", "invalid_model", 400)
+        if not isinstance(messages, list) or not messages:
+            return _openai_error("messages is required", "invalid_params", 400)
+
+        # Build context + last user message text
+        norm_msgs: list[dict] = [m for m in messages if isinstance(m, dict)]
+        last = norm_msgs[-1] if norm_msgs else {}
+        user_text = _coerce_text_content(last.get("content"))
+        if not user_text:
+            return _openai_error("Last message must include text content", "invalid_params", 400)
+
+        # Simple context: join prior messages
+        ctx_parts = []
+        for m in norm_msgs[:-1]:
+            role = m.get("role")
+            content = _coerce_text_content(m.get("content"))
+            if isinstance(role, str) and content:
+                ctx_parts.append(f"{role}: {content}")
+        context = "\n".join(ctx_parts) if ctx_parts else None
+
+        # Extensions supported (snake_case or camelCase)
+        def _get_any(d: dict, *keys):
+            for k in keys:
+                if k in d:
+                    return d.get(k)
+            return None
+
+        skip_pii_redaction = _get_any(json_data, "skip_pii_redaction", "skipPiiRedaction", "no_pii_redaction", "noPiiRedaction")
+        pii_entities = _get_any(json_data, "pii_entities", "piiEntities")
+        tools_in = _get_any(json_data, "tools")
+        urls_in = _get_any(json_data, "urls")
+        pdfs_in = _get_any(json_data, "pdfs")
+        pii_config_in = _get_any(json_data, "pii_config", "piiConfig")
+
+        # Normalize skip flags
+        skip_pii_text = False
+        skip_pii_pdf = False
+        skip_pii_image = False
+        no_pii_redaction = False
+        if isinstance(skip_pii_redaction, bool):
+            skip_pii_text = skip_pii_pdf = skip_pii_image = bool(skip_pii_redaction)
+        elif isinstance(skip_pii_redaction, dict):
+            skip_pii_text = bool(skip_pii_redaction.get("text"))
+            skip_pii_pdf = bool(skip_pii_redaction.get("pdf"))
+            skip_pii_image = bool(skip_pii_redaction.get("image"))
+        elif isinstance(skip_pii_redaction, str) and skip_pii_redaction.lower() == "true":
+            skip_pii_text = skip_pii_pdf = skip_pii_image = True
+
+        if isinstance(_get_any(json_data, "no_pii_redaction", "noPiiRedaction"), bool):
+            no_pii_redaction = bool(_get_any(json_data, "no_pii_redaction", "noPiiRedaction"))
+
+        pii_entities_list = None
+        if isinstance(pii_entities, list):
+            pii_entities_list = [str(x) for x in pii_entities if isinstance(x, str)]
+
+        # Build internal-like payload for shared builder
+        images = _extract_images_from_messages(norm_msgs)
+        internal_payload = {
+            "model_id": model_id,
+            "tools": tools_in,
+            "urls": urls_in,
+            "images": images,
+            "pdfs": pdfs_in,
+            "pii_entities": pii_entities_list,
+            "pii_config": pii_config_in if isinstance(pii_config_in, dict) else None,
+        }
+
+        # Estimate tokens for TPM accounting (rough)
+        try:
+            mt = int(max_tokens) if max_tokens is not None else 0
+        except Exception:
+            mt = 0
+        tokens_est = int(len(user_text) / 4) + (int(len(context) / 4) if context else 0) + max(0, mt)
+        info, rl = _rate_limit_check(tokens_est)
+        if rl is not None:
+            return rl
+
+        try:
+            built = _build_redacted_payload_and_content_for_model(
+                json_data=internal_payload,
+                user_message_content=user_text,
+                model_id=model_id,
+                chat_pii_parameters={},
+                skip_pii_text=skip_pii_text,
+                skip_pii_pdf=skip_pii_pdf,
+                skip_pii_image=skip_pii_image,
+                pii_entities=pii_entities_list,
+                no_pii_redaction=no_pii_redaction,
+            )
+        except _PromptBuildError as e:
+            return _openai_error(e.message, e.code, e.status, e.extra)
+
+        content_for_model = built.get("content_for_model", user_text)
+        normalized_tools = built.get("normalized_tools")
+        attachment_ids = built.get("attachment_ids")
+        urls = built.get("urls")
+        context2 = built.get("context") or context
+        pii_parameters = built.get("pii_parameters") or {}
+        clean_prompt = built.get("clean_prompt", user_text)
+
+        # Billing: prepaid credits. Charge provider-cost * margin (default 1.25) in microusd.
+        ctx_api = getattr(request, "api_key_ctx", None) or {}
+        account_user_id = ctx_api.get("user_id")
+        api_key_id = ctx_api.get("key_id")
+        if not isinstance(account_user_id, str) or not account_user_id:
+            return _openai_error("Missing account context", "internal_error", 500)
+
+        try:
+            margin_f = float(os.environ.get("API_PRICE_MARGIN_MULTIPLIER", "1.25"))
+        except Exception:
+            margin_f = 1.25
+
+        # Charge input cost upfront (approximate provider cost based on clean_prompt text)
+        request_id = request.headers.get("X-Request-Id") or generate_uuid()
+        try:
+            input_cost_usd = float(calculate_price_for_text(clean_prompt, "input", model_id))
+        except Exception:
+            input_cost_usd = 0.0
+        input_debit_microusd = _microusd_from_usd(input_cost_usd, margin_multiplier=margin_f)
+        if input_debit_microusd > 0:
+            try:
+                apply_api_balance_delta(
+                    user_id=account_user_id,
+                    delta_microusd=-input_debit_microusd,
+                    reason="usage",
+                    request_id=request_id,
+                    key_id=api_key_id,
+                    model_id=model_id,
+                )
+            except Exception as e:
+                if str(e) == "INSUFFICIENT_CREDITS":
+                    return (
+                        jsonify(
+                            {
+                                "error": {
+                                    "message": "Insufficient credits",
+                                    "type": "billing_error",
+                                    "code": "insufficient_credits",
+                                }
+                            }
+                        ),
+                        402,
+                    )
+                return _openai_error("Billing error", "billing_error", 500, {"detail": str(e)})
+
+        created = int(time.time())
+        resp_id = "chatcmpl-" + generate_uuid()
+
+        def _stream_sse():
+            full_parts: list[str] = []
+            pending_debit = 0
+            last_flush_ms = now()
+            try:
+                # initial chunk (role)
+                yield f"data: {json.dumps({'id': resp_id, 'object': 'chat.completion.chunk', 'created': created, 'model': model_id, 'choices':[{'index':0,'delta':{'role':'assistant'},'finish_reason':None}]})}\n\n"
+                for words in stream_ai_response(
+                    content_for_model,
+                    model_id,
+                    context2,
+                    normalized_tools,
+                    attachment_ids if isinstance(attachment_ids, list) else None,
+                    urls,
+                    request_id,
+                ):
+                    chunk_text = " ".join(words)
+                    if not chunk_text:
+                        continue
+                    # Buffer output debits and flush periodically
+                    try:
+                        chunk_cost_usd = float(calculate_price_for_text(chunk_text, "output", model_id))
+                    except Exception:
+                        chunk_cost_usd = 0.0
+                    pending_debit += _microusd_from_usd(chunk_cost_usd, margin_multiplier=margin_f)
+                    now_ms = now()
+                    if pending_debit >= 5_000 or (now_ms - last_flush_ms) >= 2000:
+                        if pending_debit > 0:
+                            try:
+                                apply_api_balance_delta(
+                                    user_id=account_user_id,
+                                    delta_microusd=-pending_debit,
+                                    reason="usage",
+                                    request_id=request_id,
+                                    key_id=api_key_id,
+                                    model_id=model_id,
+                                )
+                                pending_debit = 0
+                                last_flush_ms = now_ms
+                            except Exception as e:
+                                if str(e) == "INSUFFICIENT_CREDITS":
+                                    err_evt = {
+                                        "error": {
+                                            "message": "Insufficient credits",
+                                            "type": "billing_error",
+                                            "code": "insufficient_credits",
+                                        }
+                                    }
+                                    yield f"data: {json.dumps(err_evt)}\n\n"
+                                    yield "data: [DONE]\n\n"
+                                    return
+                                raise
+                    full_parts.append(chunk_text)
+                    evt = {
+                        "id": resp_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"content": chunk_text + " "},
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                    yield f"data: {json.dumps(evt)}\n\n"
+                # Final flush
+                if pending_debit > 0:
+                    try:
+                        apply_api_balance_delta(
+                            user_id=account_user_id,
+                            delta_microusd=-pending_debit,
+                            reason="usage",
+                            request_id=request_id,
+                            key_id=api_key_id,
+                            model_id=model_id,
+                        )
+                    except Exception as e:
+                        if str(e) == "INSUFFICIENT_CREDITS":
+                            err_evt = {
+                                "error": {
+                                    "message": "Insufficient credits",
+                                    "type": "billing_error",
+                                    "code": "insufficient_credits",
+                                }
+                            }
+                            yield f"data: {json.dumps(err_evt)}\n\n"
+                            yield "data: [DONE]\n\n"
+                            return
+                        raise
+                # final
+                yield f"data: {json.dumps({'id': resp_id,'object':'chat.completion.chunk','created': created,'model': model_id,'choices':[{'index':0,'delta':{},'finish_reason':'stop'}]})}\n\n"
+                yield "data: [DONE]\n\n"
+            except Exception as e:
+                err_evt = {"error": {"message": str(e), "type": "server_error", "code": "internal_error"}}
+                yield f"data: {json.dumps(err_evt)}\n\n"
+                yield "data: [DONE]\n\n"
+
+        if stream:
+            resp = Response(stream_with_context(_stream_sse()), mimetype="text/event-stream")
+            resp.headers["Cache-Control"] = "no-cache"
+            resp.headers["X-Accel-Buffering"] = "no"
+            return _attach_rate_headers(resp, info)
+
+        # Non-stream: collect full response (best-effort)
+        parts: list[str] = []
+        output_debit_microusd = 0
+        for words in stream_ai_response(
+            content_for_model,
+            model_id,
+            context2,
+            normalized_tools,
+            attachment_ids if isinstance(attachment_ids, list) else None,
+            urls,
+            request_id,
+        ):
+            chunk_text = " ".join(words)
+            if chunk_text:
+                parts.append(chunk_text)
+                try:
+                    output_debit_microusd += _microusd_from_usd(
+                        float(calculate_price_for_text(chunk_text, "output", model_id)),
+                        margin_multiplier=margin_f,
+                    )
+                except Exception:
+                    pass
+        if output_debit_microusd > 0:
+            try:
+                apply_api_balance_delta(
+                    user_id=account_user_id,
+                    delta_microusd=-output_debit_microusd,
+                    reason="usage",
+                    request_id=request_id,
+                    key_id=api_key_id,
+                    model_id=model_id,
+                )
+            except Exception as e:
+                if str(e) == "INSUFFICIENT_CREDITS":
+                    return (
+                        jsonify(
+                            {
+                                "error": {
+                                    "message": "Insufficient credits",
+                                    "type": "billing_error",
+                                    "code": "insufficient_credits",
+                                }
+                            }
+                        ),
+                        402,
+                    )
+                return _openai_error("Billing error", "billing_error", 500, {"detail": str(e)})
+        clean_message = " ".join(parts).strip()
+        message_with_pii = multireplace(text=clean_message, rep=pii_parameters)
+
+        resp = jsonify(
+            {
+                "id": resp_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": model_id,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": message_with_pii},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None},
+            }
+        )
+        return _attach_rate_headers(resp, info)
+
+    @app.post("/v1/pii/preview")
+    @require_api_key
+    def v1_pii_preview():
+        json_data = request.get_json(silent=True) or {}
+        if not isinstance(json_data, dict):
+            return _openai_error("Invalid JSON body", "invalid_params", 400)
+
+        model_id = json_data.get("model")
+        messages = json_data.get("messages")
+        if not isinstance(model_id, str) or model_id not in models:
+            return _openai_error("Invalid model", "invalid_model", 400)
+        if not isinstance(messages, list) or not messages:
+            return _openai_error("messages is required", "invalid_params", 400)
+
+        norm_msgs: list[dict] = [m for m in messages if isinstance(m, dict)]
+        last = norm_msgs[-1] if norm_msgs else {}
+        user_text = _coerce_text_content(last.get("content"))
+        if not user_text:
+            return _openai_error("Last message must include text content", "invalid_params", 400)
+
+        # Rate limit (preview is charged anyway, but throttle first)
+        info, rl = _rate_limit_check(int(len(user_text) / 4) + 64)
+        if rl is not None:
+            return rl
+
+        # Reuse builder for preview output (do not call provider)
+        def _get_any(d: dict, *keys):
+            for k in keys:
+                if k in d:
+                    return d.get(k)
+            return None
+
+        skip_pii_redaction = _get_any(json_data, "skip_pii_redaction", "skipPiiRedaction", "no_pii_redaction", "noPiiRedaction")
+        pii_entities = _get_any(json_data, "pii_entities", "piiEntities")
+        tools_in = _get_any(json_data, "tools")
+        urls_in = _get_any(json_data, "urls")
+        pdfs_in = _get_any(json_data, "pdfs")
+        pii_config_in = _get_any(json_data, "pii_config", "piiConfig")
+
+        skip_pii_text = False
+        skip_pii_pdf = False
+        skip_pii_image = False
+        no_pii_redaction = False
+        if isinstance(skip_pii_redaction, bool):
+            skip_pii_text = skip_pii_pdf = skip_pii_image = bool(skip_pii_redaction)
+        elif isinstance(skip_pii_redaction, dict):
+            skip_pii_text = bool(skip_pii_redaction.get("text"))
+            skip_pii_pdf = bool(skip_pii_redaction.get("pdf"))
+            skip_pii_image = bool(skip_pii_redaction.get("image"))
+
+        if isinstance(_get_any(json_data, "no_pii_redaction", "noPiiRedaction"), bool):
+            no_pii_redaction = bool(_get_any(json_data, "no_pii_redaction", "noPiiRedaction"))
+
+        pii_entities_list = None
+        if isinstance(pii_entities, list):
+            pii_entities_list = [str(x) for x in pii_entities if isinstance(x, str)]
+
+        images = _extract_images_from_messages(norm_msgs)
+        internal_payload = {
+            "model_id": model_id,
+            "tools": tools_in,
+            "urls": urls_in,
+            "images": images,
+            "pdfs": pdfs_in,
+            "pii_entities": pii_entities_list,
+            "pii_config": pii_config_in if isinstance(pii_config_in, dict) else None,
+        }
+
+        try:
+            built = _build_redacted_payload_and_content_for_model(
+                json_data=internal_payload,
+                user_message_content=user_text,
+                model_id=model_id,
+                chat_pii_parameters={},
+                skip_pii_text=skip_pii_text,
+                skip_pii_pdf=skip_pii_pdf,
+                skip_pii_image=skip_pii_image,
+                pii_entities=pii_entities_list,
+                no_pii_redaction=no_pii_redaction,
+                collect_debug_meta=True,
+            )
+        except _PromptBuildError as e:
+            return _openai_error(e.message, e.code, e.status, e.extra)
+
+        # Charge fixed fee ($0.05 = 50_000 microusd) only after successful build.
+        ctx = getattr(request, "api_key_ctx", None) or {}
+        account_user_id = ctx.get("user_id")
+        request_id = request.headers.get("X-Request-Id") or generate_uuid()
+        try:
+            apply_api_balance_delta(
+                user_id=account_user_id,
+                delta_microusd=-50_000,
+                reason="preview",
+                request_id=request_id,
+                key_id=ctx.get("key_id"),
+                model_id=model_id,
+            )
+        except Exception as e:
+            if str(e) == "INSUFFICIENT_CREDITS":
+                return (
+                    jsonify(
+                        {
+                            "error": {
+                                "message": "Insufficient credits",
+                                "type": "rate_limit_error",
+                                "code": "insufficient_credits",
+                            }
+                        }
+                    ),
+                    402,
+                )
+            return _openai_error("Billing error", "billing_error", 500, {"detail": str(e)})
+
+        preview = {
+            "provider": built.get("provider"),
+            "modelId": model_id,
+            "cleanPrompt": built.get("clean_prompt", user_text),
+            "contentForModel": built.get("content_for_model", user_text),
+            "normalizedTools": built.get("normalized_tools"),
+        }
+        resp = jsonify({"preview": preview, "piiParameters": built.get("pii_parameters") or {}})
+        return _attach_rate_headers(resp, info)
 
     @app.route("/temp")
     def temp():

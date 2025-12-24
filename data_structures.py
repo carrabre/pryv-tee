@@ -50,6 +50,56 @@ class User(TypedDict):
     spent_on_model: dict[ModelId, float]
     requests_by_model: dict[ModelId, int]
 
+###############################################################################
+# region Public API Key + Billing Structures
+###############################################################################
+
+
+class ApiAccount(TypedDict):
+    # Hashed wallet user id (same format as existing user_id)
+    user_id: str
+    # Prepaid credit balance in micro-USD (1e-6 USD). Must be >= 0.
+    balance_microusd: int
+    created_at: int
+    updated_at: int
+
+
+CreditLedgerEntryType = Literal["credit", "debit", "adjustment"]
+CreditLedgerReason = Literal["purchase", "usage", "preview", "refund", "admin_adjust"]
+
+
+class CreditLedgerEntry(TypedDict):
+    id: str
+    user_id: str
+    type: CreditLedgerEntryType
+    reason: CreditLedgerReason
+    amount_microusd: int  # positive for credit, negative for debit/adjustment
+    balance_after_microusd: int
+    timestamp_ms: int
+
+    # Correlation / metadata (optional)
+    stripe_event_id: str | None
+    stripe_payment_intent: str | None
+    request_id: str | None
+    key_id: str | None
+    model_id: ModelId | None
+
+
+class ApiKey(TypedDict):
+    key_id: str
+    key_index_hash: str
+    key_bcrypt_hash: str | None
+    # Owner of the key (hashed wallet id)
+    account_user_id: str
+    name: str
+    created_at: int
+    last_used_at: int | None
+    rate_limit_rpm: int
+    rate_limit_tpm: int
+    daily_spend_limit_usd: float | None
+    is_active: bool
+    metadata: dict
+
 
 ###############################################################################
 # region Validation
@@ -73,3 +123,8 @@ def validate_user(user: User):
         or not isinstance(user.get("period_begin_time"), int)
     ):
         raise ValueError("Invalid User structure.")
+
+
+def validate_microusd(value: int):
+    if not isinstance(value, int) or value < 0:
+        raise ValueError("Invalid microusd amount.")

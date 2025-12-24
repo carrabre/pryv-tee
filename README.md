@@ -119,6 +119,12 @@ All upstream calls are routed through hardened HTTP clients that:
 
 ## API surface (summary)
 
+### Public developer API (new)
+See `docs/PUBLIC_API_README.md` for:
+- API keys + prepaid credits billing
+- `/v1/*` OpenAI-compatible endpoints
+- `/api/v1/*` key management + credit pack checkout
+
 ### Health
 - `GET /health/presidio`: returns whether spaCy model and Tesseract are available
 

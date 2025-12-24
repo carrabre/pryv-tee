@@ -11,10 +11,14 @@ import time
 from ai_functions import generate_title
 from crypto_functions import salt_wallet_address
 from data_structures import (
+    ApiAccount,
+    ApiKey,
     Chat,
     ChatHistory,
+    CreditLedgerEntry,
     User,
     validate_chat_id,
+    validate_microusd,
     validate_user,
     validate_user_id,
 )
@@ -27,6 +31,7 @@ from utils import (
     MIN_UUID_LENGTH,
     dbg,
     dbg_stripe,
+    generate_uuid,
     now,
 )
 from typing import Optional
@@ -82,6 +87,9 @@ class TTLCache:
 _subscription_cache = TTLCache(ttl_seconds=10, max_size=200)
 _user_cache = TTLCache(ttl_seconds=10, max_size=200)
 _chat_history_cache = TTLCache(ttl_seconds=5, max_size=100)
+_api_account_cache = TTLCache(ttl_seconds=5, max_size=500)
+_api_ledger_cache = TTLCache(ttl_seconds=5, max_size=500)
+_api_keys_cache = TTLCache(ttl_seconds=10, max_size=500)
 
 
 def _normalize_user_hash(user_id: str) -> str:
@@ -240,6 +248,8 @@ PNT_CHAT_HISTORY_FILE_NAME = "chat-history.json"
 PNT_STRIPE_SUB_FILE_NAME = "stripe-subscription.json"
 PNT_USER_FILE_NAME = "user.json"
 PNT_ERROR_LOG_FILE_NAME = "error-log.json"
+PNT_API_KEYS_FILE_NAME = "api-keys.json"
+PNT_API_ACCOUNT_FILE_NAME = "api-account.json"
 
 # Stripe configuration
 STRIPE_API_BASE = "https://api.stripe.com/v1"
@@ -302,6 +312,10 @@ def setup_pinata():
         "PNT_USER_SUBSCRIPTIONS_GROUP_ID": "user_subscriptions",
         "PNT_USERS": "users",
         "PNT_ERROR_LOGS": "error_logs",
+        # Public API surface (API keys + prepaid billing)
+        "PNT_API_KEYS_GROUP_ID": "api_keys",
+        "PNT_API_BILLING_GROUP_ID": "api_billing",
+        "PNT_API_KEY_USAGE_GROUP_ID": "api_key_usage",
     }
 
     try:
@@ -366,6 +380,448 @@ def ensure_pinata_groups_initialized() -> bool:
     except Exception as e:
         dbg("ensure_pinata_groups_initialized failed", e)
         return False
+
+
+def ensure_public_api_groups_initialized() -> bool:
+    """
+    Ensure Pinata groups required for the public API (/v1/* and /api/v1/*) exist.
+    This is separate from ensure_pinata_groups_initialized() so the existing UI
+    endpoints don't hard-fail if billing groups are not configured yet.
+    """
+    try:
+        required = [
+            "PNT_API_KEYS_GROUP_ID",
+            "PNT_API_BILLING_GROUP_ID",
+            "PNT_API_KEY_USAGE_GROUP_ID",
+        ]
+        missing = [k for k in required if not current_app.config.get(k)]
+        if not missing:
+            return True
+        dbg(f"Public API Pinata groups missing: {missing}; attempting setup")
+        setup_pinata()
+        missing_after = [k for k in required if not current_app.config.get(k)]
+        return len(missing_after) == 0
+    except Exception as e:
+        dbg("ensure_public_api_groups_initialized failed", e)
+        return False
+
+
+# ============================================================================
+# region Public API Billing (prepaid credits)
+# ============================================================================
+
+_api_billing_write_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
+
+
+def _utc_year_month(ts_ms: int) -> str:
+    try:
+        return time.strftime("%Y-%m", time.gmtime(int(ts_ms) / 1000.0))
+    except Exception:
+        return "1970-01"
+
+
+def get_api_account_file(user_id: str, bypass_cache: bool = False):
+    validate_user_id(user_id)
+    user_id = _normalize_user_hash(user_id)
+
+    cache_key = f"api_account:{user_id}"
+    if not bypass_cache:
+        cached = _api_account_cache.get(cache_key)
+        if cached is not None:
+            return cached if cached != "__NONE__" else None
+
+    if not current_app.config.get("PNT_API_BILLING_GROUP_ID"):
+        if not ensure_public_api_groups_initialized():
+            return None
+
+    res = pinata_httpx.get(
+        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+        params={
+            "group": current_app.config["PNT_API_BILLING_GROUP_ID"],
+            "keyvalues[user_id]": user_id,
+            "keyvalues[type]": "api_account",
+            "order": "DESC",
+        },
+    )
+    files, error = safe_pinata_response(res, f"get_api_account_file({user_id})")
+    if error:
+        return None
+
+    if len(files) == 0:
+        _api_account_cache.set(cache_key, "__NONE__")
+        return None
+
+    file = files[0]
+    _api_account_cache.set(cache_key, file)
+    return file
+
+
+def get_api_account(user_id: str) -> tuple[ApiAccount, str | None]:
+    validate_user_id(user_id)
+    user_id = _normalize_user_hash(user_id)
+
+    f = get_api_account_file(user_id)
+    if f is None:
+        ts = now()
+        return (
+            {
+                "user_id": user_id,
+                "balance_microusd": 0,
+                "created_at": ts,
+                "updated_at": ts,
+            },
+            None,
+        )
+    account: ApiAccount = get_json_from_cid(f["cid"])
+    return (account, f.get("id"))
+
+
+def save_api_account(account: ApiAccount, user_id: str, old_file_id: str | None = None):
+    validate_user_id(user_id)
+    user_id = _normalize_user_hash(user_id)
+    validate_microusd(account.get("balance_microusd", 0))  # type: ignore[arg-type]
+
+    if not current_app.config.get("PNT_API_BILLING_GROUP_ID"):
+        if not ensure_public_api_groups_initialized():
+            raise RuntimeError("Pinata public API groups not configured")
+
+    result = replace_json(
+        json_data=account,
+        form_data={
+            "network": PNT_NETWORK,
+            "group_id": current_app.config["PNT_API_BILLING_GROUP_ID"],
+            "keyvalues": json.dumps({"user_id": user_id, "type": "api_account"}),
+            "name": PNT_API_ACCOUNT_FILE_NAME,
+        },
+        old_file_id=old_file_id,
+    )
+    _api_account_cache.invalidate(f"api_account:{user_id}")
+    return result
+
+
+def get_api_ledger_file(user_id: str, year_month: str, bypass_cache: bool = False):
+    validate_user_id(user_id)
+    user_id = _normalize_user_hash(user_id)
+
+    cache_key = f"api_ledger:{user_id}:{year_month}"
+    if not bypass_cache:
+        cached = _api_ledger_cache.get(cache_key)
+        if cached is not None:
+            return cached if cached != "__NONE__" else None
+
+    if not current_app.config.get("PNT_API_BILLING_GROUP_ID"):
+        if not ensure_public_api_groups_initialized():
+            return None
+
+    res = pinata_httpx.get(
+        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+        params={
+            "group": current_app.config["PNT_API_BILLING_GROUP_ID"],
+            "keyvalues[user_id]": user_id,
+            "keyvalues[type]": "api_ledger",
+            "keyvalues[ym]": year_month,
+            "order": "DESC",
+        },
+    )
+    files, error = safe_pinata_response(res, f"get_api_ledger_file({user_id},{year_month})")
+    if error:
+        return None
+
+    if len(files) == 0:
+        _api_ledger_cache.set(cache_key, "__NONE__")
+        return None
+
+    file = files[0]
+    _api_ledger_cache.set(cache_key, file)
+    return file
+
+
+def get_api_ledger(user_id: str, year_month: str) -> tuple[list[CreditLedgerEntry], str | None]:
+    validate_user_id(user_id)
+    user_id = _normalize_user_hash(user_id)
+
+    f = get_api_ledger_file(user_id, year_month)
+    if f is None:
+        return ([], None)
+    entries = get_json_from_cid(f["cid"])
+    if not isinstance(entries, list):
+        entries = []
+    return (entries, f.get("id"))
+
+
+def save_api_ledger(entries: list[CreditLedgerEntry], user_id: str, year_month: str, old_file_id: str | None = None):
+    validate_user_id(user_id)
+    user_id = _normalize_user_hash(user_id)
+
+    if not current_app.config.get("PNT_API_BILLING_GROUP_ID"):
+        if not ensure_public_api_groups_initialized():
+            raise RuntimeError("Pinata public API groups not configured")
+
+    name = f"api-ledger-{year_month}.json"
+    result = replace_json(
+        json_data=entries,
+        form_data={
+            "network": PNT_NETWORK,
+            "group_id": current_app.config["PNT_API_BILLING_GROUP_ID"],
+            "keyvalues": json.dumps({"user_id": user_id, "type": "api_ledger", "ym": year_month}),
+            "name": name,
+        },
+        old_file_id=old_file_id,
+    )
+    _api_ledger_cache.invalidate(f"api_ledger:{user_id}:{year_month}")
+    return result
+
+
+def apply_api_balance_delta(
+    *,
+    user_id: str,
+    delta_microusd: int,
+    reason: str,
+    request_id: str | None = None,
+    key_id: str | None = None,
+    model_id: str | None = None,
+    stripe_event_id: str | None = None,
+    stripe_payment_intent: str | None = None,
+) -> tuple[ApiAccount, CreditLedgerEntry]:
+    """
+    Apply a balance delta (credit/debit) and append a ledger entry.
+
+    - Enforces balance never goes below 0.
+    - Uses per-user locks to reduce lost updates.
+    """
+    validate_user_id(user_id)
+    if not isinstance(delta_microusd, int):
+        raise ValueError("delta_microusd must be int")
+
+    user_id = _normalize_user_hash(user_id)
+    ts = now()
+    ym = _utc_year_month(ts)
+
+    lock = _api_billing_write_locks[user_id]
+    with lock:
+        (account, account_file_id) = get_api_account(user_id)
+        old_balance = int(account.get("balance_microusd") or 0)
+        new_balance = old_balance + int(delta_microusd)
+        if new_balance < 0:
+            raise ValueError("INSUFFICIENT_CREDITS")
+
+        account["balance_microusd"] = new_balance
+        account["updated_at"] = ts
+        if not account.get("created_at"):
+            account["created_at"] = ts
+        save_api_account(account, user_id, account_file_id)
+
+        (entries, ledger_file_id) = get_api_ledger(user_id, ym)
+        entry_type = "adjustment"
+        if delta_microusd > 0:
+            entry_type = "credit"
+        elif delta_microusd < 0:
+            entry_type = "debit"
+
+        entry: CreditLedgerEntry = {
+            "id": generate_uuid(),
+            "user_id": user_id,
+            "type": entry_type,  # type: ignore[assignment]
+            "reason": reason,  # type: ignore[assignment]
+            "amount_microusd": int(delta_microusd),
+            "balance_after_microusd": int(new_balance),
+            "timestamp_ms": ts,
+            "stripe_event_id": stripe_event_id,
+            "stripe_payment_intent": stripe_payment_intent,
+            "request_id": request_id,
+            "key_id": key_id,
+            "model_id": model_id,  # type: ignore[assignment]
+        }
+
+        entries.append(entry)
+        save_api_ledger(entries, user_id, ym, ledger_file_id)
+
+        # Invalidate caches (balance might be read separately)
+        _api_account_cache.invalidate(f"api_account:{user_id}")
+        _api_ledger_cache.invalidate(f"api_ledger:{user_id}:{ym}")
+
+        return (account, entry)
+
+
+# ============================================================================
+# region Public API Keys (API-key auth)
+# ============================================================================
+
+
+def get_api_key_file_by_index_hash(key_index_hash: str, bypass_cache: bool = False):
+    if not isinstance(key_index_hash, str) or len(key_index_hash) < 10:
+        raise ValueError("Invalid key_index_hash")
+
+    cache_key = f"api_key:{key_index_hash}"
+    if not bypass_cache:
+        cached = _api_keys_cache.get(cache_key)
+        if cached is not None:
+            return cached if cached != "__NONE__" else None
+
+    if not current_app.config.get("PNT_API_KEYS_GROUP_ID"):
+        if not ensure_public_api_groups_initialized():
+            return None
+
+    res = pinata_httpx.get(
+        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+        params={
+            "group": current_app.config["PNT_API_KEYS_GROUP_ID"],
+            "keyvalues[type]": "api_key",
+            "keyvalues[key_index_hash]": key_index_hash,
+            "order": "DESC",
+        },
+    )
+    files, error = safe_pinata_response(res, f"get_api_key_file_by_index_hash({key_index_hash[:10]}...)")
+    if error:
+        return None
+    if len(files) == 0:
+        _api_keys_cache.set(cache_key, "__NONE__")
+        return None
+
+    f = files[0]
+    _api_keys_cache.set(cache_key, f)
+    return f
+
+
+def get_api_key_by_index_hash(key_index_hash: str) -> tuple[ApiKey | None, str | None]:
+    f = get_api_key_file_by_index_hash(key_index_hash)
+    if f is None:
+        return (None, None)
+    rec = get_json_from_cid(f["cid"])
+    if not isinstance(rec, dict):
+        return (None, None)
+    return (rec, f.get("id"))
+
+
+def save_api_key(api_key: ApiKey, old_file_id: str | None = None):
+    user_id = api_key.get("account_user_id")
+    if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
+        raise ValueError("Invalid account_user_id on api_key")
+
+    user_id = _normalize_user_hash(user_id)
+
+    if not current_app.config.get("PNT_API_KEYS_GROUP_ID"):
+        if not ensure_public_api_groups_initialized():
+            raise RuntimeError("Pinata public API groups not configured")
+
+    result = replace_json(
+        json_data=api_key,
+        form_data={
+            "network": PNT_NETWORK,
+            "group_id": current_app.config["PNT_API_KEYS_GROUP_ID"],
+            "keyvalues": json.dumps(
+                {
+                    "type": "api_key",
+                    "user_id": user_id,
+                    "key_id": api_key.get("key_id"),
+                    "key_index_hash": api_key.get("key_index_hash"),
+                }
+            ),
+            "name": PNT_API_KEYS_FILE_NAME,
+        },
+        old_file_id=old_file_id,
+    )
+
+    # Invalidate caches
+    try:
+        kih = api_key.get("key_index_hash")
+        if isinstance(kih, str) and kih:
+            _api_keys_cache.invalidate(f"api_key:{kih}")
+    except Exception:
+        pass
+    return result
+
+
+def get_api_keys_by_user(user_id: str) -> list[ApiKey]:
+    validate_user_id(user_id)
+    user_id = _normalize_user_hash(user_id)
+
+    if not current_app.config.get("PNT_API_KEYS_GROUP_ID"):
+        if not ensure_public_api_groups_initialized():
+            return []
+
+    res = pinata_httpx.get(
+        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+        params={
+            "group": current_app.config["PNT_API_KEYS_GROUP_ID"],
+            "keyvalues[type]": "api_key",
+            "keyvalues[user_id]": user_id,
+            "order": "DESC",
+            "limit": 999,
+        },
+    )
+    files, error = safe_pinata_response(res, f"get_api_keys_by_user({user_id})")
+    if error or not files:
+        return []
+
+    keys: list[ApiKey] = []
+    for f in files:
+        try:
+            cid = f.get("cid")
+            if not cid:
+                continue
+            rec = get_json_from_cid(cid)
+            if isinstance(rec, dict):
+                keys.append(rec)
+        except Exception:
+            continue
+    return keys
+
+
+def get_api_key_file_by_key_id(user_id: str, key_id: str):
+    validate_user_id(user_id)
+    user_id = _normalize_user_hash(user_id)
+    if not isinstance(key_id, str) or len(key_id) < 6:
+        raise ValueError("Invalid key_id")
+
+    if not current_app.config.get("PNT_API_KEYS_GROUP_ID"):
+        if not ensure_public_api_groups_initialized():
+            return None
+
+    res = pinata_httpx.get(
+        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+        params={
+            "group": current_app.config["PNT_API_KEYS_GROUP_ID"],
+            "keyvalues[type]": "api_key",
+            "keyvalues[user_id]": user_id,
+            "keyvalues[key_id]": key_id,
+            "order": "DESC",
+        },
+    )
+    files, error = safe_pinata_response(res, f"get_api_key_file_by_key_id({user_id},{key_id})")
+    if error or not files:
+        return None
+    return files[0]
+
+
+def revoke_api_key(user_id: str, key_id: str) -> bool:
+    f = get_api_key_file_by_key_id(user_id, key_id)
+    if f is None:
+        return False
+    rec = get_json_from_cid(f["cid"])
+    if not isinstance(rec, dict):
+        return False
+    rec["is_active"] = False
+    rec["last_used_at"] = rec.get("last_used_at")
+    save_api_key(rec, old_file_id=f.get("id"))
+    return True
+
+
+def touch_api_key_last_used(api_key: ApiKey) -> None:
+    """
+    Best-effort update of last_used_at for a key.
+    """
+    try:
+        kih = api_key.get("key_index_hash")
+        if not isinstance(kih, str) or not kih:
+            return
+        f = get_api_key_file_by_index_hash(kih, bypass_cache=True)
+        if f is None:
+            return
+        api_key["last_used_at"] = now()
+        save_api_key(api_key, old_file_id=f.get("id"))
+    except Exception:
+        return
 
 # ============================================================================
 # region Chat
