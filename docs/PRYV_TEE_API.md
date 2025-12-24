@@ -1,5 +1,5 @@
 # Pryv TEE API Documentation
-- Base URL(s): Not specified in input. Examples in repo: http://localhost:8000 (run_local.py), http://localhost:5000 (Docker), https://pryv.xyz (CORS allowlist)
+- Base URL(s): Not specified in input
 - API Version: Not specified in input
 - Last updated: 2025-12-21
 - Contact/Owner (if provided): Not specified in input
@@ -7,7 +7,7 @@
   - Date formats: Unix epoch milliseconds for most timestamps (for example, createdAt/created_at and timeUntilReset). Stripe payloads may use seconds; not specified in input.
   - Pagination conventions: Not specified in input
   - Id formats: userId is a SHA-256 hex hash of a wallet address (server will hash 0x... inputs); walletAddress is 0x + 40 hex characters; chatId/messageId/draftId/requestId are UUID-like strings with min length 10.
-  - Error envelope conventions: Most endpoints return { "error": string } with optional code/details/hint; /prompt streams NDJSON and includes error events; planned OpenAI-compatible endpoints use { "error": { "message": string, "type": string, "code": string } }.
+  - Error envelope conventions: Most endpoints return { "error": string } with optional code/details/hint; /prompt streams NDJSON and includes error events.
   - Casing: JSON request bodies accept camelCase and are normalized to snake_case internally. Responses are mostly camelCase for @proper_casings endpoints, but chat objects, subscription status responses, and streamed assistantMessage use snake_case (for example, created_at, model_id).
 
 ## Contents
@@ -17,6 +17,8 @@
 - [Rate Limits (if present)](#rate-limits-if-present)
 - [Pagination (if present)](#pagination-if-present)
 - [Data Models](#data-models)
+- [End-to-End Integration Guide](#end-to-end-integration-guide)
+- [Public Exposure Plan](#public-exposure-plan)
 - [Endpoints](#endpoints)
 - [Root](#root)
 - [GET /](#get-)
@@ -39,7 +41,6 @@
 - [OPTIONS /prompt](#options-prompt)
 - [POST /prompt](#post-prompt)
 - [GET /prompt/metadata](#get-promptmetadata)
-- [POST /prompt/structured](#post-promptstructured)
 - [chat](#chat)
 - [GET /chat](#get-chat)
 - [DELETE /chat](#delete-chat)
@@ -69,10 +70,6 @@
 - [GET /api/mobile/subscription-status](#get-apimobilesubscription-status)
 - [POST /api/mobile/subscribe-simple](#post-apimobilesubscribe-simple)
 - [POST /api/mobile/create-portal-session](#post-apimobilecreate-portal-session)
-- [POST /api/v1/keys](#post-apiv1keys)
-- [GET /api/v1/keys](#get-apiv1keys)
-- [DELETE /api/v1/keys/{key_id}](#delete-apiv1keyskey_id)
-- [GET /api/v1/keys/{key_id}/usage](#get-apiv1keyskey_idusage)
 - [success](#success)
 - [GET /success](#get-success)
 - [mobile](#mobile)
@@ -83,24 +80,12 @@
 - [GET /stripe-test](#get-stripe-test)
 - [temp](#temp)
 - [GET /temp](#get-temp)
-- [files](#files)
-- [POST /files/upload](#post-filesupload)
-- [GET /files](#get-files)
-- [DELETE /files/<file_id>](#delete-filesfile_id)
-- [images](#images)
-- [POST /images/generate](#post-imagesgenerate)
-- [GET /images/history](#get-imageshistory)
-- [v1](#v1)
-- [POST /v1/chat/completions](#post-v1chatcompletions)
-- [GET /v1/models](#get-v1models)
-- [GET /v1/models/{model_id}](#get-v1modelsmodel_id)
 
 ## Authentication
-- Supported auth mechanisms: None globally. Some endpoints require wallet signatures or webhook secrets; planned /v1 endpoints use Bearer API keys.
-- How to pass credentials: Query parameters for wallet signature (for example, /user-hash), request body for wallet signature (planned /api/v1/keys), Authorization header for planned /v1 endpoints, Stripe-Signature header for /stripe/webhook, X-Apple-Notification-Secret header for /apple-iap/notifications.
+- Supported auth mechanisms: None globally. Some endpoints require wallet signatures or webhook secrets.
+- How to pass credentials: Query parameters for wallet signature (for example, /user-hash), Stripe-Signature header for /stripe/webhook, X-Apple-Notification-Secret header for /apple-iap/notifications.
 - Token scopes/permissions: Not specified in input.
 - Example auth usage:
-  - Bearer (planned): Authorization: Bearer pryv_... (see /v1/chat/completions)
   - Wallet signature (existing): /user-hash?walletAddress=0x...&message=...&signature=...
   - Stripe webhook: Stripe-Signature: t=...,v1=...
 
@@ -111,24 +96,22 @@
   - X-Apple-Notification-Secret (for /apple-iap/notifications)
 - Optional headers:
   - X-Request-Id (for /prompt; used as requestId correlation id)
-  - Authorization: Bearer <api_key> (planned /v1 endpoints)
 - Idempotency headers (if any): Not specified in input
 
 ## Error Handling
 - Standard error format: Not fully standardized. Common patterns:
   - { "error": string, "code"?: string, "details"?: object, "hint"?: string }
   - /prompt streaming errors: { "error": { "code": string, "message": string }, "requestId": string }
-  - Planned OpenAI-compatible endpoints: { "error": { "message": string, "type": string, "code": string } }
 - Common error codes and meanings:
   - INVALID_CONTENT_TYPE, MISSING_PARAMETERS, MISSING_MESSAGE_FIELDS, INVALID_PARAMETERS
   - DRAFT_NOT_FOUND, DRAFT_EXPIRED, DRAFT_INVALID, DRAFT_DIGEST_MISMATCH, DRAFT_MESSAGE_ID_MISMATCH
   - MODEL_NOT_VISION_CAPABLE, MODEL_NOT_PDF_CAPABLE, TOO_MANY_IMAGES, TOO_MANY_PDFS
   - PDF_TOO_LARGE, PDFS_TOO_LARGE, PDF_TOO_MANY_PAGES, IMAGE_TOO_LARGE, IMAGE_URL_TOO_LONG
-- Retry guidance / rate limit behavior: Not specified in input; planned /v1 endpoints mention 429 Retry-After for API key rate limits.
+- Retry guidance / rate limit behavior: Not specified in input.
 
 ## Rate Limits (if present)
 - Not specified in input for the current Flask endpoints.
-- Planned API key endpoints describe RPM/TPM limits with 429 and Retry-After headers.
+- /prompt enforces spend caps per plan using limitReached responses (not a request rate limit).
 
 ## Pagination (if present)
 - Not specified in input.
@@ -955,310 +938,150 @@
 ```json
 {}
 ```
-
-### FileUploadResponse
-- Description: Planned response from POST /files/upload (docs/api/RESPONSES_API_IMPLEMENTATION_GUIDE.md).
-- Fields table:
-  name | type | required | description | constraints
-  ---|---|---|---|---
-  fileId | string | required | Uploaded file id | Not specified in input
-  filename | string | required | Original filename | Not specified in input
-  sizeBytes | number | required | File size in bytes | Not specified in input
-  uploadTime | number | required | Upload time (ms) | Not specified in input
-- Example JSON:
-```json
-{
-  "fileId": "file-abc123",
-  "filename": "document.pdf",
-  "sizeBytes": 12345,
-  "uploadTime": 1234567890
-}
+ 
+## End-to-End Integration Guide
+ 
+This section describes how users move through the system and how a frontend should call the implemented endpoints. All steps below use routes that exist in app.py.
+ 
+### User Journey (Web)
+1) Sign-in with wallet
+   - User signs a message in the client wallet.
+   - Client calls GET /user-hash to convert walletAddress -> userHash.
+2) Start or continue a chat
+   - Client calls POST /prompt with userId, chatId, modelId, message.
+   - Client streams NDJSON and renders chunks as they arrive.
+3) Optional privacy review
+   - If the user wants to preview redaction: POST /pii/preview -> POST /pii/approve -> POST /prompt with piiDraftId + piiApprovalToken.
+4) Read past chats
+   - Client calls GET /chat-history for a list, then GET /chat for a single chat.
+5) Manage subscription
+   - Client calls GET /subscription-status to show entitlement and UI state.
+6) Billing management
+   - Client calls GET /stripe/prices or /stripe/price-details for tiers.
+   - Client calls POST /stripe/create-checkout-session and redirects to Stripe.
+   - Client calls POST /stripe/create-portal-session for billing management.
+7) Account deletion (optional)
+   - Client calls DELETE /account with confirm: "DELETE".
+ 
+### User Journey (Mobile)
+1) Purchase subscription
+   - Client calls POST /api/mobile/subscribe-simple with walletAddress and optional deep links.
+   - Stripe redirects to GET /mobile/success-close to store the subscription and close the browser.
+2) Check subscription
+   - Client calls GET /api/mobile/subscription-status with walletAddress.
+3) Manage billing
+   - Client calls POST /api/mobile/create-portal-session with walletAddress.
+ 
+### Frontend Integration: Identity and Chat
+**Step 1: Wallet signature -> userId**
+```bash
+curl -i "https://<host>/user-hash?walletAddress=0x817312E75736A5301e44BbD1A5d5377729890a18&message=Sign%20in%20to%20Pryv&signature=0x..."
 ```
-
-### FileListResponse
-- Description: Planned response from GET /files.
-- Fields table:
-  name | type | required | description | constraints
-  ---|---|---|---|---
-  files | array | required | List of file metadata | Not specified in input
-  totalSizeBytes | number | required | Total size of files | Not specified in input
-- Example JSON:
-```json
-{
-  "files": [
-    {
-      "fileId": "file-abc123",
-      "filename": "document.pdf",
-      "uploadTime": 1234567890,
-      "sizeBytes": 12345,
-      "purpose": "file_search",
-      "mimeType": "application/pdf"
-    }
-  ],
-  "totalSizeBytes": 12345
-}
+ 
+**Step 2: Start streaming chat**
+```bash
+curl -N -X POST https://<host>/prompt \
+  -H "Content-Type: application/json" \
+  -H "X-Request-Id: <uuid>" \
+  -d '{"userId":"<userHash>","chatId":"<chatId>","modelId":"gpt-5.2","message":{"id":"<msgId>","content":"Hello","role":"user","createdAt":1766282400000}}'
 ```
-
-### ImageGenerateRequest
-- Description: Planned request body for POST /images/generate.
-- Fields table:
-  name | type | required | description | constraints
-  ---|---|---|---|---
-  prompt | string | required | Image prompt | Not specified in input
-  userId | string | required | Hashed user id | Not specified in input
-  size | string | required | Image size | Example: 1024x1024
-  model | string | required | Image model id | Example: gpt-image-1
-- Example JSON:
-```json
-{
-  "prompt": "A cozy reading nook",
-  "userId": "b3364e1ca362ceb687d1dbec96363e201bb73a12c73ce8becaad98264f61e2ac",
-  "size": "1024x1024",
-  "model": "gpt-image-1"
-}
+ 
+**Step 3: Fetch history and chat**
+```bash
+curl -i "https://<host>/chat-history?userId=<userHash>"
+curl -i "https://<host>/chat?userId=<userHash>&chatId=<chatId>"
 ```
-
-### ImageGenerateResponse
-- Description: Planned response from POST /images/generate.
-- Fields table:
-  name | type | required | description | constraints
-  ---|---|---|---|---
-  imageUrl | string | required | Generated image URL | Not specified in input
-  cost | number | required | Cost in USD | Not specified in input
-  createdAt | number | required | Creation time (ms) | Not specified in input
-- Example JSON:
-```json
-{
-  "imageUrl": "https://example.com/image.png",
-  "cost": 0.04,
-  "createdAt": 1234567890
-}
+ 
+### Frontend Integration: PII Preview + Approval (Optional)
+1) Preview redaction
+```bash
+curl -i -X POST https://<host>/pii/preview \
+  -H "Content-Type: application/json" \
+  -d '{"userId":"<userHash>","chatId":"<chatId>","modelId":"gpt-5.2","message":{"id":"<msgId>","content":"My email is john@example.com","role":"user","createdAt":1766282400000}}'
 ```
-
-### ImageHistoryResponse
-- Description: Planned response from GET /images/history.
-- Fields table:
-  name | type | required | description | constraints
-  ---|---|---|---|---
-  images | array | required | Image history records | Not specified in input
-- Example JSON:
-```json
-{
-  "images": [
-    {
-      "imageUrl": "https://example.com/image.png",
-      "prompt": "A cozy reading nook",
-      "size": "1024x1024",
-      "cost": 0.04,
-      "createdAt": 1234567890
-    }
-  ]
-}
+2) Approve draft
+```bash
+curl -i -X POST https://<host>/pii/approve \
+  -H "Content-Type: application/json" \
+  -d '{"draftId":"<draftId>","clientDigest":"<draftDigest>"}'
 ```
-
-### PromptStructuredRequest
-- Description: Planned request body for POST /prompt/structured.
-- Fields table:
-  name | type | required | description | constraints
-  ---|---|---|---|---
-  prompt | string | required | Prompt string | Not specified in input
-  userId | string | required | Hashed user id | Not specified in input
-  modelId | string | required | Model id | See PromptRequest.modelId
-  schema | object | required | JSON schema descriptor | Not specified in input
-- Example JSON:
-```json
-{
-  "prompt": "Extract key information from this text",
-  "userId": "b3364e1ca362ceb687d1dbec96363e201bb73a12c73ce8becaad98264f61e2ac",
-  "modelId": "gpt-5.2",
-  "schema": {
-    "name": "DataExtraction",
-    "schema": {
-      "type": "object",
-      "properties": {
-        "entities": {"type": "array"},
-        "summary": {"type": "string"}
-      },
-      "required": ["entities", "summary"]
-    }
-  }
-}
+3) Send approved prompt
+```bash
+curl -N -X POST https://<host>/prompt \
+  -H "Content-Type: application/json" \
+  -d '{"userId":"<userHash>","chatId":"<chatId>","modelId":"gpt-5.2","message":{"id":"<msgId>","content":"My email is john@example.com","role":"user","createdAt":1766282400000},"piiDraftId":"<draftId>","piiApprovalToken":"<approvalToken>"}'
 ```
-
-### PromptStructuredResponse
-- Description: Planned response from POST /prompt/structured.
-- Fields table:
-  name | type | required | description | constraints
-  ---|---|---|---|---
-  result | object | required | Structured output | Not specified in input
-  cost | number | required | Cost in USD | Not specified in input
-- Example JSON:
-```json
-{
-  "result": {"entities": [], "summary": "..."},
-  "cost": 0.002
-}
+ 
+### Frontend Integration: Billing (Stripe)
+**1) Load tiers**
+```bash
+curl -i https://<host>/stripe/prices
+curl -i https://<host>/stripe/price-details
 ```
-
-### OpenAIChatCompletionRequest
-- Description: Planned request body for POST /v1/chat/completions.
-- Fields table:
-  name | type | required | description | constraints
-  ---|---|---|---|---
-  model | string | required | Model id | See PromptRequest.modelId
-  messages | array | required | OpenAI message list | Not specified in input
-  stream | boolean | optional | Stream response with SSE | Not specified in input
-  temperature | number | optional | Sampling temperature | Not specified in input
-  max_tokens | number | optional | Output token cap | Not specified in input
-  tools | array | optional | Tool list | Not specified in input
-  urls | array | optional | URL context list | Not specified in input
-  pdfs | array | optional | PDF list | Not specified in input
-  skip_pii_redaction | boolean|object | optional | PII redaction toggle | Not specified in input
-  pii_entities | array | optional | PII entity list | Not specified in input
-- Example JSON:
-```json
-{
-  "model": "gpt-5.2",
-  "messages": [{"role": "user", "content": "Hello"}],
-  "stream": false,
-  "temperature": 0.7,
-  "max_tokens": 1000
-}
+ 
+**2) Create checkout session**
+```bash
+curl -i -X POST https://<host>/stripe/create-checkout-session \
+  -H "Content-Type: application/json" \
+  -d '{"userId":"<userHash>","tier":"basic","walletAddress":"0x..."}'
 ```
-
-### OpenAIChatCompletionResponse
-- Description: Planned response from POST /v1/chat/completions.
-- Fields table:
-  name | type | required | description | constraints
-  ---|---|---|---|---
-  id | string | required | Completion id | Not specified in input
-  object | string | required | Object type | chat.completion
-  created | number | required | Unix timestamp (seconds) | Not specified in input
-  model | string | required | Model id | Not specified in input
-  choices | array | required | Completion choices | Not specified in input
-  usage | object | required | Token usage | Not specified in input
-- Example JSON:
-```json
-{
-  "id": "chatcmpl-123",
-  "object": "chat.completion",
-  "created": 1677652288,
-  "model": "gpt-5.2",
-  "choices": [{
-    "index": 0,
-    "message": {"role": "assistant", "content": "Hello!"},
-    "finish_reason": "stop"
-  }],
-  "usage": {"prompt_tokens": 9, "completion_tokens": 12, "total_tokens": 21}
-}
+ 
+**3) Verify subscription**
+```bash
+curl -i "https://<host>/subscription-status?userId=<userHash>"
 ```
-
-### OpenAIModelListResponse
-- Description: Planned response from GET /v1/models.
-- Fields table:
-  name | type | required | description | constraints
-  ---|---|---|---|---
-  object | string | required | Object type | list
-  data | array | required | Model list | Not specified in input
-- Example JSON:
-```json
-{
-  "object": "list",
-  "data": [
-    {"id": "gpt-5.1", "object": "model", "created": 1677610602, "owned_by": "pryv"}
-  ]
-}
+ 
+**4) Open billing portal**
+```bash
+curl -i -X POST https://<host>/stripe/create-portal-session \
+  -H "Content-Type: application/json" \
+  -d '{"userId":"<userHash>","returnUrl":"https://<app-host>/manage"}'
 ```
-
-### ApiKeyCreateRequest
-- Description: Planned request body for POST /api/v1/keys.
-- Fields table:
-  name | type | required | description | constraints
-  ---|---|---|---|---
-  walletAddress | string | required | Wallet address for signature auth | 0x + 40 hex
-  message | string | required | Signed message with nonce and timestamp | Must be recent; anti-replay required
-  signature | string | required | Wallet signature | EIP-191 personal sign
-  name | string | required | API key name | Not specified in input
-  rate_limit_rpm | number | optional | Requests per minute | Not specified in input
-  rate_limit_tpm | number | optional | Tokens per minute | Not specified in input
-  daily_spend_limit_usd | number | optional | Daily spend cap | Not specified in input
-- Example JSON:
-```json
-{
-  "walletAddress": "0x817312E75736A5301e44BbD1A5d5377729890a18",
-  "message": "Pryv API key mgmt | action=create | keyId= | nonce=... | ts=...",
-  "signature": "0x...",
-  "name": "My API Key",
-  "rate_limit_rpm": 100,
-  "rate_limit_tpm": 200000
-}
-```
-
-### ApiKeyCreateResponse
-- Description: Planned response from POST /api/v1/keys.
-- Fields table:
-  name | type | required | description | constraints
-  ---|---|---|---|---
-  api_key | string | required | Newly created API key (shown once) | Prefix pryv_
-  key_id | string | required | Key identifier | Not specified in input
-  created_at | number | required | Creation time (ms) | Not specified in input
-- Example JSON:
-```json
-{
-  "api_key": "pryv_abc123...",
-  "key_id": "key_xyz789",
-  "created_at": 1677652288000
-}
-```
-
-### ApiKeyListResponse
-- Description: Planned response from GET /api/v1/keys.
-- Fields table:
-  name | type | required | description | constraints
-  ---|---|---|---|---
-  keys | array | required | API key metadata list | Not specified in input
-- Example JSON:
-```json
-{
-  "keys": [
-    {
-      "key_id": "key_xyz789",
-      "name": "My API Key",
-      "created_at": 1677652288000,
-      "last_used_at": 1677652400000,
-      "rate_limit_rpm": 100,
-      "rate_limit_tpm": 200000,
-      "is_active": true
-    }
-  ]
-}
-```
-
-### ApiKeyUsageResponse
-- Description: Planned response from GET /api/v1/keys/{key_id}/usage.
-- Fields table:
-  name | type | required | description | constraints
-  ---|---|---|---|---
-  usage | array | required | Usage records | Not specified in input
-  total_cost | number | required | Total cost in USD | Not specified in input
-  total_requests | number | required | Total requests | Not specified in input
-- Example JSON:
-```json
-{
-  "usage": [
-    {
-      "key_id": "key_xyz789",
-      "timestamp": 1677652288000,
-      "model_id": "gpt-5.2",
-      "input_tokens": 10,
-      "output_tokens": 20,
-      "cost_usd": 0.00025
-    }
-  ],
-  "total_cost": 1.25,
-  "total_requests": 50
-}
-```
+ 
+### Frontend Integration: Apple IAP (iOS)
+- Client calls POST /apple-iap/verify after a StoreKit purchase or restore.
+- Server receives POST /apple-iap/notifications from Apple with X-Apple-Notification-Secret.
+- Use GET /subscription-status to render entitlement state in the UI.
+ 
+### Frontend Integration: Minting (Optional)
+- Use GET /mint/simulate in admin/debug screens to verify config.
+- Use GET /mint/award-status/<wallet_address> for support tooling.
+ 
+### API Key Access (Not Implemented)
+- The current server does not expose API key creation/list/revocation endpoints.
+- If you need API key management UX, keep it hidden or stubbed until the public exposure plan is implemented.
+ 
+## Public Exposure Plan
+ 
+Goal: expose the existing API surface to public developers without breaking the current chat client.
+ 
+### Non-Breaking Constraints
+- Do not change request/response shapes for existing routes.
+- Do not require new headers or auth for the current chat client origin(s).
+- Keep /prompt streaming behavior and spend caps unchanged.
+ 
+### Proposed Plan (Implementation Outline)
+1) Separate public base URL
+   - Add a new public hostname (for example, <public-api-host>) at the edge/proxy layer.
+   - Route both current and public hosts to the same backend to avoid code changes.
+2) Gateway-level protection on the public host
+   - Apply IP-based rate limiting and basic abuse protection at the edge.
+   - Keep current chat client host exempt to avoid regressions.
+3) Auth strategy for public developers (new work)
+   - Add API key authentication in front of the public host only.
+   - Keep wallet-signature flow for existing client; do not require it for public API calls that currently do not use it.
+4) Usage and billing controls
+   - Track request volume per API key at the edge.
+   - Enforce quotas that mirror plan limits to avoid cost overruns.
+5) Observability and rollback
+   - Add request/response logging (redacted), error rate alerts, and latency SLOs.
+   - Make the public host opt-in and roll back by removing DNS or gateway routes.
+ 
+### Frontend Work for Public Access (When Auth Is Implemented)
+- Build UI screens for API key creation, listing, and revocation.
+- Show per-key usage and quota if/when the backend exposes it.
+- Keep billing UI based on current Stripe endpoints (no changes required).
+ 
 ## Endpoints
 
 ### Root
@@ -2101,61 +1924,6 @@ curl -N -X POST https://<host>/prompt \
 curl -i "https://<host>/prompt/metadata?requestId=d3c95059-3d89-4df0-a1b2-1f9e0c6c74c6"
 ```
 
-#### POST /prompt/structured
-**Summary:** Planned structured-output prompt endpoint.
-**Description:** Described in docs/api/RESPONSES_API_IMPLEMENTATION_GUIDE.md; not present in app.py.
-**Auth required:** Not specified in input
-**Scopes/Permissions:** Not specified in input
-**Rate limit:** Not specified in input
-
-**Request**
-- **Path parameters**
-  - None
-- **Query parameters**
-  - None
-- **Header parameters**
-  - Content-Type: application/json
-- **Cookie parameters** (if any)
-  - None
-- **Request body**
-  - Content-Type(s): application/json
-  - Schema: PromptStructuredRequest
-  - Field table:
-    name | type | required | description | constraints
-    ---|---|---|---|---
-    body | PromptStructuredRequest | required | Structured prompt payload | See PromptStructuredRequest
-  - Example JSON body:
-```json
-{
-  "prompt": "Extract key information from this text",
-  "userId": "b3364e1ca362ceb687d1dbec96363e201bb73a12c73ce8becaad98264f61e2ac",
-  "modelId": "gpt-5.2",
-  "schema": {"name": "DataExtraction", "schema": {"type": "object"}}
-}
-```
-
-**Responses**
-- **200** - Structured response
-  - Content-Type(s): application/json
-  - Schema: PromptStructuredResponse
-  - Example response body:
-```json
-{"result": {"entities": [], "summary": "..."}, "cost": 0.002}
-```
-
-**Errors**
-- Not specified in input
-
-**Examples**
-- cURL example:
-```bash
-curl -i -X POST https://<host>/prompt/structured \
-  -H "Content-Type: application/json" \
-  -d '{"prompt":"Extract key information","userId":"b3364e1...","modelId":"gpt-5.2","schema":{"name":"DataExtraction","schema":{"type":"object"}}}'
-```
-
-**Changelog / Notes**
-- Planned endpoint only; not implemented in app.py.
 ### chat
 
 #### GET /chat
@@ -3367,208 +3135,6 @@ curl -i -X POST https://<host>/api/mobile/create-portal-session \
   -H "Content-Type: application/json" \
   -d '{"walletAddress":"0x817312E75736A5301e44BbD1A5d5377729890a18"}'
 ```
-
-#### POST /api/v1/keys
-**Summary:** Planned API key creation endpoint.
-**Description:** Described in docs/API_KEY_AUTHENTICATION_PLAN.md; not present in app.py.
-**Auth required:** Yes - wallet signature in request body
-**Scopes/Permissions:** Not specified in input
-**Rate limit:** Planned (RPM/TPM) but not implemented
-
-**Request**
-- **Path parameters**
-  - None
-- **Query parameters**
-  - None
-- **Header parameters**
-  - Content-Type: application/json
-- **Cookie parameters** (if any)
-  - None
-- **Request body**
-  - Content-Type(s): application/json
-  - Schema: ApiKeyCreateRequest
-  - Field table:
-    name | type | required | description | constraints
-    ---|---|---|---|---
-    body | ApiKeyCreateRequest | required | API key creation payload | See ApiKeyCreateRequest
-  - Example JSON body:
-```json
-{"walletAddress":"0x817312E75736A5301e44BbD1A5d5377729890a18","message":"Pryv API key mgmt | action=create | keyId= | nonce=... | ts=...","signature":"0x...","name":"My API Key"}
-```
-
-**Responses**
-- **200** - API key created
-  - Content-Type(s): application/json
-  - Schema: ApiKeyCreateResponse
-  - Example response body:
-```json
-{"api_key": "pryv_abc123...", "key_id": "key_xyz789", "created_at": 1677652288000}
-```
-
-**Errors**
-- Not specified in input
-
-**Examples**
-- cURL example:
-```bash
-curl -i -X POST https://<host>/api/v1/keys \
-  -H "Content-Type: application/json" \
-  -d '{"walletAddress":"0x8173...","message":"Pryv API key mgmt | action=create | keyId= | nonce=... | ts=...","signature":"0x...","name":"My API Key"}'
-```
-
-**Changelog / Notes**
-- Planned endpoint only; not implemented in app.py.
-
-#### GET /api/v1/keys
-**Summary:** Planned API key list endpoint.
-**Description:** Described in docs/API_KEY_AUTHENTICATION_PLAN.md; not present in app.py.
-**Auth required:** Yes - wallet signature in query parameters
-**Scopes/Permissions:** Not specified in input
-**Rate limit:** Planned (RPM/TPM) but not implemented
-
-**Request**
-- **Path parameters**
-  - None
-- **Query parameters**
-  - `walletAddress` (string) - required - Wallet address - 0x + 40 hex
-  - `message` (string) - required - Signed message with nonce/timestamp - Not specified in input
-  - `signature` (string) - required - Signature of message - Not specified in input
-- **Header parameters**
-  - None
-- **Cookie parameters** (if any)
-  - None
-- **Request body**
-  - Content-Type(s): Not applicable
-  - Schema: Not applicable
-  - Field table:
-    name | type | required | description | constraints
-    ---|---|---|---|---
-    n/a | n/a | n/a | Not applicable | n/a
-  - Example JSON body: Not applicable
-
-**Responses**
-- **200** - API key list
-  - Content-Type(s): application/json
-  - Schema: ApiKeyListResponse
-  - Example response body:
-```json
-{"keys": [{"key_id": "key_xyz789", "name": "My API Key", "created_at": 1677652288000, "last_used_at": 1677652400000, "rate_limit_rpm": 100, "rate_limit_tpm": 200000, "is_active": true}]}
-```
-
-**Errors**
-- Not specified in input
-
-**Examples**
-- cURL example (query params):
-```bash
-curl -i "https://<host>/api/v1/keys?walletAddress=0x8173...&message=Pryv%20API%20key%20mgmt%20%7C%20action%3Dlist%20%7C%20keyId%3D%20%7C%20nonce%3D...%20%7C%20ts%3D...&signature=0x..."
-```
-
-**Changelog / Notes**
-- Planned endpoint only; not implemented in app.py.
-
-#### DELETE /api/v1/keys/{key_id}
-**Summary:** Planned API key revocation endpoint.
-**Description:** Described in docs/API_KEY_AUTHENTICATION_PLAN.md; not present in app.py.
-**Auth required:** Yes - wallet signature in request body
-**Scopes/Permissions:** Not specified in input
-**Rate limit:** Planned (RPM/TPM) but not implemented
-
-**Request**
-- **Path parameters**
-  - `key_id` (string) - required - API key id - Not specified in input
-- **Query parameters**
-  - None
-- **Header parameters**
-  - Content-Type: application/json
-- **Cookie parameters** (if any)
-  - None
-- **Request body**
-  - Content-Type(s): application/json
-  - Schema: { walletAddress: string, message: string, signature: string }
-  - Field table:
-    name | type | required | description | constraints
-    ---|---|---|---|---
-    walletAddress | string | required | Wallet address | 0x + 40 hex
-    message | string | required | Signed message with nonce/timestamp | Not specified in input
-    signature | string | required | Signature of message | Not specified in input
-  - Example JSON body:
-```json
-{"walletAddress":"0x8173...","message":"Pryv API key mgmt | action=revoke | keyId=key_xyz789 | nonce=... | ts=...","signature":"0x..."}
-```
-
-**Responses**
-- **200** - Revoked
-  - Content-Type(s): application/json
-  - Schema: { success: boolean }
-  - Example response body:
-```json
-{"success": true}
-```
-
-**Errors**
-- Not specified in input
-
-**Examples**
-- cURL example:
-```bash
-curl -i -X DELETE https://<host>/api/v1/keys/key_xyz789 \
-  -H "Content-Type: application/json" \
-  -d '{"walletAddress":"0x8173...","message":"Pryv API key mgmt | action=revoke | keyId=key_xyz789 | nonce=... | ts=...","signature":"0x..."}'
-```
-
-**Changelog / Notes**
-- Planned endpoint only; not implemented in app.py.
-
-#### GET /api/v1/keys/{key_id}/usage
-**Summary:** Planned API key usage endpoint.
-**Description:** Described in docs/API_KEY_AUTHENTICATION_PLAN.md; not present in app.py.
-**Auth required:** Yes - wallet signature in query parameters
-**Scopes/Permissions:** Not specified in input
-**Rate limit:** Planned (RPM/TPM) but not implemented
-
-**Request**
-- **Path parameters**
-  - `key_id` (string) - required - API key id - Not specified in input
-- **Query parameters**
-  - `walletAddress` (string) - required - Wallet address - 0x + 40 hex
-  - `message` (string) - required - Signed message with nonce/timestamp - Not specified in input
-  - `signature` (string) - required - Signature of message - Not specified in input
-  - `start_time` (number) - optional - Start timestamp (ms) - Not specified in input
-  - `end_time` (number) - optional - End timestamp (ms) - Not specified in input
-- **Header parameters**
-  - None
-- **Cookie parameters** (if any)
-  - None
-- **Request body**
-  - Content-Type(s): Not applicable
-  - Schema: Not applicable
-  - Field table:
-    name | type | required | description | constraints
-    ---|---|---|---|---
-    n/a | n/a | n/a | Not applicable | n/a
-  - Example JSON body: Not applicable
-
-**Responses**
-- **200** - Usage records
-  - Content-Type(s): application/json
-  - Schema: ApiKeyUsageResponse
-  - Example response body:
-```json
-{"usage": [{"key_id": "key_xyz789", "timestamp": 1677652288000, "model_id": "gpt-5.2", "input_tokens": 10, "output_tokens": 20, "cost_usd": 0.00025}], "total_cost": 1.25, "total_requests": 50}
-```
-
-**Errors**
-- Not specified in input
-
-**Examples**
-- cURL example (query params):
-```bash
-curl -i "https://<host>/api/v1/keys/key_xyz789/usage?walletAddress=0x8173...&message=Pryv%20API%20key%20mgmt%20%7C%20action%3Dusage%20%7C%20keyId%3Dkey_xyz789%20%7C%20nonce%3D...%20%7C%20ts%3D...&signature=0x...&start_time=1677652288000&end_time=1677738688000"
-```
-
-**Changelog / Notes**
-- Planned endpoint only; not implemented in app.py.
 ### success
 
 #### GET /success
@@ -3798,401 +3364,3 @@ curl -i https://<host>/stripe-test
 ```bash
 curl -i https://<host>/temp
 ```
-### files
-
-#### POST /files/upload
-**Summary:** Planned file upload endpoint.
-**Description:** Described in docs/api/RESPONSES_API_IMPLEMENTATION_GUIDE.md; not present in app.py.
-**Auth required:** Not specified in input
-**Scopes/Permissions:** Not specified in input
-**Rate limit:** Not specified in input
-
-**Request**
-- **Path parameters**
-  - None
-- **Query parameters**
-  - None
-- **Header parameters**
-  - Content-Type: multipart/form-data
-- **Cookie parameters** (if any)
-  - None
-- **Request body**
-  - Content-Type(s): multipart/form-data
-  - Schema: { file: binary, userId: string, purpose: string }
-  - Field table:
-    name | type | required | description | constraints
-    ---|---|---|---|---
-    file | binary | required | File to upload | Not specified in input
-    userId | string | required | Hashed user id | min length 10
-    purpose | string | optional | File purpose | file_search (default)
-  - Example JSON body: Not applicable (multipart/form-data)
-
-**Responses**
-- **200** - File uploaded
-  - Content-Type(s): application/json
-  - Schema: FileUploadResponse
-  - Example response body:
-```json
-{"fileId": "file-abc123", "filename": "document.pdf", "sizeBytes": 12345, "uploadTime": 1234567890}
-```
-
-**Errors**
-- Not specified in input
-
-**Examples**
-- cURL example (multipart):
-```bash
-curl -i -X POST https://<host>/files/upload \
-  -F "file=@document.pdf" \
-  -F "userId=b3364e1ca362ceb687d1dbec96363e201bb73a12c73ce8becaad98264f61e2ac" \
-  -F "purpose=file_search"
-```
-
-**Changelog / Notes**
-- Planned endpoint only; not implemented in app.py.
-
-#### GET /files
-**Summary:** Planned file list endpoint.
-**Description:** Described in docs/api/RESPONSES_API_IMPLEMENTATION_GUIDE.md; not present in app.py.
-**Auth required:** Not specified in input
-**Scopes/Permissions:** Not specified in input
-**Rate limit:** Not specified in input
-
-**Request**
-- **Path parameters**
-  - None
-- **Query parameters**
-  - `userId` (string) - required - Hashed user id - Not specified in input
-- **Header parameters**
-  - None
-- **Cookie parameters** (if any)
-  - None
-- **Request body**
-  - Content-Type(s): Not applicable
-  - Schema: Not applicable
-  - Field table:
-    name | type | required | description | constraints
-    ---|---|---|---|---
-    n/a | n/a | n/a | Not applicable | n/a
-  - Example JSON body: Not applicable
-
-**Responses**
-- **200** - File list
-  - Content-Type(s): application/json
-  - Schema: FileListResponse
-  - Example response body:
-```json
-{"files": [{"fileId": "file-abc123", "filename": "document.pdf", "uploadTime": 1234567890, "sizeBytes": 12345, "purpose": "file_search", "mimeType": "application/pdf"}], "totalSizeBytes": 12345}
-```
-
-**Errors**
-- Not specified in input
-
-**Examples**
-- cURL example (query params):
-```bash
-curl -i "https://<host>/files?userId=b3364e1ca362ceb687d1dbec96363e201bb73a12c73ce8becaad98264f61e2ac"
-```
-
-**Changelog / Notes**
-- Planned endpoint only; not implemented in app.py.
-
-#### DELETE /files/<file_id>
-**Summary:** Planned file delete endpoint.
-**Description:** Described in docs/api/RESPONSES_API_IMPLEMENTATION_GUIDE.md; not present in app.py.
-**Auth required:** Not specified in input
-**Scopes/Permissions:** Not specified in input
-**Rate limit:** Not specified in input
-
-**Request**
-- **Path parameters**
-  - `file_id` (string) - required - File id - Not specified in input
-- **Query parameters**
-  - None
-- **Header parameters**
-  - Content-Type: application/json
-- **Cookie parameters** (if any)
-  - None
-- **Request body**
-  - Content-Type(s): application/json
-  - Schema: { userId: string }
-  - Field table:
-    name | type | required | description | constraints
-    ---|---|---|---|---
-    userId | string | required | Hashed user id | min length 10
-  - Example JSON body:
-```json
-{"userId": "b3364e1ca362ceb687d1dbec96363e201bb73a12c73ce8becaad98264f61e2ac"}
-```
-
-**Responses**
-- **204** - Deleted
-  - Content-Type(s): Not specified in input
-  - Schema: Not applicable
-  - Example response body: Not applicable
-
-**Errors**
-- Not specified in input
-
-**Examples**
-- cURL example:
-```bash
-curl -i -X DELETE https://<host>/files/file-abc123 \
-  -H "Content-Type: application/json" \
-  -d '{"userId":"b3364e1ca362ceb687d1dbec96363e201bb73a12c73ce8becaad98264f61e2ac"}'
-```
-
-**Changelog / Notes**
-- Planned endpoint only; not implemented in app.py.
-
-### images
-
-#### POST /images/generate
-**Summary:** Planned image generation endpoint.
-**Description:** Described in docs/api/RESPONSES_API_IMPLEMENTATION_GUIDE.md; not present in app.py.
-**Auth required:** Not specified in input
-**Scopes/Permissions:** Not specified in input
-**Rate limit:** Not specified in input
-
-**Request**
-- **Path parameters**
-  - None
-- **Query parameters**
-  - None
-- **Header parameters**
-  - Content-Type: application/json
-- **Cookie parameters** (if any)
-  - None
-- **Request body**
-  - Content-Type(s): application/json
-  - Schema: ImageGenerateRequest
-  - Field table:
-    name | type | required | description | constraints
-    ---|---|---|---|---
-    body | ImageGenerateRequest | required | Image generation payload | See ImageGenerateRequest
-  - Example JSON body:
-```json
-{"prompt": "A cozy reading nook", "userId": "b3364e1ca362ceb687d1dbec96363e201bb73a12c73ce8becaad98264f61e2ac", "size": "1024x1024", "model": "gpt-image-1"}
-```
-
-**Responses**
-- **200** - Image generated
-  - Content-Type(s): application/json
-  - Schema: ImageGenerateResponse
-  - Example response body:
-```json
-{"imageUrl": "https://example.com/image.png", "cost": 0.04, "createdAt": 1234567890}
-```
-
-**Errors**
-- Not specified in input
-
-**Examples**
-- cURL example:
-```bash
-curl -i -X POST https://<host>/images/generate \
-  -H "Content-Type: application/json" \
-  -d '{"prompt":"A cozy reading nook","userId":"b3364e1ca362ceb687d1dbec96363e201bb73a12c73ce8becaad98264f61e2ac","size":"1024x1024","model":"gpt-image-1"}'
-```
-
-**Changelog / Notes**
-- Planned endpoint only; not implemented in app.py.
-
-#### GET /images/history
-**Summary:** Planned image history endpoint.
-**Description:** Described in docs/api/RESPONSES_API_IMPLEMENTATION_GUIDE.md; not present in app.py.
-**Auth required:** Not specified in input
-**Scopes/Permissions:** Not specified in input
-**Rate limit:** Not specified in input
-
-**Request**
-- **Path parameters**
-  - None
-- **Query parameters**
-  - `userId` (string) - required - Hashed user id - Not specified in input
-- **Header parameters**
-  - None
-- **Cookie parameters** (if any)
-  - None
-- **Request body**
-  - Content-Type(s): Not applicable
-  - Schema: Not applicable
-  - Field table:
-    name | type | required | description | constraints
-    ---|---|---|---|---
-    n/a | n/a | n/a | Not applicable | n/a
-  - Example JSON body: Not applicable
-
-**Responses**
-- **200** - Image history
-  - Content-Type(s): application/json
-  - Schema: ImageHistoryResponse
-  - Example response body:
-```json
-{"images": [{"imageUrl": "https://example.com/image.png", "prompt": "A cozy reading nook", "size": "1024x1024", "cost": 0.04, "createdAt": 1234567890}]}
-```
-
-**Errors**
-- Not specified in input
-
-**Examples**
-- cURL example (query params):
-```bash
-curl -i "https://<host>/images/history?userId=b3364e1ca362ceb687d1dbec96363e201bb73a12c73ce8becaad98264f61e2ac"
-```
-
-**Changelog / Notes**
-- Planned endpoint only; not implemented in app.py.
-
-### v1
-
-#### POST /v1/chat/completions
-**Summary:** Planned OpenAI-compatible chat completions endpoint.
-**Description:** Described in docs/API_KEY_AUTHENTICATION_PLAN.md; not present in app.py.
-**Auth required:** Yes - Authorization: Bearer <api_key>
-**Scopes/Permissions:** Not specified in input
-**Rate limit:** Planned (RPM/TPM) but not implemented
-
-**Request**
-- **Path parameters**
-  - None
-- **Query parameters**
-  - None
-- **Header parameters**
-  - Authorization: Bearer <api_key>
-  - Content-Type: application/json
-- **Cookie parameters** (if any)
-  - None
-- **Request body**
-  - Content-Type(s): application/json
-  - Schema: OpenAIChatCompletionRequest
-  - Field table:
-    name | type | required | description | constraints
-    ---|---|---|---|---
-    body | OpenAIChatCompletionRequest | required | OpenAI-compatible request payload | See OpenAIChatCompletionRequest
-  - Example JSON body:
-```json
-{"model": "gpt-5.2", "messages": [{"role": "user", "content": "Hello!"}], "stream": false}
-```
-
-**Responses**
-- **200** - Completion response
-  - Content-Type(s): application/json (stream=false) or text/event-stream (stream=true)
-  - Schema: OpenAIChatCompletionResponse (stream=false); SSE chunks when stream=true
-  - Example response body:
-```json
-{"id": "chatcmpl-123", "object": "chat.completion", "created": 1677652288, "model": "gpt-5.2", "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello!"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 9, "completion_tokens": 12, "total_tokens": 21}}
-```
-
-**Errors**
-- Not specified in input
-
-**Examples**
-- cURL example:
-```bash
-curl -i -X POST https://<host>/v1/chat/completions \
-  -H "Authorization: Bearer pryv_..." \
-  -H "Content-Type: application/json" \
-  -d '{"model":"gpt-5.2","messages":[{"role":"user","content":"Hello!"}],"stream":false}'
-```
-
-**Changelog / Notes**
-- Planned endpoint only; not implemented in app.py.
-
-#### GET /v1/models
-**Summary:** Planned OpenAI-compatible model list endpoint.
-**Description:** Described in docs/API_KEY_AUTHENTICATION_PLAN.md; not present in app.py.
-**Auth required:** Yes - Authorization: Bearer <api_key>
-**Scopes/Permissions:** Not specified in input
-**Rate limit:** Planned (RPM/TPM) but not implemented
-
-**Request**
-- **Path parameters**
-  - None
-- **Query parameters**
-  - None
-- **Header parameters**
-  - Authorization: Bearer <api_key>
-- **Cookie parameters** (if any)
-  - None
-- **Request body**
-  - Content-Type(s): Not applicable
-  - Schema: Not applicable
-  - Field table:
-    name | type | required | description | constraints
-    ---|---|---|---|---
-    n/a | n/a | n/a | Not applicable | n/a
-  - Example JSON body: Not applicable
-
-**Responses**
-- **200** - Model list
-  - Content-Type(s): application/json
-  - Schema: OpenAIModelListResponse
-  - Example response body:
-```json
-{"object": "list", "data": [{"id": "gpt-5.1", "object": "model", "created": 1677610602, "owned_by": "pryv"}]}
-```
-
-**Errors**
-- Not specified in input
-
-**Examples**
-- cURL example:
-```bash
-curl -i https://<host>/v1/models \
-  -H "Authorization: Bearer pryv_..."
-```
-
-**Changelog / Notes**
-- Planned endpoint only; not implemented in app.py.
-
-#### GET /v1/models/{model_id}
-**Summary:** Planned OpenAI-compatible model detail endpoint.
-**Description:** Described in docs/API_KEY_AUTHENTICATION_PLAN.md; not present in app.py.
-**Auth required:** Yes - Authorization: Bearer <api_key>
-**Scopes/Permissions:** Not specified in input
-**Rate limit:** Planned (RPM/TPM) but not implemented
-
-**Request**
-- **Path parameters**
-  - `model_id` (string) - required - Model id - See PromptRequest.modelId
-- **Query parameters**
-  - None
-- **Header parameters**
-  - Authorization: Bearer <api_key>
-- **Cookie parameters** (if any)
-  - None
-- **Request body**
-  - Content-Type(s): Not applicable
-  - Schema: Not applicable
-  - Field table:
-    name | type | required | description | constraints
-    ---|---|---|---|---
-    n/a | n/a | n/a | Not applicable | n/a
-  - Example JSON body: Not applicable
-
-**Responses**
-- **200** - Model details
-  - Content-Type(s): application/json
-  - Schema: Model object (Not specified in input)
-  - Example response body:
-```json
-{"id": "gpt-5.2", "object": "model", "created": 1677610602, "owned_by": "pryv"}
-```
-- **404** - Model not found
-  - Content-Type(s): application/json
-  - Schema: ErrorResponse
-  - Example response body: Not specified in input
-
-**Errors**
-- Not specified in input
-
-**Examples**
-- cURL example:
-```bash
-curl -i https://<host>/v1/models/gpt-5.2 \
-  -H "Authorization: Bearer pryv_..."
-```
-
-**Changelog / Notes**
-- Planned endpoint only; not implemented in app.py.

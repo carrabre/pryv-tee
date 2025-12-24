@@ -20,3 +20,4 @@ pytesseract==0.3.13
 opencv-python==4.10.0.84
 PyJWT==2.8.0
 cryptography==42.0.5
+bcrypt==4.1.3
