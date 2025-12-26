@@ -480,6 +480,9 @@ def create_app():
     allowed_origins = [
         "http://localhost:8743",
         "http://127.0.0.1:8743",
+        "http://localhost:8473",
+        "http://127.0.0.1:8473",
+        "http://localhost:1147",
         "https://pryv.xyz",
         "https://pryv.ai",
     ]
@@ -1198,15 +1201,27 @@ def create_app():
                         b64, media_type = data_url_to_base64(url)
                         if b64 and media_type and media_type in ("image/png", "image/jpeg", "image/jpg", "image/webp"):
                             dbg_meta = {} if collect_debug_meta else None
-                            rb64 = redact_image_with_style(
-                                b64,
-                                style="enforced",
-                                entities=pii_entities,
-                                score_threshold=image_score_threshold,
-                                faces_cfg=faces_cfg,
-                                debug=collect_debug_meta,
-                                debug_meta=dbg_meta,
-                            )
+                            try:
+                                rb64 = redact_image_with_style(
+                                    b64,
+                                    style="enforced",
+                                    entities=pii_entities,
+                                    score_threshold=image_score_threshold,
+                                    faces_cfg=faces_cfg,
+                                    debug=collect_debug_meta,
+                                    debug_meta=dbg_meta,
+                                )
+                            except Exception as e:
+                                raise _PromptBuildError(
+                                    "image redaction failed (server misconfiguration likely)",
+                                    code="IMAGE_REDACTION_FAILED",
+                                    status=500,
+                                    extra={
+                                        "error": str(e),
+                                        "hint": "Check server env PII_IMAGE_REDACTION, and ensure OCR + image deps are installed (tesseract, opencv, libgl).",
+                                        "image": describe_image_item(img),
+                                    },
+                                )
                             if image_debug is not None:
                                 image_debug.append({"kind": "data", "meta": dbg_meta or {}})
                             if provider == "xai":
@@ -1221,15 +1236,27 @@ def create_app():
                         b64, media_type = fetch_image_to_base64(url)
                         if b64 and media_type and media_type in ("image/png", "image/jpeg", "image/jpg", "image/webp"):
                             dbg_meta = {} if collect_debug_meta else None
-                            rb64 = redact_image_with_style(
-                                b64,
-                                style="enforced",
-                                entities=pii_entities,
-                                score_threshold=image_score_threshold,
-                                faces_cfg=faces_cfg,
-                                debug=collect_debug_meta,
-                                debug_meta=dbg_meta,
-                            )
+                            try:
+                                rb64 = redact_image_with_style(
+                                    b64,
+                                    style="enforced",
+                                    entities=pii_entities,
+                                    score_threshold=image_score_threshold,
+                                    faces_cfg=faces_cfg,
+                                    debug=collect_debug_meta,
+                                    debug_meta=dbg_meta,
+                                )
+                            except Exception as e:
+                                raise _PromptBuildError(
+                                    "image redaction failed (server misconfiguration likely)",
+                                    code="IMAGE_REDACTION_FAILED",
+                                    status=500,
+                                    extra={
+                                        "error": str(e),
+                                        "hint": "Check server env PII_IMAGE_REDACTION, and ensure OCR + image deps are installed (tesseract, opencv, libgl).",
+                                        "image": describe_image_item(img),
+                                    },
+                                )
                             if image_debug is not None:
                                 image_debug.append({"kind": "https", "meta": dbg_meta or {}})
                             if provider == "xai":
@@ -4268,7 +4295,7 @@ def create_app():
             except Exception:
                 return {"error": "usdAmount must be a number"}, 400
             min_usd = float(os.environ.get("API_CREDIT_MIN_USD", "1.00"))
-            max_usd = float(os.environ.get("API_CREDIT_MAX_USD", "500.00"))
+            max_usd = float(os.environ.get("API_CREDIT_MAX_USD", "1000000.00"))
             if usd_f < min_usd or usd_f > max_usd:
                 return {"error": "usdAmount out of range", "minUsd": min_usd, "maxUsd": max_usd}, 400
             # Stripe uses integer cents. Derive credits from cents to avoid drift:

@@ -1046,9 +1046,15 @@ def redact_image_with_style(
             debug_meta=debug_meta,
         )
     except Exception:
+        # IMPORTANT: returning the original image bytes on failure is a privacy leak.
+        # Allow a fail-open mode only when explicitly enabled (e.g., local dev), but
+        # default to fail-closed so deployment misconfigurations are surfaced.
         if debug and isinstance(debug_meta, dict):
             debug_meta.setdefault("error", "image_redaction_failed")
-        return b64_img
+        allow_fail_open = os.environ.get("PII_IMAGE_FAIL_OPEN", "0") == "1"
+        if allow_fail_open:
+            return b64_img
+        raise
 
 
 # ---- PDF PII Redaction Helpers ----
