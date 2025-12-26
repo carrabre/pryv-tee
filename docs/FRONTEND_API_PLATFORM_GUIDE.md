@@ -244,6 +244,356 @@ Response is SSE (`text/event-stream`) with chunks:
 
 ---
 
+## End-to-end API reference (public + management)
+
+This section is the canonical reference for `/v1/*` (public, API key) and `/api/v1/*` (wallet-auth management + billing). It includes parameters, example responses, and potential error responses.
+
+### Conventions
+- **Base URL**: `https://api.pryv.ai` (recommended); swap with your env `NEXT_PUBLIC_API_BASE_URL`
+- **Timestamps**: epoch milliseconds (`created_at`, `last_used_at`, `timestamp_ms`)
+- **Credits**: `microusd` (1e-6 USD), so `$10.00 = 10_000_000`
+- **Content types**: JSON endpoints require `Content-Type: application/json`
+- **Rate limit headers** (public API): `X-RateLimit-*` + `Retry-After` on `429`
+
+### Authentication and error envelopes
+
+#### Public API (`/v1/*`) auth + errors
+- Auth: `Authorization: Bearer <api_key>`
+- Error envelope (OpenAI-style):
+
+```json
+{
+  "error": {
+    "message": "Missing or invalid API key",
+    "type": "authentication_error",
+    "code": "invalid_api_key",
+    "details": { "optional": "context" }
+  }
+}
+```
+
+Common error codes:
+- `missing_api_key`, `invalid_api_key`, `inactive_api_key`
+- `invalid_model`, `invalid_params`
+- `insufficient_credits`
+- `rate_limit_exceeded_rpm`, `rate_limit_exceeded_tpm`
+- `internal_error`, `billing_error`
+
+#### Wallet-auth (`/api/v1/*`) auth + errors
+- Required fields: `walletAddress`, `message`, `signature`
+- Message must include `action`, `nonce`, `ts` (and `keyId` for revoke)
+- Error formats are not fully normalized; expect either:
+  - `{"error": {"message": "...", "code": "..."}}` (wallet-auth failures), or
+  - `{"error": "..."}` (validation/Stripe errors)
+
+Wallet-auth error codes (403):
+- `ACTION_MISMATCH`, `KEY_ID_MISMATCH`, `MISSING_NONCE_OR_TS`, `INVALID_TS`
+- `TS_EXPIRED`, `NONCE_REPLAY`, `SIGNATURE_INVALID`, `SIGNATURE_VERIFY_ERROR`
+
+Missing wallet fields (401):
+- `{"error": {"message": "Missing wallet auth fields", "code": "missing_wallet_auth"}}`
+
+### Public API (Bearer)
+
+#### GET /v1/models
+Lists available models.
+
+Response:
+```json
+{
+  "object": "list",
+  "data": [
+    { "id": "gpt-5.2", "object": "model", "created": 1677610602, "owned_by": "pryv" }
+  ]
+}
+```
+
+Errors:
+- `401` auth errors (`missing_api_key`, `invalid_api_key`, `inactive_api_key`)
+- `429` rate limit (`rate_limit_exceeded_rpm` or `rate_limit_exceeded_tpm`)
+
+#### GET /v1/models/{model_id}
+Path params:
+- `model_id` (string)
+
+Response:
+```json
+{ "id": "gpt-5.2", "object": "model", "created": 1677610602, "owned_by": "pryv" }
+```
+
+Errors:
+- `404` `invalid_model` (unknown model id)
+- `401` auth errors
+- `429` rate limit
+
+#### POST /v1/chat/completions
+OpenAI-compatible chat completions with PII controls and prepaid billing.
+
+Body parameters:
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `model` | string | yes | Model id from `GET /v1/models` |
+| `messages` | array | yes | OpenAI-style messages; last message must include text |
+| `stream` | boolean | no | When true, returns SSE stream |
+| `max_tokens` | number | no | Used for rate-limit estimation |
+| `tools` | array | no | OpenAI-style tool definitions |
+| `urls` | array | no | URL list to fetch and include |
+| `pdfs` | array | no | PDFs as `{ base64, file_name }` |
+| `piiEntities` | array | no | List of PII entity strings |
+| `piiConfig` | object | no | PII config for image/pdf thresholds |
+| `skip_pii_redaction` | bool/object | no | `true` or `{ text, image, pdf }` |
+
+Notes:
+- `messages[].content` can be a string or array of parts (`{ type: "text", text: "..." }`, `{ type: "image_url", image_url: { url, detail } }`).
+- Aliases accepted: `pii_entities`, `pii_config`, `skipPiiRedaction`, `no_pii_redaction`, `noPiiRedaction`.
+- Optional header `X-Request-Id` is echoed into ledger entries for correlation.
+
+Non-stream response:
+```json
+{
+  "id": "chatcmpl-1234",
+  "object": "chat.completion",
+  "created": 1713380000,
+  "model": "gpt-5.2",
+  "choices": [
+    {
+      "index": 0,
+      "message": { "role": "assistant", "content": "Hi!" },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": { "prompt_tokens": null, "completion_tokens": null, "total_tokens": null }
+}
+```
+
+Streaming response (SSE):
+```
+data: {"id":"chatcmpl-1234","object":"chat.completion.chunk","created":1713380000,"model":"gpt-5.2","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-1234","object":"chat.completion.chunk","created":1713380000,"model":"gpt-5.2","choices":[{"index":0,"delta":{"content":"Hello "},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-1234","object":"chat.completion.chunk","created":1713380000,"model":"gpt-5.2","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+```
+
+Errors:
+- `400` `invalid_model`, `invalid_params`
+- `401` auth errors
+- `402` `insufficient_credits`
+- `429` rate limit (`rate_limit_exceeded_rpm`, `rate_limit_exceeded_tpm`)
+- `500` `billing_error` or `internal_error`
+
+Example error:
+```json
+{
+  "error": {
+    "message": "Insufficient credits",
+    "type": "billing_error",
+    "code": "insufficient_credits"
+  }
+}
+```
+
+#### POST /v1/pii/preview
+Returns a redaction preview and charges a fixed fee ($0.05 = 50_000 microusd).
+
+Body parameters: same as `/v1/chat/completions` (no `stream`).
+
+Response:
+```json
+{
+  "preview": {
+    "provider": "openai",
+    "modelId": "gpt-5.2",
+    "cleanPrompt": "Hello [EMAIL_ADDRESS_1]",
+    "contentForModel": "Hello <REDACTED_EMAIL>",
+    "normalizedTools": []
+  },
+  "piiParameters": { "[EMAIL_ADDRESS_1]": "hello@example.com" }
+}
+```
+
+Errors:
+- `400` `invalid_model`, `invalid_params`, and PII build errors like `MODEL_NOT_VISION_CAPABLE`, `TOO_MANY_PDFS`, `PDF_TOO_LARGE`
+- `401` auth errors
+- `402` `insufficient_credits`
+- `429` rate limit
+- `500` `billing_error`
+
+### Management + Billing API (Wallet auth)
+
+Wallet auth message template:
+```
+Pryv API key mgmt | action=create | keyId= | nonce=<uuid> | ts=<iso8601>
+```
+
+Wallet-auth fields can be passed via query params (GET) or JSON body (POST/DELETE).
+
+#### GET /api/v1/keys
+Query parameters:
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `walletAddress` | string | yes | Wallet address (0x...) |
+| `message` | string | yes | Signed message (action=list) |
+| `signature` | string | yes | Wallet signature |
+
+Response:
+```json
+{
+  "keys": [
+    {
+      "key_id": "key_123",
+      "name": "Prod key",
+      "created_at": 1713380000000,
+      "last_used_at": 1713381000000,
+      "rate_limit_rpm": 60,
+      "rate_limit_tpm": 100000,
+      "daily_spend_limit_usd": null,
+      "is_active": true,
+      "metadata": {}
+    }
+  ]
+}
+```
+
+Errors:
+- `401` missing wallet auth
+- `403` invalid wallet auth (see codes above)
+
+#### POST /api/v1/keys
+Body parameters:
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `walletAddress` | string | yes | Wallet address |
+| `message` | string | yes | Signed message (action=create) |
+| `signature` | string | yes | Wallet signature |
+| `name` | string | yes | Key label |
+| `rate_limit_rpm` | number | no | Default 60 |
+| `rate_limit_tpm` | number | no | Default 100000 |
+| `daily_spend_limit_usd` | number | no | Optional limit |
+
+Also accepted: `rateLimitRpm`, `rateLimitTpm`, `dailySpendLimitUsd`.
+
+Response:
+```json
+{ "api_key": "pryv_...", "key_id": "key_123", "created_at": 1713380000000 }
+```
+
+Errors:
+- `400` `name is required`, `Invalid rate limits`
+- `401` missing wallet auth
+- `403` invalid wallet auth
+
+#### DELETE /api/v1/keys/{key_id}
+Body parameters: wallet auth fields (action=revoke, keyId=<key_id>).
+
+Response:
+```json
+{ "success": true }
+```
+
+Notes:
+- If the key does not exist, `success` may be `false`.
+
+Errors:
+- `401` missing wallet auth
+- `403` invalid wallet auth
+
+#### GET /api/v1/billing/credit-packs
+Lists configured credit packs (no auth required).
+
+Response:
+```json
+{
+  "packs": [
+    { "id": "pack_10", "creditMicrousd": 10000000 },
+    { "id": "pack_50", "creditMicrousd": 50000000 }
+  ]
+}
+```
+
+#### POST /api/v1/billing/checkout
+Creates a Stripe Checkout session for credits.
+
+Body parameters:
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `walletAddress` | string | yes | Wallet address |
+| `message` | string | yes | Signed message (action=checkout) |
+| `signature` | string | yes | Wallet signature |
+| `usdAmount` | number | no | Arbitrary amount (preferred) |
+| `packId` | string | no | Pack id (legacy) |
+| `successRedirect` | string | no | Custom success URL |
+| `cancelRedirect` | string | no | Custom cancel URL |
+
+Aliases accepted: `amountUsd`, `amount_usd`, `pack_id`.
+
+Response:
+```json
+{ "sessionId": "cs_test_...", "url": "https://checkout.stripe.com/..." }
+```
+
+Errors:
+- `400` `usdAmount must be a number`
+- `400` `usdAmount out of range` + `{ "minUsd": 1, "maxUsd": 1000000 }`
+- `400` `usdAmount too small`
+- `400` `usdAmount or packId is required`
+- `400` `Unknown packId or missing Stripe price id`
+- `400` `Invalid successRedirect URL` / `Invalid cancelRedirect URL`
+- `400` `Failed to create checkout session`
+- `401` missing wallet auth
+- `403` invalid wallet auth
+
+#### GET /api/v1/billing/balance
+Query parameters: wallet auth fields (action=balance).
+
+Response:
+```json
+{ "balanceMicrousd": 12500000 }
+```
+
+Errors:
+- `401` missing wallet auth
+- `403` invalid wallet auth
+
+#### GET /api/v1/billing/ledger
+Query parameters:
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `walletAddress` | string | yes | Wallet address |
+| `message` | string | yes | Signed message (action=ledger) |
+| `signature` | string | yes | Wallet signature |
+| `yearMonth` | string | no | `YYYY-MM` (defaults to current UTC month) |
+
+Response:
+```json
+{
+  "yearMonth": "2025-03",
+  "entries": [
+    {
+      "id": "led_123",
+      "user_id": "user_abc",
+      "type": "debit",
+      "reason": "usage",
+      "amount_microusd": 250000,
+      "balance_after_microusd": 9750000,
+      "timestamp_ms": 1713381000000,
+      "request_id": "req_123",
+      "key_id": "key_123",
+      "model_id": "gpt-5.2"
+    }
+  ]
+}
+```
+
+Errors:
+- `401` missing wallet auth
+- `403` invalid wallet auth
+
+#### GET /api/v1/billing/success and /api/v1/billing/cancel
+Browser-only redirect pages for Stripe Checkout.
+
 ## Feature: API Keys
 
 ---
@@ -497,20 +847,28 @@ API-key authenticated:
 - `POST /v1/chat/completions` (SSE when `stream=true`)
 - `POST /v1/pii/preview` (paid $0.05)
 
+Public (no auth):
+- `GET /api/v1/billing/credit-packs`
+
 Wallet-auth (management/billing):
 - `POST /api/v1/keys`
 - `GET /api/v1/keys`
 - `DELETE /api/v1/keys/{key_id}`
-- `POST /api/v1/billing/checkout` (supports `usdAmount`)
+- `POST /api/v1/billing/checkout` (supports `usdAmount` or `packId`)
 - `GET /api/v1/billing/balance`
 - `GET /api/v1/billing/ledger`
 
+Stripe redirect pages (browser):
+- `GET /api/v1/billing/success`
+- `GET /api/v1/billing/cancel`
+
 ### Error codes (frontend must handle)
-- `401` / `403`: invalid/missing auth
+- `401`: `missing_api_key`, `invalid_api_key`, `inactive_api_key`, `missing_wallet_auth`
+- `403`: wallet auth failures (`ACTION_MISMATCH`, `NONCE_REPLAY`, `SIGNATURE_INVALID`, etc.)
 - `402`: `insufficient_credits`
-- `429`: rate limit exceeded (`Retry-After` + headers)
-- `400`: invalid params (`invalid_model`, etc.)
-- `500`: server error
+- `429`: rate limit exceeded (`rate_limit_exceeded_rpm`, `rate_limit_exceeded_tpm`)
+- `400`: invalid params (`invalid_model`, `invalid_params`, etc.)
+- `500`: server error (`internal_error`, `billing_error`)
 
 ### Webhooks (frontend)
 Frontend does not receive webhooks directly.
@@ -864,5 +1222,3 @@ All user-facing strings (errors, warnings, tooltips) must be localizable.
 | Usage (Charts) | `GET /api/v1/billing/ledger` (wallet-auth) | ledger entries | Aggregate client-side |
 | API Playground | `POST /v1/chat/completions` | responses + errors | Handle 402/429 |
 | Privacy Preview | `POST /v1/pii/preview` | preview + placeholders | Charges $0.05 |
-
-

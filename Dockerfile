@@ -4,7 +4,15 @@ WORKDIR /app
 # Install essential build tools so dependencies like NumPy can compile if wheels are unavailable,
 # and add Tesseract OCR which the app requires at startup.
 RUN apt-get update && \
-    apt-get install -y build-essential gcc g++ tesseract-ocr && \
+    apt-get install -y --no-install-recommends \
+        build-essential gcc g++ \
+        tesseract-ocr \
+        # Runtime libs commonly required by opencv-python on slim images
+        libgl1 \
+        libglib2.0-0 \
+        libsm6 \
+        libxext6 \
+        libxrender1 && \
     rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .

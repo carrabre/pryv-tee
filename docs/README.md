@@ -369,7 +369,7 @@ Examples:
 - Images (vision): include `images: [{ url, detail?: 'auto'|'low'|'high' }]`.
 - Gemini URL context: include `urls: string[]`; final line may include `geminiMetadata`. You can also GET `/prompt/metadata?requestId=...`.
 
-Local dev CORS: allowed origins are `http://localhost:8743` and `http://127.0.0.1:8743`. Use `http://127.0.0.1:8000` as base URL.
+Local dev CORS: allowed origins are `http://localhost:8743`, `http://127.0.0.1:8743`, `http://localhost:8473`, `http://127.0.0.1:8473`, and `http://localhost:1147`. Use `http://127.0.0.1:8000` as base URL.
 
 ### Minimal request builder
 

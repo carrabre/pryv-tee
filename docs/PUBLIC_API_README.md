@@ -97,7 +97,7 @@ or via individual env vars:
 
 Server enforces a min/max:
 - `API_CREDIT_MIN_USD` (default `1.00`)
-- `API_CREDIT_MAX_USD` (default `500.00`)
+- `API_CREDIT_MAX_USD` (default `1000000.00`)
 
 Credits are minted as microusd derived from charged cents:
 - `credit_microusd = unit_amount_cents * 10_000`
@@ -131,5 +131,3 @@ Streaming:
 - `pinata.py`: new account/ledger/key storage helpers + Pinata groups for public API.
 - `data_structures.py`: new TypedDicts for accounts/ledger/api keys.
 - `app.py`: new `/v1/*` and `/api/v1/*` routes + Stripe webhook crediting.
-
-
