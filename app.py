@@ -129,6 +129,112 @@ PROMPT_FETCH_EXECUTOR = ThreadPoolExecutor(max_workers=PROMPT_FETCH_WORKERS)
 PROMPT_POST_WORKERS = int(os.environ.get("PROMPT_POST_WORKERS", "2"))
 PROMPT_POST_EXECUTOR = ThreadPoolExecutor(max_workers=PROMPT_POST_WORKERS)
 
+# Feature flags for stream-close latency optimization.
+# When enabled, we emit terminal frames promptly and move slow persistence/billing
+# work off the streaming response critical path.
+FAST_STREAM_CLOSE = os.environ.get("FAST_STREAM_CLOSE", "1") == "1"
+FAST_STREAM_CLOSE_SSE = os.environ.get("FAST_STREAM_CLOSE_SSE", "1") == "1"
+
+
+def _finalize_user_spend_best_effort(
+    user_id: str,
+    model_id: str,
+    total_price: float,
+    request_id: str | None = None,
+) -> None:
+    """
+    Best-effort, background-only spend persistence.
+
+    Notes:
+    - Runs in a worker thread with Flask app context (see _run_with_app_context).
+    - This intentionally trades strict immediacy for lower stream-close latency.
+    """
+    try:
+        (u, old_u_file_id) = get_user(user_id)
+        now_ms = now()
+        try:
+            period_begin = u.get("period_begin_time")
+            if not isinstance(period_begin, int):
+                period_begin = now_ms
+            is_new_period = (now_ms - period_begin) > MONTH_MILLISECONDS
+        except Exception:
+            is_new_period = False
+
+        # Ensure the structures exist
+        if is_new_period:
+            u["period_begin_time"] = now_ms
+            u["usd_spent_in_period"] = 0.0
+            u["spent_on_model"] = {}
+            u["requests_by_model"] = {}
+        if not isinstance(u.get("usd_spent_in_period"), (int, float)):
+            u["usd_spent_in_period"] = 0.0
+        if not isinstance(u.get("spent_on_model"), dict):
+            u["spent_on_model"] = {}
+        if not isinstance(u.get("requests_by_model"), dict):
+            u["requests_by_model"] = {}
+
+        # Apply delta and increment per-request counters.
+        try:
+            delta = float(total_price)
+        except Exception:
+            delta = 0.0
+        u["usd_spent_in_period"] = float(u["usd_spent_in_period"]) + delta
+        prev_spent = u["spent_on_model"].get(model_id, 0.0)
+        try:
+            prev_spent = float(prev_spent)
+        except Exception:
+            prev_spent = 0.0
+        u["spent_on_model"][model_id] = prev_spent + delta
+
+        prev_req = u["requests_by_model"].get(model_id, 0)
+        try:
+            prev_req = int(prev_req)
+        except Exception:
+            prev_req = 0
+        u["requests_by_model"][model_id] = prev_req + 1
+
+        save_user(u, user_id, old_u_file_id)
+        try:
+            dbg("async_user_spend_persist_ok", {"user_id": user_id[:16], "model_id": model_id, "usd": delta, "request_id": request_id})
+        except Exception:
+            pass
+    except Exception as e:
+        try:
+            dbg("async_user_spend_persist_failed", {"user_id": (user_id[:16] if isinstance(user_id, str) else None), "model_id": model_id, "request_id": request_id, "error": str(e)})
+        except Exception:
+            pass
+
+
+def _finalize_api_balance_delta_best_effort(
+    user_id: str,
+    delta_microusd: int,
+    reason: str,
+    request_id: str,
+    key_id: str | None,
+    model_id: str | None,
+) -> None:
+    """
+    Best-effort, background-only API credit debit flush.
+    """
+    try:
+        apply_api_balance_delta(
+            user_id=user_id,
+            delta_microusd=int(delta_microusd),
+            reason=reason,
+            request_id=request_id,
+            key_id=key_id,
+            model_id=model_id,
+        )
+        try:
+            dbg("async_api_debit_ok", {"user_id": user_id[:16], "delta_microusd": int(delta_microusd), "request_id": request_id})
+        except Exception:
+            pass
+    except Exception as e:
+        try:
+            dbg("async_api_debit_failed", {"user_id": (user_id[:16] if isinstance(user_id, str) else None), "delta_microusd": int(delta_microusd), "request_id": request_id, "error": str(e)})
+        except Exception:
+            pass
+
 # In-memory overlay so GET /chat can reflect completed turns immediately after the
 # stream finishes (even if Pinata persistence is still in flight).
 #
@@ -2020,6 +2126,10 @@ def create_app():
             request_id = request.headers.get("X-Request-Id") or generate_uuid()
             yielded_still_working = False
             async_chat_persist = os.environ.get("ASYNC_CHAT_PERSIST", "1") == "1"
+            # Timing instrumentation for stream-close latency
+            t_last_chunk_yield = None
+            t_complete_yield = None
+            app_ref = None
 
             try:
                 yield json.dumps(
@@ -2074,6 +2184,7 @@ def create_app():
                     assistant_message_parts.extend(words)
                     output_price_so_far += chunk_price
                     yield json.dumps({"w": words, "requestId": request_id}) + "\n"
+                    t_last_chunk_yield = time.time()
                     # Slow TTFT watchdog: if no first chunk by 10s, emit status once
                     # (This branch runs after first chunk; emit only if we never logged earlier)
                     # If there was no delta for 10s at any time before first chunk, the earlier code handles logging; here we guard once per stream.
@@ -2108,17 +2219,34 @@ def create_app():
                 try:
                     # Charge what was actually streamed (best effort).
                     total_price = float(input_price) + float(output_price_so_far)
-                    user["usd_spent_in_period"] += total_price
-                    spent_on_model = user["spent_on_model"].get(model_id, 0)
-                    user["spent_on_model"][model_id] = spent_on_model + total_price
-                    requests_made = user["requests_by_model"].get(model_id, 0)
-                    user["requests_by_model"][model_id] = requests_made + 1
-                    if is_new_period:
-                        user["period_begin_time"] = now()
-                        user["usd_spent_in_period"] = total_price
-                        user["spent_on_model"] = {model_id: total_price}
-                        user["requests_by_model"] = {model_id: 1}
-                    save_user(user, user_id, old_user_file_id)
+                    if FAST_STREAM_CLOSE:
+                        if app_ref is None:
+                            try:
+                                app_ref = current_app._get_current_object()
+                            except Exception:
+                                app_ref = None
+                        if app_ref is not None:
+                            PROMPT_POST_EXECUTOR.submit(
+                                _run_with_app_context,
+                                app_ref,
+                                _finalize_user_spend_best_effort,
+                                user_id,
+                                model_id,
+                                total_price,
+                                request_id,
+                            )
+                    else:
+                        user["usd_spent_in_period"] += total_price
+                        spent_on_model = user["spent_on_model"].get(model_id, 0)
+                        user["spent_on_model"][model_id] = spent_on_model + total_price
+                        requests_made = user["requests_by_model"].get(model_id, 0)
+                        user["requests_by_model"][model_id] = requests_made + 1
+                        if is_new_period:
+                            user["period_begin_time"] = now()
+                            user["usd_spent_in_period"] = total_price
+                            user["spent_on_model"] = {model_id: total_price}
+                            user["requests_by_model"] = {model_id: 1}
+                        save_user(user, user_id, old_user_file_id)
                 except Exception as e:
                     dbg("save_user failed after client disconnect", e)
                 return
@@ -2127,17 +2255,34 @@ def create_app():
             if stream_error is not None:
                 try:
                     total_price = float(input_price) + float(output_price_so_far)
-                    user["usd_spent_in_period"] += total_price
-                    spent_on_model = user["spent_on_model"].get(model_id, 0)
-                    user["spent_on_model"][model_id] = spent_on_model + total_price
-                    requests_made = user["requests_by_model"].get(model_id, 0)
-                    user["requests_by_model"][model_id] = requests_made + 1
-                    if is_new_period:
-                        user["period_begin_time"] = now()
-                        user["usd_spent_in_period"] = total_price
-                        user["spent_on_model"] = {model_id: total_price}
-                        user["requests_by_model"] = {model_id: 1}
-                    save_user(user, user_id, old_user_file_id)
+                    if FAST_STREAM_CLOSE:
+                        if app_ref is None:
+                            try:
+                                app_ref = current_app._get_current_object()
+                            except Exception:
+                                app_ref = None
+                        if app_ref is not None:
+                            PROMPT_POST_EXECUTOR.submit(
+                                _run_with_app_context,
+                                app_ref,
+                                _finalize_user_spend_best_effort,
+                                user_id,
+                                model_id,
+                                total_price,
+                                request_id,
+                            )
+                    else:
+                        user["usd_spent_in_period"] += total_price
+                        spent_on_model = user["spent_on_model"].get(model_id, 0)
+                        user["spent_on_model"][model_id] = spent_on_model + total_price
+                        requests_made = user["requests_by_model"].get(model_id, 0)
+                        user["requests_by_model"][model_id] = requests_made + 1
+                        if is_new_period:
+                            user["period_begin_time"] = now()
+                            user["usd_spent_in_period"] = total_price
+                            user["spent_on_model"] = {model_id: total_price}
+                            user["requests_by_model"] = {model_id: 1}
+                        save_user(user, user_id, old_user_file_id)
                 except Exception as e:
                     dbg("save_user failed after stream error", e)
 
@@ -2174,33 +2319,46 @@ def create_app():
                 "created_at": now(),
             }
 
-            # Calculate price for assistant message
-            try:
-                if limit_reached_midstream:
-                    output_price = output_price_so_far
-                else:
-                    output_price = calculate_price_for_text(message_with_pii, "output", model_id)
-            except Exception as e:
-                dbg("output_price calculation failed, defaulting to 0", e)
-                output_price = 0.0
+            # Use the incremental pricing accumulated during streaming to avoid post-stream latency.
+            # (Recomputing on the full message can be slow for some providers.)
+            total_price = float(input_price) + float(output_price_so_far)
 
-            total_price = float(input_price) + float(output_price)
-
-            # Update and persist user spend synchronously (strict enforcement)
-            try:
-                user["usd_spent_in_period"] += total_price
-                spent_on_model = user["spent_on_model"].get(model_id, 0)
-                user["spent_on_model"][model_id] = spent_on_model + total_price
-                requests_made = user["requests_by_model"].get(model_id, 0)
-                user["requests_by_model"][model_id] = requests_made + 1
-                if is_new_period:
-                    user["period_begin_time"] = now()
-                    user["usd_spent_in_period"] = total_price
-                    user["spent_on_model"] = {model_id: total_price}
-                    user["requests_by_model"] = {model_id: 1}
-                save_user(user, user_id, old_user_file_id)
-            except Exception as e:
-                dbg("save_user failed", e)
+            # Persist user spend. When FAST_STREAM_CLOSE=1, do it in the background
+            # to avoid delaying the terminal NDJSON frame.
+            if FAST_STREAM_CLOSE:
+                if app_ref is None:
+                    try:
+                        app_ref = current_app._get_current_object()
+                    except Exception:
+                        app_ref = None
+                if app_ref is not None:
+                    try:
+                        PROMPT_POST_EXECUTOR.submit(
+                            _run_with_app_context,
+                            app_ref,
+                            _finalize_user_spend_best_effort,
+                            user_id,
+                            model_id,
+                            total_price,
+                            request_id,
+                        )
+                    except Exception as e:
+                        dbg("async_user_spend_submit_failed", str(e))
+            else:
+                try:
+                    user["usd_spent_in_period"] += total_price
+                    spent_on_model = user["spent_on_model"].get(model_id, 0)
+                    user["spent_on_model"][model_id] = spent_on_model + total_price
+                    requests_made = user["requests_by_model"].get(model_id, 0)
+                    user["requests_by_model"][model_id] = requests_made + 1
+                    if is_new_period:
+                        user["period_begin_time"] = now()
+                        user["usd_spent_in_period"] = total_price
+                        user["spent_on_model"] = {model_id: total_price}
+                        user["requests_by_model"] = {model_id: 1}
+                    save_user(user, user_id, old_user_file_id)
+                except Exception as e:
+                    dbg("save_user failed", e)
 
             # Persist chat/history without blocking the client, while keeping GET /chat consistent.
             persistence_status = None
@@ -2262,12 +2420,31 @@ def create_app():
                 pass
 
             yield json.dumps(complete_payload) + "\n"
+            t_complete_yield = time.time()
+            try:
+                if t_last_chunk_yield is not None and t_complete_yield is not None:
+                    dbg(
+                        "stream_close_timing",
+                        {
+                            "request_id": request_id,
+                            "last_chunk_to_complete_ms": int((t_complete_yield - t_last_chunk_yield) * 1000),
+                        },
+                    )
+            except Exception:
+                pass
             return
 
         resp = Response(
             stream_with_context(ndjson_response()),
             mimetype="application/x-ndjson",
         )
+        # Hint intermediaries/clients to flush and not buffer streaming responses.
+        # (Also enforced globally in after_request based on mimetype.)
+        try:
+            resp.headers["X-Accel-Buffering"] = "no"
+            resp.headers["Cache-Control"] = "no-cache"
+        except Exception:
+            pass
         try:
             origin = request.headers.get("Origin")
             if origin_is_allowed(origin):
@@ -4891,6 +5068,9 @@ def create_app():
             full_parts: list[str] = []
             pending_debit = 0
             last_flush_ms = now()
+            t_last_content_yield = None
+            t_done_yield = None
+            app_ref = None
             try:
                 # initial chunk (role)
                 yield f"data: {json.dumps({'id': resp_id, 'object': 'chat.completion.chunk', 'created': created, 'model': model_id, 'choices':[{'index':0,'delta':{'role':'assistant'},'finish_reason':None}]})}\n\n"
@@ -4954,33 +5134,70 @@ def create_app():
                         ],
                     }
                     yield f"data: {json.dumps(evt)}\n\n"
+                    t_last_content_yield = time.time()
                 # Final flush
                 if pending_debit > 0:
-                    try:
-                        apply_api_balance_delta(
-                            user_id=account_user_id,
-                            delta_microusd=-pending_debit,
-                            reason="usage",
-                            request_id=request_id,
-                            key_id=api_key_id,
-                            model_id=model_id,
-                        )
-                    except Exception as e:
-                        if str(e) == "INSUFFICIENT_CREDITS":
-                            err_evt = {
-                                "error": {
-                                    "message": "Insufficient credits",
-                                    "type": "billing_error",
-                                    "code": "insufficient_credits",
+                    if FAST_STREAM_CLOSE_SSE:
+                        # Avoid delaying terminal frames; debit is best-effort in the background.
+                        try:
+                            if app_ref is None:
+                                try:
+                                    app_ref = current_app._get_current_object()
+                                except Exception:
+                                    app_ref = None
+                            if app_ref is not None:
+                                PROMPT_POST_EXECUTOR.submit(
+                                    _run_with_app_context,
+                                    app_ref,
+                                    _finalize_api_balance_delta_best_effort,
+                                    account_user_id,
+                                    -pending_debit,
+                                    "usage",
+                                    request_id,
+                                    api_key_id,
+                                    model_id,
+                                )
+                            pending_debit = 0
+                        except Exception as e:
+                            dbg("async_api_debit_submit_failed", str(e))
+                    else:
+                        try:
+                            apply_api_balance_delta(
+                                user_id=account_user_id,
+                                delta_microusd=-pending_debit,
+                                reason="usage",
+                                request_id=request_id,
+                                key_id=api_key_id,
+                                model_id=model_id,
+                            )
+                        except Exception as e:
+                            if str(e) == "INSUFFICIENT_CREDITS":
+                                err_evt = {
+                                    "error": {
+                                        "message": "Insufficient credits",
+                                        "type": "billing_error",
+                                        "code": "insufficient_credits",
+                                    }
                                 }
-                            }
-                            yield f"data: {json.dumps(err_evt)}\n\n"
-                            yield "data: [DONE]\n\n"
-                            return
-                        raise
+                                yield f"data: {json.dumps(err_evt)}\n\n"
+                                yield "data: [DONE]\n\n"
+                                return
+                            raise
                 # final
                 yield f"data: {json.dumps({'id': resp_id,'object':'chat.completion.chunk','created': created,'model': model_id,'choices':[{'index':0,'delta':{},'finish_reason':'stop'}]})}\n\n"
                 yield "data: [DONE]\n\n"
+                t_done_yield = time.time()
+                try:
+                    if t_last_content_yield is not None and t_done_yield is not None:
+                        dbg(
+                            "sse_close_timing",
+                            {
+                                "request_id": request_id,
+                                "last_content_to_done_ms": int((t_done_yield - t_last_content_yield) * 1000),
+                            },
+                        )
+                except Exception:
+                    pass
             except Exception as e:
                 err_evt = {"error": {"message": str(e), "type": "server_error", "code": "internal_error"}}
                 yield f"data: {json.dumps(err_evt)}\n\n"
