@@ -29,24 +29,24 @@
     <div class="page">
         <div class="brand">
             <img src="{{ url_for('static', filename='pryv-logo-blue-hd.png') }}" alt="Pryv logo" width="160" height="64" loading="lazy">
-            <div class="tagline">AI-powered chat · Secure enclave backend</div>
+            <div class="tagline">TEE backend for Pryv</div>
         </div>
 
-        <h1>Secure AI infrastructure for Pryv Chat</h1>
-        <p class="lead">This enclave streams Pryv chat, handles PII-aware requests, and manages subscriptions—fast, private, and steady.</p>
+        <h1>Pryv TEE</h1>
+        <p class="lead">Routes Pryv chat to multiple AI providers with PII redaction and spend caps.</p>
 
         <div class="actions">
             <a class="btn btn-primary" href="https://pryv.xyz" target="_blank" rel="noopener">Open Pryv Chat →</a>
         </div>
 
         <div class="pill-row">
-            <div class="pill">Multi-provider AI streaming</div>
-            <div class="pill">PII-aware processing</div>
-            <div class="pill">Stripe subscriptions</div>
+            <div class="pill">Stripe/Apple billing</div>
+            <div class="pill">Pinata/IPFS storage</div>
+            <div class="pill">Optional minting</div>
         </div>
 
         <div class="card">
-            TEE hardened privacy
+            OCR redaction; optional face blur
         </div>
     </div>
 </body>

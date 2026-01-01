@@ -2,6 +2,6 @@
     acme_ca https://acme-v02.api.letsencrypt.org/directory
 }
 
-{$AUTODNS_CADDY_SUBDOMAIN}, api.pryv.ai, dev.pryv.ai  {
+    api.pryv.ai, dev.pryv.ai, test.pryv.ai {
     reverse_proxy 0.0.0.0:{$AUTODNS_REVERSE_PROXY_PORT}
 }
