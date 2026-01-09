@@ -3,17 +3,22 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Pryv · Secure AI Enclave</title>
+    <title>Pryv - Privacy-First AI Copilot with PII Redaction</title>
+    <meta name="description" content="Privacy-first AI copilot with a TEE-protected gateway. Automatic PII redaction and metadata scrubbing for secure AI chat across GPT, Claude, Gemini, and Grok.">
+    <meta name="keywords" content="privacy ai, secure ai chat, PII redaction, TEE, AI copilot, ChatGPT, Claude, Gemini, Grok, metadata scrub, OCR redaction, PDF redaction">
+    <meta property="og:title" content="Pryv - Privacy-First AI Copilot">
+    <meta property="og:description" content="Secure AI chat with PII redaction, metadata scrubbing, and multi-model access.">
+    <meta property="og:type" content="website">
     <link rel="icon" href="{{ url_for('static', filename='favicon.png') }}" type="image/png">
     <style>
         :root { --primary:#87CEEE; --primary-dark:#76CFF8; --ink:#0b1f33; --muted:#4b617a; --bg:#f4f7ff; }
         * { box-sizing:border-box; }
         body { margin:0; font-family:"Inter","SF Pro Display","SF Pro Text","Segoe UI",system-ui,sans-serif; color:var(--ink); background:linear-gradient(180deg,#ffffff 0%,var(--bg) 100%); min-height:100vh; }
-        .page { max-width:720px; margin:0 auto; padding:48px 22px; text-align:center; }
+        .page { max-width:980px; margin:0 auto; padding:48px 22px; text-align:center; }
         .brand img { width:140px; height:auto; }
         .tagline { margin-top:6px; color:var(--muted); font-weight:600; }
-        h1 { margin:18px 0 10px; font-size:30px; line-height:1.15; }
-        .lead { margin:0 auto 20px; max-width:520px; color:var(--muted); font-size:16px; }
+        h1 { margin:18px 0 10px; font-size:32px; line-height:1.15; }
+        .lead { margin:0 auto 20px; max-width:640px; color:var(--muted); font-size:16px; }
         .actions { display:flex; justify-content:center; gap:10px; flex-wrap:wrap; margin-bottom:18px; }
         .btn { display:inline-flex; align-items:center; justify-content:center; gap:8px; padding:12px 16px; border-radius:12px; text-decoration:none; font-weight:700; transition:transform 120ms ease, box-shadow 200ms ease; border:1px solid transparent; }
         .btn-primary { background:linear-gradient(120deg,var(--primary) 0%,var(--primary-dark) 100%); color:#0b1f33; box-shadow:0 10px 24px rgba(135,206,238,0.35); }
@@ -21,33 +26,116 @@
         .btn-ghost { background:rgba(135,206,238,0.12); border-color:rgba(135,206,238,0.35); color:var(--ink); }
         .pill-row { display:flex; justify-content:center; gap:10px; flex-wrap:wrap; margin:8px 0 14px; }
         .pill { padding:8px 12px; border-radius:10px; background:rgba(135,206,238,0.16); border:1px solid rgba(135,206,238,0.3); font-weight:600; color:var(--ink); font-size:13px; }
-        .card { margin:18px auto 0; max-width:520px; background:#fff; border:1px solid #d8e7ff; border-radius:14px; padding:14px 16px; box-shadow:0 16px 30px rgba(12,31,51,0.06); color:var(--muted); }
-        footer { margin-top:20px; color:var(--muted); font-size:12px; }
+        .section-title { margin:26px 0 8px; font-size:20px; }
+        .section-lead { margin:0 auto 12px; max-width:720px; color:var(--muted); }
+        .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:14px; margin-top:16px; }
+        .card { margin:0; background:#fff; border:1px solid #d8e7ff; border-radius:14px; padding:14px 16px; box-shadow:0 16px 30px rgba(12,31,51,0.06); color:var(--muted); text-align:left; }
+        .card h3 { margin:0 0 8px; font-size:16px; color:var(--ink); }
+        .list { margin:0; padding-left:18px; }
+        .list li { margin:6px 0; }
+        .plan-row { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:10px; margin-top:12px; }
+        .plan { background:rgba(135,206,238,0.12); border:1px solid rgba(135,206,238,0.35); border-radius:12px; padding:10px 12px; text-align:left; }
+        .plan strong { display:block; color:var(--ink); font-size:14px; }
+        .plan span { display:block; margin-top:4px; color:var(--muted); font-size:13px; }
+        .section-foot { margin:12px auto 0; max-width:720px; color:var(--muted); }
+        footer { margin-top:24px; color:var(--muted); font-size:12px; }
+        footer a { color:var(--muted); text-decoration:none; }
+        footer a:hover { text-decoration:underline; }
+        @media (max-width:640px) {
+            .page { padding:36px 18px; }
+            h1 { font-size:26px; }
+        }
     </style>
 </head>
 <body>
     <div class="page">
         <div class="brand">
             <img src="{{ url_for('static', filename='pryv-logo-blue-hd.png') }}" alt="Pryv logo" width="160" height="64" loading="lazy">
-            <div class="tagline">TEE backend for Pryv</div>
+            <div class="tagline">Privacy-first AI copilot with a TEE-protected gateway</div>
         </div>
 
-        <h1>Pryv TEE</h1>
-        <p class="lead">Routes Pryv chat to multiple AI providers with PII redaction and spend caps.</p>
+        <h1>Privacy-first AI copilot with PII redaction</h1>
+        <p class="lead">Pryv is a secure AI chat app that routes every request through a TEE-protected gateway. It redacts names, emails, phone numbers, addresses, and IDs from text, images, and PDFs before any model sees them.</p>
 
         <div class="actions">
-            <a class="btn btn-primary" href="https://pryv.xyz" target="_blank" rel="noopener">Open Pryv Chat →</a>
+            <a class="btn btn-primary" href="https://pryv.xyz" target="_blank" rel="noopener">Open Pryv Chat</a>
+            <a class="btn btn-ghost" href="#privacy">See privacy features</a>
         </div>
 
         <div class="pill-row">
-            <div class="pill">Stripe/Apple billing</div>
-            <div class="pill">Pinata/IPFS storage</div>
-            <div class="pill">Optional minting</div>
+            <div class="pill">PII redaction</div>
+            <div class="pill">Metadata scrub</div>
+            <div class="pill">TEE gateway</div>
+            <div class="pill">Multi-model AI chat</div>
+            <div class="pill">Streaming + web search</div>
         </div>
 
-        <div class="card">
-            OCR redaction; optional face blur
+        <h2 class="section-title">Privacy protections built for secure AI chat</h2>
+        <p class="section-lead">Redact sensitive data and reduce metadata exposure before your prompts reach any model provider.</p>
+
+        <div id="privacy" class="grid">
+            <div class="card">
+                <h3>Automatic PII redaction</h3>
+                <ul class="list">
+                    <li>Names, emails, phone numbers, addresses, and IDs</li>
+                    <li>Text, images, and PDFs with OCR-based redaction</li>
+                    <li>Optional face blur for images</li>
+                </ul>
+            </div>
+            <div class="card">
+                <h3>Metadata and tracking defense</h3>
+                <ul class="list">
+                    <li>Scrubs filenames, PDF author/producer fields, embedded content, and image EXIF</li>
+                    <li>Strips cookies, referrers, and IP-forwarding headers</li>
+                    <li>Providers see the Pryv gateway instead of your device IP</li>
+                </ul>
+            </div>
+            <div class="card">
+                <h3>Multi-model streaming chat</h3>
+                <ul class="list">
+                    <li>Real-time streaming on GPT-5.2, GPT-5.1, Claude Sonnet 4.5, Claude Opus 4.5</li>
+                    <li>Gemini 2.5 Pro/Flash, Gemini 3 Pro (preview), Grok 3, grok-4-1-fast-reasoning</li>
+                    <li>Toggle web search on or off for up-to-date answers</li>
+                </ul>
+            </div>
+            <div class="card">
+                <h3>Attach context safely</h3>
+                <ul class="list">
+                    <li>Images up to 5 (1.5MB each) with OCR redaction</li>
+                    <li>PDFs up to 3 (32MB each; 15MB on Gemini) with text and raster redaction</li>
+                    <li>Mix text, vision, and PDFs in one prompt; files are converted server-side</li>
+                </ul>
+            </div>
+            <div class="card">
+                <h3>Usage control and billing</h3>
+                <ul class="list">
+                    <li>See spend, requests remaining, and reset timing before you send</li>
+                    <li>Sync chats, copy replies, and get quick summaries</li>
+                    <li>Upgrade or manage plans via secure Stripe checkout with deep links</li>
+                </ul>
+            </div>
         </div>
+
+        <h2 class="section-title">Plans that scale with your team</h2>
+        <div class="plan-row">
+            <div class="plan">
+                <strong>Free</strong>
+                <span>Explore the experience</span>
+            </div>
+            <div class="plan">
+                <strong>Basic</strong>
+                <span>Metered usage with full model access</span>
+            </div>
+            <div class="plan">
+                <strong>Pro</strong>
+                <span>Higher limits, priority support, early API access</span>
+            </div>
+        </div>
+        <p class="section-foot">Built for founders, operators, and privacy-minded teams who want high-quality AI with less data risk.</p>
+
+        <footer>
+            Terms of Use: <a href="https://www.apple.com/legal/internet-services/itunes/dev/stdeula/" target="_blank" rel="noopener">Apple Standard EULA</a>
+        </footer>
     </div>
 </body>
 </html>
