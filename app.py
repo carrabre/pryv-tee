@@ -1,8 +1,12 @@
+import base64
 import json
+import math
 import os
 import re
+import tempfile
 import time
 import threading
+import queue
 import hashlib
 import hmac
 import secrets
@@ -31,6 +35,7 @@ from datetime import datetime
 from ai_functions import (
     anonymize_prompt,
     calculate_price_for_text,
+    get_ai_response,
     generate_summary,
     stream_ai_response,
     get_gemini_metadata,
@@ -56,6 +61,9 @@ from pinata import (
     get_api_keys_by_user,
     revoke_api_key,
     save_api_key,
+    get_prompt_job,
+    get_prompt_job_by_request_id,
+    save_prompt_job,
     get_subscription_from_stripe,
     get_user,
     get_user_subscription,
@@ -84,6 +92,7 @@ from utils import (
     camelize_json,
     dbg,
     dbg_stripe,
+    estimate_data_uri_bytes,
     generate_uuid,
     make_pii_placeholder,
     multireplace,
@@ -122,12 +131,237 @@ def check_tesseract():
         print("[INSTALL] Windows: choco install tesseract")
         sys.exit(1)
 
-PROMPT_FETCH_WORKERS = int(os.environ.get("PROMPT_FETCH_WORKERS", "4"))
-PROMPT_FETCH_EXECUTOR = ThreadPoolExecutor(max_workers=PROMPT_FETCH_WORKERS)
 
-# Post-stream executor: used for background persistence so Pinata doesn't block UI readiness.
+class _VideoProcessingError(Exception):
+    def __init__(self, message: str, code: str, status: int = 400, details: dict | None = None):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.status = status
+        self.details = details or {}
+
+
+def _require_ffmpeg() -> None:
+    if os.environ.get("SKIP_FFMPEG_CHECK", "0") == "1":
+        return
+    missing = [name for name in ("ffmpeg", "ffprobe") if shutil.which(name) is None]
+    if missing:
+        raise _VideoProcessingError(
+            "Missing video processing dependencies.",
+            code="FFMPEG_NOT_AVAILABLE",
+            status=500,
+            details={"missing": missing},
+        )
+
+
+def _get_upload_size(file_storage) -> int:
+    try:
+        stream = file_storage.stream
+        pos = stream.tell()
+        stream.seek(0, os.SEEK_END)
+        size = stream.tell()
+        stream.seek(pos)
+        return int(size)
+    except Exception:
+        return -1
+
+
+def _run_ffprobe_json(video_path: str) -> dict:
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_streams",
+        "-show_format",
+        video_path,
+    ]
+    try:
+        result = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except subprocess.TimeoutExpired:
+        raise _VideoProcessingError(
+            "Timed out while probing video.",
+            code="VIDEO_PROBE_TIMEOUT",
+            status=504,
+        )
+    if result.returncode != 0:
+        raise _VideoProcessingError(
+            "Failed to probe video.",
+            code="VIDEO_PROBE_FAILED",
+            status=400,
+            details={"stderr": (result.stderr or "").strip()[:512]},
+        )
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise _VideoProcessingError(
+            "Invalid ffprobe output.",
+            code="VIDEO_PROBE_INVALID",
+            status=500,
+            details={"error": str(exc)},
+        )
+
+
+def _get_video_duration_seconds(probe: dict) -> float:
+    duration = probe.get("format", {}).get("duration")
+    if not duration:
+        for stream in probe.get("streams", []):
+            if stream.get("codec_type") == "video" and stream.get("duration"):
+                duration = stream["duration"]
+                break
+    try:
+        duration_seconds = float(duration)
+    except Exception:
+        duration_seconds = 0.0
+    if duration_seconds <= 0:
+        raise _VideoProcessingError(
+            "Could not determine video duration.",
+            code="VIDEO_DURATION_INVALID",
+            status=400,
+        )
+    return duration_seconds
+
+
+def _compute_video_frame_count(
+    duration_seconds: float,
+    *,
+    min_frames: int,
+    max_frames: int,
+    seconds_per_frame: float,
+) -> int:
+    if seconds_per_frame <= 0:
+        seconds_per_frame = 3.0
+    count = int(math.ceil(duration_seconds / seconds_per_frame))
+    if count < min_frames:
+        count = min_frames
+    if count > max_frames:
+        count = max_frames
+    return count
+
+
+def _build_video_timestamps(duration_seconds: float, count: int) -> list[float]:
+    if count <= 0:
+        return []
+    step = duration_seconds / count
+    return [(i + 0.5) * step for i in range(count)]
+
+
+def _extract_frame_data_url(
+    *,
+    video_path: str,
+    timestamp: float,
+    output_path: str,
+    width: int,
+    quality: int,
+    max_bytes: int,
+) -> str:
+    width = max(160, int(width))
+    quality = max(2, min(31, int(quality)))
+    attempts = [
+        (width, quality),
+        (max(160, int(width * 0.75)), min(31, quality + 6)),
+    ]
+    last_error = None
+    for attempt_width, attempt_quality in attempts:
+        cmd = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{timestamp:.3f}",
+            "-i",
+            video_path,
+            "-frames:v",
+            "1",
+            "-vf",
+            f"scale={attempt_width}:-1",
+            "-q:v",
+            str(attempt_quality),
+            "-y",
+            output_path,
+        ]
+        try:
+            result = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+        except subprocess.TimeoutExpired:
+            last_error = "ffmpeg timeout"
+            continue
+        if result.returncode != 0:
+            last_error = (result.stderr or "").strip()
+            continue
+        try:
+            with open(output_path, "rb") as f:
+                payload = f.read()
+        except Exception as exc:
+            last_error = str(exc)
+            continue
+        b64 = base64.b64encode(payload).decode("ascii")
+        data_url = f"data:image/jpeg;base64,{b64}"
+        if estimate_data_uri_bytes(data_url) <= max_bytes:
+            return data_url
+        last_error = f"frame exceeds {max_bytes} bytes"
+    raise _VideoProcessingError(
+        "Video frame too large after compression.",
+        code="VIDEO_FRAME_TOO_LARGE",
+        status=413,
+        details={"error": last_error, "maxBytes": max_bytes},
+    )
+PROMPT_FETCH_WORKERS = int(os.environ.get("PROMPT_FETCH_WORKERS", "4"))
 PROMPT_POST_WORKERS = int(os.environ.get("PROMPT_POST_WORKERS", "2"))
-PROMPT_POST_EXECUTOR = ThreadPoolExecutor(max_workers=PROMPT_POST_WORKERS)
+# Use a higher default to reduce “queued forever” when a couple upstream calls hang.
+PROMPT_JOB_WORKERS = int(os.environ.get("PROMPT_JOB_WORKERS", "8"))
+
+# Executors are initialized lazily inside the worker process (important for gunicorn
+# deployments that use preloading/forking; avoids inheriting threadpools across forks).
+PROMPT_FETCH_EXECUTOR: ThreadPoolExecutor | None = None
+PROMPT_POST_EXECUTOR: ThreadPoolExecutor | None = None
+PROMPT_JOB_EXECUTOR: ThreadPoolExecutor | None = None
+
+
+def _ensure_prompt_executors() -> None:
+    global PROMPT_FETCH_EXECUTOR, PROMPT_POST_EXECUTOR, PROMPT_JOB_EXECUTOR
+    if PROMPT_FETCH_EXECUTOR is None:
+        PROMPT_FETCH_EXECUTOR = ThreadPoolExecutor(max_workers=PROMPT_FETCH_WORKERS)
+    if PROMPT_POST_EXECUTOR is None:
+        PROMPT_POST_EXECUTOR = ThreadPoolExecutor(max_workers=PROMPT_POST_WORKERS)
+    if PROMPT_JOB_EXECUTOR is None:
+        PROMPT_JOB_EXECUTOR = ThreadPoolExecutor(max_workers=PROMPT_JOB_WORKERS)
+
+# In-memory job registry (best-effort, per-process).
+_PROMPT_JOBS_LOCK = threading.Lock()
+_PROMPT_JOBS: dict[str, dict] = {}
+_PROMPT_JOBS_BY_REQUEST_ID: dict[str, str] = {}
+_PROMPT_JOB_QUEUE_MAXSIZE = int(os.environ.get("PROMPT_JOB_QUEUE_MAXSIZE", "1024"))
+
+
+def _prompt_job_queue_put_nowait(q: "queue.Queue[bytes] | None", line: str | bytes) -> None:
+    """
+    Best-effort queue write: never block the producer.
+    If the stream consumer is gone or slow, we drop frames but still finish the job.
+    """
+    if q is None:
+        return
+    try:
+        payload = line.encode("utf-8") if isinstance(line, str) else line
+        q.put_nowait(payload)
+    except Exception:
+        # queue.Full, shutdown, etc — drop
+        return
 
 # Feature flags for stream-close latency optimization.
 # When enabled, we emit terminal frames promptly and move slow persistence/billing
@@ -481,6 +715,103 @@ def _persist_assistant_turn_with_retries(
         pass
 
 
+def _persist_assistant_turn_sync_best_effort(
+    *,
+    user_id: str,
+    chat_id: str,
+    assistant_message: dict,
+    clean_prompt: str | None,
+    pii_parameters: dict | None,
+    request_id: str | None = None,
+    job_id: str | None = None,
+    max_attempts: int = 3,
+    attempt_delay_s: float = 0.5,
+) -> tuple[bool, str | None]:
+    """
+    Synchronous persistence used by the background job runner to guarantee that
+    an accepted job writes an assistant (or fallback) message into the chat store
+    that powers GET /chat, before we mark the job terminal.
+    """
+    msg_id = assistant_message.get("id") if isinstance(assistant_message, dict) else None
+    if not isinstance(msg_id, str) or not msg_id:
+        return (False, "missing_assistant_message_id")
+
+    last_err: str | None = None
+    attempts = max(1, int(max_attempts))
+    for attempt in range(1, attempts + 1):
+        try:
+            (latest_chat, latest_file_id) = get_chat(user_id, chat_id)
+            if not isinstance(latest_chat, dict):
+                latest_chat = {"messages": [], "pii_parameters": {}}
+            msgs = latest_chat.get("messages")
+            if not isinstance(msgs, list):
+                msgs = []
+                latest_chat["messages"] = msgs
+
+            already = False
+            for m in msgs:
+                if isinstance(m, dict) and m.get("id") == msg_id:
+                    already = True
+                    break
+            if not already:
+                msgs.append(assistant_message)
+
+            save_chat(latest_chat, user_id, chat_id, latest_file_id)
+
+            # Verify persistence immediately (so the app's /chat poll can succeed).
+            (verify_chat, _) = get_chat(user_id, chat_id)
+            vmsgs = verify_chat.get("messages", []) if isinstance(verify_chat, dict) else []
+            found = False
+            if isinstance(vmsgs, list):
+                for m in vmsgs:
+                    if isinstance(m, dict) and m.get("id") == msg_id:
+                        found = True
+                        break
+            if not found:
+                raise RuntimeError("assistant message not visible after save_chat")
+
+            # Update chat history (best-effort)
+            try:
+                if isinstance(clean_prompt, str) and clean_prompt and isinstance(pii_parameters, dict):
+                    update_chat_history(user_id, chat_id, clean_context=clean_prompt, pii_parameters=pii_parameters)
+            except Exception:
+                pass
+
+            # Clean overlay if present
+            try:
+                _chat_overlay_remove(user_id, chat_id, msg_id)
+            except Exception:
+                pass
+
+            try:
+                dbg(
+                    "sync_chat_persist_ok",
+                    {"request_id": request_id, "job_id": job_id, "user_id": user_id[:16], "chat_id": chat_id[:16], "assistantMessageId": msg_id, "attempt": attempt},
+                )
+            except Exception:
+                pass
+            return (True, None)
+        except Exception as e:
+            last_err = str(e)
+            try:
+                dbg(
+                    "sync_chat_persist_failed",
+                    {"request_id": request_id, "job_id": job_id, "user_id": user_id[:16], "chat_id": chat_id[:16], "assistantMessageId": msg_id, "attempt": attempt, "error": last_err},
+                )
+            except Exception:
+                pass
+            try:
+                elog_on_pinata("/prompt", {"error": last_err, "stage": "sync_chat_persist", "attempt": attempt, "chat_id": chat_id, "user_id": user_id, "request_id": request_id, "job_id": job_id})
+            except Exception:
+                pass
+            try:
+                time.sleep(float(attempt_delay_s))
+            except Exception:
+                pass
+
+    return (False, last_err)
+
+
 def _run_with_app_context(app, func, *args, **kwargs):
     """Execute a Pinata-bound call within the Flask application context so it can run in a thread."""
     with app.app_context():
@@ -548,6 +879,8 @@ def create_app():
     # Verify Tesseract is available before starting app
     check_tesseract()
     app = Flask(__name__)
+    # Ensure background executors are created inside this process.
+    _ensure_prompt_executors()
     # Cap request body to prevent overly large JSON payloads from frontend
     # Increased to allow small inline PDFs as base64 for Claude/Grok flows
     app.config["MAX_CONTENT_LENGTH"] = 40 * 1024 * 1024  # 40 MiB
@@ -610,7 +943,7 @@ def create_app():
         app,
         origins=allowed_cors_origins,
         methods=["GET", "POST", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type", "Authorization", "X-Request-Id", "Cache-Control"],
+        allow_headers=["Content-Type", "Authorization", "X-Request-Id", "Cache-Control", "Prefer"],
         expose_headers=["X-Accel-Buffering", "Cache-Control", "X-Error-Code", "X-Error-Details"],
         supports_credentials=False,
         send_wildcard=False,
@@ -660,7 +993,9 @@ def create_app():
                 # Hint intermediaries/clients to flush early
                 if response.mimetype == "application/x-ndjson":
                     response.headers["X-Accel-Buffering"] = "no"
-                    response.headers["Cache-Control"] = "no-cache"
+                    response.headers["Cache-Control"] = "no-cache, no-transform"
+                    response.headers["Content-Encoding"] = "identity"
+                    response.headers.pop("Content-Length", None)
         except Exception:
             pass
         return response
@@ -679,7 +1014,7 @@ def create_app():
             if request.method == "OPTIONS":
                 requested_headers = request.headers.get(
                     "Access-Control-Request-Headers",
-                    "Content-Type, Authorization, X-Request-Id, Cache-Control",
+                    "Content-Type, Authorization, X-Request-Id, Cache-Control, Prefer",
                 )
                 response.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
                 response.headers["Access-Control-Allow-Headers"] = requested_headers
@@ -1227,7 +1562,7 @@ def create_app():
 
         # Vision guard + strict validation
         images_count = len(images) if isinstance(images, list) else 0
-        if images_count > 0 and provider not in ("openai", "xai", "anthropic"):
+        if images_count > 0 and provider not in ("openai", "xai", "anthropic", "google"):
             raise _PromptBuildError(
                 "model does not support vision",
                 code="MODEL_NOT_VISION_CAPABLE",
@@ -1482,6 +1817,127 @@ def create_app():
             "debug_meta": {"images": image_debug} if collect_debug_meta and image_debug is not None else None,
         }
 
+    def _summarize_video_file(
+        *,
+        video_path: str,
+        model_id: str,
+        pii_entities: list[str] | None,
+        skip_pii_image: bool,
+        no_pii_redaction: bool,
+        pii_config: dict | None,
+        video_cfg: dict | None,
+    ) -> tuple[str, dict]:
+        _require_ffmpeg()
+
+        probe = _run_ffprobe_json(video_path)
+        duration_seconds = _get_video_duration_seconds(probe)
+
+        def _cfg_int(value, default: int, lo: int, hi: int) -> int:
+            try:
+                iv = int(value)
+            except Exception:
+                iv = default
+            if iv < lo:
+                return lo
+            if iv > hi:
+                return hi
+            return iv
+
+        def _cfg_float(value, default: float, lo: float, hi: float) -> float:
+            try:
+                fv = float(value)
+            except Exception:
+                fv = default
+            if fv < lo:
+                return lo
+            if fv > hi:
+                return hi
+            return fv
+
+        cfg = video_cfg if isinstance(video_cfg, dict) else {}
+        min_frames = _cfg_int(cfg.get("min_frames"), int(os.environ.get("VIDEO_MIN_FRAMES", "10")), 1, 200)
+        max_frames = _cfg_int(cfg.get("max_frames"), int(os.environ.get("VIDEO_MAX_FRAMES", "100")), min_frames, 200)
+        seconds_per_frame = _cfg_float(cfg.get("seconds_per_frame"), float(os.environ.get("VIDEO_SECONDS_PER_FRAME", "3")), 0.5, 60.0)
+        frame_width = _cfg_int(cfg.get("frame_width"), int(os.environ.get("VIDEO_FRAME_WIDTH", "640")), 160, 1920)
+        frame_quality = _cfg_int(cfg.get("frame_quality"), int(os.environ.get("VIDEO_FRAME_QUALITY", "6")), 2, 31)
+        frame_max_bytes = _cfg_int(cfg.get("frame_max_bytes"), int(os.environ.get("VIDEO_FRAME_MAX_BYTES", "1500000")), 50_000, 5_000_000)
+        chunk_size = _cfg_int(cfg.get("chunk_size"), int(os.environ.get("VIDEO_FRAME_CHUNK_SIZE", "5")), 1, 5)
+
+        frames_count = _compute_video_frame_count(
+            duration_seconds,
+            min_frames=min_frames,
+            max_frames=max_frames,
+            seconds_per_frame=seconds_per_frame,
+        )
+        timestamps = _build_video_timestamps(duration_seconds, frames_count)
+        if not timestamps:
+            raise _VideoProcessingError(
+                "No frames selected from video.",
+                code="VIDEO_NO_FRAMES",
+                status=400,
+            )
+
+        chunk_prompt = cfg.get("chunk_prompt")
+        if not isinstance(chunk_prompt, str) or not chunk_prompt.strip():
+            chunk_prompt = "Describe the key actions, objects, and scene changes shown in these frames. Be concise."
+
+        summaries: list[str] = []
+        with tempfile.TemporaryDirectory(prefix="video_frames_") as tmp_dir:
+            for chunk_idx in range(0, len(timestamps), chunk_size):
+                images = []
+                for frame_offset, ts in enumerate(timestamps[chunk_idx : chunk_idx + chunk_size]):
+                    frame_index = chunk_idx + frame_offset + 1
+                    frame_path = os.path.join(tmp_dir, f"frame_{frame_index:04d}.jpg")
+                    data_url = _extract_frame_data_url(
+                        video_path=video_path,
+                        timestamp=ts,
+                        output_path=frame_path,
+                        width=frame_width,
+                        quality=frame_quality,
+                        max_bytes=frame_max_bytes,
+                    )
+                    images.append({"url": data_url, "detail": "low"})
+
+                try:
+                    built = _build_redacted_payload_and_content_for_model(
+                        json_data={"images": images, "pii_config": pii_config if isinstance(pii_config, dict) else None},
+                        user_message_content=chunk_prompt,
+                        model_id=model_id,
+                        chat_pii_parameters={},
+                        skip_pii_text=True,
+                        skip_pii_pdf=True,
+                        skip_pii_image=skip_pii_image,
+                        pii_entities=pii_entities,
+                        no_pii_redaction=no_pii_redaction,
+                    )
+                except _PromptBuildError as e:
+                    raise _VideoProcessingError(
+                        e.message,
+                        code=e.code,
+                        status=e.status,
+                        details=e.extra,
+                    )
+
+                content_for_model = built.get("content_for_model", chunk_prompt)
+                messages = [{"role": "user", "content": content_for_model}]
+                chunk_summary = get_ai_response(model_id=model_id, messages=messages)
+                if isinstance(chunk_summary, str) and chunk_summary.strip():
+                    summaries.append(chunk_summary.strip())
+
+        if not summaries:
+            raise _VideoProcessingError(
+                "Failed to summarize video frames.",
+                code="VIDEO_SUMMARY_FAILED",
+                status=500,
+            )
+
+        summary_text = "\n".join(summaries)
+        return summary_text, {
+            "duration_seconds": duration_seconds,
+            "frame_count": frames_count,
+            "chunk_size": chunk_size,
+        }
+
     @app.route("/prompt", methods=["OPTIONS"])
     def prompt_preflight():
         # Explicit preflight handler for browsers
@@ -1491,7 +1947,7 @@ def create_app():
             resp.headers["Access-Control-Allow-Origin"] = origin
             resp.headers["Vary"] = "Origin"
         resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
-        req_headers = request.headers.get("Access-Control-Request-Headers", "Content-Type, Authorization, X-Request-Id")
+        req_headers = request.headers.get("Access-Control-Request-Headers", "Content-Type, Authorization, X-Request-Id, Prefer")
         resp.headers["Access-Control-Allow-Headers"] = req_headers
         resp.headers["Access-Control-Max-Age"] = "600"
         return resp
@@ -1504,7 +1960,7 @@ def create_app():
             resp.headers["Access-Control-Allow-Origin"] = origin
             resp.headers["Vary"] = "Origin"
         resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
-        req_headers = request.headers.get("Access-Control-Request-Headers", "Content-Type, Authorization, X-Request-Id")
+        req_headers = request.headers.get("Access-Control-Request-Headers", "Content-Type, Authorization, X-Request-Id, Prefer")
         resp.headers["Access-Control-Allow-Headers"] = req_headers
         resp.headers["Access-Control-Max-Age"] = "600"
         return resp
@@ -1517,7 +1973,7 @@ def create_app():
             resp.headers["Access-Control-Allow-Origin"] = origin
             resp.headers["Vary"] = "Origin"
         resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
-        req_headers = request.headers.get("Access-Control-Request-Headers", "Content-Type, Authorization, X-Request-Id")
+        req_headers = request.headers.get("Access-Control-Request-Headers", "Content-Type, Authorization, X-Request-Id, Prefer")
         resp.headers["Access-Control-Allow-Headers"] = req_headers
         resp.headers["Access-Control-Max-Age"] = "600"
         return resp
@@ -1798,14 +2254,44 @@ def create_app():
         if not client_ip or client_ip in ["127.0.0.1", "localhost"]:
             client_ip = request.environ.get("HTTP_X_REAL_IP", request.remote_addr)
 
-        # Additional content-type validation
-        if not request.is_json:
-            return log_and_return_error(
-                "Content-Type must be application/json",
-                code="INVALID_CONTENT_TYPE",
-            )
+        json_data = None
+        video_upload = None
+        if request.is_json:
+            json_data = snakeize_json(request.get_json(silent=True) or {})
+        else:
+            content_type = request.content_type or ""
+            if "multipart/form-data" in content_type:
+                payload_raw = request.form.get("payload") or request.form.get("json")
+                if not payload_raw:
+                    return log_and_return_error(
+                        "Missing payload JSON.",
+                        code="MISSING_PAYLOAD",
+                    )
+                try:
+                    payload_obj = json.loads(payload_raw)
+                except Exception:
+                    return log_and_return_error(
+                        "Invalid payload JSON.",
+                        code="INVALID_PAYLOAD",
+                    )
+                json_data = snakeize_json(payload_obj or {})
+                video_upload = request.files.get("file") or request.files.get("video")
+                if video_upload is None:
+                    return log_and_return_error(
+                        "Missing video file.",
+                        code="MISSING_VIDEO_FILE",
+                    )
+            else:
+                return log_and_return_error(
+                    "Content-Type must be application/json or multipart/form-data",
+                    code="INVALID_CONTENT_TYPE",
+                )
 
-        json_data = snakeize_json(request.get_json(silent=True) or {})
+        if not isinstance(json_data, dict):
+            return log_and_return_error(
+                "Invalid JSON body.",
+                code="INVALID_JSON_BODY",
+            )
 
         if (
             "message" not in json_data
@@ -1984,9 +2470,82 @@ def create_app():
         if not isinstance(no_pii_redaction, bool):
             no_pii_redaction = False
 
+        if video_upload is not None:
+            provider = models.get(model_id, {}).get("provider")
+            if provider not in ("openai", "xai", "anthropic"):
+                return log_and_return_error(
+                    "model does not support vision",
+                    code="MODEL_NOT_VISION_CAPABLE",
+                    extra={"modelId": model_id, "provider": provider},
+                    status=400,
+                )
+
+            video_max_mb = int(os.environ.get("VIDEO_MAX_MB", "40"))
+            size_bytes = _get_upload_size(video_upload)
+            if size_bytes == 0:
+                return log_and_return_error(
+                    "Empty video file.",
+                    code="VIDEO_EMPTY",
+                    status=400,
+                )
+            if size_bytes > 0 and size_bytes > video_max_mb * 1024 * 1024:
+                return log_and_return_error(
+                    "Video file too large.",
+                    code="VIDEO_TOO_LARGE",
+                    extra={"maxMb": video_max_mb, "sizeBytes": size_bytes},
+                    status=413,
+                )
+            content_type = getattr(video_upload, "mimetype", "") or ""
+            if content_type and not content_type.startswith("video/"):
+                return log_and_return_error(
+                    "Unsupported video type.",
+                    code="VIDEO_TYPE_UNSUPPORTED",
+                    extra={"contentType": content_type},
+                    status=400,
+                )
+
+            video_cfg = json_data.get("video") if isinstance(json_data.get("video"), dict) else None
+            try:
+                with tempfile.TemporaryDirectory(prefix="video_upload_") as tmp_dir:
+                    filename = getattr(video_upload, "filename", "") or "upload"
+                    _, ext = os.path.splitext(filename)
+                    if not ext:
+                        ext = ".mp4"
+                    video_path = os.path.join(tmp_dir, f"video{ext}")
+                    video_upload.save(video_path)
+                    summary_text, video_meta = _summarize_video_file(
+                        video_path=video_path,
+                        model_id=model_id,
+                        pii_entities=pii_entities,
+                        skip_pii_image=skip_pii_image,
+                        no_pii_redaction=no_pii_redaction,
+                        pii_config=json_data.get("pii_config") if isinstance(json_data.get("pii_config"), dict) else None,
+                        video_cfg=video_cfg,
+                    )
+            except _VideoProcessingError as e:
+                return log_and_return_error(
+                    e.message,
+                    code=e.code,
+                    extra=e.details,
+                    status=e.status,
+                )
+
+            meta_text = ""
+            try:
+                meta_text = f" ({video_meta.get('frame_count')} frames over {video_meta.get('duration_seconds'):.1f}s)"
+            except Exception:
+                meta_text = ""
+            existing_context = json_data.get("context")
+            video_context = f"Video summary{meta_text}:\n{summary_text}"
+            if isinstance(existing_context, str) and existing_context.strip():
+                json_data["context"] = f"{existing_context}\n\n{video_context}"
+            else:
+                json_data["context"] = video_context
+
         # Get user and chat concurrently to hide Pinata latency without touching privacy logic
         t_get_user_chat0 = time.time()
         app_ref = current_app._get_current_object()
+        _ensure_prompt_executors()
         user_future = PROMPT_FETCH_EXECUTOR.submit(
             _run_with_app_context,
             app_ref,
@@ -2030,6 +2589,7 @@ def create_app():
             and pii_draft_id
             and isinstance(pii_approval_token, str)
             and pii_approval_token
+            and video_upload is None
         ):
             _pii_drafts_cleanup()
             now_ms = now()
@@ -2112,35 +2672,158 @@ def create_app():
                 "daysUntilReset": days_until_reset,
             }, 200
 
-        def ndjson_response():
-            assistant_message = {}
-            assistant_message_id = generate_uuid()
-            assistant_message_parts = []
-            has_user_exited = False
-            stream_error = None
-            # Track incremental output pricing for mid-stream enforcement
-            output_price_so_far = 0.0
-            limit_reached_midstream = False
+        # Async accept: `Prefer: respond-async` tells the server to return quickly (202)
+        # and continue generation/persistence in the background.
+        prefer = request.headers.get("Prefer", "")
+        wants_async = isinstance(prefer, str) and ("respond-async" in prefer.lower())
+
+        # Correlation ID: accept from header or generate.
+        request_id = request.headers.get("X-Request-Id") or generate_uuid()
+        assistant_message_id = generate_uuid()
+        job_id = generate_uuid()
+
+        # Only create a stream queue when we're actually streaming.
+        q: queue.Queue[bytes] | None = None
+        if not wants_async:
+            q = queue.Queue(maxsize=_PROMPT_JOB_QUEUE_MAXSIZE)
+
+        done_evt = threading.Event()
+
+        # Capture the app object so the job can run with app context in another thread.
+        app_ref = current_app._get_current_object()
+        async_chat_persist = os.environ.get("ASYNC_CHAT_PERSIST", "1") == "1"
+
+        # Create a durable job record immediately (best-effort).
+        # NOTE: This is still "best-effort" in the sense that Pinata may be unavailable;
+        # the streaming+persist path must keep working even if job persistence fails.
+        now_ms = now()
+        job_record = {
+            "jobId": job_id,
+            "requestId": request_id,
+            "userId": user_id,
+            "chatId": chat_id,
+            "assistantMessageId": assistant_message_id,
+            "status": "queued",
+            "createdAt": now_ms,
+            "startedAt": None,
+            "finishedAt": None,
+            "updatedAt": now_ms,
+            "error": None,
+            # Privacy: do NOT store output by default. Only store counters/timestamps.
+            "outputBytes": 0,
+            "lastTokenAt": None,
+        }
+        job_file_id: str | None = None
+        try:
+            job_file_id = save_prompt_job(
+                job_record,
+                job_id=job_id,
+                user_id=user_id,
+                chat_id=chat_id,
+                request_id=request_id,
+                old_file_id=None,
+            )
+        except Exception as e:
+            try:
+                dbg("prompt_job_persist_failed", {"request_id": request_id, "job_id": job_id, "error": str(e)})
+            except Exception:
+                pass
+
+        # Track job in-memory for debugging (best-effort, per-process).
+        with _PROMPT_JOBS_LOCK:
+            _PROMPT_JOBS[job_id] = {
+                "job_id": job_id,
+                "request_id": request_id,
+                "user_id": user_id,
+                "chat_id": chat_id,
+                "assistant_message_id": assistant_message_id,
+                "created_at": now(),
+                "started_at": None,
+                "finished_at": None,
+                "status": "queued",
+                "error": None,
+                "streaming": (not wants_async),
+                "stream_disconnected": False,
+                "job_file_id": job_file_id,
+            }
+            try:
+                if isinstance(request_id, str) and request_id:
+                    _PROMPT_JOBS_BY_REQUEST_ID[request_id] = job_id
+            except Exception:
+                pass
+
+        def _prompt_job_run() -> None:
+            """
+            Runs generation independent of the HTTP connection.
+            Writes NDJSON frames to `q` (best-effort) when streaming, and always persists
+            the assistant message on completion (unless upstream errors).
+            """
             t_stream0 = time.time()
-            # Correlation ID: accept from header or generate
-            request_id = request.headers.get("X-Request-Id") or generate_uuid()
-            yielded_still_working = False
-            async_chat_persist = os.environ.get("ASYNC_CHAT_PERSIST", "1") == "1"
-            # Timing instrumentation for stream-close latency
             t_last_chunk_yield = None
-            t_complete_yield = None
-            app_ref = None
+            limit_reached_midstream = False
+            output_price_so_far = 0.0
+            assistant_message_parts: list[str] = []
+            stream_error: Exception | None = None
+            nonlocal job_file_id
+            progress_flush_ms = int(os.environ.get("PROMPT_JOB_PROGRESS_FLUSH_MS", "2000"))
+            if q is not None and progress_flush_ms > 0:
+                # Avoid blocking the stream on network persistence.
+                progress_flush_ms = 0
+            last_flush_at = now()
+            job_max_runtime_ms = int(os.environ.get("PROMPT_JOB_MAX_RUNTIME_MS", str(4 * 60 * 1000)))  # 4 minutes
+            # Use monotonic clock for watchdogs (immune to wall-clock changes).
+            job_started_mono = time.monotonic()
+            # Slack so we begin failure/persist before the client stops polling.
+            # Example: if MAX=240s and SLACK=15s, we stop upstream at ~225s and use remaining
+            # time to persist fallback + update job status.
+            job_persist_slack_ms = int(os.environ.get("PROMPT_JOB_PERSIST_SLACK_MS", "15000"))
+            if job_persist_slack_ms < 0:
+                job_persist_slack_ms = 0
+            stop_upstream_after_ms = max(0, job_max_runtime_ms - job_persist_slack_ms)
+            store_output_preview = os.environ.get("PROMPT_JOB_STORE_OUTPUT_PREVIEW", "0") == "1"
+            output_bytes_so_far = 0
 
             try:
-                yield json.dumps(
-                    {
-                        "piiParameters": pii_parameters,
-                        "assistantMessageId": assistant_message_id,
-                        "requestId": request_id,
-                    }
-                ) + "\n"
+                with _PROMPT_JOBS_LOCK:
+                    rec = _PROMPT_JOBS.get(job_id) or {}
+                    rec["status"] = "running"
+                    rec["started_at"] = now()
+                    _PROMPT_JOBS[job_id] = rec
+            except Exception:
+                pass
 
-                # Stream AI response using secure client (implements network hardening)
+            # Update durable job record (best-effort)
+            try:
+                job_record["status"] = "running"
+                job_record["startedAt"] = now()
+                job_record["updatedAt"] = now()
+                job_file_id = save_prompt_job(
+                    job_record,
+                    job_id=job_id,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    request_id=request_id,
+                    old_file_id=job_file_id,
+                )
+            except Exception:
+                pass
+
+            try:
+                dbg(
+                    "prompt_job_started",
+                    {
+                        "request_id": request_id,
+                        "job_id": job_id,
+                        "user_id": user_id[:16],
+                        "chat_id": chat_id[:16],
+                        "model_id": model_id,
+                        "streaming": (q is not None),
+                    },
+                )
+            except Exception:
+                pass
+
+            try:
                 for words in stream_ai_response(
                     content_for_model,
                     model_id,
@@ -2150,141 +2833,160 @@ def create_app():
                     urls,
                     request_id,
                 ):
-                    # Log time-to-first-chunk
+                    # Hard watchdog: if upstream never terminates, cut it off deterministically.
+                    try:
+                        if job_max_runtime_ms > 0:
+                            elapsed_ms = int((time.monotonic() - job_started_mono) * 1000)
+                            if elapsed_ms >= stop_upstream_after_ms:
+                                raise TimeoutError("JOB_MAX_RUNTIME_EXCEEDED")
+                    except Exception as e:
+                        # Treat watchdog as a stream_error to trigger failure handling below.
+                        stream_error = e if isinstance(e, Exception) else TimeoutError("JOB_MAX_RUNTIME_EXCEEDED")
+                        break
+                    # Log time-to-first-chunk.
                     if t_stream0 is not None:
-                        dbg("/prompt stream", "ttft_ms", int((time.time() - t_stream0) * 1000))
+                        try:
+                            dbg("/prompt job", "ttft_ms", int((time.time() - t_stream0) * 1000), {"request_id": request_id, "job_id": job_id})
+                        except Exception:
+                            pass
                         t_stream0 = None
-                    # Calculate cost for this chunk before sending to avoid overspend
+
+                    # Calculate cost for this chunk before sending to avoid overspend.
                     try:
                         chunk_text = " ".join(words)
-                        chunk_price = calculate_price_for_text(
-                            chunk_text,
-                            "output",
-                            model_id,
-                        )
+                        chunk_price = calculate_price_for_text(chunk_text, "output", model_id)
                     except Exception:
-                        # If pricing fails, be safe and treat as zero to avoid false positives
                         chunk_price = 0.0
 
                     projected_total_spend = (
-                        user["usd_spent_in_period"]
-                        + input_price
-                        + output_price_so_far
-                        + chunk_price
+                        float(user.get("usd_spent_in_period", 0.0) or 0.0)
+                        + float(input_price)
+                        + float(output_price_so_far)
+                        + float(chunk_price)
                     )
 
-                    # Enforce budget only if still in the same billing period
+                    # Enforce budget only if still in the same billing period.
                     if (not is_new_period) and projected_total_spend >= limit:
-                        # Inform client and stop streaming further content
-                        yield json.dumps({"limitReached": True}) + "\n"
                         limit_reached_midstream = True
                         break
 
-                    # Otherwise, stream the chunk and accumulate its price
-                    assistant_message_parts.extend(words)
-                    output_price_so_far += chunk_price
-                    yield json.dumps({"w": words, "requestId": request_id}) + "\n"
+                    # Otherwise, stream the chunk and accumulate its price.
+                    try:
+                        assistant_message_parts.extend(words)
+                    except Exception:
+                        # Defensive: if provider returns weird types, skip accumulation.
+                        pass
+                    # Track output size without storing content (privacy).
+                    try:
+                        chunk_text = " ".join([w for w in words if isinstance(w, str)])
+                        if chunk_text:
+                            output_bytes_so_far += len(chunk_text.encode("utf-8"))
+                    except Exception:
+                        pass
+                    output_price_so_far += float(chunk_price)
+                    _prompt_job_queue_put_nowait(q, json.dumps({"w": words}) + "\n")
                     t_last_chunk_yield = time.time()
-                    # Slow TTFT watchdog: if no first chunk by 10s, emit status once
-                    # (This branch runs after first chunk; emit only if we never logged earlier)
-                    # If there was no delta for 10s at any time before first chunk, the earlier code handles logging; here we guard once per stream.
-                    if not yielded_still_working and t_stream0 is not None:
-                        elapsed_ms = int((time.time() - t_stream0) * 1000)
-                        if elapsed_ms >= 10_000:
-                            try:
-                                yield json.dumps({
-                                    "status": "stillWorking",
-                                    "ttftMs": elapsed_ms,
-                                    "requestId": request_id,
-                                }) + "\n"
-                                yielded_still_working = True
-                            except Exception:
-                                pass
-            except GeneratorExit:
-                # Client disconnected mid-stream
-                dbg("Client disconnected mid-stream")
-                has_user_exited = True
+
+                    # Best-effort incremental job progress persistence (throttled).
+                    # This is NOT the chat source-of-truth; it is a debug/progress aid.
+                    try:
+                        now2 = now()
+                        if progress_flush_ms > 0 and (now2 - last_flush_at) >= progress_flush_ms:
+                            last_flush_at = now2
+                            job_record["outputBytes"] = int(output_bytes_so_far)
+                            job_record["lastTokenAt"] = now2
+                            job_record["updatedAt"] = now2
+                            if store_output_preview:
+                                preview = " ".join([w for w in assistant_message_parts if isinstance(w, str)])
+                                if len(preview) > 32_000:
+                                    preview = preview[-32_000:]
+                                job_record["outputPreview"] = preview
+                            job_file_id = save_prompt_job(
+                                job_record,
+                                job_id=job_id,
+                                user_id=user_id,
+                                chat_id=chat_id,
+                                request_id=request_id,
+                                old_file_id=job_file_id,
+                            )
+                    except Exception:
+                        pass
             except Exception as e:
                 stream_error = e
                 try:
-                    dbg("/prompt stream error", str(e))
+                    dbg("prompt_job_stream_error", {"request_id": request_id, "job_id": job_id, "error": str(e)})
                 except Exception:
                     pass
                 try:
-                    elog_on_pinata(request.path, {"error": str(e), "stage": "stream"})
+                    elog_on_pinata("/prompt", {"error": str(e), "stage": "stream", "request_id": request_id, "job_id": job_id})
                 except Exception:
-                    dbg("elog_on_pinata failed during stream error")
-            # If client disconnected, do not do post-stream work besides persisting spend.
-            if has_user_exited:
-                try:
-                    # Charge what was actually streamed (best effort).
-                    total_price = float(input_price) + float(output_price_so_far)
-                    if FAST_STREAM_CLOSE:
-                        if app_ref is None:
-                            try:
-                                app_ref = current_app._get_current_object()
-                            except Exception:
-                                app_ref = None
-                        if app_ref is not None:
-                            PROMPT_POST_EXECUTOR.submit(
-                                _run_with_app_context,
-                                app_ref,
-                                _finalize_user_spend_best_effort,
-                                user_id,
-                                model_id,
-                                total_price,
-                                request_id,
-                            )
-                    else:
-                        user["usd_spent_in_period"] += total_price
-                        spent_on_model = user["spent_on_model"].get(model_id, 0)
-                        user["spent_on_model"][model_id] = spent_on_model + total_price
-                        requests_made = user["requests_by_model"].get(model_id, 0)
-                        user["requests_by_model"][model_id] = requests_made + 1
-                        if is_new_period:
-                            user["period_begin_time"] = now()
-                            user["usd_spent_in_period"] = total_price
-                            user["spent_on_model"] = {model_id: total_price}
-                            user["requests_by_model"] = {model_id: 1}
-                        save_user(user, user_id, old_user_file_id)
-                except Exception as e:
-                    dbg("save_user failed after client disconnect", e)
-                return
+                    pass
 
-            # If streaming failed, persist spend and emit an error line.
+            # Compute spend totals for best-effort persistence after terminal events.
+            try:
+                total_price = float(input_price) + float(output_price_so_far)
+            except Exception:
+                total_price = 0.0
+
+            # If upstream failed, emit an error frame (for streaming callers) and stop.
             if stream_error is not None:
+                # Best-effort: persist a fallback assistant message to chat so clients don't poll forever.
+                # Privacy: do NOT persist partial output on failures by default.
                 try:
-                    total_price = float(input_price) + float(output_price_so_far)
-                    if FAST_STREAM_CLOSE:
-                        if app_ref is None:
+                    persist_partial_on_error = os.environ.get("PROMPT_JOB_PERSIST_PARTIAL_ON_ERROR", "0") == "1"
+                    partial_text = " ".join([w for w in assistant_message_parts if isinstance(w, str)]).strip() if persist_partial_on_error else ""
+                except Exception:
+                    partial_text = ""
+                try:
+                    # If we have any partial output, persist it; otherwise persist a short failure message.
+                    fail_content = partial_text if partial_text else "Generation failed."
+                    assistant_message = {
+                        "id": assistant_message_id,
+                        "content": fail_content,
+                        "summary": (fail_content[:200] if isinstance(fail_content, str) else ""),
+                        "model_id": model_id,
+                        "role": "assistant",
+                        "created_at": now(),
+                    }
+                    if not no_save:
+                        # Ensure GET /chat can surface the fallback even if persistence stalls.
+                        try:
+                            _chat_overlay_add(user_id, chat_id, assistant_message)
+                        except Exception:
+                            pass
+                        # Synchronous persist so the app's GET /chat polling can succeed within the watchdog window.
+                        (ok, err) = _persist_assistant_turn_sync_best_effort(
+                            user_id=user_id,
+                            chat_id=chat_id,
+                            assistant_message=assistant_message,
+                            clean_prompt=clean_prompt,
+                            pii_parameters=pii_parameters,
+                            request_id=request_id,
+                            job_id=job_id,
+                        )
+                        if not ok:
                             try:
-                                app_ref = current_app._get_current_object()
+                                dbg("prompt_job_sync_fallback_persist_failed", {"request_id": request_id, "job_id": job_id, "error": err})
                             except Exception:
-                                app_ref = None
-                        if app_ref is not None:
-                            PROMPT_POST_EXECUTOR.submit(
-                                _run_with_app_context,
-                                app_ref,
-                                _finalize_user_spend_best_effort,
-                                user_id,
-                                model_id,
-                                total_price,
-                                request_id,
-                            )
-                    else:
-                        user["usd_spent_in_period"] += total_price
-                        spent_on_model = user["spent_on_model"].get(model_id, 0)
-                        user["spent_on_model"][model_id] = spent_on_model + total_price
-                        requests_made = user["requests_by_model"].get(model_id, 0)
-                        user["requests_by_model"][model_id] = requests_made + 1
-                        if is_new_period:
-                            user["period_begin_time"] = now()
-                            user["usd_spent_in_period"] = total_price
-                            user["spent_on_model"] = {model_id: total_price}
-                            user["requests_by_model"] = {model_id: 1}
-                        save_user(user, user_id, old_user_file_id)
-                except Exception as e:
-                    dbg("save_user failed after stream error", e)
+                                pass
+                            # Best-effort async retries to eventually persist the message.
+                            try:
+                                if async_chat_persist:
+                                    _ensure_prompt_executors()
+                                    PROMPT_POST_EXECUTOR.submit(
+                                        _run_with_app_context,
+                                        app_ref,
+                                        _persist_assistant_turn_with_retries,
+                                        user_id,
+                                        chat_id,
+                                        assistant_message,
+                                        clean_prompt,
+                                        pii_parameters,
+                                    )
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
 
                 try:
                     err_code = "OPENAI_STREAM_ERROR"
@@ -2294,21 +2996,67 @@ def create_app():
                         err_code = "OPENAI_RATE_LIMIT"
                     elif "timeout" in low or "timed out" in low:
                         err_code = "UPSTREAM_TIMEOUT"
-                    yield json.dumps({"error": {"code": err_code, "message": msg}, "requestId": request_id}) + "\n"
+                    elif "job_max_runtime_exceeded" in low:
+                        err_code = "JOB_TIMEOUT"
+                    _prompt_job_queue_put_nowait(q, json.dumps({"error": {"code": err_code, "message": msg}}) + "\n")
                 except Exception:
                     pass
+
+                try:
+                    with _PROMPT_JOBS_LOCK:
+                        rec = _PROMPT_JOBS.get(job_id) or {}
+                        rec["status"] = "failed"
+                        rec["error"] = str(stream_error)
+                        rec["finished_at"] = now()
+                        _PROMPT_JOBS[job_id] = rec
+                except Exception:
+                    pass
+
+                # Durable job record update (best-effort)
+                try:
+                    job_record["status"] = "failed"
+                    job_record["error"] = str(stream_error)
+                    # Carry any fallback persist failure into the job record (helps frontend prove where it broke).
+                    job_record["finishedAt"] = now()
+                    job_record["updatedAt"] = now()
+                    job_record["outputBytes"] = int(output_bytes_so_far)
+                    job_file_id = save_prompt_job(
+                        job_record,
+                        job_id=job_id,
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        request_id=request_id,
+                        old_file_id=job_file_id,
+                    )
+                except Exception:
+                    pass
+                # Persist spend after the error line is emitted.
+                try:
+                    _finalize_user_spend_best_effort(user_id, model_id, total_price, request_id)
+                except Exception as e:
+                    try:
+                        dbg("prompt_job_spend_persist_failed", {"request_id": request_id, "job_id": job_id, "error": str(e)})
+                    except Exception:
+                        pass
+                done_evt.set()
                 return
 
-            # Normal completion (including limitReached midstream).
-            clean_message = " ".join(assistant_message_parts)
-            message_with_pii = multireplace(text=clean_message, rep=pii_parameters)
+            # Normal completion (including limitReached midstream): build assistant message.
+            clean_message = " ".join([w for w in assistant_message_parts if isinstance(w, str)])
+            try:
+                message_with_pii = multireplace(text=clean_message, rep=pii_parameters)
+            except Exception:
+                message_with_pii = clean_message
 
             clean_summary = clean_message
             if len(clean_message) >= MIN_MESSAGE_LENGTH_FOR_SUMMARY:
                 try:
                     clean_summary = generate_summary(clean_message)
                 except Exception as e:
-                    dbg("generate_summary failed", e)
+                    try:
+                        dbg("generate_summary failed", {"request_id": request_id, "job_id": job_id, "error": str(e)})
+                    except Exception:
+                        pass
 
             assistant_message = {
                 "id": assistant_message_id,
@@ -2319,97 +3067,18 @@ def create_app():
                 "created_at": now(),
             }
 
-            # Use the incremental pricing accumulated during streaming to avoid post-stream latency.
-            # (Recomputing on the full message can be slow for some providers.)
-            total_price = float(input_price) + float(output_price_so_far)
-
-            # Persist user spend. When FAST_STREAM_CLOSE=1, do it in the background
-            # to avoid delaying the terminal NDJSON frame.
-            if FAST_STREAM_CLOSE:
-                if app_ref is None:
-                    try:
-                        app_ref = current_app._get_current_object()
-                    except Exception:
-                        app_ref = None
-                if app_ref is not None:
-                    try:
-                        PROMPT_POST_EXECUTOR.submit(
-                            _run_with_app_context,
-                            app_ref,
-                            _finalize_user_spend_best_effort,
-                            user_id,
-                            model_id,
-                            total_price,
-                            request_id,
-                        )
-                    except Exception as e:
-                        dbg("async_user_spend_submit_failed", str(e))
-            else:
+            # Keep GET /chat consistent immediately and emit completion promptly.
+            if not no_save:
+                # Make the message visible immediately while persistence happens.
                 try:
-                    user["usd_spent_in_period"] += total_price
-                    spent_on_model = user["spent_on_model"].get(model_id, 0)
-                    user["spent_on_model"][model_id] = spent_on_model + total_price
-                    requests_made = user["requests_by_model"].get(model_id, 0)
-                    user["requests_by_model"][model_id] = requests_made + 1
-                    if is_new_period:
-                        user["period_begin_time"] = now()
-                        user["usd_spent_in_period"] = total_price
-                        user["spent_on_model"] = {model_id: total_price}
-                        user["requests_by_model"] = {model_id: 1}
-                    save_user(user, user_id, old_user_file_id)
-                except Exception as e:
-                    dbg("save_user failed", e)
-
-            # Persist chat/history without blocking the client, while keeping GET /chat consistent.
-            persistence_status = None
-            if no_save:
-                persistence_status = "skipped"
-            else:
-                if async_chat_persist:
-                    persistence_status = "pending"
                     _chat_overlay_add(user_id, chat_id, assistant_message)
-                    try:
-                        app_ref = current_app._get_current_object()
-                        PROMPT_POST_EXECUTOR.submit(
-                            _run_with_app_context,
-                            app_ref,
-                            _persist_assistant_turn_with_retries,
-                            user_id,
-                            chat_id,
-                            assistant_message,
-                            clean_prompt,
-                            pii_parameters,
-                        )
-                    except Exception as e:
-                        dbg("async_persist_submit_failed", str(e))
-                else:
-                    persistence_status = "saved"
-                    # Sync fallback (legacy)
-                    try:
-                        chat["messages"].append(assistant_message)
-                        save_chat(chat, user_id, chat_id, old_chat_file_id)
-                    except Exception as e:
-                        dbg("save_chat failed", e)
-                    try:
-                        update_chat_history(
-                            user_id,
-                            chat_id,
-                            clean_context=clean_prompt,
-                            pii_parameters=pii_parameters,
-                        )
-                    except Exception as e:
-                        dbg("update_chat_history failed", e)
+                except Exception:
+                    pass
 
-            complete_payload = {
-                "complete": True,
-                "assistantMessage": assistant_message,
-                "limitReached": limit_reached_midstream,
-                "requestId": request_id,
-            }
-            if persistence_status:
-                complete_payload["persistence"] = {"status": persistence_status}
-
-            # Attach Gemini metadata on final line when present
+            complete_payload = {"complete": True}
+            if limit_reached_midstream:
+                complete_payload["limitReached"] = True
+            # Attach Gemini metadata on final line when present.
             try:
                 model_info = models.get(model_id, {})
                 if model_info.get("provider") == "google":
@@ -2419,30 +3088,191 @@ def create_app():
             except Exception:
                 pass
 
-            yield json.dumps(complete_payload) + "\n"
-            t_complete_yield = time.time()
+            _prompt_job_queue_put_nowait(q, json.dumps(complete_payload) + "\n")
+
+            # Persist chat/history (best-effort) after the completion line is emitted.
+            if not no_save:
+                # For the “minimum working” iOS flow, we MUST ensure the assistant message
+                # is visible via GET /chat within the job runtime budget.
+                (ok, err) = _persist_assistant_turn_sync_best_effort(
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    assistant_message=assistant_message,
+                    clean_prompt=clean_prompt,
+                    pii_parameters=pii_parameters,
+                    request_id=request_id,
+                    job_id=job_id,
+                )
+                if not ok:
+                    try:
+                        dbg("prompt_job_sync_persist_failed", {"request_id": request_id, "job_id": job_id, "error": err})
+                    except Exception:
+                        pass
+                    # Best-effort async retries to eventually persist the message.
+                    try:
+                        if async_chat_persist:
+                            _ensure_prompt_executors()
+                            PROMPT_POST_EXECUTOR.submit(
+                                _run_with_app_context,
+                                app_ref,
+                                _persist_assistant_turn_with_retries,
+                                user_id,
+                                chat_id,
+                                assistant_message,
+                                clean_prompt,
+                                pii_parameters,
+                            )
+                    except Exception:
+                        pass
+
+            # Persist spend after completion is emitted.
             try:
-                if t_last_chunk_yield is not None and t_complete_yield is not None:
+                _finalize_user_spend_best_effort(user_id, model_id, total_price, request_id)
+            except Exception as e:
+                try:
+                    dbg("prompt_job_spend_persist_failed", {"request_id": request_id, "job_id": job_id, "error": str(e)})
+                except Exception:
+                    pass
+
+            try:
+                if t_last_chunk_yield is not None:
                     dbg(
-                        "stream_close_timing",
+                        "prompt_job_stream_close_timing",
                         {
                             "request_id": request_id,
-                            "last_chunk_to_complete_ms": int((t_complete_yield - t_last_chunk_yield) * 1000),
+                            "job_id": job_id,
+                            "last_chunk_to_complete_ms": int((time.time() - t_last_chunk_yield) * 1000),
                         },
                     )
             except Exception:
                 pass
-            return
+
+            try:
+                with _PROMPT_JOBS_LOCK:
+                    rec = _PROMPT_JOBS.get(job_id) or {}
+                    rec["status"] = "completed"
+                    rec["finished_at"] = now()
+                    _PROMPT_JOBS[job_id] = rec
+            except Exception:
+                pass
+
+            # Durable job record update (best-effort)
+            try:
+                job_record["status"] = "completed"
+                job_record["finishedAt"] = now()
+                job_record["updatedAt"] = now()
+                job_record["outputBytes"] = int(output_bytes_so_far)
+                if store_output_preview:
+                    preview2 = assistant_message.get("content")
+                    if isinstance(preview2, str):
+                        job_record["outputPreview"] = preview2[-32_000:] if len(preview2) > 32_000 else preview2
+                job_file_id = save_prompt_job(
+                    job_record,
+                    job_id=job_id,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    request_id=request_id,
+                    old_file_id=job_file_id,
+                )
+            except Exception:
+                pass
+
+            done_evt.set()
+
+        # Enqueue the job (generation + persistence) and return either a 202 (async accept)
+        # or an NDJSON stream that consumes from the job queue.
+        try:
+            _ensure_prompt_executors()
+            PROMPT_JOB_EXECUTOR.submit(_run_with_app_context, app_ref, _prompt_job_run)
+            try:
+                dbg("prompt_job_enqueued", {"request_id": request_id, "job_id": job_id, "async": wants_async, "user_id": user_id[:16], "chat_id": chat_id[:16]})
+            except Exception:
+                pass
+        except Exception as e:
+            # If we can't enqueue, fail closed.
+            try:
+                with _PROMPT_JOBS_LOCK:
+                    rec = _PROMPT_JOBS.get(job_id) or {}
+                    rec["status"] = "failed"
+                    rec["error"] = f"enqueue_failed:{e}"
+                    rec["finished_at"] = now()
+                    _PROMPT_JOBS[job_id] = rec
+            except Exception:
+                pass
+            return log_and_return_error("Failed to start background job.", code="JOB_ENQUEUE_FAILED", status=500)
+
+        if wants_async:
+            resp = Response(
+                json.dumps(
+                    {
+                        "accepted": True,
+                        "requestId": request_id,
+                        "jobId": job_id,
+                        "chatId": chat_id,
+                        "assistantMessageId": assistant_message_id,
+                    }
+                ),
+                status=202,
+                mimetype="application/json",
+            )
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
+
+        def ndjson_consumer():
+            # First line: always emitted immediately for clients that can keep the stream alive.
+            yield (
+                json.dumps(
+                    {
+                        "jobId": job_id,
+                        "piiParameters": pii_parameters,
+                        "assistantMessageId": assistant_message_id,
+                        "requestId": request_id,
+                    }
+                )
+                + "\n"
+            ).encode("utf-8")
+            try:
+                while True:
+                    if done_evt.is_set() and (q is None or q.empty()):
+                        break
+                    if q is None:
+                        time.sleep(0.05)
+                        continue
+                    try:
+                        line = q.get(timeout=0.5)
+                    except queue.Empty:
+                        continue
+                    if isinstance(line, str):
+                        line = line.encode("utf-8")
+                    yield line
+            except GeneratorExit:
+                # Client disconnected: stop writing, but do NOT cancel the job.
+                try:
+                    dbg("prompt_stream_disconnected", {"request_id": request_id, "job_id": job_id, "user_id": user_id[:16], "chat_id": chat_id[:16]})
+                except Exception:
+                    pass
+                try:
+                    with _PROMPT_JOBS_LOCK:
+                        rec = _PROMPT_JOBS.get(job_id) or {}
+                        rec["stream_disconnected"] = True
+                        _PROMPT_JOBS[job_id] = rec
+                except Exception:
+                    pass
+                return
 
         resp = Response(
-            stream_with_context(ndjson_response()),
+            stream_with_context(ndjson_consumer()),
             mimetype="application/x-ndjson",
+            direct_passthrough=True,
         )
+
         # Hint intermediaries/clients to flush and not buffer streaming responses.
         # (Also enforced globally in after_request based on mimetype.)
         try:
             resp.headers["X-Accel-Buffering"] = "no"
-            resp.headers["Cache-Control"] = "no-cache"
+            resp.headers["Cache-Control"] = "no-cache, no-transform"
+            resp.headers["Content-Encoding"] = "identity"
+            resp.headers.pop("Content-Length", None)
         except Exception:
             pass
         try:
@@ -2476,6 +3306,204 @@ def create_app():
         except Exception:
             pass
         return data, 200
+
+    @app.get("/jobs/<job_id>")
+    def get_job_status(job_id: str):
+        """
+        Fetch prompt job status/output preview by jobId.
+
+        Safe-by-default: does NOT expose full prompt or full output.
+        Also reports whether the assistant message is visible in chat storage (GET /chat source of truth).
+        """
+        try:
+            if not isinstance(job_id, str) or len(job_id) < MIN_UUID_LENGTH:
+                return {"error": "Invalid jobId"}, 400
+
+            (job, _job_file_id) = (None, None)
+            try:
+                (job, _job_file_id) = get_prompt_job(job_id)
+            except Exception:
+                job = None
+
+            # If durable record isn't available, fall back to in-memory registry (best-effort).
+            mem = None
+            try:
+                with _PROMPT_JOBS_LOCK:
+                    mem = _PROMPT_JOBS.get(job_id)
+            except Exception:
+                mem = None
+
+            if not isinstance(job, dict) and not isinstance(mem, dict):
+                return {"error": "Not found"}, 404
+
+            # Prefer durable record fields, fall back to memory.
+            request_id = (job or {}).get("requestId") or (mem or {}).get("request_id")
+            user_id = (job or {}).get("userId") or (mem or {}).get("user_id")
+            chat_id = (job or {}).get("chatId") or (mem or {}).get("chat_id")
+            assistant_message_id = (job or {}).get("assistantMessageId") or (mem or {}).get("assistant_message_id")
+
+            # Privacy hardening: require caller to provide userId and require it to match.
+            # This prevents leaking job metadata across users even if a jobId is guessed.
+            try:
+                caller_user_id = request.args.get("userId")
+                if not isinstance(caller_user_id, str) or not caller_user_id:
+                    return {"error": "userId is required"}, 400
+                # Normalize wallet inputs to stored hash format (same logic as /chat).
+                if caller_user_id.startswith("0x") and len(caller_user_id) == 42:
+                    caller_user_id = salt_wallet_address(caller_user_id.lower())
+                check_user_id = user_id
+                if isinstance(check_user_id, str) and check_user_id.startswith("0x") and len(check_user_id) == 42:
+                    check_user_id = salt_wallet_address(check_user_id.lower())
+                if not isinstance(check_user_id, str) or caller_user_id != check_user_id:
+                    return {"error": "Not found"}, 404
+            except Exception:
+                pass
+
+            status = (job or {}).get("status") or (mem or {}).get("status") or "unknown"
+            created_at = (job or {}).get("createdAt") or (mem or {}).get("created_at")
+            updated_at = (job or {}).get("updatedAt") or (mem or {}).get("finished_at") or (mem or {}).get("started_at") or (mem or {}).get("created_at")
+
+            # Persistence: jobRecord
+            job_record_persistence = "pending"
+            if isinstance(job, dict):
+                job_record_persistence = "stored"
+            elif isinstance(mem, dict):
+                # If we have a Pinata file id recorded in memory, count it as stored.
+                if isinstance(mem.get("job_file_id"), str) and mem.get("job_file_id"):
+                    job_record_persistence = "stored"
+
+            # Persistence: chatMessage (check actual chat store powering GET /chat).
+            chat_message_persistence = "pending"
+            chat_check_err = None
+            if isinstance(user_id, str) and isinstance(chat_id, str) and isinstance(assistant_message_id, str):
+                try:
+                    (chat, _) = get_chat(user_id, chat_id)
+                    found = False
+                    msgs = chat.get("messages") if isinstance(chat, dict) else None
+                    if isinstance(msgs, list):
+                        for m in msgs:
+                            if isinstance(m, dict) and m.get("id") == assistant_message_id:
+                                found = True
+                                break
+                    chat_message_persistence = "stored" if found else "pending"
+                except Exception as e:
+                    chat_check_err = str(e)
+                    chat_message_persistence = "failed"
+
+            # Error envelope
+            err_val = (job or {}).get("error") or (mem or {}).get("error")
+            err_obj = {"code": None, "message": None}
+            if isinstance(err_val, str) and err_val:
+                err_obj["message"] = err_val
+                # best-effort classification
+                low = err_val.lower()
+                if "timeout" in low:
+                    err_obj["code"] = "timeout"
+                elif "rate" in low or "429" in low:
+                    err_obj["code"] = "rate_limited"
+                else:
+                    err_obj["code"] = "error"
+
+            # Output (safe-by-default): bytes only unless explicitly enabled.
+            expose_output_preview = os.environ.get("PROMPT_JOB_EXPOSE_OUTPUT_PREVIEW", "0") == "1"
+            preview = ""
+            if expose_output_preview:
+                pv = (job or {}).get("outputPreview")
+                if isinstance(pv, str):
+                    preview = pv
+            output_bytes = (job or {}).get("outputBytes")
+            if not isinstance(output_bytes, int):
+                # fall back to derived from preview (debug only)
+                try:
+                    output_bytes = len(preview.encode("utf-8"))
+                except Exception:
+                    output_bytes = 0
+
+            resp = {
+                "jobId": job_id,
+                "requestId": request_id,
+                "userId": user_id,
+                "chatId": chat_id,
+                "assistantMessageId": assistant_message_id,
+                "status": status,
+                "createdAt": created_at,
+                "updatedAt": updated_at,
+                "server": {
+                    "promptJobWorkers": int(PROMPT_JOB_WORKERS),
+                    "promptJobMaxRuntimeMs": int(os.environ.get("PROMPT_JOB_MAX_RUNTIME_MS", str(4 * 60 * 1000))),
+                    "promptJobPersistSlackMs": int(os.environ.get("PROMPT_JOB_PERSIST_SLACK_MS", "15000")),
+                },
+                "persistence": {
+                    "jobRecord": job_record_persistence,
+                    "chatMessage": chat_message_persistence,
+                },
+                "error": err_obj,
+                "output": {
+                    "bytes": int(output_bytes),
+                    "preview": preview,
+                },
+            }
+            if chat_check_err:
+                resp["persistence"]["chatCheckError"] = chat_check_err
+            return resp, 200
+        except Exception as e:
+            try:
+                dbg("get_job_status_failed", str(e))
+            except Exception:
+                pass
+            return {"error": "Internal error"}, 500
+
+    @app.get("/jobs")
+    def get_job_by_request_id():
+        """
+        Lookup job status by requestId (useful for mobile correlation).
+        GET /jobs?requestId=<requestId>
+        """
+        request_id = request.args.get("requestId")
+        if not isinstance(request_id, str) or not request_id:
+            return {"error": "requestId is required"}, 400
+        caller_user_id = request.args.get("userId")
+        if not isinstance(caller_user_id, str) or not caller_user_id:
+            return {"error": "userId is required"}, 400
+        try:
+            if caller_user_id.startswith("0x") and len(caller_user_id) == 42:
+                caller_user_id = salt_wallet_address(caller_user_id.lower())
+        except Exception:
+            pass
+        try:
+            # Prefer durable lookup first
+            (job, _fid) = get_prompt_job_by_request_id(request_id)
+            if isinstance(job, dict):
+                job_id = job.get("jobId") or job.get("job_id")
+                if isinstance(job_id, str) and job_id:
+                    # Enforce user match before returning anything.
+                    juid = job.get("userId")
+                    try:
+                        if isinstance(juid, str) and juid.startswith("0x") and len(juid) == 42:
+                            juid = salt_wallet_address(juid.lower())
+                    except Exception:
+                        pass
+                    if isinstance(juid, str) and juid and caller_user_id != juid:
+                        return {"error": "Not found"}, 404
+                    return get_job_status(job_id)
+
+            # Fallback: in-memory requestId->jobId mapping (best-effort)
+            try:
+                with _PROMPT_JOBS_LOCK:
+                    jid = _PROMPT_JOBS_BY_REQUEST_ID.get(request_id)
+            except Exception:
+                jid = None
+            if isinstance(jid, str) and jid:
+                return get_job_status(jid)
+
+            # Keep error explicit so clients don't crash on missing fields.
+            return {"error": "Not found", "requestId": request_id, "jobId": None}, 404
+        except Exception as e:
+            try:
+                dbg("get_job_by_request_id_failed", {"request_id": request_id, "error": str(e)})
+            except Exception:
+                pass
+            return {"error": "Internal error"}, 500
 
     @app.get("/chat")
     @proper_casings
@@ -5146,6 +6174,7 @@ def create_app():
                                 except Exception:
                                     app_ref = None
                             if app_ref is not None:
+                                _ensure_prompt_executors()
                                 PROMPT_POST_EXECUTOR.submit(
                                     _run_with_app_context,
                                     app_ref,

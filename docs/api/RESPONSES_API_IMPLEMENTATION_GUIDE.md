@@ -449,6 +449,8 @@ def prompt():
             yield json.dumps({
                 "piiParameters": pii_parameters,
                 "assistantMessageId": assistant_message_id,
+                "jobId": job_id,
+                "requestId": request_id,
             }) + "\n"
             
             # Build multimodal message if images provided
@@ -482,7 +484,6 @@ def prompt():
                     )
                     
                     if (not is_new_period) and projected_total_spend >= limit:
-                        yield json.dumps({"limitReached": True}) + "\n"
                         limit_reached_midstream = True
                         break
                     
@@ -1762,10 +1763,10 @@ export interface FileSearchEvent {
 
 // Update StreamEvent union type
 export type StreamEvent =
-  | { piiParameters: Record<string, string>; assistantMessageId: string }
+  | { piiParameters: Record<string, string>; assistantMessageId: string; jobId: string; requestId: string }
   | { w: string[] }
-  | { limitReached: true }
-  | { complete: true; assistantMessage: any; limitReached?: boolean }
+  | { complete: true; limitReached?: boolean; geminiMetadata?: any }
+  | { error: { code: string; message: string } }
   | ToolCallEvent
   | FileSearchEvent;
 ```
@@ -2569,13 +2570,12 @@ export const StructuredQuery: React.FC<StructuredQueryProps> = ({
 
 **Response (NDJSON stream):**
 ```json
-{"piiParameters": {...}, "assistantMessageId": "uuid"}
+{"piiParameters": {...}, "assistantMessageId": "uuid", "jobId": "uuid", "requestId": "uuid"}
 {"toolCall": {"type": "web_search", "status": "started", "query": "..."}}
 {"toolCall": {"type": "web_search", "status": "completed", "results": [...]}}
 {"w": ["word", "array"]}
 {"fileSearch": {"status": "found", "citations": [...]}}
-{"limitReached": true}
-{"complete": true, "assistantMessage": {...}}
+{"complete": true, "limitReached": false}
 ```
 
 ### New File Endpoints
@@ -2972,4 +2972,3 @@ Next steps:
 3. Begin Phase 1 (infrastructure)
 4. Coordinate frontend/backend work
 5. Deploy incrementally with testing
-

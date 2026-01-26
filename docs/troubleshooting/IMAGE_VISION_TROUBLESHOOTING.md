@@ -39,17 +39,15 @@ await streamPrompt(baseUrl, { ...body, modelId });
 Your parser should handle these line by line:
 
 - First line:
-  - `{ "piiParameters": {...}, "assistantMessageId": "uuid", "requestId": "uuid" }`
+  - `{ "piiParameters": {...}, "assistantMessageId": "uuid", "jobId": "uuid", "requestId": "uuid" }`
 - Text chunks:
-  - `{ "w": ["partial", "words"], "requestId": "uuid" }`
-- Budget limit mid-stream:
-  - `{ "limitReached": true, "requestId": "uuid" }`
+  - `{ "w": ["partial", "words"] }`
 - Still working (no TTFT yet, emitted at ~10s max once):
-  - `{ "status": "stillWorking", "ttftMs": 10234, "requestId": "uuid" }`
+  - `{ "status": "stillWorking", "ttftMs": 10234 }`
 - Completion:
-  - `{ "complete": true, "assistantMessage": {...}, "limitReached": false, "requestId": "uuid" }`
+  - `{ "complete": true, "limitReached": false, "geminiMetadata": {...} }`
 - Error (stream ended due to provider/network):
-  - `{ "error": {"code": "OPENAI_STREAM_ERROR", "message": "..."}, "requestId": "uuid" }`
+  - `{ "error": {"code": "OPENAI_STREAM_ERROR", "message": "..."} }`
 
 ### Error codes you may see
 - Validation

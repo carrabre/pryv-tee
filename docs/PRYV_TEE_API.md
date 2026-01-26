@@ -8,7 +8,7 @@
   - Pagination conventions: Not specified in input
   - Id formats: userId is a SHA-256 hex hash of a wallet address (server will hash 0x... inputs); walletAddress is 0x + 40 hex characters; chatId/messageId/draftId/requestId are UUID-like strings with min length 10.
   - Error envelope conventions: Most endpoints return { "error": string } with optional code/details/hint; /prompt streams NDJSON and includes error events.
-  - Casing: JSON request bodies accept camelCase and are normalized to snake_case internally. Responses are mostly camelCase for @proper_casings endpoints, but chat objects, subscription status responses, and streamed assistantMessage use snake_case (for example, created_at, model_id).
+  - Casing: JSON request bodies accept camelCase and are normalized to snake_case internally. Responses are mostly camelCase for @proper_casings endpoints, but chat objects and subscription status responses use snake_case (for example, created_at, model_id).
 
 ## Contents
 - [Authentication](#authentication)
@@ -523,12 +523,14 @@
   ---|---|---|---|---
   piiParameters | object | required | Placeholder map | Key=placeholder, value=original text
   assistantMessageId | string | required | Server-generated assistant message id | Not specified in input
+  jobId | string | required | Server-generated job id | UUID-like
   requestId | string | required | Correlation id | UUID-like
 - Example JSON:
 ```json
 {
   "piiParameters": {"<EMAIL_ADDRESS_1>": "john@example.com"},
   "assistantMessageId": "8b0a8f55-2f27-4f0a-93c4-9d7b2b8f4b1e",
+  "jobId": "4cc8f7e7-4bc1-4e9c-a7aa-5b3a58a6a5cd",
   "requestId": "d3c95059-3d89-4df0-a1b2-1f9e0c6c74c6"
 }
 ```
@@ -539,12 +541,10 @@
   name | type | required | description | constraints
   ---|---|---|---|---
   w | array | required | Array of word tokens | Array of strings
-  requestId | string | required | Correlation id | UUID-like
 - Example JSON:
 ```json
 {
-  "w": ["Hello", "world"],
-  "requestId": "d3c95059-3d89-4df0-a1b2-1f9e0c6c74c6"
+  "w": ["Hello", "world"]
 }
 ```
 
@@ -555,13 +555,11 @@
   ---|---|---|---|---
   status | string | required | Status string | "stillWorking"
   ttftMs | number | required | Time-to-first-token ms | Not specified in input
-  requestId | string | required | Correlation id | UUID-like
 - Example JSON:
 ```json
 {
   "status": "stillWorking",
-  "ttftMs": 10234,
-  "requestId": "d3c95059-3d89-4df0-a1b2-1f9e0c6c74c6"
+  "ttftMs": 10234
 }
 ```
 
@@ -571,41 +569,27 @@
   name | type | required | description | constraints
   ---|---|---|---|---
   error | object | required | Error object | { code: string, message: string }
-  requestId | string | required | Correlation id | UUID-like
 - Example JSON:
 ```json
 {
-  "error": {"code": "OPENAI_RATE_LIMIT", "message": "Rate limit"},
-  "requestId": "d3c95059-3d89-4df0-a1b2-1f9e0c6c74c6"
+  "error": {"code": "OPENAI_RATE_LIMIT", "message": "Rate limit"}
 }
 ```
 
 ### PromptStreamFinalEvent
 - Description: Final NDJSON line from /prompt stream.
+  - Note: The assistant message is persisted to chat storage; clients can reconstruct from streamed chunks or fetch via `GET /chat`.
 - Fields table:
   name | type | required | description | constraints
   ---|---|---|---|---
   complete | boolean | required | Completion indicator | true
-  assistantMessage | AssistantMessage | required | Final assistant message | See AssistantMessage
   limitReached | boolean | optional | True if midstream cap hit | Not specified in input
-  requestId | string | required | Correlation id | UUID-like
-  persistence | object | optional | Persistence status | { status: pending|saved|skipped }
   geminiMetadata | object | optional | Gemini metadata | See GeminiMetadata
 - Example JSON:
 ```json
 {
   "complete": true,
-  "assistantMessage": {
-    "id": "8b0a8f55-2f27-4f0a-93c4-9d7b2b8f4b1e",
-    "content": "Here is a summary...",
-    "summary": "Previously, we talked about...",
-    "model_id": "gpt-5.2",
-    "role": "assistant",
-    "created_at": 1766282405000
-  },
-  "limitReached": false,
-  "requestId": "d3c95059-3d89-4df0-a1b2-1f9e0c6c74c6",
-  "persistence": {"status": "pending"}
+  "limitReached": false
 }
 ```
 
@@ -991,6 +975,54 @@ curl -N -X POST https://<host>/prompt \
 curl -i "https://<host>/chat-history?userId=<userHash>"
 curl -i "https://<host>/chat?userId=<userHash>&chatId=<chatId>"
 ```
+
+### Frontend Integration: Video Upload (Optional)
+Use `/prompt` with `multipart/form-data` to attach a video. The server samples 10-100 frames (based on length), summarizes them with the chosen vision-capable model, and appends the summary to `context` before running the normal prompt flow.
+
+**Rules**
+- Content type must be `multipart/form-data`.
+- JSON payload goes in `payload` (or `json`) as a string.
+- The video file goes in `file` (or `video`).
+- Vision-capable models only: `openai`, `xai`, `anthropic`.
+- Default max size is 40MB (`VIDEO_MAX_MB`).
+
+**Example (browser fetch)**
+```js
+const form = new FormData();
+form.append("payload", JSON.stringify({
+  userId: "<userHash>",
+  chatId: "<chatId>",
+  modelId: "gpt-5.2",
+  message: {
+    id: "<msgId>",
+    content: "What is happening in this video?",
+    role: "user",
+    createdAt: 1766282400000
+  },
+  // Optional tuning (all optional)
+  video: {
+    minFrames: 10,
+    maxFrames: 100,
+    secondsPerFrame: 3,
+    frameWidth: 640,
+    frameQuality: 6,
+    frameMaxBytes: 1500000,
+    chunkSize: 5
+  }
+}));
+form.append("file", fileInput.files[0]);
+
+const res = await fetch("https://<host>/prompt", {
+  method: "POST",
+  body: form
+});
+```
+
+**Server behavior**
+- The video summary is appended to `context` as:
+  `Video summary (<frames> frames over <seconds>s): <summary text>`
+- Frame size is constrained to the existing image size limits.
+- If the request already contains `context`, the summary is appended.
  
 ### Frontend Integration: PII Preview + Approval (Optional)
 1) Preview redaction
@@ -1784,9 +1816,9 @@ curl -i -X OPTIONS https://<host>/prompt \
   - Schema (concise): PromptStreamStartEvent | PromptStreamChunkEvent | PromptStreamStatusEvent | PromptStreamErrorEvent | PromptStreamFinalEvent
   - Example response body:
 ```json
-{"piiParameters":{"<EMAIL_ADDRESS_1>":"john@example.com"},"assistantMessageId":"8b0a8f55-2f27-4f0a-93c4-9d7b2b8f4b1e","requestId":"d3c95059-3d89-4df0-a1b2-1f9e0c6c74c6"}
-{"w":["Here","is","your","summary"],"requestId":"d3c95059-3d89-4df0-a1b2-1f9e0c6c74c6"}
-{"complete":true,"assistantMessage":{"id":"8b0a8f55-2f27-4f0a-93c4-9d7b2b8f4b1e","content":"Here is your summary","summary":"Previously, we talked about...","model_id":"gpt-5.2","role":"assistant","created_at":1766282405000},"limitReached":false,"requestId":"d3c95059-3d89-4df0-a1b2-1f9e0c6c74c6"}
+{"piiParameters":{"<EMAIL_ADDRESS_1>":"john@example.com"},"assistantMessageId":"8b0a8f55-2f27-4f0a-93c4-9d7b2b8f4b1e","jobId":"4cc8f7e7-4bc1-4e9c-a7aa-5b3a58a6a5cd","requestId":"d3c95059-3d89-4df0-a1b2-1f9e0c6c74c6"}
+{"w":["Here","is","your","summary"]}
+{"complete":true,"limitReached":false}
 ```
 - **200** - Spend cap reached before streaming
   - Content-Type(s): application/json

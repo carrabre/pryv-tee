@@ -1094,6 +1094,7 @@ async function streamPrompt(requestBody: any) {
   
   let piiParameters = {};
   let assistantMessageId = '';
+  let jobId = '';
   let requestId = '';
   let fullText = '';
   
@@ -1112,8 +1113,9 @@ async function streamPrompt(requestBody: any) {
         if (data.piiParameters) {
           piiParameters = data.piiParameters;
           assistantMessageId = data.assistantMessageId;
+          jobId = data.jobId;
           requestId = data.requestId;
-          console.log('Stream started:', { assistantMessageId, requestId });
+          console.log('Stream started:', { assistantMessageId, jobId, requestId });
         }
         
         // Text chunks
@@ -1121,12 +1123,6 @@ async function streamPrompt(requestBody: any) {
           const words = data.w.join(' ');
           fullText += words;
           console.log('Received:', words);
-        }
-        
-        // Budget limit reached
-        if (data.limitReached) {
-          console.warn('Budget limit reached');
-          break;
         }
         
         // Still working notification
@@ -1137,7 +1133,10 @@ async function streamPrompt(requestBody: any) {
         // Completion
         if (data.complete) {
           console.log('Stream complete');
-          console.log('Full message:', data.assistantMessage);
+          if (data.limitReached) {
+            console.warn('Budget limit reached');
+          }
+          console.log('Full message:', fullText);
           
           // For Gemini: fetch grounding metadata
           if (requestId && requestBody.modelId.startsWith('gemini')) {
@@ -1164,10 +1163,10 @@ async function streamPrompt(requestBody: any) {
 
 ### Stopping early
 
-As soon as the backend sends `{ limitReached: true }` or the final `{ complete: true }` indicator, cancel the reader, immediately mark the request as done in your UI state, then return so the frontend reflects the finished status without waiting for any remaining bytes to drain. A tiny helper looks like:
+As soon as the backend sends the final `{ complete: true }` indicator (with optional `limitReached`), cancel the reader, immediately mark the request as done in your UI state, then return so the frontend reflects the finished status without waiting for any remaining bytes to drain. A tiny helper looks like:
 
 ```ts
-if (data.limitReached || data.complete) {
+if (data.complete) {
   reader?.cancel();
   setIsStreaming(false); // flip whatever flag drives your “streaming” spinner
   markRequestDone();     // update the UI results/limit badge right away
@@ -1263,22 +1262,16 @@ async function safePromptRequest(requestBody: any) {
 
 ### Mid-Stream Errors
 
-The streaming response may also include errors or limit notifications:
+The streaming response may also include errors:
 
 ```typescript
 // During NDJSON streaming:
-{
-  "limitReached": true,
-  "requestId": "uuid"
-}
-
-// Or stream error:
+// Stream error:
 {
   "error": {
     "code": "OPENAI_STREAM_ERROR",
     "message": "Connection lost"
-  },
-  "requestId": "uuid"
+  }
 }
 ```
 
