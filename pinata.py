@@ -90,6 +90,7 @@ _chat_history_cache = TTLCache(ttl_seconds=5, max_size=100)
 _api_account_cache = TTLCache(ttl_seconds=5, max_size=500)
 _api_ledger_cache = TTLCache(ttl_seconds=5, max_size=500)
 _api_keys_cache = TTLCache(ttl_seconds=10, max_size=500)
+_prompt_job_cache = TTLCache(ttl_seconds=3, max_size=1000)
 
 
 def _normalize_user_hash(user_id: str) -> str:
@@ -309,6 +310,7 @@ def setup_pinata():
     groups_to_ensure = {
         "PNT_CHATS_GROUP_ID": "chats",
         "PNT_CHAT_HISTORIES_GROUP_ID": "chat_histories",
+        "PNT_PROMPT_JOBS_GROUP_ID": "prompt_jobs",
         "PNT_USER_SUBSCRIPTIONS_GROUP_ID": "user_subscriptions",
         "PNT_USERS": "users",
         "PNT_ERROR_LOGS": "error_logs",
@@ -366,6 +368,7 @@ def ensure_pinata_groups_initialized() -> bool:
         required = [
             "PNT_CHATS_GROUP_ID",
             "PNT_CHAT_HISTORIES_GROUP_ID",
+            "PNT_PROMPT_JOBS_GROUP_ID",
             "PNT_USER_SUBSCRIPTIONS_GROUP_ID",
             "PNT_USERS",
             "PNT_ERROR_LOGS",
@@ -2526,6 +2529,154 @@ def elog_on_pinata(
         )
     except Exception as e:
         dbg("elog_on_pinata failed", e)
+
+
+# =============================================================================
+# region Prompt jobs (durable job records for /prompt)
+# =============================================================================
+
+
+def get_prompt_job_file(job_id: str, bypass_cache: bool = False):
+    if not isinstance(job_id, str) or len(job_id) < MIN_UUID_LENGTH:
+        raise ValueError("Invalid job_id")
+
+    cache_key = f"prompt_job:{job_id}"
+    if not bypass_cache:
+        cached = _prompt_job_cache.get(cache_key)
+        if cached is not None:
+            return cached if cached != "__NONE__" else None
+
+    if not current_app.config.get("PNT_PROMPT_JOBS_GROUP_ID"):
+        if not ensure_pinata_groups_initialized():
+            return None
+
+    res = pinata_httpx.get(
+        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+        params={
+            "group": current_app.config["PNT_PROMPT_JOBS_GROUP_ID"],
+            "keyvalues[type]": "prompt_job",
+            "keyvalues[job_id]": job_id,
+            "order": "DESC",
+        },
+    )
+    files, error = safe_pinata_response(res, f"get_prompt_job_file({job_id})")
+    if error:
+        return None
+    if len(files) == 0:
+        _prompt_job_cache.set(cache_key, "__NONE__")
+        return None
+
+    f = files[0]
+    _prompt_job_cache.set(cache_key, f)
+    return f
+
+
+def get_prompt_job(job_id: str) -> tuple[dict | None, str | None]:
+    f = get_prompt_job_file(job_id)
+    if f is None:
+        return (None, None)
+    rec = get_json_from_cid(f["cid"])
+    if not isinstance(rec, dict):
+        return (None, None)
+    return (rec, f.get("id"))
+
+
+def get_prompt_job_file_by_request_id(request_id: str, bypass_cache: bool = False):
+    if not isinstance(request_id, str) or len(request_id) < 8:
+        raise ValueError("Invalid request_id")
+
+    cache_key = f"prompt_job_by_request:{request_id}"
+    if not bypass_cache:
+        cached = _prompt_job_cache.get(cache_key)
+        if cached is not None:
+            return cached if cached != "__NONE__" else None
+
+    if not current_app.config.get("PNT_PROMPT_JOBS_GROUP_ID"):
+        if not ensure_pinata_groups_initialized():
+            return None
+
+    res = pinata_httpx.get(
+        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+        params={
+            "group": current_app.config["PNT_PROMPT_JOBS_GROUP_ID"],
+            "keyvalues[type]": "prompt_job",
+            "keyvalues[request_id]": request_id,
+            "order": "DESC",
+        },
+    )
+    files, error = safe_pinata_response(res, f"get_prompt_job_file_by_request_id({request_id})")
+    if error:
+        return None
+    if len(files) == 0:
+        _prompt_job_cache.set(cache_key, "__NONE__")
+        return None
+
+    f = files[0]
+    _prompt_job_cache.set(cache_key, f)
+    return f
+
+
+def get_prompt_job_by_request_id(request_id: str) -> tuple[dict | None, str | None]:
+    f = get_prompt_job_file_by_request_id(request_id)
+    if f is None:
+        return (None, None)
+    rec = get_json_from_cid(f["cid"])
+    if not isinstance(rec, dict):
+        return (None, None)
+    return (rec, f.get("id"))
+
+
+def save_prompt_job(
+    job: dict,
+    *,
+    job_id: str,
+    user_id: str,
+    chat_id: str,
+    request_id: str | None = None,
+    old_file_id: str | None = None,
+) -> str | None:
+    """
+    Persist a prompt job record to Pinata/IPFS.
+
+    This is used to make /prompt streaming disconnect-safe in production:
+    the job record becomes a durable source of truth for job metadata/status.
+    """
+    if not isinstance(job_id, str) or len(job_id) < MIN_UUID_LENGTH:
+        raise ValueError("Invalid job_id")
+    validate_user_id(user_id)
+    validate_chat_id(chat_id)
+    user_id = _normalize_user_hash(user_id)
+
+    if not current_app.config.get("PNT_PROMPT_JOBS_GROUP_ID"):
+        if not ensure_pinata_groups_initialized():
+            return old_file_id
+
+    try:
+        name = f"prompt-job-{job_id}.json"
+        kv = {
+            "type": "prompt_job",
+            "job_id": job_id,
+            "user_id": user_id,
+            "chat_id": chat_id,
+        }
+        if isinstance(request_id, str) and request_id:
+            kv["request_id"] = request_id
+
+        result = replace_json(
+            json_data=job,
+            form_data={
+                "network": PNT_NETWORK,
+                "group_id": current_app.config["PNT_PROMPT_JOBS_GROUP_ID"],
+                "keyvalues": json.dumps(kv),
+                "name": name,
+            },
+            old_file_id=old_file_id,
+        )
+        _prompt_job_cache.invalidate(f"prompt_job:{job_id}")
+        return result
+    except Exception as e:
+        dbg("save_prompt_job_failed", {"job_id": job_id, "error": str(e)})
+        return old_file_id
 
 
 # =============================================================================

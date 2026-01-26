@@ -29,10 +29,9 @@ This document explains, end-to-end, how we stop personally identifiable informat
       - `noPiiRedaction`: boolean (bypass PII controls; **only for trusted/internal use**)
       - `piiEntities`: `string[]` (optional override of entity list)
   - Streaming response (NDJSON):
-    - First line: `{ piiParameters, assistantMessageId, requestId }`
-    - Stream lines: `{ w: ["array","of","words"], requestId }`
-    - Budget stop: `{ limitReached: true }`
-    - Final: `{ complete: true, assistantMessage, limitReached, requestId, geminiMetadata? }` or `{ error: { code, message }, requestId }`
+    - First line: `{ piiParameters, assistantMessageId, jobId, requestId }`
+    - Stream lines: `{ w: ["array","of","words"] }`
+    - Final: `{ complete: true, limitReached?, geminiMetadata? }` or `{ error: { code, message } }`
 
 ### Retrieval / metadata
 - `GET /chat?userId=<id>&chatId=<id>` → chat document (redacted content only)
@@ -225,4 +224,3 @@ Runtime dependencies:
 - Thresholds favor privacy over false negatives (aggressive by default).
 - Image redaction produces PNGs (lossless, irreversible). xAI-only compression may convert to JPEG; OpenAI receives PNG data URLs.
 - Logging is privacy-safe: we log counts and timings, never the raw PII payload.
-

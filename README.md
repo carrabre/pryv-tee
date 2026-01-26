@@ -194,17 +194,17 @@ MIME type: `application/x-ndjson`
 
 Events (each line is JSON):
 1) **Start**:
-- `{ piiParameters, assistantMessageId, requestId }`
+- `{ piiParameters, assistantMessageId, jobId, requestId }`
 2) **Chunks**:
-- `{ w: ["array", "of", "words"], requestId }`
+- `{ w: ["array", "of", "words"] }`
 3) **Budget stop**:
-- `{ limitReached: true }`
+- `{ complete: true, limitReached: true }`
 4) **Slow-first-token hint** (rare):
-- `{ status: "stillWorking", ttftMs, requestId }`
+- `{ status: "stillWorking", ttftMs }`
 5) **Error**:
-- `{ error: { code, message }, requestId }`
+- `{ error: { code, message } }`
 6) **Final**:
-- `{ complete: true, assistantMessage, limitReached?, requestId, geminiMetadata? }`
+- `{ complete: true, limitReached?, geminiMetadata? }`
 
 ### What the server does (step-by-step)
 1) **Validate** request shape, model id, sizes, and basic media constraints.

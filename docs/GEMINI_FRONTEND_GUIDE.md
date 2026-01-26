@@ -103,14 +103,15 @@ The response is a stream of newline-delimited JSON objects:
 {
   "piiParameters": {},
   "assistantMessageId": "uuid",
+  "jobId": "uuid",
   "requestId": "uuid"
 }
 ```
 
 #### 2. Text Chunks (Multiple Lines)
 ```json
-{ "w": ["Here", "are", "some"], "requestId": "uuid" }
-{ "w": ["streaming", "words"], "requestId": "uuid" }
+{ "w": ["Here", "are", "some"] }
+{ "w": ["streaming", "words"] }
 ```
 
 #### 3. Optional: Still Working Indicator
@@ -118,23 +119,15 @@ If TTFT exceeds ~10 seconds:
 ```json
 {
   "status": "stillWorking",
-  "ttftMs": 10234,
-  "requestId": "uuid"
+  "ttftMs": 10234
 }
 ```
 
-#### 4. Final Line (Completion) - **GEMINI-SPECIFIC**
+#### 4. Final Line (Completion)
 ```json
 {
   "complete": true,
-  "assistantMessage": {
-    "id": "uuid",
-    "content": "Full response text...",
-    "role": "assistant",
-    "createdAt": 1234567890
-  },
   "limitReached": false,
-  "requestId": "uuid",
   "geminiMetadata": {
     "groundingMetadata": {
       "webSearchQueries": ["latest AI developments 2025"],
@@ -151,6 +144,8 @@ If TTFT exceeds ~10 seconds:
 }
 ```
 
+Gemini metadata can also be fetched via `GET /prompt/metadata?requestId=<requestId>` using the requestId from the first line.
+
 ---
 
 ## Handling the Stream
@@ -162,6 +157,8 @@ interface StreamChunk {
   // Initialization
   piiParameters?: Record<string, string>;
   assistantMessageId?: string;
+  jobId?: string;
+  requestId?: string;
   
   // Streaming text
   w?: string[];
@@ -170,14 +167,9 @@ interface StreamChunk {
   status?: "stillWorking";
   ttftMs?: number;
   
-  // Completion (Gemini-specific)
+  // Completion
   complete?: boolean;
-  assistantMessage?: {
-    id: string;
-    content: string;
-    role: "assistant";
-    createdAt: number;
-  };
+  limitReached?: boolean;
   geminiMetadata?: {
     groundingMetadata?: {
       webSearchQueries?: string[];
@@ -198,8 +190,6 @@ interface StreamChunk {
     message: string;
   };
   
-  // Always present
-  requestId: string;
 }
 
 async function streamGeminiResponse(
@@ -345,25 +335,24 @@ Information about URL context usage (when `urls` array is provided):
 
 ---
 
-## Alternative: Fetching Metadata Separately
+## Fetching Metadata Separately
 
-For compatibility with older clients, metadata can also be fetched via a separate endpoint:
+If you need to retry or missed the inline `geminiMetadata`, you can fetch it using the requestId from the first line:
 
 ```typescript
-// After receiving the completion with requestId
+// After receiving the requestId from the first line
 const metadataResponse = await fetch(
   `/prompt/metadata?requestId=${requestId}`,
   { method: 'GET' }
 );
 
 const geminiMetadata = await metadataResponse.json();
-// Same structure as geminiMetadata field above
+// Same structure as the Gemini metadata payload
 ```
 
 **Note:** 
 - Metadata is cached for 10 minutes
-- Recommended to use inline `geminiMetadata` from completion payload instead
-- Separate endpoint useful for retry scenarios or delayed rendering
+- Inline `geminiMetadata` from the completion payload is preferred when available
 
 ---
 
@@ -580,4 +569,3 @@ export function GeminiChat({ modelId, userId, chatId }) {
 For more information, see:
 - [Main API Documentation](./README.md)
 - [Frontend API Guide](./api/FRONTEND_API_GUIDE.md)
-

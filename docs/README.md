@@ -201,6 +201,9 @@ Notes:
 | `SYSTEM_PROMPT`, `TITLE_SYSTEM_PROMPT`, `SUMMARY_SYSTEM_PROMPT` | Optional overrides for default system prompts. |
 | `CONTEXT_TOKEN_BUDGET` | Max tokens preserved from conversation context when sending follow-up prompts. |
 | `DISABLE_STRIPE_LOGS` | Suppresses verbose Stripe debug logs when set to `1`. |
+| `STREAM_MIN_BUFFER_CHARS` | Stream flush threshold (chars). Lower values reduce perceived latency. Default: `16`. |
+| `STREAM_FLUSH_MS` | Stream flush cadence (ms). Forces periodic flush even with small buffers. Default: `25`. |
+| `STREAM_EAGER_FIRST_CHUNK` | Flush the first chunk as soon as a word boundary appears. Default: `1`. |
 
 > Tip: `app.py` enforces that missing critical variables raise during DEBUG sessions, making misconfiguration obvious while developing locally.
 
@@ -212,6 +215,7 @@ Notes:
 5. Estimate cost (`calculate_price_for_text`) and stop immediately if the projected spend exceeds the user’s plan limit.
 6. Stream provider output chunk-by-chunk, recomputing spend for each chunk before emitting to the client. Limits are enforced mid-stream to prevent overspend.
 7. Persist assistant message, update usage counters, generate summaries if the message is long, and sync updated documents back to Pinata.
+   - On persistence failure, the server keeps the assistant message in a short-lived in-memory overlay and retries background persistence so `GET /chat` remains consistent.
 
 ## 📡 API Reference
 
@@ -228,11 +232,10 @@ Notes:
       - `chatId`: string (≥10 chars)
       - Optional: `context`: string; `tools`: `[{ type: string }]` or `[string]`; `images`: `[{ url: string, detail?: "low"|"high"|"auto" }]`; `urls`: `string[]` (Gemini URL Context); `pdfs`: `[{ base64: string, fileName?: string }]` (Anthropic/xAI only); `attachmentIds`: `string[]` (OpenAI Files); `noSave`: boolean; `noPiiRedaction`: boolean
     - Streaming response: `application/x-ndjson` lines
-      - First line: `{ piiParameters, assistantMessageId, requestId }`
-      - Stream lines: `{ w: ["array", "of", "words"], requestId }`
-      - Mid-stream budget stop: `{ limitReached: true }`
-      - Slow TTFT hint (rare): `{ status: "stillWorking", ttftMs, requestId }`
-      - Final line: `{ complete: true, assistantMessage, limitReached, requestId, geminiMetadata? }` or `{ error: { code, message }, requestId }`
+      - First line: `{ piiParameters, assistantMessageId, jobId, requestId }`
+      - Stream lines: `{ w: ["array", "of", "words"] }`
+      - Slow TTFT hint (rare): `{ status: "stillWorking", ttftMs }`
+      - Final line: `{ complete: true, limitReached?, geminiMetadata? }` or `{ error: { code, message } }`
     - Vision/image input rules:
       - Up to 5 images; each item must be `{ url, detail? }`
       - `data:` URIs allowed up to ~1.5 MiB (decoded payload)
@@ -329,11 +332,11 @@ All documentation is organized in the `docs/` directory:
 
 ```ts
 type StreamEvent =
-  | { piiParameters: Record<string, string>; assistantMessageId: string; requestId: string }
-  | { w: string[]; requestId: string }
-  | { limitReached: true; requestId: string }
-  | { status: 'stillWorking'; ttftMs: number; requestId: string }
-  | { complete: true; assistantMessage: any; limitReached?: boolean; requestId: string };
+  | { piiParameters: Record<string, string>; assistantMessageId: string; jobId: string; requestId: string }
+  | { w: string[] }
+  | { status: 'stillWorking'; ttftMs: number }
+  | { complete: true; limitReached?: boolean; geminiMetadata?: any }
+  | { error: { code: string; message: string } };
 
 export async function streamPrompt(baseUrl: string, body: any, onChunk: (text: string) => void) {
   const res = await fetch(`${baseUrl}/prompt`, {
@@ -355,7 +358,8 @@ export async function streamPrompt(baseUrl: string, body: any, onChunk: (text: s
         if (!line) continue;
         const evt = JSON.parse(line) as StreamEvent;
         if ('w' in evt) onChunk(evt.w.join(' '));
-        if ('limitReached' in evt || 'complete' in evt) return;
+        if ('error' in evt) throw new Error(evt.error.message || 'stream error');
+        if ('complete' in evt) return;
       }
     }
   } finally {
@@ -401,7 +405,7 @@ export function buildPromptBody(params: {
 
 ### Error cases to handle in UI
 - 400 invalid parameters (unsupported model/tools/vision, image/PDF constraints)
-- Mid-stream `{ "limitReached": true }`
+- Final `{ "complete": true, "limitReached": true }`
 - Transient network interruptions during NDJSON
 
 ## 🗺️ Planned

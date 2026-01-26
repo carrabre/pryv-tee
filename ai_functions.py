@@ -1,5 +1,6 @@
 from typing import Iterable, Literal
 import json
+import os
 import time
 
 import tiktoken
@@ -337,8 +338,48 @@ def stream_ai_response(
     )
 
     buffer = ""
-    # Smaller buffer to flush words more frequently and avoid idle periods
-    min_buffer_length_for_manip = 32
+    # Smaller buffer to flush words more frequently and avoid idle periods.
+    try:
+        min_buffer_length_for_manip = max(1, int(os.environ.get("STREAM_MIN_BUFFER_CHARS", "16")))
+    except Exception:
+        min_buffer_length_for_manip = 16
+    try:
+        stream_flush_ms = max(0, int(os.environ.get("STREAM_FLUSH_MS", "25")))
+        if stream_flush_ms > 100:
+            stream_flush_ms = 100
+    except Exception:
+        stream_flush_ms = 25
+    try:
+        eager_first_chunk = os.environ.get("STREAM_EAGER_FIRST_CHUNK", "1") == "1"
+    except Exception:
+        eager_first_chunk = True
+    last_flush_ts = time.monotonic()
+    first_flush_pending = eager_first_chunk
+
+    def _maybe_flush_buffer(buf: str, *, force: bool = False) -> tuple[str, list[str] | None]:
+        nonlocal last_flush_ts, first_flush_pending
+        if not buf:
+            return buf, None
+        now_ts = time.monotonic()
+        has_space = " " in buf
+        should_flush = force or (
+            has_space
+            and (
+                first_flush_pending
+                or len(buf) >= min_buffer_length_for_manip
+                or (stream_flush_ms > 0 and (now_ts - last_flush_ts) * 1000 >= stream_flush_ms)
+            )
+        )
+        if not should_flush:
+            return buf, None
+        words = buf.split(" ")
+        last_word = words.pop() or ""
+        buf = last_word
+        if words and any(w.strip() for w in words):
+            last_flush_ts = now_ts
+            first_flush_pending = False
+            return buf, words
+        return buf, None
 
     # Determine if this is a multimodal input (parts) or plain text
     is_multimodal = isinstance(clean_prompt, list)
@@ -578,12 +619,9 @@ def stream_ai_response(
                         dbg("TTFT (Responses)", f"{ttft_ms}ms")
                         ttft_logged = True
 
-                    if len(buffer) >= min_buffer_length_for_manip:
-                        words = buffer.split(" ")
-                        last_word = words.pop() or ""
-                        buffer = last_word
-                        if words and any(w.strip() for w in words):
-                            yield words
+                    buffer, words = _maybe_flush_buffer(buffer)
+                    if words:
+                        yield words
                 elif evt_type in ("response.error", "error"):
                     # Bubble up errors gracefully by raising after loop ends
                     raise RuntimeError(getattr(event, "error", "stream error"))
@@ -678,12 +716,9 @@ def stream_ai_response(
                     ttft_ms = int((time.time() - stream_start_ts) * 1000)
                     dbg("TTFT (Anthropic)", f"{ttft_ms}ms")
                     ttft_logged = True
-                if len(buffer) >= min_buffer_length_for_manip:
-                    words = buffer.split(" ")
-                    last_word = words.pop() or ""
-                    buffer = last_word
-                    if words and any(w.strip() for w in words):
-                        yield words
+                buffer, words = _maybe_flush_buffer(buffer)
+                if words:
+                    yield words
 
     elif model["provider"] == "google":
         # Google Gemini (REST) via SSE streaming with multimodal support
@@ -949,12 +984,9 @@ def stream_ai_response(
                                             ttft_ms = int((time.time() - stream_start_ts) * 1000)
                                             dbg("TTFT (Gemini)", f"{ttft_ms}ms")
                                             ttft_logged = True
-                                        if len(buffer) >= min_buffer_length_for_manip:
-                                            words = buffer.split(" ")
-                                            last_word = words.pop() or ""
-                                            buffer = last_word
-                                            if words and any(w.strip() for w in words):
-                                                yield words
+                                        buffer, words = _maybe_flush_buffer(buffer)
+                                        if words:
+                                            yield words
                             except Exception as e:
                                 try:
                                     dbg("gemini_stream_chunk_error", str(e))
@@ -1007,12 +1039,9 @@ def stream_ai_response(
                                                 ttft_ms = int((time.time() - stream_start_ts) * 1000)
                                                 dbg("TTFT (Gemini)", f"{ttft_ms}ms")
                                                 ttft_logged = True
-                                            if len(buffer) >= min_buffer_length_for_manip:
-                                                words = buffer.split(" ")
-                                                last_word = words.pop() or ""
-                                                buffer = last_word
-                                                if words and any(w.strip() for w in words):
-                                                    yield words
+                                            buffer, words = _maybe_flush_buffer(buffer)
+                                            if words:
+                                                yield words
                                 except Exception as e:
                                     try:
                                         dbg("gemini_final_buffer_parse_error", {"error": str(e), "data_preview": data_str[:200] if isinstance(data_str, str) else str(data_str)[:200]})
@@ -1241,12 +1270,9 @@ def stream_ai_response(
                         dbg("TTFT (Responses - xAI)", f"{ttft_ms}ms")
                         ttft_logged = True
 
-                    if len(buffer) >= min_buffer_length_for_manip:
-                        words = buffer.split(" ")
-                        last_word = words.pop() or ""
-                        buffer = last_word
-                        if words and any(w.strip() for w in words):
-                            yield words
+                    buffer, words = _maybe_flush_buffer(buffer)
+                    if words:
+                        yield words
                 elif evt_type in ("response.error", "error"):
                     raise RuntimeError(getattr(event, "error", "xAI Responses stream error"))
                 elif evt_type in ("response.completed", "completed"):
@@ -1257,8 +1283,12 @@ def stream_ai_response(
                 pass
 
     # Consume last of buffer
-    words = buffer.split(" ")
-    yield words
+    buffer, words = _maybe_flush_buffer(buffer, force=True)
+    if words:
+        yield words
+    if buffer:
+        words = buffer.split(" ")
+        yield words
 
 
 def get_ai_response(
