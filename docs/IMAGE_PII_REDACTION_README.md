@@ -40,7 +40,7 @@ All text in images is extracted via Tesseract OCR and analyzed for these entity 
 - **Locations**: City names, addresses, geographic info
 - **NRP**: Nationality, religious, political group identifiers
 
-**Default: 14 entity types** (same as text redaction)
+**Default: 24 entity types** (same as text redaction)
 
 ### 2. Biometric Data (Face Detection)
 
@@ -362,7 +362,7 @@ NHS: 123 456 7890
 - SSN → Black rectangle
 - Phone → Black rectangle
 - NHS number → Black rectangle
-- Name → Unchanged (PERSON not enabled by default)
+- Name → Black rectangle (PERSON enabled by default)
 
 ### Example 4: Photo with Face
 
@@ -380,7 +380,7 @@ NHS: 123 456 7890
 
 ```bash
 # Run basic redaction test
-python test_basic_redaction.py
+python tests/test_basic_redaction.py
 
 # Opens two images:
 # - test_original.png (PII visible)
@@ -391,7 +391,7 @@ python test_basic_redaction.py
 
 ```bash
 # Run comprehensive visual test
-python test_visual_comparison.py
+python tests/test_visual_comparison.py
 
 # Creates side-by-side comparison:
 # - visual_test_comparison.png
@@ -403,7 +403,7 @@ python test_visual_comparison.py
 
 ```bash
 # Measure redaction speed
-python test_performance.py
+python tests/test_performance.py
 
 # Output:
 # Average: 1.5s per image
@@ -418,7 +418,7 @@ python test_performance.py
 python run_local.py
 
 # In another terminal:
-python test_api_integration.py
+python tests/test_api_integration.py
 
 # Tests all 4 providers:
 # ✅ OpenAI: Image redacted

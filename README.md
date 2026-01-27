@@ -133,8 +133,10 @@ See `docs/PUBLIC_API_README.md` for:
 - `GET /user?userHash=...` → spending + tier info
 
 ### Chat
-- `POST /prompt` (streaming NDJSON)
+- `POST /prompt` (streaming NDJSON; JSON or multipart with `payload` + `file` for video)
 - `GET /prompt/metadata?requestId=...` (Gemini metadata cache)
+- `GET /jobs` (list active/persisted prompt jobs)
+- `GET /jobs/<job_id>` (poll prompt job status/output)
 - `GET /chat?userId=...&chatId=...`
 - `DELETE /chat` JSON `{ userId, chatId }`
 - `GET /chat-history?userId=...`

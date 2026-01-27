@@ -1,4 +1,5 @@
 import hashlib
+import os
 from web3.auto import w3
 from eth_account.messages import encode_defunct
 from utils import DEBUG_LOGS_ENABLED
@@ -30,6 +31,10 @@ def verify_signature(message: str, signature: str, claimed_address: str) -> bool
 
 def salt_wallet_address(
     wallet_address: str,
-    salt="pryv-user-hash-salt-08ma2480mac28",
+    salt: str | None = None,
 ) -> str:
+    if salt is None:
+        salt = os.environ.get("WALLET_HASH_SALT")
+    if not isinstance(salt, str) or not salt:
+        raise RuntimeError("WALLET_HASH_SALT is not configured")
     return hashlib.sha256((salt + wallet_address.lower()).encode()).hexdigest()

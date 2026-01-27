@@ -1,6 +1,6 @@
 # Gemini Streaming: Frontend Integration Guide
 
-**Audience:** Frontend developers integrating with Google Gemini models (gemini-2.5-flash, gemini-2.5-pro, etc.)
+**Audience:** Frontend developers integrating with Google Gemini models (`gemini-3-pro-preview`; legacy `gemini-2.5-*` ids are mapped).
 
 This guide explains how to handle Gemini-specific streaming responses and metadata.
 
@@ -34,7 +34,7 @@ const response = await fetch('/prompt', {
       role: "user",
       createdAt: Date.now()
     },
-    modelId: "gemini-2.5-flash",
+    modelId: "gemini-3-pro-preview",
     userId: userHash,
     chatId: chatId
   })
@@ -57,7 +57,7 @@ const response = await fetch('/prompt', {
       role: "user",
       createdAt: Date.now()
     },
-    modelId: "gemini-2.5-flash",
+    modelId: "gemini-3-pro-preview",
     userId: userHash,
     chatId: chatId
   })
@@ -79,7 +79,7 @@ const response = await fetch('/prompt', {
       role: "user",
       createdAt: Date.now()
     },
-    modelId: "gemini-2.5-pro",
+    modelId: "gemini-3-pro-preview",
     userId: userHash,
     chatId: chatId,
     urls: [

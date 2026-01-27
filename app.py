@@ -45,8 +45,12 @@ from models import models
 from minting_config import is_minting_configured
 from minting_service import process_subscription_award, get_tier_from_subscription
 from api_auth import require_api_key
-from rate_limiter import RateLimiter
-from api_key_functions import generate_api_key
+from rate_limiter import build_rate_limiter
+from api_key_functions import (
+    compute_api_key_index_hash,
+    generate_api_key,
+    verify_api_key_bcrypt,
+)
 from wallet_auth import verify_wallet_auth_message
 from pinata import (
     apply_api_balance_delta,
@@ -59,8 +63,10 @@ from pinata import (
     get_api_account,
     get_api_ledger,
     get_api_keys_by_user,
+    get_api_key_by_index_hash,
     revoke_api_key,
     save_api_key,
+    touch_api_key_last_used,
     get_prompt_job,
     get_prompt_job_by_request_id,
     save_prompt_job,
@@ -88,6 +94,8 @@ from utils import (
     MIN_USER_ID_LENGTH,
     MIN_UUID_LENGTH,
     MONTH_MILLISECONDS,
+    MAX_CONTEXT_LENGTH,
+    MAX_IMAGES_PER_REQUEST,
     DEBUG_LOGS_ENABLED,
     camelize_json,
     dbg,
@@ -166,7 +174,33 @@ def _get_upload_size(file_storage) -> int:
         return -1
 
 
+def _sanitize_temp_path(path: str) -> str:
+    if not isinstance(path, str) or not path:
+        raise _VideoProcessingError(
+            "Invalid video path.",
+            code="VIDEO_PATH_INVALID",
+            status=400,
+        )
+    abs_path = os.path.abspath(path)
+    temp_dir = os.path.abspath(tempfile.gettempdir())
+    try:
+        if os.path.commonpath([abs_path, temp_dir]) != temp_dir:
+            raise _VideoProcessingError(
+                "Video path outside temp directory.",
+                code="VIDEO_PATH_INVALID",
+                status=400,
+            )
+    except ValueError:
+        raise _VideoProcessingError(
+            "Video path invalid.",
+            code="VIDEO_PATH_INVALID",
+            status=400,
+        )
+    return abs_path
+
+
 def _run_ffprobe_json(video_path: str) -> dict:
+    video_path = _sanitize_temp_path(video_path)
     cmd = [
         "ffprobe",
         "-v",
@@ -263,6 +297,8 @@ def _extract_frame_data_url(
     quality: int,
     max_bytes: int,
 ) -> str:
+    video_path = _sanitize_temp_path(video_path)
+    output_path = _sanitize_temp_path(output_path)
     width = max(160, int(width))
     quality = max(2, min(31, int(quality)))
     attempts = [
@@ -483,7 +519,13 @@ _CHAT_OVERLAY_TTL_MS = int(os.environ.get("CHAT_OVERLAY_TTL_MS", str(30 * 60 * 1
 _PII_DRAFTS_LOCK = threading.Lock()
 _PII_DRAFTS: dict[str, dict] = {}
 _PII_DRAFT_TTL_MS = int(os.environ.get("PII_DRAFT_TTL_MS", str(10 * 60 * 1000)))  # 10 minutes
-_PII_APPROVAL_HMAC_SECRET = os.environ.get("PII_APPROVAL_HMAC_SECRET") or secrets.token_urlsafe(32)
+_PII_APPROVAL_HMAC_SECRET = os.environ.get("PII_APPROVAL_HMAC_SECRET")
+
+
+def _get_pii_approval_secret() -> str:
+    if not isinstance(_PII_APPROVAL_HMAC_SECRET, str) or not _PII_APPROVAL_HMAC_SECRET:
+        raise RuntimeError("PII_APPROVAL_HMAC_SECRET must be set")
+    return _PII_APPROVAL_HMAC_SECRET
 
 
 def _pii_drafts_cleanup(now_ms: int | None = None) -> None:
@@ -514,7 +556,8 @@ def _pii_approval_token_sign(draft_id: str, draft_digest: str, expires_at: int) 
     HMAC token bound to (draft_id, digest, expires_at). Token is only meaningful on this process.
     """
     msg = f"{draft_id}.{draft_digest}.{expires_at}".encode("utf-8")
-    sig = hmac.new(_PII_APPROVAL_HMAC_SECRET.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    secret = _get_pii_approval_secret()
+    sig = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
     return f"v1.{draft_id}.{expires_at}.{sig}"
 
 
@@ -539,7 +582,8 @@ def _pii_approval_token_verify(token: str, expected_digest: str, now_ms: int | N
         if exp <= now_ms:
             return (False, "TOKEN_EXPIRED")
         msg = f"{draft_id}.{expected_digest}.{exp}".encode("utf-8")
-        expected_sig = hmac.new(_PII_APPROVAL_HMAC_SECRET.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+        secret = _get_pii_approval_secret()
+        expected_sig = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
         if not hmac.compare_digest(expected_sig, sig):
             return (False, "TOKEN_SIGNATURE_INVALID")
         return (True, "OK")
@@ -875,6 +919,137 @@ def is_valid_eth_address(address: str | None) -> bool:
         return False
 
 
+def _normalize_user_id(user_id: str | None) -> str | None:
+    if not isinstance(user_id, str) or not user_id:
+        return None
+    if user_id.startswith("0x") and len(user_id) == 42:
+        try:
+            return salt_wallet_address(user_id.lower())
+        except Exception:
+            return None
+    return user_id
+
+
+def _api_key_user_id_from_request():
+    auth_header = request.headers.get("Authorization")
+    if not auth_header:
+        return None, None
+    if not auth_header.startswith("Bearer "):
+        return None, ({"error": "Missing or invalid API key"}, 401)
+    api_key = auth_header[len("Bearer ") :].strip()
+    if not api_key:
+        return None, ({"error": "Missing or invalid API key"}, 401)
+    try:
+        index_hash = compute_api_key_index_hash(api_key)
+    except Exception:
+        return None, ({"error": "Missing or invalid API key"}, 401)
+    key_rec, _file_id = get_api_key_by_index_hash(index_hash)
+    if not key_rec or not key_rec.get("is_active"):
+        return None, ({"error": "Missing or invalid API key"}, 401)
+    expires_at = key_rec.get("expires_at") or key_rec.get("expiresAt")
+    if isinstance(expires_at, (int, float)) and int(expires_at) > 0:
+        if int(expires_at) <= now():
+            return None, ({"error": "API key expired", "code": "api_key_expired"}, 401)
+    bcrypt_hash = key_rec.get("key_bcrypt_hash")
+    if bcrypt_hash:
+        try:
+            if not verify_api_key_bcrypt(api_key, bcrypt_hash):
+                return None, ({"error": "Missing or invalid API key"}, 401)
+        except Exception:
+            return None, ({"error": "Missing or invalid API key"}, 401)
+    request.api_key_ctx = {
+        "key_id": key_rec.get("key_id"),
+        "user_id": key_rec.get("account_user_id"),
+        "rate_limit_rpm": key_rec.get("rate_limit_rpm"),
+        "rate_limit_tpm": key_rec.get("rate_limit_tpm"),
+        "daily_spend_limit_usd": key_rec.get("daily_spend_limit_usd"),
+        "model_allowlist": key_rec.get("metadata", {}).get("allowed_models"),
+    }
+    try:
+        touch_api_key_last_used(key_rec)
+    except Exception:
+        pass
+    return key_rec.get("account_user_id"), None
+
+
+def _wallet_user_id_from_request(*, expected_action: str):
+    body = request.get_json(silent=True) or {}
+    src = body if isinstance(body, dict) else {}
+    wallet_address = src.get("walletAddress") or request.args.get("walletAddress")
+    auth_message = src.get("authMessage") or src.get("auth_message")
+    message = auth_message if isinstance(auth_message, str) and auth_message else (src.get("message") or request.args.get("message"))
+    signature = src.get("signature") or request.args.get("signature")
+    if not isinstance(wallet_address, str) or not isinstance(message, str) or not isinstance(signature, str):
+        return None, ({"error": "Missing wallet auth fields"}, 401)
+    res = verify_wallet_auth_message(
+        wallet_address=wallet_address,
+        message=message,
+        signature=signature,
+        expected_action=expected_action,
+    )
+    if not res.ok:
+        return None, ({"error": "Invalid wallet auth", "code": res.code}, 403)
+    return salt_wallet_address(wallet_address.lower()), None
+
+
+def _is_loopback_addr(addr: str | None) -> bool:
+    if not isinstance(addr, str) or not addr:
+        return False
+    return addr in ("127.0.0.1", "::1", "localhost")
+
+
+def _local_dev_auth_bypass(expected_user_id: str | None) -> str | None:
+    """
+    Allow unauthenticated access in local DEBUG mode only.
+    Useful for local frontend dev where wallet auth headers are not wired.
+    """
+    if not DEBUG:
+        return None
+    if os.environ.get("LOCAL_DEV_AUTH_BYPASS", "1") != "1":
+        return None
+    try:
+        forwarded = request.headers.get("X-Forwarded-For", "")
+        addr = forwarded.split(",")[0].strip() if forwarded else request.remote_addr
+    except Exception:
+        addr = request.remote_addr
+    if not _is_loopback_addr(addr):
+        return None
+    if request.headers.get("Authorization"):
+        return None
+    try:
+        body = request.get_json(silent=True) or {}
+    except Exception:
+        body = {}
+    wallet_address = request.args.get("walletAddress") or body.get("walletAddress")
+    signature = request.args.get("signature") or body.get("signature")
+    # Only treat as wallet-auth when wallet/signature present (prompt payload also uses "message").
+    if wallet_address or signature:
+        return None
+    return _normalize_user_id(expected_user_id) or expected_user_id
+
+
+def _require_user_auth(expected_user_id: str | None, *, expected_action: str | None = None):
+    normalized_expected = _normalize_user_id(expected_user_id)
+    bypass_user_id = _local_dev_auth_bypass(expected_user_id)
+    if bypass_user_id is not None:
+        return bypass_user_id, None
+    api_user_id, api_err = _api_key_user_id_from_request()
+    if api_err is not None:
+        return None, api_err
+    if isinstance(api_user_id, str) and api_user_id:
+        if isinstance(normalized_expected, str) and normalized_expected and api_user_id != normalized_expected:
+            return None, ({"error": "Unauthorized"}, 403)
+        return api_user_id, None
+    if not expected_action:
+        return None, ({"error": "Missing wallet auth action"}, 401)
+    wallet_user_id, wallet_err = _wallet_user_id_from_request(expected_action=expected_action)
+    if wallet_err is not None:
+        return None, wallet_err
+    if isinstance(normalized_expected, str) and normalized_expected and wallet_user_id != normalized_expected:
+        return None, ({"error": "Unauthorized"}, 403)
+    return wallet_user_id, None
+
+
 def create_app():
     # Verify Tesseract is available before starting app
     check_tesseract()
@@ -901,6 +1076,8 @@ def create_app():
         "PLAN_MAX_USD_SPENT_FREE",
         "PLAN_MAX_USD_SPENT_BASIC",
         "PLAN_MAX_USD_SPENT_PRO",
+        "WALLET_HASH_SALT",
+        "PII_APPROVAL_HMAC_SECRET",
     ]
 
     missing_vars = [var for var in required_env_vars if not os.environ.get(var)]
@@ -953,7 +1130,7 @@ def create_app():
     with app.app_context():
         setup_pinata()
 
-    public_rate_limiter = RateLimiter()
+    public_rate_limiter = build_rate_limiter()
     # Presidio dependency checks (spaCy model and Tesseract OCR)
     try:
         pres_deps = {
@@ -1028,27 +1205,20 @@ def create_app():
     def request_entity_too_large(e):
         return {"error": "Request entity too large"}, 413
 
-    # Log loaded Stripe signing secret(s) and verification mode at startup (masked)
+    # Log loaded Stripe signing secret(s) and verification mode (presence only)
     try:
         from pinata import STRIPE_WEBHOOK_SECRET
 
         secret_env = STRIPE_WEBHOOK_SECRET or ""
         parts = [p.strip() for p in secret_env.split(",") if p and p.strip()]
-        def _mask_tail(s: str) -> str:
-            return ("…" + s[-6:]) if isinstance(s, str) and len(s) > 6 else "…"
-        masked = ",".join([_mask_tail(p) for p in parts]) if parts else None
         enforce_verification = not DEBUG
-        secret_len = len(secret_env)
-        last_char_code = ord(secret_env[-1]) if secret_env else None
         dbg_stripe(
             "🔐 Stripe webhook startup config",
             {
                 "debug": DEBUG,
                 "enforce_verification": enforce_verification,
                 "secret_present": bool(secret_env),
-                "secret_masked": masked,
-                "secret_length": secret_len,
-                "secret_last_char_code": last_char_code,
+                "secret_count": len(parts),
             },
         )
     except Exception:
@@ -1124,23 +1294,24 @@ def create_app():
         ):
             return {"error": "Missing or invalid parameters."}, 400
 
-        # Debug logging
-        dbg("[AUTH] Verifying signature", {
-            "wallet": wallet_address,
-            "message": message,
-            "sig_length": len(signature),
-            "sig_preview": signature[:66] + "..." if len(signature) > 66 else signature,
-            "sig_ending": "..." + signature[-66:] if len(signature) > 66 else signature
-        })
-
-        is_verified = verify_signature(message, signature, wallet_address)
-
-        if not is_verified:
-            dbg("[AUTH] ❌ Verification failed", {
-                "wallet": wallet_address,
-                "sig_length": len(signature)
-            })
-            return {"error": "Failed to verify."}, 403
+        res = verify_wallet_auth_message(
+            wallet_address=wallet_address,
+            message=message,
+            signature=signature,
+            expected_action="user_hash",
+        )
+        if not res.ok:
+            allow_legacy = DEBUG or os.environ.get("ALLOW_LEGACY_USER_HASH", "0") == "1"
+            legacy_prefix = "Retrieve My User Hash"
+            legacy_ok = False
+            if allow_legacy and isinstance(message, str) and message.startswith(legacy_prefix):
+                try:
+                    legacy_ok = bool(verify_signature(message, signature, wallet_address))
+                except Exception:
+                    legacy_ok = False
+            if not legacy_ok:
+                dbg("[AUTH] ❌ Wallet auth failed", {"wallet": wallet_address, "code": res.code})
+                return {"error": "Failed to verify."}, 403
 
         user_hash = salt_wallet_address(wallet_address)
 
@@ -1148,12 +1319,12 @@ def create_app():
 
     @app.get("/user")
     def get_u():
-        user_hash = request.args.get("userHash")
-        
-        # If userHash looks like a wallet address, hash it to match stored user format
-        if user_hash and user_hash.startswith("0x") and len(user_hash) == 42:
-            user_hash = salt_wallet_address(user_hash.lower())
-        
+        user_hash_raw = request.args.get("userHash")
+        user_hash = _normalize_user_id(user_hash_raw) or user_hash_raw
+        _, auth_err = _require_user_auth(user_hash, expected_action="user_read")
+        if auth_err is not None:
+            return auth_err
+
         (user, _) = get_user(user_hash)
 
         public_user = {}
@@ -1220,15 +1391,17 @@ def create_app():
         
         user_id = json_data.get("user_id") or json_data.get("userId")
         confirm = json_data.get("confirm", "")
-        
-        # If userId looks like a wallet address, hash it to match stored format
-        if user_id and user_id.startswith("0x") and len(user_id) == 42:
-            user_id = salt_wallet_address(user_id.lower())
-            dbg(f"🔄 Converted wallet address to hashed user_id for account deletion")
+        normalized_user_id = _normalize_user_id(user_id)
+        if normalized_user_id:
+            user_id = normalized_user_id
         
         if not user_id or not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
             dbg(f"❌ DELETE /account: Missing or invalid userId")
             return {"error": "userId is required and must be a valid user ID"}, 400
+
+        _, auth_err = _require_user_auth(user_id, expected_action="account_delete")
+        if auth_err is not None:
+            return auth_err
         
         # Optional confirmation check (can be removed if not needed)
         if confirm and confirm != "DELETE":
@@ -1559,6 +1732,13 @@ def create_app():
             context = None
         if not isinstance(urls, list):
             urls = None
+        if isinstance(context, str) and len(context) > MAX_CONTEXT_LENGTH:
+            raise _PromptBuildError(
+                "context too long",
+                code="CONTEXT_TOO_LONG",
+                status=400,
+                extra={"max": MAX_CONTEXT_LENGTH, "length": len(context)},
+            )
 
         # Vision guard + strict validation
         images_count = len(images) if isinstance(images, list) else 0
@@ -1571,12 +1751,12 @@ def create_app():
             )
 
         if images_count > 0:
-            if not isinstance(images, list) or images_count > 5:
+            if not isinstance(images, list) or images_count > MAX_IMAGES_PER_REQUEST:
                 raise _PromptBuildError(
                     "too many images",
                     code="TOO_MANY_IMAGES",
                     status=400,
-                    extra={"max": 5, "count": images_count},
+                    extra={"max": MAX_IMAGES_PER_REQUEST, "count": images_count},
                 )
             for img in images:
                 if not isinstance(img, dict):
@@ -1863,6 +2043,14 @@ def create_app():
         frame_max_bytes = _cfg_int(cfg.get("frame_max_bytes"), int(os.environ.get("VIDEO_FRAME_MAX_BYTES", "1500000")), 50_000, 5_000_000)
         chunk_size = _cfg_int(cfg.get("chunk_size"), int(os.environ.get("VIDEO_FRAME_CHUNK_SIZE", "5")), 1, 5)
 
+        provider = (models.get(model_id) or {}).get("provider")
+        if provider == "xai":
+            # xAI payload limits are tighter; reduce frame count/size for videos.
+            max_frames = min(max_frames, 6)
+            frame_width = min(frame_width, 320)
+            frame_max_bytes = min(frame_max_bytes, 150_000)
+            chunk_size = min(chunk_size, 2)
+
         frames_count = _compute_video_frame_count(
             duration_seconds,
             min_frames=min_frames,
@@ -1919,8 +2107,31 @@ def create_app():
                     )
 
                 content_for_model = built.get("content_for_model", chunk_prompt)
-                messages = [{"role": "user", "content": content_for_model}]
-                chunk_summary = get_ai_response(model_id=model_id, messages=messages)
+                if provider in ("xai", "anthropic", "google"):
+                    summary_words: list[str] = []
+                    try:
+                        for words in stream_ai_response(
+                            clean_prompt=content_for_model,
+                            model_id=model_id,
+                            context=None,
+                            tools=None,
+                            attachments=None,
+                            urls=None,
+                            request_id=None,
+                        ):
+                            if isinstance(words, list):
+                                summary_words.extend(words)
+                    except Exception as e:
+                        raise _VideoProcessingError(
+                            "Failed to summarize video frames.",
+                            code="VIDEO_SUMMARY_FAILED",
+                            status=500,
+                            details={"provider": provider, "error": str(e)},
+                        )
+                    chunk_summary = " ".join(summary_words).strip()
+                else:
+                    messages = [{"role": "user", "content": content_for_model}]
+                    chunk_summary = get_ai_response(model_id=model_id, messages=messages)
                 if isinstance(chunk_summary, str) and chunk_summary.strip():
                     summaries.append(chunk_summary.strip())
 
@@ -2048,6 +2259,10 @@ def create_app():
             or model_id not in models
         ):
             return _err("Invalid parameters.", "INVALID_PARAMETERS", 400, {"modelId": model_id})
+
+        _, auth_err = _require_user_auth(user_id, expected_action="pii_preview")
+        if auth_err is not None:
+            return auth_err
 
         # Parse skipPiiRedaction + piiEntities (same as /prompt)
         skip_pii_param = json_data.get("skip_pii_redaction")
@@ -2211,6 +2426,10 @@ def create_app():
                 return _err("draft invalid", "DRAFT_INVALID", 500)
             if isinstance(client_digest, str) and client_digest and client_digest != digest:
                 return _err("draft digest mismatch", "DRAFT_DIGEST_MISMATCH", 409, {"expected": digest, "got": client_digest})
+            draft_user_id = d.get("user_id")
+            _, auth_err = _require_user_auth(draft_user_id, expected_action="pii_approve")
+            if auth_err is not None:
+                return auth_err
             d["approved_at"] = now_ms
             _PII_DRAFTS[draft_id] = d
 
@@ -2449,6 +2668,10 @@ def create_app():
         if isinstance(user_id, str) and user_id.startswith("0x") and len(user_id) == 42:
             user_id = salt_wallet_address(user_id)
 
+        _, auth_err = _require_user_auth(user_id, expected_action="prompt")
+        if auth_err is not None:
+            return auth_err
+
         # Optional variables
         context = json_data.get("context")
         urls = json_data.get("urls")  # optional list of URLs for Gemini URL Context
@@ -2472,7 +2695,7 @@ def create_app():
 
         if video_upload is not None:
             provider = models.get(model_id, {}).get("provider")
-            if provider not in ("openai", "xai", "anthropic"):
+            if provider not in ("openai", "xai", "anthropic", "google"):
                 return log_and_return_error(
                     "model does not support vision",
                     code="MODEL_NOT_VISION_CAPABLE",
@@ -2480,7 +2703,7 @@ def create_app():
                     status=400,
                 )
 
-            video_max_mb = int(os.environ.get("VIDEO_MAX_MB", "40"))
+            video_max_mb = int(os.environ.get("VIDEO_MAX_MB", "100"))
             size_bytes = _get_upload_size(video_upload)
             if size_bytes == 0:
                 return log_and_return_error(
@@ -2627,6 +2850,13 @@ def create_app():
             pii_parameters = d.get("pii_parameters") or {}
             provider = d.get("provider")
             used_pii_draft = True
+            if isinstance(context, str) and len(context) > MAX_CONTEXT_LENGTH:
+                return log_and_return_error(
+                    "context too long",
+                    code="CONTEXT_TOO_LONG",
+                    extra={"max": MAX_CONTEXT_LENGTH, "length": len(context)},
+                    status=400,
+                )
 
         if not used_pii_draft:
             chat_pii_parameters: dict[str, str] = chat.get("pii_parameters") or {}
@@ -3511,9 +3741,12 @@ def create_app():
         user_id = request.args.get("userId")
         chat_id = request.args.get("chatId")
         
-        # If userId looks like a wallet address, hash it to match stored format
-        if user_id and user_id.startswith("0x") and len(user_id) == 42:
-            user_id = salt_wallet_address(user_id.lower())
+        normalized_user_id = _normalize_user_id(user_id)
+        if normalized_user_id:
+            user_id = normalized_user_id
+        _, auth_err = _require_user_auth(user_id, expected_action="chat_read")
+        if auth_err is not None:
+            return auth_err
         
         dbg(f"💬 GET /chat called for user_id={user_id}, chat_id={chat_id}")
         try:
@@ -3582,6 +3815,10 @@ def create_app():
         ):
             return {"error": "Missing or invalid parameters."}, 400
 
+        _, auth_err = _require_user_auth(user_id, expected_action="chat_delete")
+        if auth_err is not None:
+            return auth_err
+
         delete_chat(user_id, chat_id)
         remove_from_chat_history(user_id, chat_id)
 
@@ -3590,10 +3827,12 @@ def create_app():
     @app.get("/chat-history")
     def get_ch():
         user_id = request.args.get("userId")
-        
-        # If userId looks like a wallet address, hash it to match stored format
-        if user_id and user_id.startswith("0x") and len(user_id) == 42:
-            user_id = salt_wallet_address(user_id.lower())
+        normalized_user_id = _normalize_user_id(user_id)
+        if normalized_user_id:
+            user_id = normalized_user_id
+        _, auth_err = _require_user_auth(user_id, expected_action="chat_history_read")
+        if auth_err is not None:
+            return auth_err
         
         dbg(f"📚 GET /chat-history called for user_id={user_id}")
         try:
@@ -3644,6 +3883,10 @@ def create_app():
 
         if not isinstance(user_id, str):
             return {"error": "Missing or invalid parameters."}, 400
+
+        _, auth_err = _require_user_auth(user_id, expected_action="chat_history_delete")
+        if auth_err is not None:
+            return auth_err
 
         delete_chat_history(user_id)
         return "", 204
@@ -3708,10 +3951,14 @@ def create_app():
             dbg_stripe(f"❌ No userId provided")
             return {"error": "userId is required."}, 400
 
-        # If userId looks like a wallet address, hash it to match stored subscription format
-        if user_id.startswith("0x") and len(user_id) == 42:
-            user_id = salt_wallet_address(user_id.lower())
+        normalized_user_id = _normalize_user_id(user_id)
+        if normalized_user_id:
+            user_id = normalized_user_id
             dbg_stripe(f"🔍 Converted wallet to user_id: {user_id[:16]}...")
+
+        _, auth_err = _require_user_auth(user_id, expected_action="subscription_status")
+        if auth_err is not None:
+            return auth_err
 
         dbg_stripe(f"🔍 Subscription status check for: {user_id}")
 
@@ -3742,9 +3989,13 @@ def create_app():
         if not user_id:
             return {"error": "userId is required."}, 400
 
-        # If userId looks like a wallet address, hash it to match stored subscription format
-        if user_id.startswith("0x") and len(user_id) == 42:
-            user_id = salt_wallet_address(user_id.lower())
+        normalized_user_id = _normalize_user_id(user_id)
+        if normalized_user_id:
+            user_id = normalized_user_id
+
+        _, auth_err = _require_user_auth(user_id, expected_action="subscription_details")
+        if auth_err is not None:
+            return auth_err
 
         try:
             user_subscription = get_user_subscription(user_id)
@@ -3918,7 +4169,7 @@ def create_app():
             APPLE_IAP_ENABLED,
             verify_notification_secret,
             decode_notification_payload,
-            decode_jws_payload_unsafe,
+            verify_jws_and_decode,
             normalize_from_signed_transaction,
             fetch_latest_apple_entitlement,
             find_user_by_app_account_token,
@@ -3947,7 +4198,7 @@ def create_app():
         try:
             # Decode the notification payload
             notification = decode_notification_payload(signed_payload)
-            
+
             notification_type = notification.get("notificationType", "")
             subtype = notification.get("subtype", "")
             data = notification.get("data", {})
@@ -3964,7 +4215,7 @@ def create_app():
             
             if signed_transaction_info:
                 try:
-                    tx_payload = decode_jws_payload_unsafe(signed_transaction_info)
+                    tx_payload = verify_jws_and_decode(signed_transaction_info, allow_unsafe_fallback=False, environment=environment)
                     original_transaction_id = tx_payload.get("originalTransactionId")
                 except Exception as e:
                     dbg_apple(f"⚠️ Failed to decode transaction info: {e}")
@@ -4591,13 +4842,7 @@ def create_app():
             from pinata import STRIPE_WEBHOOK_SECRET
 
             secret_present = bool(STRIPE_WEBHOOK_SECRET)
-            # Mask all but last 6 characters; support multiple secrets
-            masked = None
-            if secret_present:
-                parts = [p.strip() for p in STRIPE_WEBHOOK_SECRET.split(",") if p and p.strip()]
-                def _mask(s: str) -> str:
-                    return ("…" + s[-6:]) if len(s) > 6 else "…"
-                masked = ",".join([_mask(p) for p in parts]) if parts else "…"
+            parts = [p.strip() for p in (STRIPE_WEBHOOK_SECRET or "").split(",") if p and p.strip()]
             enforce_verification = os.environ.get("STRIPE_VERIFY_WEBHOOKS", "1") == "1"
             dbg_stripe(
                 "🔐 Webhook verification context",
@@ -4605,7 +4850,7 @@ def create_app():
                     "debug": DEBUG,
                     "sig_header_present": bool(signature),
                     "secret_present": secret_present,
-                    "secret_masked": masked,
+                    "secret_count": len(parts),
                     "enforce_verification": enforce_verification,
                 },
             )
@@ -5227,10 +5472,14 @@ def create_app():
         """Get complete Stripe data for a user from IPFS."""
         dbg_stripe(f"🔍 Getting user data for: {user_id}")
 
-        # If user_id looks like a wallet address, hash it to match stored subscription format
-        if user_id.startswith("0x") and len(user_id) == 42:
-            user_id = salt_wallet_address(user_id.lower())
+        normalized_user_id = _normalize_user_id(user_id)
+        if normalized_user_id:
+            user_id = normalized_user_id
             dbg_stripe(f"🔍 Converted wallet to user_id: {user_id[:16]}...")
+
+        _, auth_err = _require_user_auth(user_id, expected_action="stripe_user_data")
+        if auth_err is not None:
+            return auth_err
 
         try:
             subscription_data = get_user_subscription(user_id)
@@ -5274,23 +5523,32 @@ def create_app():
         else:
             return_url = DEFAULT_PORTAL_RETURN_URL
 
-        if not (user_id or provided_subscription_id):
-            return {"error": "userId or subscriptionId is required."}, 400
+        if not user_id:
+            return {"error": "userId is required."}, 400
+        normalized_user_id = _normalize_user_id(user_id)
+        if normalized_user_id:
+            user_id = normalized_user_id
+
+        _, auth_err = _require_user_auth(user_id, expected_action="stripe_create_portal_session")
+        if auth_err is not None:
+            return auth_err
 
         try:
             # Determine subscription id
             subscription_id = provided_subscription_id
-            if not subscription_id:
-                user_subscription = get_user_subscription(user_id)
+            user_subscription = get_user_subscription(user_id)
+            if not user_subscription:
+                error_details = {"error": "No subscription found for user."}
 
-                if not user_subscription:
-                    error_details = {"error": "No subscription found for user."}
+                log_details = {"user_id": user_id}
+                elog_on_pinata(request.path, error_details | log_details)
 
-                    log_details = {"user_id": user_id}
-                    elog_on_pinata(request.path, error_details | log_details)
+                return error_details, 404
 
-                    return error_details, 404
-
+            if subscription_id:
+                if subscription_id != user_subscription.get("subscription_id"):
+                    return {"error": "Unauthorized subscription access."}, 403
+            else:
                 subscription_id = user_subscription.get("subscription_id")
 
             # Fetch subscription details to get the customer id
@@ -5630,11 +5888,23 @@ def create_app():
         rate_limit_rpm = body.get("rate_limit_rpm") or body.get("rateLimitRpm") or 60
         rate_limit_tpm = body.get("rate_limit_tpm") or body.get("rateLimitTpm") or 100_000
         daily_spend_limit_usd = body.get("daily_spend_limit_usd") or body.get("dailySpendLimitUsd")
+        expires_at = body.get("expires_at") or body.get("expiresAt")
+        expires_in_days = body.get("expires_in_days") or body.get("expiresInDays")
         try:
             rate_limit_rpm = int(rate_limit_rpm)
             rate_limit_tpm = int(rate_limit_tpm)
         except Exception:
             return {"error": "Invalid rate limits"}, 400
+        if expires_in_days is not None and expires_at is None:
+            try:
+                expires_at = now() + int(expires_in_days) * 24 * 60 * 60 * 1000
+            except Exception:
+                return {"error": "Invalid expiresInDays"}, 400
+        if expires_at is not None:
+            try:
+                expires_at = int(expires_at)
+            except Exception:
+                return {"error": "Invalid expiresAt"}, 400
 
         plain_key, key_index_hash, key_bcrypt_hash = generate_api_key()
         key_id = generate_uuid()
@@ -5648,6 +5918,7 @@ def create_app():
             "name": name.strip(),
             "created_at": ts,
             "last_used_at": None,
+            "expires_at": expires_at,
             "rate_limit_rpm": rate_limit_rpm,
             "rate_limit_tpm": rate_limit_tpm,
             "daily_spend_limit_usd": float(daily_spend_limit_usd) if daily_spend_limit_usd is not None else None,
@@ -5675,6 +5946,7 @@ def create_app():
                     "name": k.get("name"),
                     "created_at": k.get("created_at"),
                     "last_used_at": k.get("last_used_at"),
+                    "expires_at": k.get("expires_at"),
                     "rate_limit_rpm": k.get("rate_limit_rpm"),
                     "rate_limit_tpm": k.get("rate_limit_tpm"),
                     "daily_spend_limit_usd": k.get("daily_spend_limit_usd"),
@@ -5954,6 +6226,8 @@ def create_app():
         user_text = _coerce_text_content(last.get("content"))
         if not user_text:
             return _openai_error("Last message must include text content", "invalid_params", 400)
+        if len(user_text) > MAX_USER_PROMPT_LENGTH:
+            return _openai_error("Last message too long", "invalid_params", 400, {"max": MAX_USER_PROMPT_LENGTH})
 
         # Simple context: join prior messages
         ctx_parts = []
@@ -5963,6 +6237,8 @@ def create_app():
             if isinstance(role, str) and content:
                 ctx_parts.append(f"{role}: {content}")
         context = "\n".join(ctx_parts) if ctx_parts else None
+        if isinstance(context, str) and len(context) > MAX_CONTEXT_LENGTH:
+            return _openai_error("Context too long", "invalid_params", 400, {"max": MAX_CONTEXT_LENGTH})
 
         # Extensions supported (snake_case or camelCase)
         def _get_any(d: dict, *keys):

@@ -3,5 +3,11 @@
 }
 
     api.pryv.ai, dev.pryv.ai, test.pryv.ai {
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Content-Security-Policy "default-src 'self'"
+    }
     reverse_proxy 0.0.0.0:{$AUTODNS_REVERSE_PROXY_PORT}
 }

@@ -1,7 +1,7 @@
 # Frontend API Guide
 
 > **Audience**: Frontend developers integrating with the Pryv TEE server  
-> **Last Updated**: November 2025
+> **Last Updated**: 2026-01-26
 
 This guide explains how to pass images, PDFs, and trigger web search for each AI model through the `/prompt` API endpoint.
 
@@ -27,23 +27,31 @@ This guide explains how to pass images, PDFs, and trigger web search for each AI
 
 | Model ID | Provider | Images | PDFs | Web Search | Notes |
 |----------|----------|--------|------|------------|-------|
-| `gpt-5.1` | OpenAI | ✅ | ❌* | ✅ | *Use `attachmentIds` for PDFs (not yet available) |
-| `gpt-5.2` | OpenAI | ✅ | ❌* | ✅ | *Use `attachmentIds` for PDFs (not yet available) |
-| `grok-4-1-fast-reasoning` | xAI | ✅ | ✅** | ✅ | **Converts PDFs to images (8 pages max) |
+| `gpt-5.1` | OpenAI | ✅ | ✅ | ✅ | PDFs accepted as base64 parts (`input_pdf`) |
+| `gpt-5.2` | OpenAI | ✅ | ✅ | ✅ | PDFs accepted as base64 parts (`input_pdf`) |
+| `grok-4-1-fast-reasoning` | xAI | ✅ | ✅ | ✅ | PDFs accepted as base64 parts (`input_pdf`) |
 | `claude-sonnet-4-5` | Anthropic | ✅ | ✅ | ✅ | Native PDF support (best for PDFs) |
 | `claude-opus-4-5` | Anthropic | ✅ | ✅ | ✅ | Premium reasoning + native PDF support |
-| `gemini-2.5-pro` | Google | ✅ | ❌ | ✅ | Supports URL grounding |
-| `gemini-2.5-flash` | Google | ✅ | ❌ | ✅ | Supports URL grounding |
 | `gemini-3-pro-preview` | Google | ✅ | ✅ | ✅ | Supports URL grounding + advanced reasoning (see [Gemini 3 Guide](../GEMINI_3_OVERVIEW.md)) |
+
+Legacy model ids `gemini-2.5-pro` and `gemini-2.5-flash` are accepted and mapped to `gemini-3-pro-preview`.
 
 ### Base API Endpoint
 
 ```
 POST /prompt
-Content-Type: application/json
+Content-Type: application/json (or multipart/form-data for video uploads)
 ```
 
 All requests use **camelCase** in JSON. The server automatically normalizes to snake_case internally.
+
+For video uploads, send a multipart form:
+- `payload`: JSON string (same as standard `/prompt` body)
+- `file` or `video`: video file
+
+To accept asynchronously, set header `Prefer: respond-async` and poll:
+- `GET /jobs?requestId=<requestId>&userId=<userId>`
+- `GET /jobs/<jobId>?userId=<userId>`
 
 ---
 
@@ -184,33 +192,39 @@ interface PromptRequest {
 
 ### Available PII Entity Types
 
-**Default Entities** (16 types detected when `piiEntities` is not specified):
+**Default Entities** (24 types detected when `piiEntities` is not specified):
 
-#### Financial Information (5)
-- `CREDIT_CARD` - Credit card numbers (12-19 digits)
-- `CRYPTO` - Cryptocurrency wallet addresses (Bitcoin)
-- `EMAIL_ADDRESS` - Email addresses
+#### Financial & Transaction (7)
+- `CREDIT_CARD` - Credit card numbers
+- `CREDIT_CARD_LAST4` - Masked/last-4 card patterns
+- `US_BANK_NUMBER` - US bank account numbers
 - `IBAN_CODE` - International Bank Account Numbers
-- `US_BANK_NUMBER` - US bank account numbers (8-17 digits)
+- `CRYPTO` - Cryptocurrency wallet addresses
+- `RECEIPT_NUMBER` - Receipt/invoice/confirmation numbers
+- `US_EIN` - US employer identification numbers
 
-#### Personal Identifiers (5)
-- `PHONE_NUMBER` - Telephone numbers (all formats)
-- `US_SSN` - US Social Security Numbers (XXX-XX-XXXX)
+#### Personal Identifiers (9)
+- `EMAIL_ADDRESS` - Email addresses
+- `PHONE_NUMBER` - Telephone numbers
+- `US_SSN` - US Social Security Numbers
 - `US_ITIN` - US Individual Taxpayer Identification Numbers
-- `US_PASSPORT` - US Passport numbers (9 digits)
+- `US_PASSPORT` - US Passport numbers
 - `US_DRIVER_LICENSE` - US Driver License numbers
-
-#### Medical & Government IDs (3)
-- `MEDICAL_LICENSE` - Medical license numbers
-- `UK_NHS` - UK NHS numbers (10 digits)
+- `UK_NHS` - UK NHS numbers
 - `UK_NINO` - UK National Insurance numbers
+- `MEDICAL_LICENSE` - Medical license numbers
 
-#### Location & Other (3)
-- `IP_ADDRESS` - IPv4 and IPv6 addresses
-- `LOCATION` - Geographic locations (cities, countries, regions)
+#### People, Location, Time (8)
+- `PERSON` - Names
+- `ADDRESS` - Street addresses / PO boxes
+- `LOCATION` - Cities, countries, regions
+- `IP_ADDRESS` - IPv4/IPv6 addresses
+- `URL` - Web URLs
+- `DATE_TIME` - Date/time mentions
+- `DATE` - Date-only mentions
 - `NRP` - Nationality, religious, or political group identifiers
 
-**Additional Available Entities** (23+ optional - not in default, but can be requested):
+**Additional Available Entities** (optional - not in default, but can be requested):
 
 You can request these via the `piiEntities` parameter:
 
@@ -417,7 +431,7 @@ const response = await fetch('/prompt', {
 ### Behavior
 
 - **If `piiEntities` is provided**: Only the specified entity types will be detected and redacted
-- **If `piiEntities` is not provided**: All 16 default entity types will be detected and redacted
+- **If `piiEntities` is not provided**: All 24 default entity types will be detected and redacted
 - **Works with all redaction types**: Text, PDFs, and images all respect the `piiEntities` parameter
 - **Case insensitive**: Entity names are automatically normalized to uppercase
 - **Any Presidio entity works**: You can request any of the 39+ supported entity types, including optional ones not in the default list

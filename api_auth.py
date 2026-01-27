@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from functools import wraps
+import time
 from typing import Any, Callable
 
 from flask import jsonify, request
@@ -48,6 +49,12 @@ def require_api_key(f: Callable[..., Any]):
 
         if not key_rec.get("is_active"):
             return _openai_auth_error("API key is inactive", "inactive_api_key", 401)
+
+        expires_at = key_rec.get("expires_at") or key_rec.get("expiresAt")
+        if isinstance(expires_at, (int, float)) and int(expires_at) > 0:
+            now_ms = int(time.time() * 1000)
+            if int(expires_at) <= now_ms:
+                return _openai_auth_error("API key expired", "api_key_expired", 401)
 
         bcrypt_hash = key_rec.get("key_bcrypt_hash")
         if bcrypt_hash:

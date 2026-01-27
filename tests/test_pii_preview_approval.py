@@ -3,6 +3,8 @@ import json
 import time
 import unittest
 
+from api_key_functions import compute_api_key_index_hash
+
 
 class TestPiiPreviewApproval(unittest.TestCase):
     @classmethod
@@ -11,6 +13,7 @@ class TestPiiPreviewApproval(unittest.TestCase):
         os.environ.setdefault("FLASK_DEBUG", "0")
         # Avoid requiring a local Tesseract binary for unit tests.
         os.environ.setdefault("SKIP_TESSERACT_CHECK", "1")
+        os.environ.setdefault("API_KEY_INDEX_PEPPER", "test_pepper")
 
     def _make_app(self):
         # Import here so tests fail fast if app.py has syntax issues
@@ -18,6 +21,39 @@ class TestPiiPreviewApproval(unittest.TestCase):
         flask_app = app_module.create_app()
         flask_app.testing = True
         return flask_app
+
+    def _auth_headers(self, app_module, user_id: str):
+        api_key = "pryv_test_key_123"
+        index_hash = compute_api_key_index_hash(api_key)
+        key_rec = {
+            "key_id": "test_key_id",
+            "key_index_hash": index_hash,
+            "key_bcrypt_hash": None,
+            "account_user_id": user_id,
+            "name": "test",
+            "created_at": 0,
+            "last_used_at": None,
+            "rate_limit_rpm": 0,
+            "rate_limit_tpm": 0,
+            "daily_spend_limit_usd": None,
+            "is_active": True,
+            "metadata": {},
+        }
+
+        original_get = app_module.get_api_key_by_index_hash
+        original_touch = app_module.touch_api_key_last_used
+
+        def fake_get(idx_hash: str):
+            if idx_hash == index_hash:
+                return key_rec, "file"
+            return None, None
+
+        app_module.get_api_key_by_index_hash = fake_get
+        app_module.touch_api_key_last_used = lambda *_args, **_kwargs: None
+        self.addCleanup(lambda: setattr(app_module, "get_api_key_by_index_hash", original_get))
+        self.addCleanup(lambda: setattr(app_module, "touch_api_key_last_used", original_touch))
+
+        return {"Authorization": f"Bearer {api_key}"}
 
     def _base_payload(self):
         return {
@@ -48,6 +84,7 @@ class TestPiiPreviewApproval(unittest.TestCase):
         original_get_chat = app_module.get_chat
         app_module.get_chat = lambda user_id, chat_id: ({"messages": [], "pii_parameters": {}}, None)
         self.addCleanup(lambda: setattr(app_module, "get_chat", original_get_chat))
+        headers = self._auth_headers(app_module, self._base_payload()["userId"])
 
         # 1x1 PNG data URI (tiny)
         tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO6n1l0AAAAASUVORK5CYII="
@@ -75,7 +112,7 @@ class TestPiiPreviewApproval(unittest.TestCase):
         }
 
         with flask_app.test_client() as client:
-            r = client.post("/pii/preview", json=payload)
+            r = client.post("/pii/preview", json=payload, headers=headers)
             self.assertEqual(r.status_code, 200, r.data[:300])
             data = r.get_json()
             self.assertIn("preview", data)
@@ -103,10 +140,11 @@ class TestPiiPreviewApproval(unittest.TestCase):
         original_get_chat = app_module.get_chat
         app_module.get_chat = lambda user_id, chat_id: ({"messages": [], "pii_parameters": {}}, None)
         self.addCleanup(lambda: setattr(app_module, "get_chat", original_get_chat))
+        headers = self._auth_headers(app_module, self._base_payload()["userId"])
 
         with flask_app.test_client() as client:
             # 1) preview
-            r = client.post("/pii/preview", json=self._base_payload())
+            r = client.post("/pii/preview", json=self._base_payload(), headers=headers)
             self.assertEqual(r.status_code, 200, r.data)
             data = r.get_json()
             self.assertIn("draftId", data)
@@ -117,7 +155,7 @@ class TestPiiPreviewApproval(unittest.TestCase):
             draft_digest = data["draftDigest"]
 
             # 2) approve
-            r2 = client.post("/pii/approve", json={"draftId": draft_id, "clientDigest": draft_digest})
+            r2 = client.post("/pii/approve", json={"draftId": draft_id, "clientDigest": draft_digest}, headers=headers)
             self.assertEqual(r2.status_code, 200, r2.data)
             data2 = r2.get_json()
             self.assertIn("approvalToken", data2)
@@ -139,7 +177,7 @@ class TestPiiPreviewApproval(unittest.TestCase):
             prompt_payload["piiDraftId"] = draft_id
             prompt_payload["piiApprovalToken"] = token
 
-            r3 = client.post("/prompt", json=prompt_payload)
+            r3 = client.post("/prompt", json=prompt_payload, headers=headers)
             # /prompt streams NDJSON; status 200 indicates draft accepted and stream started
             self.assertEqual(r3.status_code, 200, r3.data[:200])
 
@@ -155,13 +193,14 @@ class TestPiiPreviewApproval(unittest.TestCase):
         original_get_chat = app_module.get_chat
         app_module.get_chat = lambda user_id, chat_id: ({"messages": [], "pii_parameters": {}}, None)
         self.addCleanup(lambda: setattr(app_module, "get_chat", original_get_chat))
+        headers = self._auth_headers(app_module, self._base_payload()["userId"])
 
         payload = self._base_payload()
         payload["skipPiiRedaction"] = {"image": True, "pdf": True, "text": True}
         payload["piiConfig"] = {"preview": {"includeRedactedMedia": False}}
 
         with flask_app.test_client() as client:
-            r = client.post("/pii/preview", json=payload)
+            r = client.post("/pii/preview", json=payload, headers=headers)
             self.assertEqual(r.status_code, 200, r.data[:300])
             data = r.get_json()
             self.assertIn("draftId", data)
@@ -170,6 +209,7 @@ class TestPiiPreviewApproval(unittest.TestCase):
     def test_approve_expired_draft(self):
         flask_app = self._make_app()
         import app as app_module
+        headers = self._auth_headers(app_module, self._base_payload()["userId"])
 
         # Insert an expired draft directly into the in-memory store
         now_ms = int(time.time() * 1000)
@@ -180,7 +220,7 @@ class TestPiiPreviewApproval(unittest.TestCase):
                 "expires_at": now_ms - 1,
                 "approved_at": None,
                 "draft_digest": "deadbeef",
-                "user_id": "u",
+                "user_id": self._base_payload()["userId"],
                 "chat_id": "c",
                 "model_id": "gpt-5.2",
                 "message_id": "m",
@@ -188,7 +228,7 @@ class TestPiiPreviewApproval(unittest.TestCase):
             }
 
         with flask_app.test_client() as client:
-            r = client.post("/pii/approve", json={"draftId": draft_id})
+            r = client.post("/pii/approve", json={"draftId": draft_id}, headers=headers)
             self.assertEqual(r.status_code, 410, r.data)
             data = r.get_json()
             self.assertEqual(data.get("code"), "DRAFT_EXPIRED")

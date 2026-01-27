@@ -1,8 +1,8 @@
-# API Key Authentication System - Implementation Plan
+# API Key Authentication System - Implementation Notes
 
 ## Overview
 
-This document outlines the implementation plan for building an OpenAI-compatible API with API key authentication, rate limiting, and usage tracking. This will allow external developers to access state-of-the-art AI models through the Pryv TEE server using API keys, similar to OpenAI's API.
+This document describes the implemented OpenAI-compatible API with API key authentication, rate limiting, and usage tracking. External developers can access models through the Pryv TEE server using API keys, similar to OpenAI's API.
 
 ---
 
@@ -34,20 +34,26 @@ Before we add API keys, it's important to be explicit about **what is already im
   - Streaming format: **NDJSON** (newline-delimited JSON objects), not OpenAI SSE.
   - This endpoint is considered the internal/UI API.
 
-### What this document enables (new, not implemented yet)
+### Public API surface (implemented)
 
 This plan adds a **new public API surface** that is OpenAI-compatible and uses API keys:
 
 - `GET /v1/models`
 - `GET /v1/models/{id}`
 - `POST /v1/chat/completions`
+- `POST /v1/pii/preview`
+- `POST /api/v1/keys` / `GET /api/v1/keys` / `DELETE /api/v1/keys/{key_id}`
+- `GET /api/v1/billing/credit-packs`
+- `POST /api/v1/billing/checkout`
+- `GET /api/v1/billing/balance`
+- `GET /api/v1/billing/ledger`
 
 These `/v1/*` endpoints will be separate from `/prompt` and will use **`Authorization: Bearer <api_key>`**.
 
-### Known doc mismatches that are being corrected in this revision
+### Notes on streaming + lookup
 
-- `/prompt` streams NDJSON today; OpenAI-compatible streaming for `/v1/chat/completions` will be SSE (`data: ...\n\n`, `[DONE]`).
-- The earlier draft suggested “lookup by bcrypt hash” (`get_api_key_by_hash` + bcrypt). **bcrypt hashes are salted** and are not suitable as a lookup key. This plan uses a deterministic **index hash** for lookup plus an optional bcrypt verify hash (details below).
+- `/prompt` streams NDJSON today; `/v1/chat/completions` uses SSE (`data: ...\n\n`, `[DONE]`).
+- API keys are looked up by deterministic **index hash** (peppered SHA-256). Optional bcrypt hashes are used only for verification.
 
 ## Architecture Overview
 
@@ -77,7 +83,7 @@ class ApiKey(TypedDict):
     # - key_bcrypt_hash: optional bcrypt hash for defense-in-depth verification
     key_index_hash: str
     key_bcrypt_hash: str | None
-    user_id: str  # Hashed user ID from wallet
+    account_user_id: str  # Hashed user ID from wallet
     name: str  # User-friendly name for the key
     created_at: int  # Timestamp in milliseconds
     last_used_at: int | None  # Timestamp of last usage
@@ -150,11 +156,11 @@ def require_api_key(f):
 
 ### 3. Rate Limiting
 
-#### New File (`rate_limiter.py`)
+#### Rate Limiter (`rate_limiter.py`)
 
 ```python
 class RateLimiter:
-    """In-memory rate limiter (can be upgraded to Redis later)."""
+    """In-memory rate limiter (RPM + TPM, 60s sliding window)."""
     
     def check_rate_limit(
         self, 
@@ -173,8 +179,9 @@ class RateLimiter:
 **Rate Limit Tracking:**
 - Track requests per minute (RPM) per API key
 - Track tokens per minute (TPM) per API key
-- Use sliding window algorithm
-- Return `429 Too Many Requests` with `Retry-After` header when exceeded
+- Uses a 60s sliding window
+- In-memory by default; uses SQLite when `RATE_LIMIT_DB_PATH` is set
+- Returns `429 Too Many Requests` with `Retry-After` header when exceeded
 
 ### 4. OpenAI-Compatible Endpoints
 
@@ -184,7 +191,7 @@ class RateLimiter:
 - OpenAI-compatible chat endpoint
 - Accepts: `model`, `messages`, `stream`, `temperature`, `max_tokens`, etc.
 - Maps internal model IDs to OpenAI format
-- Supports streaming responses
+- Supports streaming responses (SSE)
 - Uses existing `stream_ai_response` from `ai_functions.py`
 
 **GET /v1/models**
@@ -198,6 +205,10 @@ class RateLimiter:
 - Convert OpenAI request format to internal format
 - Convert internal response format to OpenAI format
 - Handle streaming chunks in OpenAI SSE format (`data: {...}\n\n`)
+
+**POST /v1/pii/preview**
+- OpenAI-compatible preview endpoint
+- Charges a fixed $0.05 (50,000 microusd) on success
 
 ### 5. API Key Management Endpoints
 
