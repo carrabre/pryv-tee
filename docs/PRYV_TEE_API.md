@@ -1,13 +1,13 @@
 # Pryv TEE API Documentation
-- Base URL(s): Not specified in input
-- API Version: Not specified in input
-- Last updated: 2025-12-21
+- Base URL(s): Same origin as the deployed service (for example, https://api.example.com)
+- API Version: Internal/UI API (non-versioned)
+- Last updated: 2026-01-26
 - Contact/Owner (if provided): Not specified in input
 - Notes / Conventions:
   - Date formats: Unix epoch milliseconds for most timestamps (for example, createdAt/created_at and timeUntilReset). Stripe payloads may use seconds; not specified in input.
   - Pagination conventions: Not specified in input
   - Id formats: userId is a SHA-256 hex hash of a wallet address (server will hash 0x... inputs); walletAddress is 0x + 40 hex characters; chatId/messageId/draftId/requestId are UUID-like strings with min length 10.
-  - Error envelope conventions: Most endpoints return { "error": string } with optional code/details/hint; /prompt streams NDJSON and includes error events.
+- Error envelope conventions: Most endpoints return { "error": string } with optional code/details/hint; /prompt streams NDJSON and includes error events.
   - Casing: JSON request bodies accept camelCase and are normalized to snake_case internally. Responses are mostly camelCase for @proper_casings endpoints, but chat objects and subscription status responses use snake_case (for example, created_at, model_id).
 
 ## Contents
@@ -41,6 +41,9 @@
 - [OPTIONS /prompt](#options-prompt)
 - [POST /prompt](#post-prompt)
 - [GET /prompt/metadata](#get-promptmetadata)
+- [jobs](#jobs)
+- [GET /jobs](#get-jobs)
+- [GET /jobs/<job_id>](#get-jobsjob_id)
 - [chat](#chat)
 - [GET /chat](#get-chat)
 - [DELETE /chat](#delete-chat)
@@ -82,8 +85,8 @@
 - [GET /temp](#get-temp)
 
 ## Authentication
-- Supported auth mechanisms: None globally. Some endpoints require wallet signatures or webhook secrets.
-- How to pass credentials: Query parameters for wallet signature (for example, /user-hash), Stripe-Signature header for /stripe/webhook, X-Apple-Notification-Secret header for /apple-iap/notifications.
+- Supported auth mechanisms: Wallet signature auth for user-specific endpoints; API key auth (Bearer) can be used in place of wallet auth for most user endpoints; webhook secrets for Stripe and Apple IAP.
+- How to pass credentials: Body/query parameters for wallet signature (`walletAddress`, `message`, `signature`), Authorization: Bearer `<api_key>` for API keys, Stripe-Signature header for /stripe/webhook, X-Apple-Notification-Secret header for /apple-iap/notifications.
 - Token scopes/permissions: Not specified in input.
 - Example auth usage:
   - Wallet signature (existing): /user-hash?walletAddress=0x...&message=...&signature=...
@@ -96,7 +99,20 @@
   - X-Apple-Notification-Secret (for /apple-iap/notifications)
 - Optional headers:
   - X-Request-Id (for /prompt; used as requestId correlation id)
+  - Prefer: respond-async (for /prompt async accept)
 - Idempotency headers (if any): Not specified in input
+
+## Environment Variables (Security/Hardening)
+- `PNT_GATEWAY_HOST`, `PNT_JWT` (required): Pinata/IPFS gateway and auth.
+- `OPENAI_API_KEY`, `XAI_API_KEY`, `CLAUDE_API_KEY`, `GOOGLE_API_KEY` (required): Provider keys.
+- `PLAN_MAX_USD_SPENT_FREE`, `PLAN_MAX_USD_SPENT_BASIC`, `PLAN_MAX_USD_SPENT_PRO` (required): Spend caps.
+- `WALLET_HASH_SALT` (required): Salt used to hash wallet addresses into userIds.
+- `PII_APPROVAL_HMAC_SECRET` (required): HMAC secret for PII approval tokens.
+- `MAX_IMAGES_PER_REQUEST` (optional): Max images per request (default 5).
+- `MAX_CONTEXT_LENGTH` (optional): Max context string length (default 1000000).
+- `RATE_LIMIT_DB_PATH` (optional): SQLite file path for shared rate limiting.
+- `CHAT_RETENTION_DAYS` (optional): Retention window for chats (default 365).
+- `RETENTION_DRY_RUN` (optional): When "1", retention cleanup is dry-run (default 1).
 
 ## Error Handling
 - Standard error format: Not fully standardized. Common patterns:
@@ -984,7 +1000,10 @@ Use `/prompt` with `multipart/form-data` to attach a video. The server samples 1
 - JSON payload goes in `payload` (or `json`) as a string.
 - The video file goes in `file` (or `video`).
 - Vision-capable models only: `openai`, `xai`, `anthropic`.
-- Default max size is 40MB (`VIDEO_MAX_MB`).
+- Default max size is 100MB (`VIDEO_MAX_MB`). You can raise it by increasing `VIDEO_MAX_MB` on the server.
+- Accepted file types: any upload with a `video/*` MIME type. Actual decoding support depends on the server's FFmpeg build, so use widely supported formats (e.g. MP4) for best compatibility.
+- To see the exact formats supported on a given server, run `ffmpeg -formats` (look for `D` demuxers) or `ffmpeg -demuxers`.
+- Tradeoffs of larger limits: longer uploads, higher bandwidth and disk usage, longer ffmpeg processing time, increased CPU/RAM load, and higher risk of request timeouts from proxies/load balancers.
 
 **Example (browser fetch)**
 ```js
@@ -1317,7 +1336,7 @@ curl -i "https://<host>/user-hash?walletAddress=0x817312E75736A5301e44BbD1A5d537
 #### GET /user
 **Summary:** Get public user summary and spend limits.
 **Description:** Returns tier, spend usage, and computed requestsLeft for models used by the user.
-**Auth required:** No
+**Auth required:** Yes (wallet auth or API key)
 **Scopes/Permissions:** Not specified in input
 **Rate limit:** Not specified in input
 
@@ -1372,7 +1391,7 @@ curl -i "https://<host>/user?userHash=b3364e1ca362ceb687d1dbec96363e201bb73a12c7
 #### DELETE /account
 **Summary:** Permanently delete a user account and related data.
 **Description:** Deletes chats, chat history, subscription records, and user profile.
-**Auth required:** No
+**Auth required:** Yes (wallet auth or API key)
 **Scopes/Permissions:** Not specified in input
 **Rate limit:** Not specified in input
 
@@ -1534,7 +1553,7 @@ curl -i -X OPTIONS https://<host>/pii/approve \
 #### POST /pii/preview
 **Summary:** Preview redacted payload without sending to providers.
 **Description:** Builds a send-ready payload, returns a draftId/digest, and a preview; nothing is persisted.
-**Auth required:** No
+**Auth required:** Yes (wallet auth or API key)
 **Scopes/Permissions:** Not specified in input
 **Rate limit:** Not specified in input
 
@@ -1635,11 +1654,12 @@ curl -i -X POST https://<host>/pii/preview \
 
 **Changelog / Notes**
 - Drafts are stored in-memory per process; /pii/preview -> /pii/approve -> /prompt must hit the same instance.
+- For large media, set `piiConfig.preview.includeRedactedMedia=true` only when you truly need redacted bytes in the preview.
 
 #### POST /pii/approve
 **Summary:** Approve a PII preview draft.
 **Description:** Validates a draftId and returns an approval token.
-**Auth required:** No
+**Auth required:** Yes (wallet auth or API key)
 **Scopes/Permissions:** Not specified in input
 **Rate limit:** Not specified in input
 
@@ -1771,7 +1791,7 @@ curl -i -X OPTIONS https://<host>/prompt \
 #### POST /prompt
 **Summary:** Stream AI chat responses with PII redaction and spend limits.
 **Description:** Validates request, redacts PII, enforces spend caps, and streams NDJSON events.
-**Auth required:** No
+**Auth required:** Yes (wallet auth or API key)
 **Scopes/Permissions:** Not specified in input
 **Rate limit:** Not specified in input (spend caps enforced)
 
@@ -1781,12 +1801,14 @@ curl -i -X OPTIONS https://<host>/prompt \
 - **Query parameters**
   - None
 - **Header parameters**
-  - Content-Type: application/json
+  - Content-Type: application/json or multipart/form-data
   - X-Request-Id: optional correlation id
+  - Prefer: respond-async (optional; return 202 + job id)
+  - Authorization: Bearer <api_key> (optional; API-key auth path)
 - **Cookie parameters** (if any)
   - None
 - **Request body**
-  - Content-Type(s): application/json
+  - Content-Type(s): application/json or multipart/form-data
   - Schema: PromptRequest
   - Field table:
     name | type | required | description | constraints
@@ -1809,6 +1831,9 @@ curl -i -X OPTIONS https://<host>/prompt \
   "piiConfig": {"image": {"scoreThreshold": 0.4}}
 }
 ```
+  - Multipart form-data (video upload):
+    - `payload`: JSON string (same fields as above)
+    - `file` or `video`: video file upload
 
 **Responses**
 - **200** - NDJSON stream of events
@@ -1819,6 +1844,12 @@ curl -i -X OPTIONS https://<host>/prompt \
 {"piiParameters":{"<EMAIL_ADDRESS_1>":"john@example.com"},"assistantMessageId":"8b0a8f55-2f27-4f0a-93c4-9d7b2b8f4b1e","jobId":"4cc8f7e7-4bc1-4e9c-a7aa-5b3a58a6a5cd","requestId":"d3c95059-3d89-4df0-a1b2-1f9e0c6c74c6"}
 {"w":["Here","is","your","summary"]}
 {"complete":true,"limitReached":false}
+```
+- **202** - Async accept (Prefer: respond-async)
+  - Content-Type(s): application/json
+  - Example response body:
+```json
+{"accepted": true, "requestId": "d3c95059-3d89-4df0-a1b2-1f9e0c6c74c6", "jobId": "4cc8f7e7-4bc1-4e9c-a7aa-5b3a58a6a5cd", "chatId": "0b134f3b-2b25-4d6f-8b02-8c7f3b0e5d85", "assistantMessageId": "8b0a8f55-2f27-4f0a-93c4-9d7b2b8f4b1e"}
 ```
 - **200** - Spend cap reached before streaming
   - Content-Type(s): application/json
@@ -1896,7 +1927,6 @@ curl -N -X POST https://<host>/prompt \
 **Changelog / Notes**
 - Legacy model ids gemini-2.5-pro and gemini-2.5-flash are accepted and mapped to gemini-3-pro-preview.
 - Default piiEntities list conflicts across docs. Code (ai_functions.py) enables 24 entities by default; docs/api/FRONTEND_API_GUIDE.md lists 16. Use piiEntities to be explicit if this matters.
-- docs/api/RESPONSES_API_IMPLEMENTATION_GUIDE.md describes additional NDJSON event types (toolCall, fileSearch) not present in app.py.
 
 #### GET /prompt/metadata
 **Summary:** Fetch cached Gemini metadata for a request.
@@ -1956,12 +1986,64 @@ curl -N -X POST https://<host>/prompt \
 curl -i "https://<host>/prompt/metadata?requestId=d3c95059-3d89-4df0-a1b2-1f9e0c6c74c6"
 ```
 
+### jobs
+
+#### GET /jobs
+**Summary:** Lookup a prompt job by requestId.
+**Description:** Returns job status/preview by requestId; requires userId match for privacy.
+**Auth required:** No (userId match is required)
+**Scopes/Permissions:** Not specified in input
+**Rate limit:** Not specified in input
+
+**Request**
+- **Path parameters**
+  - None
+- **Query parameters**
+  - `requestId` (string) - required
+  - `userId` (string) - required (hashed user id or raw wallet address)
+- **Header parameters**
+  - None
+- **Request body**
+  - Not applicable
+
+**Responses**
+- **200** - Job status
+  - Content-Type(s): application/json
+  - Example response body:
+```json
+{"jobId":"4cc8f7e7-4bc1-4e9c-a7aa-5b3a58a6a5cd","requestId":"d3c95059-3d89-4df0-a1b2-1f9e0c6c74c6","userId":"b3364e1ca362ceb687d1dbec96363e201bb73a12c73ce8becaad98264f61e2ac","chatId":"0b134f3b-2b25-4d6f-8b02-8c7f3b0e5d85","assistantMessageId":"8b0a8f55-2f27-4f0a-93c4-9d7b2b8f4b1e","status":"completed","createdAt":1766282400000,"updatedAt":1766282405000,"server":{"promptJobWorkers":8,"promptJobMaxRuntimeMs":240000,"promptJobPersistSlackMs":15000},"persistence":{"jobRecord":"stored","chatMessage":"stored"},"error":{"code":null,"message":null},"output":{"bytes":1024,"preview":""}}
+```
+- **400** - Missing requestId/userId
+- **404** - Not found
+
+#### GET /jobs/<job_id>
+**Summary:** Fetch prompt job status/output preview by jobId.
+**Description:** Safe-by-default status endpoint; requires userId match. Output preview is empty unless `PROMPT_JOB_EXPOSE_OUTPUT_PREVIEW=1`.
+**Auth required:** No (userId match is required)
+**Scopes/Permissions:** Not specified in input
+**Rate limit:** Not specified in input
+
+**Request**
+- **Path parameters**
+  - `job_id` (string) - required
+- **Query parameters**
+  - `userId` (string) - required (hashed user id or raw wallet address)
+- **Header parameters**
+  - None
+- **Request body**
+  - Not applicable
+
+**Responses**
+- **200** - Job status (same schema as GET /jobs)
+- **400** - Invalid jobId or missing userId
+- **404** - Not found
+
 ### chat
 
 #### GET /chat
 **Summary:** Fetch a chat document for a user.
 **Description:** Returns stored chat messages and pii_parameters for the given userId and chatId.
-**Auth required:** No
+**Auth required:** Yes (wallet auth or API key)
 **Scopes/Permissions:** Not specified in input
 **Rate limit:** Not specified in input
 
@@ -2010,7 +2092,7 @@ curl -i "https://<host>/chat?userId=b3364e1ca362ceb687d1dbec96363e201bb73a12c73c
 #### DELETE /chat
 **Summary:** Delete a chat and remove it from history.
 **Description:** Deletes chat data in Pinata/IPFS and removes it from chat-history.
-**Auth required:** No
+**Auth required:** Yes (wallet auth or API key)
 **Scopes/Permissions:** Not specified in input
 **Rate limit:** Not specified in input
 
@@ -2068,7 +2150,7 @@ curl -i -X DELETE https://<host>/chat \
 #### GET /chat-history
 **Summary:** List chat history for a user.
 **Description:** Returns a list of chats (id, title, created_at, updated_at).
-**Auth required:** No
+**Auth required:** Yes (wallet auth or API key)
 **Scopes/Permissions:** Not specified in input
 **Rate limit:** Not specified in input
 
@@ -2118,7 +2200,7 @@ curl -i "https://<host>/chat-history?userId=b3364e1ca362ceb687d1dbec96363e201bb7
 #### DELETE /chat-history
 **Summary:** Delete all chat history for a user.
 **Description:** Removes the chat history file from Pinata/IPFS.
-**Auth required:** No
+**Auth required:** Yes (wallet auth or API key)
 **Scopes/Permissions:** Not specified in input
 **Rate limit:** Not specified in input
 
@@ -2346,7 +2428,7 @@ curl -i -X POST https://<host>/stripe/create-checkout-session \
 #### POST /stripe/create-portal-session
 **Summary:** Create a Stripe billing portal session.
 **Description:** Generates a billing portal link for an existing Stripe customer.
-**Auth required:** No
+**Auth required:** Yes (wallet auth or API key)
 **Scopes/Permissions:** Not specified in input
 **Rate limit:** Not specified in input
 
@@ -2532,7 +2614,7 @@ curl -i -X POST https://<host>/stripe/webhook/test \
 #### GET /stripe/user-data/<user_id>
 **Summary:** Fetch stored subscription data for a user.
 **Description:** Returns the stored subscription record and active flag.
-**Auth required:** No
+**Auth required:** Yes (wallet auth or API key)
 **Scopes/Permissions:** Not specified in input
 **Rate limit:** Not specified in input
 
@@ -2584,7 +2666,7 @@ curl -i https://<host>/stripe/user-data/b3364e1ca362ceb687d1dbec96363e201bb73a12
 #### GET /subscription-status
 **Summary:** Check subscription status for a user.
 **Description:** Returns status derived from Stripe or Apple subscriptions.
-**Auth required:** No
+**Auth required:** Yes (wallet auth or API key)
 **Scopes/Permissions:** Not specified in input
 **Rate limit:** Not specified in input
 
@@ -2636,7 +2718,7 @@ curl -i "https://<host>/subscription-status?userId=b3364e1ca362ceb687d1dbec96363
 #### GET /subscription-details
 **Summary:** Fetch full Stripe subscription payload.
 **Description:** Returns the Stripe subscription object for the user's stored subscription.
-**Auth required:** No
+**Auth required:** Yes (wallet auth or API key)
 **Scopes/Permissions:** Not specified in input
 **Rate limit:** Not specified in input
 

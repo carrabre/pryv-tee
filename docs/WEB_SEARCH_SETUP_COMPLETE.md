@@ -185,7 +185,7 @@ export GOOGLE_SEARCH_CSE_ID='your-cse-id'
 Your implementation also supports web search for:
 
 ### Google Gemini
-- Models: `gemini-2.5-pro`, `gemini-2.5-flash`
+- Models: `gemini-3-pro-preview` (legacy `gemini-2.5-*` ids are mapped)
 - Tool: `{"google_search": {}}` (REST API format)
 - Status: ✅ Enabled
 - Vision: ✅ Supported (inline_data format)

@@ -41,15 +41,10 @@ It can work, but keep the *API itself* on a separate host if possible:
 These already exist and are useful references (but this doc is designed to be readable without repo access):
 
 - **Public API overview (keys + credits)**: [`docs/PUBLIC_API_README.md`](PUBLIC_API_README.md)
-  - **Suggested edit**: update the “Quickstart” section to show `usdAmount` (arbitrary amount) instead of only `packId`.
 - **Internal UI API guide (`/prompt`)**: [`docs/api/FRONTEND_API_GUIDE.md`](api/FRONTEND_API_GUIDE.md)
-  - **Suggested edit**: add an “Internal vs Public API” note at top with links to this doc + `PUBLIC_API_README.md`.
 - **PII controls guide (internal `/prompt`)**: [`docs/FRONTEND_PII_REDACTION_INTEGRATION.md`](FRONTEND_PII_REDACTION_INTEGRATION.md)
-  - **Suggested edit**: add a short section mapping the same concepts to public `/v1/*` requests (`piiEntities`, `piiConfig`, `skip_pii_redaction`).
 - **Stripe subscription billing frontend** (existing app billing, not credits): [`docs/STRIPE_BILLING_FRONTEND.md`](STRIPE_BILLING_FRONTEND.md)
-  - **Suggested edit**: clarify this is **subscriptions**, while the API platform uses **prepaid credits**.
 - **Full backend API reference**: [`docs/PRYV_TEE_API.md`](PRYV_TEE_API.md)
-  - **Suggested edit**: add the new endpoints: `/api/v1/billing/*`, `/api/v1/keys*`, `/v1/*`, and `/v1/pii/preview`.
 
 If you’re building a single “API Platform” settings area in the frontend, this doc is the canonical UX+contract guide.
 

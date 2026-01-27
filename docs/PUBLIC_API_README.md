@@ -14,8 +14,12 @@ This document describes the **new public developer API** added to this repo. It 
   - `DELETE /api/v1/keys/{key_id}` (revoke key)
   - `GET /api/v1/billing/credit-packs` (list credit packs)
   - `POST /api/v1/billing/checkout` (create Stripe checkout session for credits)
+  - `GET /api/v1/billing/success` (checkout success page)
+  - `GET /api/v1/billing/cancel` (checkout cancel page)
   - `GET /api/v1/billing/balance` (balance in microusd)
   - `GET /api/v1/billing/ledger` (ledger entries)
+  - `POST /api/v1/dev/seed-key` (debug-only helper)
+  - `POST /api/v1/dev/credit` (debug-only helper)
 
 ## Separation: internal vs public
 - **Internal/UI API** (existing): `/prompt`, `/pii/preview`, subscription entitlement, spend caps, NDJSON streaming.
@@ -114,7 +118,7 @@ You must sign a strict anti-replay message with the user wallet.
 
 ### 2) Buy credits
 Call:
-- `POST /api/v1/billing/checkout` with `packId`
+- `POST /api/v1/billing/checkout` with `packId` or `usdAmount`
 
 ### 3) Call chat completions
 Non-stream:
@@ -122,6 +126,29 @@ Non-stream:
 
 Streaming:
 - `POST /v1/chat/completions` with `stream=true` returns SSE (`text/event-stream`)
+
+## Request extensions (supported)
+
+### `/v1/chat/completions`
+In addition to standard OpenAI fields (`model`, `messages`, `stream`, `max_tokens`), the server accepts:
+- `tools`: `[{ "type": "web_search" }]` or `["web_search"]`
+- `urls`: string[] (Gemini URL context)
+- `pdfs`: `[{ base64, fileName? }]` (or `base_64`)
+- `piiEntities`: string[] (restrict which entities are redacted)
+- `skipPiiRedaction`: boolean or `{ text?: boolean, pdf?: boolean, image?: boolean }`
+- `noPiiRedaction`: legacy boolean (skip text redaction)
+- `piiConfig`: `{ preview?: { includeRedactedMedia?: boolean }, image?: { scoreThreshold?: number } }`
+
+### `/v1/pii/preview`
+Accepts the same fields as `/v1/chat/completions` (model + messages required), and returns:
+- `preview.provider`, `preview.modelId`, `preview.cleanPrompt`
+- `preview.contentForModel` (redacted prompt for provider)
+- `preview.normalizedTools`
+
+## Billing endpoint details
+- `GET /api/v1/billing/credit-packs` does **not** require wallet auth and only returns `id` + `creditMicrousd`.
+- `POST /api/v1/billing/checkout` accepts `packId` or `usdAmount` (with optional `successRedirect` / `cancelRedirect`).
+- `GET /api/v1/billing/ledger` accepts optional `yearMonth=YYYY-MM` (defaults to current month).
 
 ## Files added/changed
 - `api_key_functions.py`: API key generation + lookup hash (peppered SHA-256) + optional bcrypt.

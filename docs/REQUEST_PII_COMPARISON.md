@@ -100,7 +100,7 @@ Code: app.py -> anonymize_json_strings() (in utils.py).
 Entities and thresholds:
 - Uses pii_entities if provided on the request.
 - Else uses PII_ENTITIES env (comma list).
-- Else uses Presidio defaults (all built-in entities).
+- Else uses the aggressive default list from `get_aggressive_entities()` (24 entities).
 - Score threshold uses pii_config.json_mode.score_threshold or PII_SCORE_THRESHOLD (default 0.35).
 
 ### 3) Image redaction

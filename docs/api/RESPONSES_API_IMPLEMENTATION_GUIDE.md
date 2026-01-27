@@ -1,6 +1,6 @@
 # Responses API Implementation Guide
 
-Complete reference for implementing OpenAI Responses API features across backend and frontend.
+Reference guide for Responses API-style features. This doc includes planned work; only the pieces listed as implemented below are present in current code.
 
 ---
 
@@ -17,26 +17,27 @@ Complete reference for implementing OpenAI Responses API features across backend
 
 ## Overview
 
-### Current State
-- ✅ Basic text generation with Responses API
-- ✅ Streaming support
-- ✅ PII protection
-- ✅ Cost tracking
-- ✅ Multiple model support (OpenAI + xAI)
+### Current State (as of 2026-01-26)
+- Implemented streaming for `/prompt` (NDJSON: start, chunk `w`, error, complete)
+- Public API uses `/v1/chat/completions` and `/v1/pii/preview`
+- PII protection, cost tracking, and multi-model support are active
+- Tool call/file search streaming events are not emitted by the backend today
 
 ### Features to Add
-1. 🔍 **Web Search** - Let AI search the internet
-2. 📁 **File Upload & Search** - Query documents
-3. 🖼️ **Image Generation** - Create images from text
-4. 👁️ **Vision** - Analyze images in chat
-5. 📋 **Structured JSON** - Schema-enforced outputs
-6. 🛠️ **Enhanced Error Handling** - Better retries and monitoring
+1. Web Search
+2. File Upload & Search
+3. Image Generation
+4. Vision
+5. Structured JSON
+6. Enhanced Error Handling
 
 ### Implementation Timeline
 - **Week 1:** Web Search + Infrastructure
 - **Week 2:** File Management
 - **Week 3:** Vision
 - **Week 4:** Image Generation + Structured Output
+
+**Note:** Sections labeled Phase 2+ describe planned work and are not implemented in the current codebase.
 
 ---
 
@@ -442,9 +443,6 @@ def prompt():
         output_price_so_far = 0.0
         limit_reached_midstream = False
         
-        # Track tool usage
-        tools_used = []
-        
         try:
             yield json.dumps({
                 "piiParameters": pii_parameters,
@@ -460,7 +458,7 @@ def prompt():
                 # Full multimodal support would modify message structure
                 pass
             
-            # Stream AI response with tools
+            # Stream AI response
             for event in stream_ai_response(
                 clean_prompt=final_prompt,
                 model_id=model_id,
@@ -490,16 +488,6 @@ def prompt():
                     assistant_message_parts.extend(words)
                     output_price_so_far += chunk_price
                     yield json.dumps({"w": words}) + "\n"
-                
-                elif event_type == "tool_call":
-                    # NEW: Stream tool call events
-                    tool_data = event["data"]
-                    tools_used.append(tool_data)
-                    yield json.dumps({"toolCall": tool_data}) + "\n"
-                
-                elif event_type == "file_search":
-                    # NEW: Stream file search results
-                    yield json.dumps({"fileSearch": event["data"]}) + "\n"
         
         except GeneratorExit:
             dbg("Client disconnected mid-stream")
@@ -512,13 +500,6 @@ def prompt():
                 dbg("elog_on_pinata failed during stream error")
         finally:
             # ... existing cleanup and message saving ...
-            
-            # Save tool usage metadata
-            if tools_used and not no_save:
-                try:
-                    assistant_message["tools_used"] = tools_used
-                except Exception:
-                    pass
             
             # ... existing user update and final yield ...
     
@@ -1734,41 +1715,12 @@ export interface PromptRequest {
   responseFormat?: ResponseFormat;
 }
 
-// New event types in NDJSON stream
-export interface ToolCallEvent {
-  toolCall: {
-    type: string;
-    status: "started" | "completed" | "error";
-    query?: string;
-    results?: Array<{
-      title: string;
-      url: string;
-      snippet: string;
-    }>;
-    error?: string;
-  };
-}
-
-export interface FileSearchEvent {
-  fileSearch: {
-    status: "searching" | "found" | "error";
-    fileCount?: number;
-    citations?: Array<{
-      filename: string;
-      page?: number;
-      snippet: string;
-    }>;
-  };
-}
-
 // Update StreamEvent union type
 export type StreamEvent =
   | { piiParameters: Record<string, string>; assistantMessageId: string; jobId: string; requestId: string }
   | { w: string[] }
   | { complete: true; limitReached?: boolean; geminiMetadata?: any }
-  | { error: { code: string; message: string } }
-  | ToolCallEvent
-  | FileSearchEvent;
+  | { error: { code: string; message: string } };
 ```
 
 ---
@@ -1889,25 +1841,17 @@ export const CitationsDisplay: React.FC<CitationsDisplayProps> = ({
 ```typescript
 // In your NDJSON stream handler
 const handleStreamEvent = (event: StreamEvent) => {
-  if ("toolCall" in event) {
-    const { toolCall } = event;
-    
-    if (toolCall.status === "started") {
-      // Show "Searching the web..." indicator
-      setSearching(true);
-      setSearchQuery(toolCall.query || "");
-    } else if (toolCall.status === "completed") {
-      setSearching(false);
-      if (toolCall.results) {
-        setCitations(toolCall.results);
-      }
-    } else if (toolCall.status === "error") {
-      setSearching(false);
-      setError("Web search failed");
-    }
+  if ("w" in event) {
+    appendWords(event.w);
+    return;
   }
-  
-  // ... handle other event types ...
+  if ("complete" in event) {
+    setStreaming(false);
+    return;
+  }
+  if ("error" in event) {
+    setError(event.error.message);
+  }
 };
 ```
 
@@ -2571,14 +2515,11 @@ export const StructuredQuery: React.FC<StructuredQueryProps> = ({
 **Response (NDJSON stream):**
 ```json
 {"piiParameters": {...}, "assistantMessageId": "uuid", "jobId": "uuid", "requestId": "uuid"}
-{"toolCall": {"type": "web_search", "status": "started", "query": "..."}}
-{"toolCall": {"type": "web_search", "status": "completed", "results": [...]}}
 {"w": ["word", "array"]}
-{"fileSearch": {"status": "found", "citations": [...]}}
 {"complete": true, "limitReached": false}
 ```
 
-### New File Endpoints
+### New File Endpoints (planned, not implemented)
 
 **`POST /files/upload`**
 ```

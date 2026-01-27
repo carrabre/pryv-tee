@@ -123,10 +123,10 @@ for await (const event of response) {
 }
 ```
 
-### xAI / Grok (Chat Completions API)
+### xAI / Grok (Responses API)
 - **Base URL**: `https://api.x.ai/v1` (configured per-model in `models.py`).
 - **Endpoints used**:
-  - `POST /chat/completions` via `OpenAI.chat.completions.create` and `.stream` for Grok chat responses when `provider == "xai"`.
+  - `POST /responses` via `OpenAI.responses.create` and `.stream` for Grok chat responses when `provider == "xai"`.
   - `POST /tokenize-text` for server-side token counting when calculating usage costs.
 - **Models**: `grok-4-1-fast-reasoning` – defined in `models.py` with per-model pricing and plan metadata.
 - **Streaming behaviour**: chunks are converted into word arrays before being sent to the client to support incremental billing and budget enforcement inside `stream_ai_response`.
@@ -144,7 +144,7 @@ for await (const event of response) {
 - **Endpoints used**:
   - Streaming via `models/{id}:streamGenerateContent?alt=sse&key=...` using server-side SSE in `stream_ai_response`.
   - Non-streaming via `models/{id}:generateContent`.
-- **Models**: `gemini-2.5-pro`, `gemini-2.5-flash` – defined in `models.py`.
+- **Models**: `gemini-3-pro-preview` – defined in `models.py` (legacy `gemini-2.5-*` ids are mapped).
 - **Grounding & URL Context**: when `tools` includes `web_search`, the server enables Google Search grounding. When `urls` are provided, the server hints Gemini's UrlContext tool.
 - **Metadata**: final NDJSON line may include `geminiMetadata` (grounding/url context/usage). It can also be fetched via `GET /prompt/metadata?requestId=...` shortly after the stream.
 
@@ -169,7 +169,7 @@ Notes:
 - Ensure spaCy model and OCR are available: `en_core_web_lg` for Presidio (spaCy), and Tesseract for OCR-based image redaction when enabled.
 - Image redaction applies to both `data:` and `https:` URLs; `https:` images are fetched server-side and converted to `data:` after redaction.
 - PDF redaction attempts text-layer redactions first; on failure, it rasterizes pages, redacts images, and rebuilds a PDF.
-- If a redaction step fails, the original media is passed through to avoid blocking requests.
+- If a redaction step fails, requests fail closed by default. Use `PII_IMAGE_FAIL_OPEN=1` only in controlled environments to allow pass-through.
 
 
 ## 🧪 Local Development

@@ -6,11 +6,20 @@ Requires server to be running.
 """
 import requests
 import base64
+import os
 from PIL import Image, ImageDraw, ImageFont
 from io import BytesIO
 import time
 
 BASE_URL = "http://localhost:5000"
+API_KEY = os.environ.get("PRYV_TEST_API_KEY")
+
+
+def _auth_headers():
+    headers = {"Content-Type": "application/json"}
+    if API_KEY:
+        headers["Authorization"] = f"Bearer {API_KEY}"
+    return headers
 
 def create_test_image_with_pii():
     """Create a simple test image with PII."""
@@ -66,7 +75,7 @@ def test_data_url():
         response = requests.post(
             f"{BASE_URL}/prompt",
             json=payload,
-            headers={"Content-Type": "application/json"},
+            headers=_auth_headers(),
             stream=True,
             timeout=30
         )
@@ -141,7 +150,7 @@ def test_all_providers():
             response = requests.post(
                 f"{BASE_URL}/prompt",
                 json=payload,
-                headers={"Content-Type": "application/json"},
+                headers=_auth_headers(),
                 stream=True,
                 timeout=30
             )
@@ -175,7 +184,7 @@ def test_all_providers():
         legacy_response = requests.post(
             f"{BASE_URL}/prompt",
             json=legacy_payload,
-            headers={"Content-Type": "application/json"},
+            headers=_auth_headers(),
             stream=True,
             timeout=30
         )

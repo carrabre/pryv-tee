@@ -5,7 +5,7 @@
 The server provides **flexible PII redaction control** for all content sent through the `/prompt` endpoint. You can:
 - ✅ **Toggle redaction on/off** for text, PDFs, and images independently
 - ✅ **Choose specific PII types** to redact (emails, SSNs, phones, etc.)
-- ✅ **Use defaults** - automatic redaction of all PII types (14 entity types)
+- ✅ **Use defaults** - automatic redaction of all PII types (24 entity types)
 
 **Default Behavior**: If no parameters are provided, all PII is automatically redacted from text, images, and PDFs.
 
@@ -48,37 +48,43 @@ Specify exactly which PII entity types to redact:
 }
 ```
 
-**Default PII Entity Types** (16 enabled by default):
+**Default PII Entity Types** (24 enabled by default):
 
-### Financial (5)
+### Financial & Transaction (7)
 - `CREDIT_CARD` - Credit card numbers
-- `CRYPTO` - Cryptocurrency wallet addresses
-- `EMAIL_ADDRESS` - Email addresses
-- `IBAN_CODE` - International bank account numbers
+- `CREDIT_CARD_LAST4` - Masked/last-4 card patterns
 - `US_BANK_NUMBER` - US bank account numbers
+- `IBAN_CODE` - International bank account numbers
+- `CRYPTO` - Cryptocurrency wallet addresses
+- `RECEIPT_NUMBER` - Receipt/invoice/confirmation numbers
+- `US_EIN` - US employer identification numbers
 
-### Personal IDs (5)
+### Personal Identifiers (9)
+- `EMAIL_ADDRESS` - Email addresses
 - `PHONE_NUMBER` - Phone numbers (all formats)
 - `US_SSN` - Social Security Numbers
 - `US_ITIN` - Individual Taxpayer IDs
 - `US_PASSPORT` - Passport numbers
 - `US_DRIVER_LICENSE` - Driver licenses
-
-### Medical/Government (3)
-- `MEDICAL_LICENSE` - Medical licenses
 - `UK_NHS` - UK NHS numbers
 - `UK_NINO` - UK National Insurance
+- `MEDICAL_LICENSE` - Medical licenses
 
-### Location & Other (3)
-- `IP_ADDRESS` - IP addresses
+### People, Location, Time (8)
+- `PERSON` - Names
+- `ADDRESS` - Street addresses / PO boxes
 - `LOCATION` - Geographic locations
+- `IP_ADDRESS` - IP addresses
+- `URL` - Web URLs
+- `DATE_TIME` - Date/time mentions
+- `DATE` - Date-only mentions
 - `NRP` - Nationality/religion/politics
 
-**Additional Available Entities** (23+ optional):
+**Additional Available Entities** (optional):
 
 You can also request these via `piiEntities` even though they're not in the default list:
 
-- **Common**: `PERSON`, `DATE_TIME`, `URL`
+- **Common**: `PERSON`, `DATE_TIME`, `URL` (already included by default)
 - **Spain**: `ES_NIF`, `ES_NIE`
 - **Italy**: `IT_FISCAL_CODE`, `IT_DRIVER_LICENSE`, `IT_VAT_CODE`, `IT_PASSPORT`, `IT_IDENTITY_CARD`
 - **Poland**: `PL_PESEL`

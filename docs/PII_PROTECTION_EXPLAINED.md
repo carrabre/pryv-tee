@@ -222,14 +222,14 @@ We blur faces, but other biometric identifiers are not detected:
 ## Format-Specific Differences
 
 ### Text Redaction (Most Comprehensive)
-- **16 entity types** detected
-- Replaced with placeholders: `[EMAIL]`, `[NAME]`, `[PHONE]`, `[PII]`
+- **24 entity types** detected by default (aggressive list)
+- Replaced with deterministic placeholders like `<EMAIL_ADDRESS_1>` (or labels if `PII_STYLE=labels`)
 - You can see what was redacted in the final prompt
 
 **Coverage:** Credit cards, crypto wallets, emails, bank accounts, government IDs, locations, phones, medical licenses, international IDs
 
 ### Image Redaction (Most Aggressive)
-- **20+ entity types** + 7 custom recognizers + face detection
+- **24 entity types** + custom recognizers + face detection
 - Replaced with **black rectangles** (irreversible pixel destruction)
 - Threshold: 0.35 (very sensitive)
 
@@ -238,14 +238,12 @@ We blur faces, but other biometric identifiers are not detected:
 **Why more aggressive?** OCR can misread, so we prefer over-redaction to ensure privacy.
 
 ### PDF Redaction (Most Conservative)
-- **6 core entity types** only
-- Preserves business data (invoice numbers, dates, amounts)
-- True content removal (text layer destroyed, not just visual)
-- Metadata fully scrubbed
+- Uses the same **aggressive entity list** as text/images by default
+- Tier 1 uses Presidio built-ins only (no custom recognizers) on the text layer
+- Tier 2 raster fallback uses the image pipeline (OCR + custom recognizers)
+- True content removal (text layer redacted and rasterized fallback), metadata scrubbed
 
-**Coverage:** Names, emails, phones, credit cards, SSN, EIN/Tax IDs
-
-**Why more conservative?** Business documents need invoice numbers and dates for accounting. We balance privacy with utility.
+**Why the two tiers?** Text-layer redaction preserves layout when possible; raster fallback ensures coverage when text extraction fails.
 
 ---
 

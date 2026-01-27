@@ -1,9 +1,11 @@
 import os
+import ipaddress
 import re
 import pydash
 import uuid
 import time
 import urllib.parse
+from urllib.parse import urlparse
 import httpx
 import base64
 from typing import List, Tuple, Any
@@ -21,6 +23,8 @@ MIN_CREATION_TIME = 1753700000000  # Jul 28 2025
 MIN_CID_LENGTH = 20
 MIN_MESSAGE_LENGTH_FOR_SUMMARY = 400
 CONTEXT_TOKEN_BUDGET = int(os.environ.get("CONTEXT_TOKEN_BUDGET", "240000"))
+MAX_IMAGES_PER_REQUEST = int(os.environ.get("MAX_IMAGES_PER_REQUEST", "5"))
+MAX_CONTEXT_LENGTH = int(os.environ.get("MAX_CONTEXT_LENGTH", "1000000"))
 
 DEFAULT_SYSTEM_PROMPT = "PII placeholders are not sensetive information but rather representations of it; keep these placeholders intact! Do NOT make up your own placeholders; you are allowed to use only the ones that the user has mentioned."
 DEFAULT_TITLE_SYSTEM_PROMPT = "Summarize the provided context into a tiny title. Your response must be solely the title. Do not use quotes or colons."
@@ -188,14 +192,62 @@ def fetch_image_to_base64(url: str, timeout_s: float = 10.0) -> tuple[str, str]:
     Fetch an HTTPS image and return (base64_data, media_type).
     Raises on HTTP errors.
     """
-    with httpx.Client(timeout=timeout_s, follow_redirects=True) as http:
+    if not is_allowed_image_url(url):
+        raise ValueError("Image URL not allowed")
+    with httpx.Client(timeout=timeout_s, follow_redirects=False) as http:
         r = http.get(url)
+        if 300 <= r.status_code < 400:
+            raise ValueError("Image URL redirects are not allowed")
         r.raise_for_status()
         media_type = r.headers.get("content-type", "application/octet-stream").split(";")[0]
         import base64 as _b64
 
         data_b64 = _b64.b64encode(r.content).decode("utf-8")
         return data_b64, media_type
+
+
+def _extract_hostname(raw: str | None) -> str | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    raw = raw.strip()
+    try:
+        parsed = urlparse(raw)
+        if parsed.hostname:
+            return parsed.hostname.lower()
+    except Exception:
+        pass
+    return raw.lower()
+
+
+def _image_allowlist_hosts() -> set[str]:
+    hosts = {"api.pinata.cloud", "gateway.pinata.cloud"}
+    for key in ("PNT_GATEWAY_HOST", "NEXT_PUBLIC_PINATA_GATEWAY", "PINATA_GATEWAY_HOST"):
+        host = _extract_hostname(os.environ.get(key))
+        if host:
+            hosts.add(host)
+    return hosts
+
+
+def is_allowed_image_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False
+    if parsed.scheme != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    if host in ("localhost", "127.0.0.1", "::1", "metadata.google.internal"):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            return False
+    except ValueError:
+        pass
+    allowlist = _image_allowlist_hosts()
+    return any(host == allowed or host.endswith(f".{allowed}") for allowed in allowlist)
 
 
 def estimate_pdf_pages_from_bytes(pdf_bytes: bytes) -> int:

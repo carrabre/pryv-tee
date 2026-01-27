@@ -213,7 +213,7 @@ Your implementation also supports web search for:
 ### Google Gemini
 - Uses `{"google_search": {}}` tool (REST API format)
 - Native Gemini web search with grounding
-- Enabled for `gemini-2.5-pro` and `gemini-2.5-flash`
+- Enabled for `gemini-3-pro-preview` (legacy `gemini-2.5-*` ids are mapped)
 - Supports multimodal inputs (text + images)
 
 ### xAI (Grok)

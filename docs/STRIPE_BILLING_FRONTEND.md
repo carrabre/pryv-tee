@@ -38,11 +38,13 @@ All of the variables above are documented in `docs/README.md#configuration--secr
 | `GET /stripe/prices` | Returns `{ prices: { tier: priceId } }` based on the env-configured plans. | none | 200 + map |
 | `GET /stripe/price-details` | Enrich UI with amount/currency/interval for each tier. | none | 200 + `{ prices: { tier: {...} } }` |
 | `POST /stripe/create-checkout-session` (alias `/api/subscribe`) | Creates a subscription Checkout session and stores `user_id` metadata. | JSON `{ userId, priceId? , tier?, successRedirect?, cancelRedirect? }` | 200 + `{ sessionId, url }` |
-| `POST /stripe/create-portal-session` | Generates a Stripe Billing Portal link for an existing customer. | JSON `{ userId?, subscriptionId?, returnUrl? }` | 200 + `{ url }` |
-| `GET /subscription-status?userId=...` | Indicates whether the user currently has an active subscription. | `userId` query param | 200 + `{ has_subscription, status, tier }` |
-| `GET /subscription-details?userId=...` | Fetches the full Stripe subscription payload (server-to-server). | `userId` query param | Stripe JSON |
+| `POST /stripe/create-portal-session` | Generates a Stripe Billing Portal link for an existing customer. | JSON `{ userId?, subscriptionId?, returnUrl? }` + wallet auth (or API key) | 200 + `{ url }` |
+| `GET /subscription-status?userId=...` | Indicates whether the user currently has an active subscription. | `userId` query param + wallet auth (or API key) | 200 + `{ has_subscription, status, tier }` |
+| `GET /subscription-details?userId=...` | Fetches the full Stripe subscription payload (server-to-server). | `userId` query param + wallet auth (or API key) | Stripe JSON |
 
 > Tip: hit `http://localhost:8000/stripe-test` in DEBUG mode to see each endpoint wired together in plain JavaScript before porting to your TypeScript UI.
+>
+> Note: wallet auth requires `walletAddress`, `message`, and `signature` (anti-replay). In local dev, `LOCAL_DEV_AUTH_BYPASS=1` can bypass signature checks for loopback requests.
 
 ## TypeScript helper module
 

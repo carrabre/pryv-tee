@@ -2,16 +2,33 @@ services:
   caddy-server:
     image: aniket711/dns_caddy_service:arm64
     init: true
-    network_mode: host
     restart: unless-stopped
     env_file: "/init-params/.env.caddy"
     volumes:
       - /app/ecdsa.sec:/app/ecdsa.sec
       - /init-params/Caddyfile:/etc/caddy/caddy_config/Caddyfile
+    ports:
+      - "80:80"
+      - "443:443"
+    networks:
+      - pryv_net
 
   pryv-server:
     image: acfinc/pryv-tee:arm64
     pull_policy: always
-    network_mode: host
     restart: unless-stopped
     env_file: "/init-params/.env"
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/tmp
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "5000:5000"
+    networks:
+      - pryv_net
+
+networks:
+  pryv_net:
+    driver: bridge

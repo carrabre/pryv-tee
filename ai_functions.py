@@ -1297,6 +1297,7 @@ def get_ai_response(
     tools: list[dict] | None = None,
 ):
     model = models[model_id]
+    response_text = ""
 
     # Use secure OpenAI client that implements network hardening playbook
     ai = create_secure_openai_client(
@@ -1473,9 +1474,23 @@ def get_ai_response(
         except Exception:
             converted_msgs = list(messages)
 
+        # Ensure system prompt + context are present (match streaming path)
+        msgs = [{"role": "system", "content": SYSTEM_PROMPT}]
+        for m in converted_msgs:
+            if not isinstance(m, dict):
+                continue
+            role = m.get("role")
+            if role == "assistant":
+                msgs.append(m)
+            elif role == "system":
+                # Keep most recent system message as context
+                msgs[0] = m
+            else:
+                msgs.append(m)
+
         create_kwargs = {
             "model": model["id"],
-            "input": converted_msgs,
+            "input": msgs,
         }
         tools_payload = None
         try:
@@ -1549,6 +1564,70 @@ def get_ai_response(
                 dbg("gemini_nonstream_end", {"status": res.status_code, "text_len": len(response_text)})
             except Exception:
                 pass
+        except Exception:
+            response_text = ""
+    elif model["provider"] == "anthropic":
+        # Anthropic non-streaming (Messages API)
+        content_blocks: list[dict] = []
+        if isinstance(messages, list):
+            context_text = None
+            for m in messages:
+                if not isinstance(m, dict):
+                    continue
+                if m.get("role") == "assistant" and isinstance(m.get("content"), str):
+                    context_text = m.get("content")
+            if context_text:
+                content_blocks.append({"type": "text", "text": context_text})
+        try:
+            # Reuse streaming conversion semantics for multimodal input
+            for m in messages:
+                if not isinstance(m, dict):
+                    continue
+                content = m.get("content")
+                if isinstance(content, list):
+                    for part in content:
+                        if not isinstance(part, dict):
+                            continue
+                        ptype = part.get("type")
+                        if ptype == "input_text":
+                            text_content = part.get("text", "")
+                            if text_content:
+                                content_blocks.append({"type": "text", "text": text_content})
+                        elif ptype == "input_image":
+                            image_url = part.get("image_url")
+                            url = image_url.get("url") if isinstance(image_url, dict) else image_url
+                            if isinstance(url, str) and url.startswith("data:"):
+                                b64, media_type = data_url_to_base64(url)
+                                if b64 and media_type:
+                                    content_blocks.append({
+                                        "type": "image",
+                                        "source": {"type": "base64", "media_type": media_type, "data": b64},
+                                    })
+                        elif ptype == "input_pdf":
+                            b64 = part.get("base64")
+                            if isinstance(b64, str) and b64:
+                                content_blocks.append({
+                                    "type": "document",
+                                    "source": {"type": "base64", "media_type": "application/pdf", "data": b64},
+                                })
+                elif isinstance(content, str):
+                    content_blocks.append({"type": "text", "text": content})
+        except Exception:
+            content_blocks = [{"type": "text", "text": ""}]
+
+        ai = create_secure_anthropic_client(api_key=model["api_key"])  # type: ignore[arg-type]
+        try:
+            resp = ai.messages.create(
+                model=model["id"],
+                max_tokens=1024,
+                messages=[{"role": "user", "content": content_blocks}],
+            )
+            try:
+                response_text = "".join(
+                    [blk.text for blk in (resp.content or []) if getattr(blk, "text", None)]
+                )
+            except Exception:
+                response_text = ""
         except Exception:
             response_text = ""
 

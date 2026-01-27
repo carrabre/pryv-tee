@@ -37,7 +37,7 @@ python -c "import cv2; print('✓ OpenCV OK')"
 
 #### Test 1: Basic Functionality ⭐ START HERE
 ```bash
-python test_basic_redaction.py
+python tests/test_basic_redaction.py
 ```
 **What it does**: Creates a test image with PII, redacts it, and saves both versions  
 **Output**: `test_original.png` and `test_redacted.png`  
@@ -48,7 +48,7 @@ python test_basic_redaction.py
 
 #### Test 2: Visual Comparison
 ```bash
-python test_visual_comparison.py
+python tests/test_visual_comparison.py
 ```
 **What it does**: Creates comprehensive side-by-side comparison  
 **Output**: `visual_test_comparison.png`  
@@ -59,7 +59,7 @@ python test_visual_comparison.py
 
 #### Test 3: Performance Check
 ```bash
-python test_performance.py
+python tests/test_performance.py
 ```
 **What it does**: Measures redaction speed (5 iterations)  
 **Output**: Console timing stats  
@@ -74,7 +74,7 @@ python test_performance.py
 python run_local.py
 
 # In another terminal, run the test:
-python test_api_integration.py
+python tests/test_api_integration.py
 ```
 **What it does**: Tests redaction through the actual /prompt endpoint  
 **Output**: Console results for all 4 AI providers  

@@ -778,8 +778,8 @@ def verify_notification_secret(provided_secret: str) -> bool:
         True if valid, False otherwise
     """
     if not APPLE_IAP_NOTIFICATION_SECRET:
-        dbg_apple("⚠️ APPLE_IAP_NOTIFICATION_SECRET not configured, skipping verification")
-        return True
+        dbg_apple("❌ APPLE_IAP_NOTIFICATION_SECRET not configured")
+        return False
     
     return provided_secret == APPLE_IAP_NOTIFICATION_SECRET
 
@@ -812,11 +812,8 @@ def decode_notification_payload(signed_payload: str) -> dict:
         return payload
     except ValueError as e:
         dbg_apple(f"⚠️ Notification verification failed for Sandbox: {e}")
-    
-    # Fallback to unsafe decode if both environments fail
-    dbg_apple("⚠️ Notification verification failed for both environments, using unsafe decode")
-    payload = decode_jws_payload_unsafe(signed_payload)
-    return payload
+
+    raise ValueError("Notification verification failed for Production and Sandbox")
 
 
 # -----------------------------------------------------------------------------
