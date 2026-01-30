@@ -7,7 +7,7 @@
         Strict-Transport-Security "max-age=31536000; includeSubDomains"
         X-Content-Type-Options "nosniff"
         X-Frame-Options "DENY"
-        Content-Security-Policy "default-src 'self'"
+        Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'"
     }
     reverse_proxy 0.0.0.0:{$AUTODNS_REVERSE_PROXY_PORT}
 }
