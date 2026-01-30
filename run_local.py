@@ -6,8 +6,8 @@ Local development server for testing Stripe subscriptions
 import os
 import socket
 
-# Start in debug mode for local development
-os.environ["FLASK_DEBUG"] = "1"
+# Default to non-debug unless explicitly enabled.
+os.environ.setdefault("FLASK_DEBUG", "0")
 
 from dotenv import load_dotenv
 
@@ -55,5 +55,6 @@ if __name__ == "__main__":
     if port != base_port:
         print(f"Port {base_port} is busy; using {port} instead")
 
-    # Enable Flask debugger; keep reloader off to avoid restarts on file changes
-    app.run(host=host, port=port, debug=True, use_reloader=False)
+    # Enable Flask debugger only when FLASK_DEBUG=1; keep reloader off.
+    debug_enabled = os.environ.get("FLASK_DEBUG") == "1"
+    app.run(host=host, port=port, debug=debug_enabled, use_reloader=False)

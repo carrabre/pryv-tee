@@ -1300,6 +1300,14 @@ def create_app():
             signature=signature,
             expected_action="user_hash",
         )
+        if not res.ok and res.code == "ACTION_MISMATCH":
+            # Backwards-compat: older clients used action=user_read for /user-hash
+            res = verify_wallet_auth_message(
+                wallet_address=wallet_address,
+                message=message,
+                signature=signature,
+                expected_action="user_read",
+            )
         if not res.ok:
             allow_legacy = DEBUG or os.environ.get("ALLOW_LEGACY_USER_HASH", "0") == "1"
             legacy_prefix = "Retrieve My User Hash"
@@ -3967,7 +3975,10 @@ def create_app():
                 if not DEBUG:
                     return
                 line = f"{int(time.time()*1000)},{uid},{status_obj.get('has_subscription')},{status_obj.get('status')}\n"
-                with open("subscription_status.log", "a") as f:
+                log_path = os.environ.get(
+                    "SUBSCRIPTION_STATUS_LOG_PATH", "subscription_status.log"
+                )
+                with open(log_path, "a") as f:
                     f.write(line)
             except Exception as e:
                 dbg_stripe(f"⚠️ Failed to write status log: {e}")

@@ -1,5 +1,7 @@
 FROM python:3.11-slim-bullseye
 WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
 
 # Install essential build tools so dependencies like NumPy can compile if wheels are unavailable,
 # and add Tesseract OCR which the app requires at startup.
