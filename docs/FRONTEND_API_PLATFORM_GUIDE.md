@@ -94,6 +94,19 @@ Recommended frontend configuration:
 - **Preview cost**: `/v1/pii/preview` charges `$0.05` = `50_000` microusd per call.
 - **Pricing**: debits for `/v1/chat/completions` are calculated from model prices (USD per 1M tokens) with a margin multiplier (default 1.25).
 
+### Model availability (dynamic)
+- **Always call `GET /v1/models`** and treat it as the source of truth.
+- Providers can return **`429`** even when your key is valid (for example Gemini provider rate limits).
+- UI should surface a clear “provider rate limit” message and allow retry with backoff.
+
+Current model catalog example:
+- `gpt-5.1`
+- `gpt-5.2`
+- `grok-4-1-fast-reasoning`
+- `claude-sonnet-4-5`
+- `claude-opus-4-5`
+- `gemini-3-pro-preview`
+
 ---
 
 ## Base URLs and configuration (frontend)
@@ -272,6 +285,7 @@ Common error codes:
 - `invalid_model`, `invalid_params`
 - `insufficient_credits`
 - `rate_limit_exceeded_rpm`, `rate_limit_exceeded_tpm`
+- `rate_limit` (provider limit, for example Gemini)
 - `internal_error`, `billing_error`
 
 #### Wallet-auth (`/api/v1/*`) auth + errors
@@ -306,6 +320,7 @@ Response:
 Errors:
 - `401` auth errors (`missing_api_key`, `invalid_api_key`, `inactive_api_key`)
 - `429` rate limit (`rate_limit_exceeded_rpm` or `rate_limit_exceeded_tpm`)
+- `429` provider rate limit (`rate_limit`)
 
 #### GET /v1/models/{model_id}
 Path params:
@@ -377,6 +392,7 @@ Errors:
 - `401` auth errors
 - `402` `insufficient_credits`
 - `429` rate limit (`rate_limit_exceeded_rpm`, `rate_limit_exceeded_tpm`)
+- `429` provider limit (`rate_limit`, for example Gemini)
 - `500` `billing_error` or `internal_error`
 
 Example error:
@@ -414,6 +430,7 @@ Errors:
 - `401` auth errors
 - `402` `insufficient_credits`
 - `429` rate limit
+- `429` provider limit (`rate_limit`)
 - `500` `billing_error`
 
 ### Management + Billing API (Wallet auth)
@@ -862,6 +879,7 @@ Stripe redirect pages (browser):
 - `403`: wallet auth failures (`ACTION_MISMATCH`, `NONCE_REPLAY`, `SIGNATURE_INVALID`, etc.)
 - `402`: `insufficient_credits`
 - `429`: rate limit exceeded (`rate_limit_exceeded_rpm`, `rate_limit_exceeded_tpm`)
+- `429`: provider rate limit (`rate_limit`, for example Gemini)
 - `400`: invalid params (`invalid_model`, `invalid_params`, etc.)
 - `500`: server error (`internal_error`, `billing_error`)
 
@@ -1113,6 +1131,7 @@ When you get `429`:
 - Show remaining limits using headers:
   - `X-RateLimit-Limit-RPM`, `X-RateLimit-Remaining-RPM`, `X-RateLimit-Reset-RPM`
   - `X-RateLimit-Limit-TPM`, `X-RateLimit-Remaining-TPM`, `X-RateLimit-Reset-TPM`
+- If the error code is `rate_limit`, treat it as a provider limit and show “Provider is rate limiting this model.”
 
 #### TypeScript: 429 handling (recommended)
 
@@ -1176,6 +1195,8 @@ All user-facing strings (errors, warnings, tooltips) must be localizable.
 - `429` with `Retry-After`
   - Show wait time
   - Auto-retry button after timer
+- `429` with code `rate_limit`
+  - Show “Provider rate limit reached” and offer retry
 
 ---
 

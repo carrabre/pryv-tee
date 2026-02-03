@@ -340,15 +340,16 @@ def stream_ai_response(
     buffer = ""
     # Smaller buffer to flush words more frequently and avoid idle periods.
     try:
-        min_buffer_length_for_manip = max(1, int(os.environ.get("STREAM_MIN_BUFFER_CHARS", "16")))
+        # Default to minimal buffering for fastest perceived streaming.
+        min_buffer_length_for_manip = max(1, int(os.environ.get("STREAM_MIN_BUFFER_CHARS", "1")))
     except Exception:
-        min_buffer_length_for_manip = 16
+        min_buffer_length_for_manip = 1
     try:
-        stream_flush_ms = max(0, int(os.environ.get("STREAM_FLUSH_MS", "25")))
+        stream_flush_ms = max(0, int(os.environ.get("STREAM_FLUSH_MS", "0")))
         if stream_flush_ms > 100:
             stream_flush_ms = 100
     except Exception:
-        stream_flush_ms = 25
+        stream_flush_ms = 0
     try:
         eager_first_chunk = os.environ.get("STREAM_EAGER_FIRST_CHUNK", "1") == "1"
     except Exception:

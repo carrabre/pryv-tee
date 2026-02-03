@@ -82,7 +82,7 @@ Key env vars (high-level):
 - **Apple IAP** (optional): `APPLE_IAP_ENABLED=true`, `APPLE_APP_BUNDLE_ID`, `APPLE_IAP_KEY_ID`, `APPLE_IAP_ISSUER_ID`, `APPLE_IAP_PRIVATE_KEY`, `APPLE_IAP_NOTIFICATION_SECRET`
 - **Minting** (optional): `MINTING_ENABLED=true`, `RPC_URL`, `CHAIN_ID`, `SIGNER_PRIVATE_KEY`, `PRYV_TOKEN_ADDRESS`, `PRYV_BASIC_AMOUNT`, `PRYV_PRO_AMOUNT`, `BASIC_NFT_ADDRESS`, `BASIC_TOKEN_ID`, `PRO_NFT_ADDRESS`, `PRO_TOKEN_ID`
 
-### 4) Run
+### 4) Run (local dev)
 ```bash
 python run_local.py
 ```
@@ -90,6 +90,13 @@ python run_local.py
 Notes:
 - `run_local.py` defaults to **port 8000** (or uses `PORT`/`FLASK_RUN_PORT`), and will auto-pick a free port if needed.
 - The Docker/Gunicorn configuration (see `Dockerfile`) binds to **port 5000**.
+
+### 5) Run (local production-like Docker)
+This mirrors production behavior (read-only FS, Gunicorn) without Caddy:
+
+```bash
+docker compose -f docker-compose.local-prod.yml up --build
+```
 
 ---
 
@@ -321,6 +328,15 @@ python tests/test_api_integration.py
 - `docker-compose.yml` runs:
   - `caddy-server` (reverse proxy)
   - `pryv-server` (this backend)
+- The TEE deployment expects the Caddy config and env files to be injected via init params:
+  - `Caddyfile`
+  - `.env.caddy`
+  - `.env`
+
+### Oyster CVM deploy command
+```bash
+oyster-cvm deploy --instance-type r6g.2xlarge --wallet-private-key <privateKey> --duration-in-minutes 60 --docker-compose docker-compose.yml --init-params "Caddyfile:0:0:file:./Caddyfile" --init-params ".env.caddy:0:0:file:./.env.caddy" --init-params ".env:1:1:file:./.env" --init-params "subdomain_no:1:0:utf8:47"
+```
 
 See existing docs for deeper deployment guidance:
 - `docs/MARLIN_DEPLOYMENT.md`
