@@ -8,6 +8,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         build-essential gcc g++ \
+        ffmpeg \
         tesseract-ocr \
         # Runtime libs commonly required by opencv-python on slim images
         libgl1 \
