@@ -387,7 +387,7 @@
   ---|---|---|---|---
   userId | string | required | Hashed user ID or wallet address | min length 10
   chatId | string | required | Chat identifier | min length 10
-  modelId | string | required | Model identifier | gpt-5.1, gpt-5.2, grok-4-1-fast-reasoning, claude-sonnet-4-5, claude-opus-4-5, gemini-3-pro-preview; legacy: gemini-2.5-pro, gemini-2.5-flash (mapped to gemini-3-pro-preview)
+  modelId | string | required | Model identifier | gpt-5.1, gpt-5.2, grok-4-1-fast-reasoning, claude-sonnet-4-5, claude-opus-4-5, claude-opus-4-6, gemini-3-pro-preview; legacy: gemini-2.5-pro, gemini-2.5-flash (mapped to gemini-3-pro-preview)
   message | PromptMessage | required | Message to send | See PromptMessage
   context | string | optional | Prior context string | Not specified in input
   tools | array | optional | Tool list (strings or PromptTool objects) | Not specified in input
@@ -424,7 +424,7 @@
   ---|---|---|---|---
   userId | string | required | Hashed user ID or wallet address | min length 10
   chatId | string | required | Chat identifier | min length 10
-  modelId | string | required | Model identifier | gpt-5.1, gpt-5.2, grok-4-1-fast-reasoning, claude-sonnet-4-5, claude-opus-4-5, gemini-3-pro-preview; legacy: gemini-2.5-pro, gemini-2.5-flash
+  modelId | string | required | Model identifier | gpt-5.1, gpt-5.2, grok-4-1-fast-reasoning, claude-sonnet-4-5, claude-opus-4-5, claude-opus-4-6, gemini-3-pro-preview; legacy: gemini-2.5-pro, gemini-2.5-flash
   message | PromptMessage | required | Message to send | See PromptMessage
   context | string | optional | Prior context string | Not specified in input
   tools | array | optional | Tool list (strings or PromptTool objects) | Not specified in input

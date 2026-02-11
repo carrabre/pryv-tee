@@ -105,6 +105,7 @@ Current model catalog example:
 - `grok-4-1-fast-reasoning`
 - `claude-sonnet-4-5`
 - `claude-opus-4-5`
+- `claude-opus-4-6`
 - `gemini-3-pro-preview`
 
 ---
@@ -118,6 +119,8 @@ Recommended frontend env variables:
 
 In dev you can point at local Flask:
 - `NEXT_PUBLIC_API_BASE_URL=http://127.0.0.1:5001`
+
+**Production:** All client-side URLs (API base, analytics/ingest, etc.) must be HTTPS. Never use `http://127.0.0.1` or `http://localhost` in production; CSP (`connect-src`) will block them and cause console errors.
 
 ---
 

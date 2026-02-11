@@ -37,6 +37,7 @@ Secure Flask + Gunicorn application designed to run inside a Trusted Execution E
   - `FRONTEND_FIX_REQUIRED.md` – known frontend issues
 - **docs/** – quick start guides
   - `README.md` – this file
+  - `FRONTEND_CLAUDE_OPUS_4_6_INTEGRATION.md` – frontend updates required to add Claude Opus 4.6
   - `QUICK_START_WEB_SEARCH.md` – quick start for web search
   - `WEB_SEARCH_SETUP_COMPLETE.md` – web search setup completion guide
   - `GEMINI_3_OVERVIEW.md` – Gemini 3 model capabilities, APIs, and migration notes
@@ -135,7 +136,7 @@ for await (const event of response) {
 - **Base URL**: `https://api.anthropic.com`
 - **Endpoints used**:
   - Streaming via `Anthropic.messages.stream` for assistant replies in `stream_ai_response`.
-- **Models**: `claude-sonnet-4-5`, `claude-opus-4-5` – defined in `models.py` with pricing and web search support.
+- **Models**: `claude-sonnet-4-5`, `claude-opus-4-5`, `claude-opus-4-6` – defined in `models.py` with pricing and web search support.
 - **Vision**: the backend converts `images` into base64 blocks for Anthropic when using `data:` URLs or fetches `https:` images and encodes them server-side.
 - **Tools**: when `tools` includes `web_search`, the server maps it to Anthropic's `web_search_20250305` tool.
 

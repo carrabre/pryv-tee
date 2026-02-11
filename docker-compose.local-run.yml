@@ -1,0 +1,22 @@
+services:
+  pryv-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: pryv-tee:local-prod
+    restart: unless-stopped
+    env_file: ./.env
+    environment:
+      - FLASK_DEBUG=1
+      - DISABLE_DEBUG_LOGS=0
+      - SUBSCRIPTION_STATUS_LOG_PATH=/tmp/subscription_status.log
+      - MPLCONFIGDIR=/tmp/matplotlib
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/tmp
+    security_opt:
+      - no-new-privileges:true
+    command: ["gunicorn", "-w", "1", "--worker-class", "gthread", "--threads", "4", "--timeout", "300", "--graceful-timeout", "60", "--keep-alive", "75", "--max-requests", "1000", "--max-requests-jitter", "100", "--log-level", "debug", "--access-logfile", "-", "--error-logfile", "-", "-b", "0.0.0.0:5001", "wsgi:app"]
+    ports:
+      - "5001:5001"
