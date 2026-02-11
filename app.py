@@ -7159,14 +7159,24 @@ def create_app():
             "bluetooth=(), payment=(), document-domain=()"
         )
 
-        # Content Security Policy for additional protection
+        # Content Security Policy for additional protection.
+        # Production: strict connect-src (no http, no localhost) so client never
+        # connects to http://127.0.0.1 (e.g. ingest) and hits a CSP violation.
+        # Development: allow http://127.0.0.1 and http://localhost for local APIs.
+        connect_src = (
+            "'self' https://api.openai.com https://api.x.ai https://api.anthropic.com "
+            "https://generativelanguage.googleapis.com https://api.stripe.com "
+            "https://api.pinata.cloud https://uploads.pinata.cloud"
+        )
+        if DEBUG:
+            connect_src += " http://127.0.0.1 http://localhost"
         csp_policy = (
             "default-src 'self'; "
             "script-src 'self' 'unsafe-inline'; "
             "style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data: https:; "
             "font-src 'self'; "
-            "connect-src 'self' https://api.openai.com https://api.x.ai https://api.anthropic.com https://generativelanguage.googleapis.com https://api.stripe.com https://api.pinata.cloud https://uploads.pinata.cloud; "
+            f"connect-src {connect_src}; "
             "frame-ancestors 'none'; "
             "base-uri 'self'; "
             "form-action 'self'"

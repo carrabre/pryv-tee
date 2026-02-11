@@ -32,6 +32,7 @@ This guide explains how to pass images, PDFs, and trigger web search for each AI
 | `grok-4-1-fast-reasoning` | xAI | ✅ | ✅ | ✅ | PDFs accepted as base64 parts (`input_pdf`) |
 | `claude-sonnet-4-5` | Anthropic | ✅ | ✅ | ✅ | Native PDF support (best for PDFs) |
 | `claude-opus-4-5` | Anthropic | ✅ | ✅ | ✅ | Premium reasoning + native PDF support |
+| `claude-opus-4-6` | Anthropic | ✅ | ✅ | ✅ | Latest premium reasoning + native PDF support |
 | `gemini-3-pro-preview` | Google | ✅ | ✅ | ✅ | Supports URL grounding + advanced reasoning (see [Gemini 3 Guide](../GEMINI_3_OVERVIEW.md)) |
 
 Legacy model ids `gemini-2.5-pro` and `gemini-2.5-flash` are accepted and mapped to `gemini-3-pro-preview`.
@@ -587,7 +588,9 @@ const response = await fetch('/prompt', {
 
 | Model | Support | Method | Best For |
 |-------|---------|--------|----------|
-| `claude-sonnet-4-5` | ✅ **Native** | Inline base64 | **Recommended for PDFs** |
+| `claude-sonnet-4-5` | ✅ **Native** | Inline base64 | Recommended for PDFs |
+| `claude-opus-4-5` | ✅ **Native** | Inline base64 | Premium Claude PDF analysis |
+| `claude-opus-4-6` | ✅ **Native** | Inline base64 | Latest premium Claude PDF analysis |
 | `gemini-2.5-pro` | ✅ **Native** | Inline base64 | Full PDF analysis (15MB limit) |
 | `gemini-2.5-flash` | ✅ **Native** | Inline base64 | Fast PDF analysis (15MB limit) |
 | `gemini-3-pro-preview` | ✅ **Native** | Inline base64 | Advanced PDF reasoning (15MB limit) |
@@ -604,7 +607,7 @@ interface PDFRequest {
     role: "user";
     createdAt: number;
   };
-  modelId: "claude-sonnet-4-5" | "claude-opus-4-5" | "gemini-2.5-pro" | "gemini-2.5-flash" | "gemini-3-pro-preview" | "grok-4-1-fast-reasoning" | "gpt-5.1" | "gpt-5.2";
+  modelId: "claude-sonnet-4-5" | "claude-opus-4-5" | "claude-opus-4-6" | "gemini-2.5-pro" | "gemini-2.5-flash" | "gemini-3-pro-preview" | "grok-4-1-fast-reasoning" | "gpt-5.1" | "gpt-5.2";
   userId: string;
   chatId: string;
   pdfs?: Array<{
