@@ -4,6 +4,7 @@ import os
 import time
 import functools
 import random
+import copy
 
 from flask import current_app
 import time
@@ -33,6 +34,7 @@ from utils import (
     dbg_stripe,
     generate_uuid,
     now,
+    sanitize_for_logging,
 )
 from typing import Optional
 import threading
@@ -91,6 +93,39 @@ _api_account_cache = TTLCache(ttl_seconds=5, max_size=500)
 _api_ledger_cache = TTLCache(ttl_seconds=5, max_size=500)
 _api_keys_cache = TTLCache(ttl_seconds=10, max_size=500)
 _prompt_job_cache = TTLCache(ttl_seconds=3, max_size=1000)
+_chat_file_cache = TTLCache(ttl_seconds=15, max_size=1000)
+_chat_payload_cache = TTLCache(ttl_seconds=30, max_size=1000)
+_cid_download_link_cache = TTLCache(ttl_seconds=900, max_size=3000)
+_cid_json_cache = TTLCache(ttl_seconds=30, max_size=3000)
+_chat_inflight_events: dict[str, threading.Event] = {}
+_chat_inflight_lock = threading.Lock()
+
+
+def _deep_copy_json(value: any):
+    try:
+        return copy.deepcopy(value)
+    except Exception:
+        try:
+            return json.loads(json.dumps(value))
+        except Exception:
+            return value
+
+
+def _chat_file_cache_key(user_id: str, chat_id: str) -> str:
+    return f"chat_file:{user_id}:{chat_id}"
+
+
+def _chat_payload_cache_key(user_id: str, chat_id: str) -> str:
+    return f"chat_payload:{user_id}:{chat_id}"
+
+
+def _chat_inflight_key(user_id: str, chat_id: str) -> str:
+    return f"chat_inflight:{user_id}:{chat_id}"
+
+
+def _invalidate_chat_read_caches(user_id: str, chat_id: str):
+    _chat_file_cache.invalidate(_chat_file_cache_key(user_id, chat_id))
+    _chat_payload_cache.invalidate(_chat_payload_cache_key(user_id, chat_id))
 
 
 def _normalize_user_hash(user_id: str) -> str:
@@ -861,7 +896,7 @@ def save_chat(chat: Chat, user_id: str, chat_id: str, old_file_id: str = None):
     message_count = len(chat.get("messages", []))
     dbg(f"Replacing chat (has {message_count} messages) file on IPFS")
 
-    return replace_json(
+    result_file_id = replace_json(
         json_data=chat,
         form_data={
             "network": PNT_NETWORK,
@@ -871,6 +906,66 @@ def save_chat(chat: Chat, user_id: str, chat_id: str, old_file_id: str = None):
         },
         old_file_id=old_file_id,
     )
+    # Keep read caches coherent after writes.
+    _chat_file_cache.invalidate(_chat_file_cache_key(user_id, chat_id))
+    if isinstance(result_file_id, str) and result_file_id:
+        _chat_payload_cache.set(
+            _chat_payload_cache_key(user_id, chat_id),
+            {
+                "chat": _deep_copy_json(chat),
+                "file_id": result_file_id,
+            },
+        )
+    else:
+        _chat_payload_cache.invalidate(_chat_payload_cache_key(user_id, chat_id))
+
+    return result_file_id
+
+
+def get_chat_file(user_id: str, chat_id: str, bypass_cache: bool = False):
+    if (
+        not isinstance(user_id, str)
+        or not isinstance(chat_id, str)
+        or len(user_id) < MIN_USER_ID_LENGTH
+        or len(chat_id) < MIN_UUID_LENGTH
+    ):
+        raise ValueError("Invalid parameters.")
+
+    cache_key = _chat_file_cache_key(user_id, chat_id)
+    if not bypass_cache:
+        cached = _chat_file_cache.get(cache_key)
+        if cached is not None:
+            return cached if cached != "__NONE__" else None
+
+    res = pinata_httpx.get(
+        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+        params={
+            "group": current_app.config["PNT_CHATS_GROUP_ID"],
+            "keyvalues[user_id]": user_id,
+            "keyvalues[chat_id]": chat_id,
+            "order": "DESC",
+        },
+    )
+
+    files, error = safe_pinata_response(res, f"get_chat_file({user_id}, {chat_id})")
+    if error:
+        dbg(f"❌ get_chat_file error: {error}")
+        return None
+
+    dbg(f"💬 get_chat_file: Found {len(files)} files for user_id={user_id}, chat_id={chat_id}")
+
+    if len(files) == 0:
+        _chat_file_cache.set(cache_key, "__NONE__")
+        return None
+
+    if len(files) > 1:
+        dbg(
+            f"⚠️ Found more than 1 file for single chat ({len(files)} files); user_id={user_id}, chat_id={chat_id}"
+        )
+
+    file = files[0]
+    _chat_file_cache.set(cache_key, file)
+    return file
 
 
 def get_chat(user_id: str, chat_id: str) -> tuple[Chat, str | None]:
@@ -890,40 +985,72 @@ def get_chat(user_id: str, chat_id: str) -> tuple[Chat, str | None]:
             dbg("Pinata not configured; returning empty chat from get_chat")
             return ({"messages": [], "pii_parameters": {}}, None)
 
-    res = pinata_httpx.get(
-        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
-        params={
-            "group": current_app.config["PNT_CHATS_GROUP_ID"],
-            "keyvalues[user_id]": user_id,
-            "keyvalues[chat_id]": chat_id,
-            "order": "DESC",
-        },
-    )
-
-    # Use safe response parsing
-    files, error = safe_pinata_response(res, f"get_chat({user_id}, {chat_id})")
-    if error:
-        dbg(f"❌ get_chat error: {error}")
-        return ({"messages": [], "pii_parameters": {}}, None)
-    
-    dbg(f"💬 get_chat: Found {len(files)} files for user_id={user_id}, chat_id={chat_id}")
-
-    main_file_count = 1
-    if len(files) > main_file_count:
+    payload_cache_key = _chat_payload_cache_key(user_id, chat_id)
+    cached_payload = _chat_payload_cache.get(payload_cache_key)
+    if isinstance(cached_payload, dict) and isinstance(cached_payload.get("chat"), dict):
+        chat = _deep_copy_json(cached_payload["chat"])
+        file_id = cached_payload.get("file_id")
+        message_count = len(chat.get("messages", [])) if isinstance(chat, dict) else 0
         dbg(
-            f"⚠️ Found more than 1 file for single chat ({len(files)} files); user_id={user_id}, chat_id={chat_id}"
+            f"💬 get_chat: Payload cache hit with {message_count} messages for user_id={user_id}, chat_id={chat_id}"
         )
+        return (chat, file_id if isinstance(file_id, str) else None)
 
-    if len(files) < main_file_count:
-        dbg(f"📭 Did not find chat messages; user_id={user_id}, chat_id={chat_id}")
-        return ({"messages": [], "pii_parameters": {}}, None)
+    inflight_key = _chat_inflight_key(user_id, chat_id)
+    is_leader = False
+    wait_event: threading.Event | None = None
+    with _chat_inflight_lock:
+        existing_event = _chat_inflight_events.get(inflight_key)
+        if existing_event is None:
+            event = threading.Event()
+            _chat_inflight_events[inflight_key] = event
+            is_leader = True
+        else:
+            wait_event = existing_event
 
-    file = files[0]
-    chat: Chat = get_json_from_cid(file["cid"])
-    message_count = len(chat.get("messages", [])) if isinstance(chat, dict) else 0
-    dbg(f"💬 get_chat: Retrieved chat with {message_count} messages for user_id={user_id}, chat_id={chat_id}")
+    if (not is_leader) and wait_event is not None:
+        wait_event.wait(timeout=2.0)
+        cached_payload = _chat_payload_cache.get(payload_cache_key)
+        if isinstance(cached_payload, dict) and isinstance(cached_payload.get("chat"), dict):
+            chat = _deep_copy_json(cached_payload["chat"])
+            file_id = cached_payload.get("file_id")
+            message_count = len(chat.get("messages", [])) if isinstance(chat, dict) else 0
+            dbg(
+                f"💬 get_chat: Payload cache hit after wait with {message_count} messages for user_id={user_id}, chat_id={chat_id}"
+            )
+            return (chat, file_id if isinstance(file_id, str) else None)
 
-    return (chat, file["id"])
+    try:
+        file = get_chat_file(user_id, chat_id)
+        if not isinstance(file, dict):
+            dbg(f"📭 Did not find chat messages; user_id={user_id}, chat_id={chat_id}")
+            empty_chat = {"messages": [], "pii_parameters": {}}
+            _chat_payload_cache.set(
+                payload_cache_key,
+                {
+                    "chat": _deep_copy_json(empty_chat),
+                    "file_id": None,
+                },
+            )
+            return (empty_chat, None)
+
+        chat: Chat = get_json_from_cid(file["cid"])
+        message_count = len(chat.get("messages", [])) if isinstance(chat, dict) else 0
+        dbg(f"💬 get_chat: Retrieved chat with {message_count} messages for user_id={user_id}, chat_id={chat_id}")
+        _chat_payload_cache.set(
+            payload_cache_key,
+            {
+                "chat": _deep_copy_json(chat),
+                "file_id": file.get("id"),
+            },
+        )
+        return (chat, file.get("id"))
+    finally:
+        if is_leader:
+            with _chat_inflight_lock:
+                event = _chat_inflight_events.pop(inflight_key, None)
+                if event is not None:
+                    event.set()
 
 
 def delete_chat(user_id: str, chat_id: str):
@@ -938,6 +1065,7 @@ def delete_chat(user_id: str, chat_id: str):
     if not current_app.config.get("PNT_CHATS_GROUP_ID"):
         if not ensure_pinata_groups_initialized():
             dbg("Pinata not configured; skipping delete_chat")
+            _invalidate_chat_read_caches(user_id, chat_id)
             return
 
     # Get all files associated with chat
@@ -955,6 +1083,7 @@ def delete_chat(user_id: str, chat_id: str):
     files, error = safe_pinata_response(get_res, f"delete_chat({user_id}, {chat_id})")
     if error:
         dbg(f"❌ delete_chat error: {error}")
+        _invalidate_chat_read_caches(user_id, chat_id)
         return
 
     dbg(f"Found {len(files)} chat message files for deletion.")
@@ -964,6 +1093,8 @@ def delete_chat(user_id: str, chat_id: str):
         file_id = file["id"]
         res = pinata_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file_id}")
         dbg("File deletion", res.status_code)
+
+    _invalidate_chat_read_caches(user_id, chat_id)
 
 
 def update_chat_history(
@@ -1571,7 +1702,13 @@ def save_user_subscription(
                 # Preserve existing period start; if missing, initialize from period start when available
                 if not user.get("period_begin_time") and subscription_record.get("current_period_start"):
                     user["period_begin_time"] = subscription_record.get("current_period_start")  # type: ignore
-                dbg_stripe(f"Saving updated user (plan change, preserving usage)", user)
+                dbg_stripe(
+                    "Saving updated user (plan change, preserving usage)",
+                    {
+                        "tier": user.get("tier"),
+                        "has_period_begin_time": bool(user.get("period_begin_time")),
+                    },
+                )
 
                 save_user(user, user_hash, old_user_file_id)
             else:
@@ -1691,7 +1828,7 @@ def save_user_subscription(
             
         except Exception as e:
             dbg_stripe(f"❌ CRITICAL: Failed to save subscription to IPFS: {e}")
-            dbg_stripe(f"   User: {user_id[:16]}..., Subscription: {subscription_id}, Status: {status}")
+            dbg_stripe(f"   User: {user_id[:16]}..., Status: {status}")
             # Re-raise to let caller handle the error
             raise
         
@@ -1700,7 +1837,7 @@ def save_user_subscription(
 
 def get_user_subscription(user_id: str):
     """Get user's subscription from IPFS."""
-    dbg_stripe(f"🔍 get_user_subscription called with: {user_id}")
+    dbg_stripe(f"🔍 get_user_subscription called for user: {str(user_id)[:16]}...")
 
     if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
         dbg_stripe(f"❌ Invalid user_id in get_user_subscription")
@@ -1708,7 +1845,7 @@ def get_user_subscription(user_id: str):
 
     dbg_stripe(f"📁 Looking for subscription file...")
     file = get_user_subscription_file(user_id)
-    dbg_stripe(f"📁 get_user_subscription_file returned: {file}")
+    dbg_stripe(f"📁 get_user_subscription_file returned: {bool(file)}")
 
     if file is None:
         dbg_stripe(f"📭 No subscription file found")
@@ -1716,7 +1853,7 @@ def get_user_subscription(user_id: str):
 
     dbg_stripe(f"📋 Fetching JSON from CID: {file.get('cid')}")
     subscription_data = get_json_from_cid(file["cid"])
-    dbg_stripe(f"📋 Subscription data from IPFS: {subscription_data}")
+    dbg_stripe("📋 Subscription data loaded from IPFS")
     return subscription_data
 
 
@@ -1749,7 +1886,7 @@ def get_user_subscription_file(user_id: str, bypass_cache: bool = False):
     # Use safe response parsing
     files, error = safe_pinata_response(res, f"get_user_subscription_file({user_id})")
     if error:
-        dbg_stripe(f"❌ get_user_subscription_file error for {user_id}: {error}")
+        dbg_stripe(f"❌ get_user_subscription_file error for {str(user_id)[:16]}...: {error}")
         return None
 
     if len(files) == 0:
@@ -1794,7 +1931,7 @@ def check_user_has_active_subscription(user_id: str):
         raise ValueError("Invalid user_id")
 
     user_subscription = get_user_subscription(user_id)
-    dbg_stripe(f"📋 get_user_subscription returned: {user_subscription}")
+    dbg_stripe(f"📋 get_user_subscription returned: {bool(user_subscription)}")
 
     if not user_subscription:
         dbg_stripe(f"📭 No subscription found, returning false")
@@ -1897,7 +2034,7 @@ def check_user_has_active_subscription(user_id: str):
                 try:
                     from apple_iap import fetch_latest_apple_entitlement
                     
-                    dbg_stripe(f"🍎 Refreshing Apple subscription: {original_transaction_id}")
+                    dbg_stripe("🍎 Refreshing Apple subscription")
                     entitlement = fetch_latest_apple_entitlement(original_transaction_id, environment)
                     
                     if entitlement:
@@ -2004,7 +2141,16 @@ def check_user_has_active_subscription(user_id: str):
             "original_transaction_id": user_subscription.get("original_transaction_id"),
         }
 
-    dbg_stripe(f"✅ Final subscription check result: {result}")
+    dbg_stripe(
+        "✅ Final subscription check result",
+        {
+            "has_subscription": result.get("has_subscription"),
+            "status": result.get("status"),
+            "tier": result.get("tier"),
+            "provider": result.get("provider"),
+            "ui_state": result.get("ui_state"),
+        },
+    )
 
     # Keep user.tier aligned with subscription entitlement to avoid client mismatches
     _sync_user_tier_with_subscription(user_id, result)
@@ -2051,7 +2197,13 @@ def remove_user_subscription(user_id: str):
     user["spent_on_model"] = user_defaults["spent_on_model"]
     user["requests_by_model"] = user_defaults["requests_by_model"]
 
-    dbg_stripe("Saving updated user (stripping subscription)", user)
+    dbg_stripe(
+        "Saving updated user (stripping subscription)",
+        {
+            "tier": user.get("tier"),
+            "has_period_begin_time": bool(user.get("period_begin_time")),
+        },
+    )
     save_user(user, user_hash, old_user_file_id)
 
 
@@ -2510,20 +2662,20 @@ def elog_on_pinata(
     keyvalues: dict[str, str] = None,
 ):
     data = data or {}
-    data = data | {"endpoint": endpoint}
     keyvalues = keyvalues or {}
-    keyvalues = keyvalues | {"endpoint": endpoint}
+    safe_data = sanitize_for_logging(data | {"endpoint": endpoint})
+    safe_keyvalues = sanitize_for_logging(keyvalues | {"endpoint": endpoint})
     try:
         group_id = current_app.config.get("PNT_ERROR_LOGS")
         if not group_id:
-            dbg("Skipping elog_on_pinata: PNT_ERROR_LOGS not set", data)
+            dbg("Skipping elog_on_pinata: PNT_ERROR_LOGS not set", safe_data)
             return
         save_json(
-            data,
+            safe_data,
             form_data={
                 "network": PNT_NETWORK,
                 "group_id": group_id,
-                "keyvalues": json.dumps(keyvalues),
+                "keyvalues": json.dumps(safe_keyvalues),
                 "name": PNT_ERROR_LOG_FILE_NAME,
             },
         )
@@ -2706,17 +2858,32 @@ def create_file_access_link(cid: str, expires=1800):
 
 
 def get_json_from_cid(cid: str):
+    cached_json = _cid_json_cache.get(cid)
+    if cached_json is not None:
+        return _deep_copy_json(cached_json)
+
     t0 = time.time()
-    dl_url = create_file_access_link(cid)
+    dl_url = _cid_download_link_cache.get(cid)
+    if not isinstance(dl_url, str) or not dl_url:
+        dl_url = create_file_access_link(cid)
+        _cid_download_link_cache.set(cid, dl_url)
     t1 = time.time()
     res = pinata_httpx.get(dl_url)
+    if res.status_code in (401, 403):
+        # Signed links expire; refresh once and retry.
+        _cid_download_link_cache.invalidate(cid)
+        dl_url = create_file_access_link(cid)
+        _cid_download_link_cache.set(cid, dl_url)
+        res = pinata_httpx.get(dl_url)
     t2 = time.time()
     try:
         dbg("pinata.get_link_ms", int((t1 - t0) * 1000))
         dbg("pinata.get_json_ms", int((t2 - t1) * 1000))
     except Exception:
         pass
-    return res.json()
+    data = res.json()
+    _cid_json_cache.set(cid, _deep_copy_json(data))
+    return data
 
 
 def save_json(json_data: dict, form_data: dict):

@@ -285,14 +285,17 @@ def anonymize_prompt(prompt: str, entities: list[str] | None = None):
 GEMINI_METADATA_CACHE: dict[str, dict] = {}
 
 
-def set_gemini_metadata(request_id: str, data: dict):
+def set_gemini_metadata(request_id: str, data: dict, owner_user_id: str | None = None):
     try:
+        payload = dict(data or {})
+        if isinstance(owner_user_id, str) and owner_user_id:
+            payload["owner_user_id"] = owner_user_id
         GEMINI_METADATA_CACHE[request_id] = {
             "created": int(time.time() * 1000),
-            "data": data,
+            "data": payload,
         }
         try:
-            dbg("gemini_metadata_set", {"request_id": request_id, "keys": list(data.keys())})
+            dbg("gemini_metadata_set", {"request_id": request_id, "keys": list(payload.keys())})
         except Exception:
             pass
     except Exception:
@@ -328,6 +331,7 @@ def stream_ai_response(
     attachments: list[str] | None = None,
     urls: list[str] | None = None,
     request_id: str | None = None,
+    owner_user_id: str | None = None,
 ):
     model = models[model_id]
 
@@ -1081,7 +1085,7 @@ def stream_ai_response(
                     data["urlContextMetadata"] = url_meta
                 if usage_meta:
                     data["usageMetadata"] = usage_meta
-                set_gemini_metadata(request_id, data)
+                set_gemini_metadata(request_id, data, owner_user_id=owner_user_id)
         except Exception as e:
             try:
                 dbg("gemini_metadata_store_error", str(e))

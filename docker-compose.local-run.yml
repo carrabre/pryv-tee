@@ -7,7 +7,7 @@ services:
     restart: unless-stopped
     env_file: ./.env
     environment:
-      - FLASK_DEBUG=1
+      - FLASK_DEBUG=0
       - DISABLE_DEBUG_LOGS=0
       - SUBSCRIPTION_STATUS_LOG_PATH=/tmp/subscription_status.log
       - MPLCONFIGDIR=/tmp/matplotlib

@@ -36,6 +36,104 @@ SUMMARY_SYSTEM_PROMPT = os.environ.get(
     "SUMMARY_SYSTEM_PROMPT", DEFAULT_SUMMARY_SYSTEM_PROMPT
 )
 #
+_MAX_LOG_STRING_LENGTH = int(os.environ.get("MAX_LOG_STRING_LENGTH", "256"))
+_MAX_LOG_LIST_ITEMS = int(os.environ.get("MAX_LOG_LIST_ITEMS", "10"))
+_LOG_SENSITIVE_KEY_PARTS = (
+    "api_key",
+    "apikey",
+    "authorization",
+    "bearer",
+    "cookie",
+    "password",
+    "secret",
+    "signature",
+    "signed",
+    "token",
+    "wallet",
+    "private_key",
+    "seed",
+    "mnemonic",
+    "ssn",
+    "email",
+    "phone",
+    "address",
+    "subscription",
+    "customer",
+    "prompt",
+    "content",
+    "message",
+    "user_id",
+    "chat_id",
+    "request_id",
+)
+_ETH_ADDRESS_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
+_JWT_RE = re.compile(r"^[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}$")
+
+
+def _is_sensitive_log_key(key: str | None) -> bool:
+    if not isinstance(key, str) or not key:
+        return False
+    key_l = key.lower()
+    return any(part in key_l for part in _LOG_SENSITIVE_KEY_PARTS)
+
+
+def _mask_long_string(value: str) -> str:
+    if len(value) <= _MAX_LOG_STRING_LENGTH:
+        return value
+    return f"{value[:_MAX_LOG_STRING_LENGTH]}...[truncated]"
+
+
+def sanitize_for_logging(value: Any, parent_key: str | None = None, depth: int = 0) -> Any:
+    """Best-effort redaction for debug/error logging payloads."""
+    if depth > 6:
+        return "[TRUNCATED_DEPTH]"
+
+    if _is_sensitive_log_key(parent_key):
+        return "[REDACTED]"
+
+    if isinstance(value, dict):
+        sanitized = {}
+        for k, v in value.items():
+            sanitized[k] = sanitize_for_logging(v, str(k), depth + 1)
+        return sanitized
+
+    if isinstance(value, list):
+        limited = value[:_MAX_LOG_LIST_ITEMS]
+        sanitized_items = [sanitize_for_logging(v, parent_key, depth + 1) for v in limited]
+        if len(value) > _MAX_LOG_LIST_ITEMS:
+            sanitized_items.append(f"[TRUNCATED_{len(value) - _MAX_LOG_LIST_ITEMS}_ITEMS]")
+        return sanitized_items
+
+    if isinstance(value, tuple):
+        limited = value[:_MAX_LOG_LIST_ITEMS]
+        sanitized_items = [sanitize_for_logging(v, parent_key, depth + 1) for v in limited]
+        if len(value) > _MAX_LOG_LIST_ITEMS:
+            sanitized_items.append(f"[TRUNCATED_{len(value) - _MAX_LOG_LIST_ITEMS}_ITEMS]")
+        return tuple(sanitized_items)
+
+    if isinstance(value, str):
+        value_s = value.strip()
+        value_l = value_s.lower()
+        if value_l.startswith("bearer "):
+            return "Bearer [REDACTED]"
+        if _JWT_RE.match(value_s):
+            return "[REDACTED_JWT]"
+        if _ETH_ADDRESS_RE.match(value_s):
+            return f"{value_s[:6]}...{value_s[-4:]}"
+        return _mask_long_string(value_s)
+
+    return value
+
+
+def _debug_logger(*args, **kwargs):
+    sanitized = tuple(sanitize_for_logging(arg) for arg in args)
+    print("[DEBUG]", *sanitized, **kwargs)
+
+
+def _noop_logger(*args, **kwargs):
+    return None
+
+
 if DEBUG_LOGS_ENABLED:
     print(
         f"Using SYSTEM_PROMPT: {SYSTEM_PROMPT[:50]}[.....]{SYSTEM_PROMPT[-50:]}",
@@ -48,17 +146,9 @@ if DEBUG_LOGS_ENABLED:
     )
 
 
-dbg = (
-    (lambda *a, **k: print("[DEBUG]", *a, **k))
-    if DEBUG_LOGS_ENABLED
-    else (lambda *a, **k: None)
-)
+dbg = _debug_logger if DEBUG_LOGS_ENABLED else _noop_logger
 stripe_logs_enabled = DEBUG_LOGS_ENABLED and not DISABLE_STRIPE_LOGS
-dbg_stripe = (
-    (lambda *a, **k: print("[DEBUG]", *a, **k))
-    if stripe_logs_enabled
-    else (lambda *a, **k: None)
-)
+dbg_stripe = _debug_logger if stripe_logs_enabled else _noop_logger
 
 
 def now():
