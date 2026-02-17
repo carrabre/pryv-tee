@@ -12,6 +12,7 @@ import json
 import os
 import time
 import threading
+import hmac
 from dataclasses import dataclass
 from typing import Optional
 import jwt
@@ -53,8 +54,14 @@ APPLE_PUBLIC_KEYS_URL_PRODUCTION = "https://api.storekit.itunes.apple.com/inApps
 APPLE_PUBLIC_KEYS_URL_SANDBOX = "https://api.storekit-sandbox.itunes.apple.com/inApps/v1/keys"
 APPLE_PUBLIC_KEYS_URL_SIGNIN = "https://appleid.apple.com/auth/keys"  # For Sign in with Apple
 
-# Allow unsafe decode in sandbox mode (Xcode-signed transactions can't be verified server-side)
-APPLE_ALLOW_SANDBOX_UNSAFE = os.environ.get("APPLE_ALLOW_SANDBOX_UNSAFE", "true").lower() == "true"
+# Allow unsafe decode only in explicitly configured local sandbox testing.
+APPLE_ALLOW_SANDBOX_UNSAFE = (
+    os.environ.get(
+        "APPLE_IAP_ALLOW_UNSAFE_SANDBOX",
+        os.environ.get("APPLE_ALLOW_SANDBOX_UNSAFE", "false"),
+    ).lower()
+    == "true"
+)
 
 # Import product tier mapping from plans.py for consistency
 # Can also be referenced directly from plans.py: from plans import APPLE_PRODUCT_TIER_MAP
@@ -350,11 +357,19 @@ def verify_jws_and_decode(signed_transaction: str, allow_unsafe_fallback: bool =
     is_xcode_sandbox = kid == "Apple_Xcode_Key"
     if is_xcode_sandbox:
         dbg_apple("🧪 Detected Xcode sandbox transaction (Apple_Xcode_Key)")
-        if allow_unsafe_fallback or APPLE_ALLOW_SANDBOX_UNSAFE:
+        allow_local_sandbox_unsafe = (
+            environment == "Sandbox"
+            and (allow_unsafe_fallback or APPLE_ALLOW_SANDBOX_UNSAFE)
+            and os.environ.get("FLASK_DEBUG", "0") == "1"
+        )
+        if allow_local_sandbox_unsafe:
             dbg_apple("⚠️ Using unsafe decode for Xcode sandbox transaction")
             return decode_jws_payload_unsafe(signed_transaction)
         else:
-            raise ValueError("Xcode sandbox transactions cannot be verified server-side. Set APPLE_ALLOW_SANDBOX_UNSAFE=true for testing.")
+            raise ValueError(
+                "Xcode sandbox transactions cannot be verified server-side. "
+                "Unsafe decode is allowed only in FLASK_DEBUG=1 sandbox testing when APPLE_ALLOW_SANDBOX_UNSAFE=true."
+            )
     
     # Get Apple's public keys for the correct environment
     public_keys = _get_apple_public_keys(environment)
@@ -462,20 +477,23 @@ def normalize_from_signed_transaction(
     Raises:
         ValueError: If transaction is invalid or cannot be parsed
     """
-    # SECURITY: In production, always require strict JWS verification
-    # Sandbox can use unsafe decode for testing, but log a warning
-    allow_unsafe_sandbox = os.environ.get("APPLE_IAP_ALLOW_UNSAFE_SANDBOX", "false").lower() == "true"
-    
+    # SECURITY: strict verification by default. Unsafe sandbox mode is only allowed
+    # for explicit local testing.
+    allow_unsafe_sandbox = (
+        APPLE_ALLOW_SANDBOX_UNSAFE
+        and os.environ.get("FLASK_DEBUG", "0") == "1"
+        and environment == "Sandbox"
+    )
+
     try:
-        payload = verify_jws_and_decode(signed_transaction, environment=environment)
+        payload = verify_jws_and_decode(
+            signed_transaction,
+            allow_unsafe_fallback=allow_unsafe_sandbox,
+            environment=environment,
+        )
     except ValueError as e:
-        # Only allow unsafe decode in Sandbox when explicitly enabled
-        if environment == "Sandbox" and allow_unsafe_sandbox:
-            dbg_apple(f"⚠️ SECURITY WARNING: Falling back to unsafe decode for Sandbox (error: {e})")
-            payload = decode_jws_payload_unsafe(signed_transaction)
-        else:
-            dbg_apple(f"❌ JWS verification failed and unsafe fallback not allowed: {e}")
-            raise
+        dbg_apple(f"❌ JWS verification failed and unsafe fallback not allowed: {e}")
+        raise
     
     # SECURITY: Verify bundle ID matches our app
     transaction_bundle_id = payload.get("bundleId")
@@ -780,8 +798,9 @@ def verify_notification_secret(provided_secret: str) -> bool:
     if not APPLE_IAP_NOTIFICATION_SECRET:
         dbg_apple("❌ APPLE_IAP_NOTIFICATION_SECRET not configured")
         return False
-    
-    return provided_secret == APPLE_IAP_NOTIFICATION_SECRET
+    if not isinstance(provided_secret, str):
+        return False
+    return hmac.compare_digest(provided_secret, APPLE_IAP_NOTIFICATION_SECRET)
 
 
 def decode_notification_payload(signed_payload: str) -> dict:

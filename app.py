@@ -980,18 +980,20 @@ def _run_with_app_context(app, func, *args, **kwargs):
         return func(*args, **kwargs)
 
 
-ALLOWED_REDIRECT_PREFIXES = (
-    "pryvapp://",
-    "pryv://",
-    "com.pryv.xyz://",
-    "https://pryv.xyz",
-    "https://app.pryv.xyz",
-    "https://pryv.ai",
-    "https://app.pryv.ai",
-    "https://hostedapp.work",
-    "http://127.0.0.1",
-    "http://localhost",
-)
+ALLOWED_REDIRECT_APP_SCHEMES = {
+    "pryvapp",
+    "pryv",
+    "com.pryv.xyz",
+}
+ALLOWED_REDIRECT_HTTPS_HOSTS = {
+    "pryv.xyz",
+    "pryv.ai",
+    "hostedapp.work",
+}
+ALLOWED_REDIRECT_HTTP_LOOPBACK_HOSTS = {
+    "127.0.0.1",
+    "localhost",
+}
 
 DEFAULT_PORTAL_RETURN_URL = "https://pryv.xyz/manage"
 
@@ -1001,18 +1003,30 @@ def validate_redirect_url(url: str | None) -> bool:
     if not url or not isinstance(url, str):
         return False
 
-    if any(url.startswith(prefix) for prefix in ALLOWED_REDIRECT_PREFIXES):
-        return True
-
     try:
-        parsed = urlparse(url)
-        if parsed.scheme not in ("http", "https"):
+        parsed = urlparse(url.strip())
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower()
+        if not scheme:
             return False
-        host = parsed.hostname or ""
-        return any(
-            host == domain or host.endswith(f".{domain}")
-            for domain in ("pryv.xyz", "pryv.ai", "hostedapp.work")
-        )
+
+        # Custom app URI schemes (deep links).
+        if scheme in ALLOWED_REDIRECT_APP_SCHEMES:
+            return bool(parsed.netloc or parsed.path)
+
+        if scheme not in ("http", "https"):
+            return False
+
+        if not host:
+            return False
+        if parsed.username or parsed.password:
+            return False
+
+        if scheme == "http":
+            return host in ALLOWED_REDIRECT_HTTP_LOOPBACK_HOSTS
+
+        # https only: exact host or trusted subdomain.
+        return any(host == domain or host.endswith(f".{domain}") for domain in ALLOWED_REDIRECT_HTTPS_HOSTS)
     except Exception:
         return False
 
@@ -1123,14 +1137,16 @@ def _local_dev_auth_bypass(expected_user_id: str | None) -> str | None:
     """
     if not DEBUG:
         return None
-    if os.environ.get("LOCAL_DEV_AUTH_BYPASS", "1") != "1":
+    if os.environ.get("LOCAL_DEV_AUTH_BYPASS", "0") != "1":
         return None
     try:
-        forwarded = request.headers.get("X-Forwarded-For", "")
-        addr = forwarded.split(",")[0].strip() if forwarded else request.remote_addr
+        addr = request.remote_addr
     except Exception:
         addr = request.remote_addr
     if not _is_loopback_addr(addr):
+        return None
+    # Refuse bypass when proxy-forwarded headers are present.
+    if request.headers.get("X-Forwarded-For") or request.headers.get("X-Real-IP"):
         return None
     if request.headers.get("Authorization"):
         return None
@@ -1326,7 +1342,7 @@ def create_app():
 
         secret_env = STRIPE_WEBHOOK_SECRET or ""
         parts = [p.strip() for p in secret_env.split(",") if p and p.strip()]
-        enforce_verification = not DEBUG
+        enforce_verification = True
         dbg_stripe(
             "🔐 Stripe webhook startup config",
             {
@@ -2666,7 +2682,12 @@ def create_app():
                 dbg("prompt_validation_error", payload)
                 try:
                     # Ensure visibility even when DEBUG is off
-                    current_app.logger.error({"prompt_validation_error": payload})
+                    current_app.logger.error(
+                        "prompt_validation_error code=%s has_details=%s status=%s",
+                        code or "none",
+                        bool(isinstance(extra, dict) and extra),
+                        status,
+                    )
                 except Exception:
                     pass
             except Exception:
@@ -3318,7 +3339,8 @@ def create_app():
                         normalized_tools,
                         attachment_ids if isinstance(attachment_ids, list) else None,
                         urls,
-                        request_id,
+                        request_id=request_id,
+                        owner_user_id=user_id,
                     ):
                         cancel_requested, last_cancel_check_at = _prompt_job_cancel_requested(job_id, last_cancel_check_at)
                         if cancel_requested:
@@ -3921,6 +3943,13 @@ def create_app():
         request_id = request.args.get("requestId")
         if not isinstance(request_id, str) or not request_id:
             return {"error": "requestId is required"}, 400
+        caller_user_id_raw = request.args.get("userId")
+        if not isinstance(caller_user_id_raw, str) or not caller_user_id_raw:
+            return {"error": "userId is required"}, 400
+        caller_user_id = _normalize_user_id(caller_user_id_raw) or caller_user_id_raw
+        _, auth_err = _require_user_auth(caller_user_id, expected_action="prompt")
+        if auth_err is not None:
+            return auth_err
         try:
             dbg("prompt_metadata_fetch", {"request_id": request_id})
         except Exception:
@@ -3932,6 +3961,12 @@ def create_app():
             except Exception:
                 pass
             return {"error": "not found"}, 404
+        owner_user_id = data.get("ownerUserId") or data.get("owner_user_id")
+        if isinstance(owner_user_id, str) and owner_user_id and owner_user_id != caller_user_id:
+            return {"error": "not found"}, 404
+        data = dict(data)
+        data.pop("ownerUserId", None)
+        data.pop("owner_user_id", None)
         try:
             dbg("prompt_metadata_hit", {"request_id": request_id, "keys": list(data.keys())})
         except Exception:
@@ -3949,6 +3984,14 @@ def create_app():
         try:
             if not isinstance(job_id, str) or len(job_id) < MIN_UUID_LENGTH:
                 return {"error": "Invalid jobId"}, 400
+
+            caller_user_id_raw = request.args.get("userId")
+            if not isinstance(caller_user_id_raw, str) or not caller_user_id_raw:
+                return {"error": "userId is required"}, 400
+            caller_user_id = _normalize_user_id(caller_user_id_raw) or caller_user_id_raw
+            _, auth_err = _require_user_auth(caller_user_id, expected_action="prompt")
+            if auth_err is not None:
+                return auth_err
 
             (job, _job_file_id) = (None, None)
             try:
@@ -3975,20 +4018,9 @@ def create_app():
 
             # Privacy hardening: require caller to provide userId and require it to match.
             # This prevents leaking job metadata across users even if a jobId is guessed.
-            try:
-                caller_user_id = request.args.get("userId")
-                if not isinstance(caller_user_id, str) or not caller_user_id:
-                    return {"error": "userId is required"}, 400
-                # Normalize wallet inputs to stored hash format (same logic as /chat).
-                if caller_user_id.startswith("0x") and len(caller_user_id) == 42:
-                    caller_user_id = salt_wallet_address(caller_user_id.lower())
-                check_user_id = user_id
-                if isinstance(check_user_id, str) and check_user_id.startswith("0x") and len(check_user_id) == 42:
-                    check_user_id = salt_wallet_address(check_user_id.lower())
-                if not isinstance(check_user_id, str) or caller_user_id != check_user_id:
-                    return {"error": "Not found"}, 404
-            except Exception:
-                pass
+            check_user_id = _normalize_user_id(user_id) if isinstance(user_id, str) else None
+            if not isinstance(check_user_id, str) or caller_user_id != check_user_id:
+                return {"error": "Not found"}, 404
 
             status = (job or {}).get("status") or (mem or {}).get("status") or "unknown"
             created_at = (job or {}).get("createdAt") or (mem or {}).get("created_at")
@@ -4096,11 +4128,10 @@ def create_app():
         caller_user_id = request.args.get("userId")
         if not isinstance(caller_user_id, str) or not caller_user_id:
             return {"error": "userId is required"}, 400
-        try:
-            if caller_user_id.startswith("0x") and len(caller_user_id) == 42:
-                caller_user_id = salt_wallet_address(caller_user_id.lower())
-        except Exception:
-            pass
+        caller_user_id = _normalize_user_id(caller_user_id) or caller_user_id
+        _, auth_err = _require_user_auth(caller_user_id, expected_action="prompt")
+        if auth_err is not None:
+            return auth_err
         try:
             # Prefer durable lookup first
             (job, _fid) = get_prompt_job_by_request_id(request_id)
@@ -4108,12 +4139,7 @@ def create_app():
                 job_id = job.get("jobId") or job.get("job_id")
                 if isinstance(job_id, str) and job_id:
                     # Enforce user match before returning anything.
-                    juid = job.get("userId")
-                    try:
-                        if isinstance(juid, str) and juid.startswith("0x") and len(juid) == 42:
-                            juid = salt_wallet_address(juid.lower())
-                    except Exception:
-                        pass
+                    juid = _normalize_user_id(job.get("userId")) if isinstance(job.get("userId"), str) else None
                     if isinstance(juid, str) and juid and caller_user_id != juid:
                         return {"error": "Not found"}, 404
                     return get_job_status(job_id)
@@ -4240,6 +4266,44 @@ def create_app():
             chat_history = get_chat_history(user_id)
             chat_count = len(chat_history) if isinstance(chat_history, list) else 0
             dbg(f"📚 GET /chat-history returning {chat_count} chats for user_id={user_id}")
+            # Warm likely next chat reads in the background so click-to-open is faster.
+            try:
+                prefetch_limit = int(os.environ.get("CHAT_PREFETCH_ON_HISTORY_COUNT", "3"))
+            except Exception:
+                prefetch_limit = 3
+            if prefetch_limit > 0 and isinstance(chat_history, list):
+                ranked_chat_ids: list[tuple[int, str]] = []
+                for item in chat_history:
+                    if not isinstance(item, dict):
+                        continue
+                    cid = item.get("id")
+                    if not isinstance(cid, str) or not cid:
+                        continue
+                    ts = (
+                        item.get("updated_at")
+                        or item.get("updatedAt")
+                        or item.get("created_at")
+                        or item.get("createdAt")
+                        or 0
+                    )
+                    try:
+                        rank = int(ts)
+                    except Exception:
+                        rank = 0
+                    ranked_chat_ids.append((rank, cid))
+                if ranked_chat_ids:
+                    ranked_chat_ids.sort(key=lambda pair: pair[0], reverse=True)
+                    app_ref = current_app._get_current_object()
+                    _ensure_prompt_executors()
+                    if PROMPT_FETCH_EXECUTOR is not None:
+                        for _, cid in ranked_chat_ids[:prefetch_limit]:
+                            PROMPT_FETCH_EXECUTOR.submit(
+                                _run_with_app_context,
+                                app_ref,
+                                get_chat,
+                                user_id,
+                                cid,
+                            )
             resp = Response(
                 json.dumps(chat_history),
                 mimetype="application/json"
@@ -4355,19 +4419,22 @@ def create_app():
         normalized_user_id = _normalize_user_id(user_id)
         if normalized_user_id:
             user_id = normalized_user_id
-            dbg_stripe(f"🔍 Converted wallet to user_id: {user_id[:16]}...")
+            dbg_stripe("🔍 Converted wallet to user_id")
 
         _, auth_err = _require_user_auth(user_id, expected_action="subscription_status")
         if auth_err is not None:
             return auth_err
 
-        dbg_stripe(f"🔍 Subscription status check for: {user_id}")
+        dbg_stripe(f"🔍 Subscription status check for user: {user_id[:16]}...")
 
-        def log_status_line(uid: str, status_obj: dict):
+        def log_status_line(status_obj: dict):
             try:
                 if not DEBUG:
                     return
-                line = f"{int(time.time()*1000)},{uid},{status_obj.get('has_subscription')},{status_obj.get('status')}\n"
+                line = (
+                    f"{int(time.time()*1000)},{status_obj.get('has_subscription')},"
+                    f"{status_obj.get('status')},{status_obj.get('tier')}\n"
+                )
                 log_path = os.environ.get(
                     "SUBSCRIPTION_STATUS_LOG_PATH", "subscription_status.log"
                 )
@@ -4378,8 +4445,16 @@ def create_app():
 
         try:
             status = check_user_has_active_subscription(user_id)
-            dbg_stripe(f"✅ Status result: {status}")
-            log_status_line(user_id, status)
+            dbg_stripe(
+                "✅ Status result",
+                {
+                    "has_subscription": status.get("has_subscription"),
+                    "status": status.get("status"),
+                    "tier": status.get("tier"),
+                    "provider": status.get("provider"),
+                },
+            )
+            log_status_line(status)
             return status, 200
         except Exception as e:
             dbg_stripe(f"❌ Status check error: {str(e)}")
@@ -4453,23 +4528,43 @@ def create_app():
             return {"error": "Apple IAP not enabled"}, 503
         
         body = request.get_json(force=True) or {}
-        user_id = body.get("userId")
+        requested_user_id = body.get("userId")
+        normalized_requested_user_id = (
+            (_normalize_user_id(requested_user_id) or requested_user_id)
+            if isinstance(requested_user_id, str)
+            else None
+        )
+        user_id, auth_err = _require_user_auth(
+            normalized_requested_user_id,
+            expected_action="subscription_status",
+        )
+        if auth_err is not None:
+            return auth_err
+        if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
+            return {"error": "Unauthorized"}, 403
         wallet_address = body.get("walletAddress")  # For minting
         signed_tx = body.get("signedTransaction")
         product_id = body.get("productId")
         environment = body.get("environment") or "Production"
         app_account_token = body.get("appAccountToken")
         
-        dbg_apple(f"🍎 Verify request: user={user_id[:16] if user_id else None}..., "
-                  f"wallet={wallet_address}, product={product_id}, env={environment}")
+        dbg_apple(
+            "🍎 Verify request",
+            {
+                "has_user_id": bool(requested_user_id),
+                "has_wallet_address": bool(wallet_address),
+                "product_id": product_id,
+                "environment": environment,
+            },
+        )
         
-        if not all([user_id, signed_tx, product_id]):
+        if not all([signed_tx, product_id]):
             dbg_apple("❌ Missing required fields")
-            return {"error": "userId, signedTransaction, and productId are required"}, 400
+            return {"error": "signedTransaction and productId are required"}, 400
         
         # Validate wallet address format if provided
         if wallet_address and not is_valid_eth_address(wallet_address):
-            dbg_apple(f"❌ Invalid wallet address format: {wallet_address}")
+            dbg_apple("❌ Invalid wallet address format")
             return {"error": "Invalid walletAddress format. Must be 0x followed by 40 hex characters."}, 400
         
         # Check if user already has an active Stripe subscription
@@ -4505,7 +4600,10 @@ def create_app():
                 environment,
             )
             
-            dbg_apple(f"✅ Entitlement: status={entitlement.status}, tier={entitlement.tier}, tx={entitlement.subscription_id}")
+            dbg_apple(
+                "✅ Entitlement normalized",
+                {"status": entitlement.status, "tier": entitlement.tier},
+            )
             
             # Save the subscription (include wallet_address for minting on renewals)
             save_user_subscription(
@@ -4537,14 +4635,14 @@ def create_app():
                         tier = entitlement.tier
                         period_end_ms = entitlement.current_period_end_ms
                         
-                        dbg_apple(f"🎁 Triggering minting: tier={tier}, wallet={wallet_address}")
-                        result = process_subscription_award(
+                        dbg_apple(f"🎁 Triggering minting: tier={tier}")
+                        process_subscription_award(
                             wallet_address=wallet_address,  # Use real wallet, not hash
                             tier=tier,
                             period_end=period_end_ms,
                             subscription_id=entitlement.subscription_id,
                         )
-                        dbg_apple(f"🎁 Minting result: {result}")
+                        dbg_apple("🎁 Minting completed")
                     except Exception as e:
                         dbg_apple(f"⚠️ Minting failed (non-fatal): {e}")
                 else:
@@ -4624,7 +4722,13 @@ def create_app():
                 except Exception as e:
                     dbg_apple(f"⚠️ Failed to decode transaction info: {e}")
             
-            dbg_apple(f"📬 Transaction: original_id={original_transaction_id}, app_token={app_account_token}")
+            dbg_apple(
+                "📬 Transaction info extracted",
+                {
+                    "has_original_transaction_id": bool(original_transaction_id),
+                    "has_app_account_token": bool(app_account_token),
+                },
+            )
             
             # Resolve the user_id
             user_id = None
@@ -4651,7 +4755,7 @@ def create_app():
             try:
                 stored_sub = get_user_subscription(user_id)
                 wallet_address = (stored_sub or {}).get("wallet_address")
-                dbg_apple(f"📋 Retrieved stored wallet_address: {wallet_address}")
+                dbg_apple("📋 Retrieved stored wallet_address", {"has_wallet_address": bool(wallet_address)})
             except Exception as e:
                 dbg_apple(f"⚠️ Could not retrieve stored subscription: {e}")
             
@@ -4698,14 +4802,14 @@ def create_app():
                 if is_renewal_notification(notification_type) and entitlement.status == "active":
                     if wallet_address:
                         try:
-                            dbg_apple(f"🎁 Triggering minting for {notification_type} to {wallet_address}")
-                            result = process_subscription_award(
+                            dbg_apple(f"🎁 Triggering minting for {notification_type}")
+                            process_subscription_award(
                                 wallet_address=wallet_address,  # Use stored wallet, not hash
                                 tier=entitlement.tier,
                                 period_end=entitlement.current_period_end_ms,
                                 subscription_id=entitlement.subscription_id,
                             )
-                            dbg_apple(f"🎁 Minting result: {result}")
+                            dbg_apple("🎁 Minting completed")
                         except Exception as e:
                             dbg_apple(f"⚠️ Minting failed (non-fatal): {e}")
                     else:
@@ -4730,24 +4834,40 @@ def create_app():
         from pinata import STRIPE_API_BASE, stripe_httpx
 
         json_data = request.get_json(silent=True) or {}
+        requested_user_id = json_data.get("userId")
+        user_id = (
+            (_normalize_user_id(requested_user_id) or requested_user_id)
+            if isinstance(requested_user_id, str)
+            else None
+        )
+        if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
+            return {"error": "userId is required."}, 400
+        _, auth_err = _require_user_auth(user_id, expected_action="checkout")
+        if auth_err is not None:
+            return auth_err
         
         # Extract wallet address for minting (optional but recommended)
         wallet_address = json_data.get("walletAddress")
 
         # Force debug logging to see what's happening
         dbg_stripe(
-            f"🛒 Creating checkout session for user: {json_data.get('userId')}, "
-            f"wallet: {wallet_address}, price: {json_data.get('priceId')}"
+            "🛒 Creating checkout session",
+            {
+                "has_user_id": bool(user_id),
+                "has_wallet_address": bool(wallet_address),
+                "has_price_id": bool(json_data.get("priceId")),
+                "tier": json_data.get("tier"),
+            },
         )
 
         # Accept either explicit priceId or tier to resolve server-side
         if "userId" not in json_data or not ("priceId" in json_data or "tier" in json_data):
-            dbg_stripe(f"❌ Missing required fields: {json_data}")
+            dbg_stripe("❌ Missing required fields", {"keys_present": sorted(list(json_data.keys()))})
             return {"error": "userId and (priceId or tier) are required."}, 400
         
         # Validate wallet address format if provided
         if wallet_address and not is_valid_eth_address(wallet_address):
-            dbg_stripe(f"❌ Invalid wallet address format: {wallet_address}")
+            dbg_stripe("❌ Invalid wallet address format")
             return {"error": "Invalid walletAddress format. Must be 0x followed by 40 hex characters."}, 400
 
         try:
@@ -4780,11 +4900,11 @@ def create_app():
             
             # Validate custom URLs if provided
             if custom_success_url and not validate_redirect_url(custom_success_url):
-                dbg_stripe(f"❌ Invalid success redirect URL: {custom_success_url}")
+                dbg_stripe("❌ Invalid success redirect URL")
                 return {"error": "Invalid successRedirect URL"}, 400
             
             if custom_cancel_url and not validate_redirect_url(custom_cancel_url):
-                dbg_stripe(f"❌ Invalid cancel redirect URL: {custom_cancel_url}")
+                dbg_stripe("❌ Invalid cancel redirect URL")
                 return {"error": "Invalid cancelRedirect URL"}, 400
             
             # Use custom URLs if provided, otherwise use defaults
@@ -4799,15 +4919,15 @@ def create_app():
                 "mode": "subscription",
                 "success_url": success_url,
                 "cancel_url": cancel_url,
-                "metadata[user_id]": json_data["userId"],
+                "metadata[user_id]": user_id,
             }
             
             # Store wallet address in metadata for minting on webhook
             if wallet_address:
                 session_data["metadata[wallet_address]"] = wallet_address
-                dbg_stripe(f"💰 Wallet address will be stored for minting: {wallet_address}")
+                dbg_stripe("💰 Wallet address stored in checkout metadata for minting")
 
-            dbg_stripe(f"📤 Sending request to Stripe (success: {success_url[:50]}...)")
+            dbg_stripe("📤 Sending request to Stripe")
 
             response = stripe_httpx.post(
                 f"{STRIPE_API_BASE}/checkout/sessions", data=session_data
@@ -4820,7 +4940,7 @@ def create_app():
                 dbg_stripe(f"✅ Session created: {session.get('id')}")
                 return {"sessionId": session["id"], "url": session["url"]}, 200
             else:
-                dbg_stripe(f"❌ Stripe error: {response.status_code} - {response.text}")
+                dbg_stripe(f"❌ Stripe error creating checkout session: status={response.status_code}")
                 return {
                     "error": "Failed to create checkout session",
                     "details": response.text,
@@ -4850,6 +4970,10 @@ def create_app():
         Returns:
             JSON with configuration status and validation results
         """
+        if not DEBUG:
+            return {"error": "Not found"}, 404
+        if not _require_dev_admin_secret():
+            return {"error": "Unauthorized"}, 401
         try:
             from minting_config import get_tier_nft_config, get_pryv_config
             from blockchain_client import get_signer_account
@@ -4905,18 +5029,25 @@ def create_app():
         Returns:
             JSON with wallet address and list of award records
         """
+        if not is_valid_eth_address(wallet_address):
+            return {"error": "Invalid wallet address format."}, 400
+        normalized_wallet = wallet_address.lower()
+        user_id = salt_wallet_address(normalized_wallet)
+        _, auth_err = _require_user_auth(user_id, expected_action="subscription_details")
+        if auth_err is not None:
+            return auth_err
         try:
             from minting_award_store import get_all_awards_for_wallet
             
-            awards = get_all_awards_for_wallet(wallet_address)
+            awards = get_all_awards_for_wallet(normalized_wallet)
             
             return {
-                'wallet_address': wallet_address,
+                'wallet_address': normalized_wallet,
                 'awards': awards,
                 'count': len(awards)
             }
         except Exception as e:
-            return {'error': str(e), 'wallet_address': wallet_address}, 500
+            return {'error': str(e), 'wallet_address': normalized_wallet}, 500
     
     @app.get("/api/mobile/subscription-status")
     def mobile_subscription_status():
@@ -4925,16 +5056,29 @@ def create_app():
         
         if not wallet_address:
             return {"error": "walletAddress is required."}, 400
+        if not is_valid_eth_address(wallet_address):
+            return {"error": "Invalid walletAddress format. Must be 0x followed by 40 hex characters."}, 400
         
         # Normalize and convert to hashed user ID (same as desktop)
         wallet_address = wallet_address.lower()
         user_id = salt_wallet_address(wallet_address)
+        _, auth_err = _require_user_auth(user_id, expected_action="subscription_status")
+        if auth_err is not None:
+            return auth_err
         
-        dbg_stripe(f"🔍 Mobile subscription status check for wallet: {wallet_address} -> user_id: {user_id[:16]}...")
+        dbg_stripe(f"🔍 Mobile subscription status check for user: {user_id[:16]}...")
         
         try:
             status = check_user_has_active_subscription(user_id)
-            dbg_stripe(f"✅ Mobile status result: {status}")
+            dbg_stripe(
+                "✅ Mobile status result",
+                {
+                    "has_subscription": status.get("has_subscription"),
+                    "status": status.get("status"),
+                    "tier": status.get("tier"),
+                    "provider": status.get("provider"),
+                },
+            )
             return status, 200
         except Exception as e:
             dbg_stripe(f"❌ Mobile status check error: {str(e)}")
@@ -4956,7 +5100,7 @@ def create_app():
         wallet_address = json_data.get("walletAddress")
         tier = json_data.get("tier", "basic")  # Default to basic tier
         
-        dbg_stripe(f"🛒 Mobile checkout for wallet: {wallet_address}, tier: {tier}")
+        dbg_stripe("🛒 Mobile checkout request", {"has_wallet_address": bool(wallet_address), "tier": tier})
         
         if not wallet_address:
             return {"error": "walletAddress is required."}, 400
@@ -4969,7 +5113,7 @@ def create_app():
         wallet_address_normalized = wallet_address.lower()
         user_id = salt_wallet_address(wallet_address_normalized)
         
-        dbg_stripe(f"🔑 Converted wallet to user_id: {user_id[:16]}...")
+        dbg_stripe("🔑 Converted wallet to user_id")
         
         # Convert mobile format to server format
         # Pass BOTH userId (hash) and walletAddress (raw) for minting
@@ -4978,6 +5122,12 @@ def create_app():
             "walletAddress": wallet_address,  # Raw address for minting (preserve original case)
             "tier": tier
         }
+        auth_message = json_data.get("authMessage") or json_data.get("message")
+        signature = json_data.get("signature")
+        if isinstance(auth_message, str) and auth_message:
+            server_request["authMessage"] = auth_message
+        if isinstance(signature, str) and signature:
+            server_request["signature"] = signature
         
         # If priceId provided, use it directly
         if "priceId" in json_data:
@@ -4986,11 +5136,11 @@ def create_app():
         # Pass through custom redirect URLs for mobile deep linking
         if "successRedirect" in json_data:
             server_request["successRedirect"] = json_data["successRedirect"]
-            dbg_stripe(f"📱 Using custom success redirect: {json_data['successRedirect'][:50]}...")
+            dbg_stripe("📱 Using custom success redirect")
         
         if "cancelRedirect" in json_data:
             server_request["cancelRedirect"] = json_data["cancelRedirect"]
-            dbg_stripe(f"📱 Using custom cancel redirect: {json_data['cancelRedirect'][:50]}...")
+            dbg_stripe("📱 Using custom cancel redirect")
         
         # Temporarily replace request data
         original_json = request.get_json
@@ -5013,7 +5163,7 @@ def create_app():
         wallet_address = json_data.get("walletAddress")
         return_url = json_data.get("returnUrl")
         
-        dbg_stripe(f"📱 Mobile portal request for wallet: {wallet_address}")
+        dbg_stripe("📱 Mobile portal request", {"has_wallet_address": bool(wallet_address)})
         
         if not wallet_address:
             return {"error": "walletAddress is required."}, 400
@@ -5026,12 +5176,19 @@ def create_app():
         wallet_address_normalized = wallet_address.lower()
         user_id = salt_wallet_address(wallet_address_normalized)
         
-        dbg_stripe(f"🔑 Converted wallet to user_id: {user_id[:16]}...")
+        dbg_stripe("🔑 Converted wallet to user_id")
         
         # Convert mobile format to server format
         server_request = {
-            "userId": user_id
+            "userId": user_id,
+            "walletAddress": wallet_address,
         }
+        auth_message = json_data.get("authMessage") or json_data.get("message")
+        signature = json_data.get("signature")
+        if isinstance(auth_message, str) and auth_message:
+            server_request["authMessage"] = auth_message
+        if isinstance(signature, str) and signature:
+            server_request["signature"] = signature
         
         # Pass through returnUrl if provided
         if return_url:
@@ -5239,7 +5396,7 @@ def create_app():
         signature = request.headers.get("Stripe-Signature")
         try:
             # Log raw signature header for exact comparison (contains no secrets)
-            dbg_stripe("🧾 Stripe-Signature header", signature)
+            dbg_stripe("🧾 Stripe-Signature header present", bool(signature))
         except Exception:
             pass
         try:
@@ -5247,7 +5404,7 @@ def create_app():
 
             secret_present = bool(STRIPE_WEBHOOK_SECRET)
             parts = [p.strip() for p in (STRIPE_WEBHOOK_SECRET or "").split(",") if p and p.strip()]
-            enforce_verification = os.environ.get("STRIPE_VERIFY_WEBHOOKS", "1") == "1"
+            enforce_verification = True
             dbg_stripe(
                 "🔐 Webhook verification context",
                 {
@@ -5267,8 +5424,8 @@ def create_app():
             elog_on_pinata(request.path, error_details)
             return error_details, 400
 
-        # Verify signature only when not in DEBUG (mirror production behavior locally)
-        enforce_verification = not DEBUG
+        # Always verify Stripe webhook signatures (including debug/local runs).
+        enforce_verification = True
         if enforce_verification and not verify_webhook_signature(raw_body, signature):
             dbg_stripe("Webhook rejected: Invalid signature")
             error_details = {"error": "Invalid signature."}
@@ -5353,14 +5510,14 @@ def create_app():
                                         period_end_seconds = subscription_details.get('current_period_end', 0)
                                         period_end_ms = period_end_seconds * 1000 if period_end_seconds else 0
 
-                                        dbg_stripe(f"🎁 Minting to wallet: {wallet_address}")
-                                        result = process_subscription_award(
+                                        dbg_stripe("🎁 Minting subscription award")
+                                        process_subscription_award(
                                             wallet_address=wallet_address,  # Use real wallet, not hash
                                             tier=tier,
                                             period_end=period_end_ms,
                                             subscription_id=subscription_id,
                                         )
-                                        dbg_stripe("✅ Minting completed", result)
+                                        dbg_stripe("✅ Minting completed")
                                     except Exception as e:
                                         # Log but don't fail webhook
                                         elog_on_pinata(
@@ -5683,14 +5840,14 @@ def create_app():
                                         period_end_seconds = subscription_details.get('current_period_end', 0)
                                         period_end_ms = period_end_seconds * 1000 if period_end_seconds else 0
                                         
-                                        dbg_stripe(f"🎁 Minting renewal to wallet: {wallet_address}")
-                                        result = process_subscription_award(
+                                        dbg_stripe("🎁 Minting renewal award")
+                                        process_subscription_award(
                                             wallet_address=wallet_address,  # Use real wallet, not hash
                                             tier=tier,
                                             period_end=period_end_ms,
                                             subscription_id=subscription_id
                                         )
-                                        dbg_stripe("✅ Minting completed", result)
+                                        dbg_stripe("✅ Minting completed")
                                     except Exception as e:
                                         # Log but don't fail webhook
                                         elog_on_pinata(request.path, {
@@ -5874,12 +6031,12 @@ def create_app():
     @app.get("/stripe/user-data/<user_id>")
     def get_user_stripe_data(user_id):
         """Get complete Stripe data for a user from IPFS."""
-        dbg_stripe(f"🔍 Getting user data for: {user_id}")
+        dbg_stripe(f"🔍 Getting user data for: {user_id[:16]}...")
 
         normalized_user_id = _normalize_user_id(user_id)
         if normalized_user_id:
             user_id = normalized_user_id
-            dbg_stripe(f"🔍 Converted wallet to user_id: {user_id[:16]}...")
+            dbg_stripe("🔍 Converted wallet to user_id")
 
         _, auth_err = _require_user_auth(user_id, expected_action="stripe_user_data")
         if auth_err is not None:
@@ -5887,7 +6044,15 @@ def create_app():
 
         try:
             subscription_data = get_user_subscription(user_id)
-            dbg_stripe(f"📋 Retrieved data: {subscription_data}")
+            dbg_stripe(
+                "📋 Retrieved subscription data",
+                {
+                    "has_subscription_data": bool(subscription_data),
+                    "status": (subscription_data or {}).get("status"),
+                    "provider": (subscription_data or {}).get("provider"),
+                    "tier": (subscription_data or {}).get("tier"),
+                },
+            )
 
             result = {
                 "user_id": user_id,
@@ -6789,7 +6954,8 @@ def create_app():
                     normalized_tools,
                     attachment_ids if isinstance(attachment_ids, list) else None,
                     urls,
-                    request_id,
+                    request_id=request_id,
+                    owner_user_id=account_user_id,
                 ):
                     chunk_text = " ".join(words)
                     if not chunk_text:
@@ -6928,7 +7094,8 @@ def create_app():
             normalized_tools,
             attachment_ids if isinstance(attachment_ids, list) else None,
             urls,
-            request_id,
+            request_id=request_id,
+            owner_user_id=account_user_id,
         ):
             chunk_text = " ".join(words)
             if chunk_text:

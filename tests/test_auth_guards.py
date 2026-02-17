@@ -6,8 +6,8 @@ import unittest
 class TestAuthGuards(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        os.environ.setdefault("FLASK_DEBUG", "0")
-        os.environ.setdefault("SKIP_TESSERACT_CHECK", "1")
+        os.environ["FLASK_DEBUG"] = "0"
+        os.environ["SKIP_TESSERACT_CHECK"] = "1"
 
     def _make_app(self):
         import app as app_module
@@ -60,6 +60,35 @@ class TestAuthGuards(unittest.TestCase):
             self.assertEqual(r3.status_code, 401, r3.data[:200])
             r4 = client.post("/stripe/create-portal-session", json={"userId": "test_user_guard_12345"})
             self.assertEqual(r4.status_code, 401, r4.data[:200])
+            r5 = client.post(
+                "/stripe/create-checkout-session",
+                json={"userId": "test_user_guard_12345", "tier": "basic"},
+            )
+            self.assertEqual(r5.status_code, 401, r5.data[:200])
+            r6 = client.get(
+                "/api/mobile/subscription-status",
+                query_string={"walletAddress": "0x1111111111111111111111111111111111111111"},
+            )
+            self.assertEqual(r6.status_code, 401, r6.data[:200])
+
+    def test_job_metadata_requires_auth(self):
+        flask_app = self._make_app()
+        with flask_app.test_client() as client:
+            r1 = client.get(
+                "/prompt/metadata",
+                query_string={"requestId": "req_test_1", "userId": "test_user_guard_12345"},
+            )
+            self.assertEqual(r1.status_code, 401, r1.data[:200])
+            r2 = client.get(
+                "/jobs",
+                query_string={"requestId": "req_test_1", "userId": "test_user_guard_12345"},
+            )
+            self.assertEqual(r2.status_code, 401, r2.data[:200])
+            r3 = client.get(
+                "/jobs/job_test_12345",
+                query_string={"userId": "test_user_guard_12345"},
+            )
+            self.assertEqual(r3.status_code, 401, r3.data[:200])
 
 
 if __name__ == "__main__":
