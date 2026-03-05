@@ -10,14 +10,14 @@ Before using, verify the Claude model ID in `models.py` is correct:
 
 1. Check [Anthropic's Models page](https://docs.anthropic.com/en/docs/about-claude/models) for the latest model ID
 2. Common model IDs (as of early 2025):
-   - `claude-sonnet-4-5` - Claude 4.5 Sonnet (latest)
+   - `claude-sonnet-4-6` - Claude 4.6 Sonnet (latest)
    - `claude-3.5-sonnet-20241022` - Claude 3.5 Sonnet
-   - `claude-opus-4-6` - Claude 4.5 Opus
+   - `claude-opus-4-6` - Claude 4.6 Opus
 
 3. Update `models.py` if needed:
 ```python
-"claude-sonnet-4-5": {
-    "id": "claude-sonnet-4-5",  # <-- Update this line
+"claude-sonnet-4-6": {
+    "id": "claude-sonnet-4-6",  # <-- Update this line
     ...
 }
 ```
@@ -26,9 +26,9 @@ Before using, verify the Claude model ID in `models.py` is correct:
 
 ### ✅ What's Already Working
 
-1. **Claude Sonnet 4.5** has web search enabled in `models.py`:
+1. **Claude Sonnet 4.6** has web search enabled in `models.py`:
 ```python
-"claude-sonnet-4-5": {
+"claude-sonnet-4-6": {
     "supports_web_search": True,  # Web search is enabled
     ...
 }
@@ -52,7 +52,7 @@ Send a POST request to `/api/prompt` with:
 ```json
 {
   "message": "What are the latest developments in AI?",
-  "model": "claude-sonnet-4-5",
+  "model": "claude-sonnet-4-6",
   "tools": ["web_search"]
 }
 ```
@@ -62,7 +62,7 @@ Or with the full format:
 ```json
 {
   "message": "Compare the latest iPhone and Samsung flagship phones",
-  "model": "claude-sonnet-4-5",
+  "model": "claude-sonnet-4-6",
   "tools": [{"type": "web_search"}]
 }
 ```
@@ -236,7 +236,7 @@ curl -X POST http://localhost:5000/api/prompt \
   -H "Authorization: Bearer YOUR_TOKEN" \
   -d '{
     "message": "What are the latest developments in quantum computing?",
-    "model": "claude-sonnet-4-5",
+    "model": "claude-sonnet-4-6",
     "tools": ["web_search"]
   }'
 ```
@@ -251,7 +251,7 @@ const response = await fetch('/api/prompt', {
   },
   body: JSON.stringify({
     message: "What's the weather like today?",
-    model: "claude-sonnet-4-5",
+    model: "claude-sonnet-4-6",
     tools: ["web_search"]
   })
 });
@@ -275,7 +275,7 @@ echo $CLAUDE_API_KEY
 ```python
 # In Python/Flask shell:
 from models import models
-print(models["claude-sonnet-4-5"]["supports_web_search"])  # Should be True
+print(models["claude-sonnet-4-6"]["supports_web_search"])  # Should be True
 ```
 
 3. **Check request format:**

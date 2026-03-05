@@ -7,7 +7,7 @@
 ```javascript
 {
   "message": "What are the latest AI developments?",
-  "model": "claude-sonnet-4-5",
+  "model": "claude-sonnet-4-6",
   "tools": ["web_search"]  // <-- Add this line
 }
 ```
@@ -20,7 +20,7 @@ That's it! 🎉
 
 Open `models.py` and check line 100:
 ```python
-"id": "claude-sonnet-4-5",  # Update if needed
+"id": "claude-sonnet-4-6",  # Update if needed
 ```
 
 Visit https://docs.anthropic.com/en/docs/about-claude/models to get the latest model ID.
@@ -46,7 +46,7 @@ python3 example_web_search.py
 curl -X POST http://localhost:5000/api/prompt \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer YOUR_TOKEN" \
-  -d '{"message": "What happened today?", "model": "claude-sonnet-4-5", "tools": ["web_search"]}'
+  -d '{"message": "What happened today?", "model": "claude-sonnet-4-6", "tools": ["web_search"]}'
 ```
 
 ## How It Works

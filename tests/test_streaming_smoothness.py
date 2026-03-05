@@ -143,7 +143,7 @@ class TestStreamingSmoothness(unittest.TestCase):
         with patch.dict(os.environ, env, clear=False):
             with patch("ai_functions.create_secure_openai_client", return_value=object()):
                 with patch("ai_functions.create_secure_anthropic_client", return_value=fake_anthropic):
-                    gen = ai_functions.stream_ai_response("Hello world", "claude-sonnet-4-5", None)
+                    gen = ai_functions.stream_ai_response("Hello world", "claude-sonnet-4-6", None)
                     self._assert_eager_first_chunk(gen)
 
     def test_gemini_eager_first_chunk(self):

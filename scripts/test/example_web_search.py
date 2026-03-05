@@ -38,11 +38,11 @@ def test_anthropic_native_web_search():
     # IMPORTANT: Use the correct model ID
     # Check https://docs.anthropic.com/en/docs/about-claude/models for latest
     # Common model IDs:
-    # - claude-sonnet-4-5 (Claude 4.5 Sonnet)
+    # - claude-sonnet-4-6 (Claude 4.6 Sonnet)
     # - claude-3.5-sonnet-20241022 (Claude 3.5 Sonnet)
     # - claude-opus-4-6 (Claude 4.6 Opus)
     
-    MODEL_ID = "claude-sonnet-4-5"  # Update this if needed
+    MODEL_ID = "claude-sonnet-4-6"  # Update this if needed
     
     try:
         # Make request with web search enabled
@@ -99,7 +99,7 @@ const response = await fetch('/api/prompt', {
   },
   body: JSON.stringify({
     message: "What's happening in the world today?",
-    model: "claude-sonnet-4-5",
+    model: "claude-sonnet-4-6",
     tools: ["web_search"]  // <-- This enables web search!
   })
 });
@@ -112,7 +112,7 @@ curl -X POST http://localhost:5000/api/prompt \\
   -H "Authorization: Bearer YOUR_TOKEN" \\
   -d '{
     "message": "What are the latest AI developments?",
-    "model": "claude-sonnet-4-5",
+    "model": "claude-sonnet-4-6",
     "tools": ["web_search"]
   }'
 """)

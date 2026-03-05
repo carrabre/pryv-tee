@@ -139,7 +139,7 @@ for await (const event of response) {
 - **Base URL**: `https://api.anthropic.com`
 - **Endpoints used**:
   - Streaming via `Anthropic.messages.stream` for assistant replies in `stream_ai_response`.
-- **Models**: `claude-sonnet-4-5`, `claude-opus-4-6` – defined in `models.py` with pricing and web search support.
+- **Models**: `claude-sonnet-4-6`, `claude-opus-4-6` – defined in `models.py` with pricing and web search support.
 - **Vision**: the backend converts `images` into base64 blocks for Anthropic when using `data:` URLs or fetches `https:` images and encodes them server-side.
 - **Tools**: when `tools` includes `web_search`, the server maps it to Anthropic's `web_search_20250305` tool.
 

@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 MODEL_PRICES = {
     "gpt-5.2": {"input": 1.25, "output": 10.00, "provider": "openai"},
     "grok-4-1-fast-reasoning": {"input": 3.00, "output": 15.00, "provider": "xai"},
-    "claude-sonnet-4-5": {"input": 3.00, "output": 15.00, "provider": "anthropic"},
+    "claude-sonnet-4-6": {"input": 3.00, "output": 15.00, "provider": "anthropic"},
     "claude-opus-4-6": {"input": 15.00, "output": 75.00, "provider": "anthropic"},
     "gemini-3.1-pro-preview": {"input": 2.00, "output": 12.00, "provider": "google"},
 }

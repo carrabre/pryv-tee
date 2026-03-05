@@ -123,7 +123,7 @@ def test_all_providers():
     providers = [
         ("gpt-5.2", "OpenAI GPT 5.2"),
         ("grok-4-1-fast-reasoning", "xAI Grok 4.1 Fast Reasoning"),
-        ("claude-sonnet-4-5", "Anthropic"),
+        ("claude-sonnet-4-6", "Anthropic"),
         ("gemini-3.1-pro-preview", "Google Gemini 3.1 Pro"),
     ]
     
