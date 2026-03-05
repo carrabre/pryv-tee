@@ -3,7 +3,7 @@
 Audience: Frontend teams integrating with Pryv server (no backend access required).
 
 ### Supported models
-- Use `gpt-5.1` or `gpt-5.2` for prompts that include images.
+- Use `gpt-5.2` for prompts that include images.
 - Do not send images with xAI models (`grok-4-1-fast-reasoning`); the server will reject with `400 { code: "MODEL_NOT_VISION_CAPABLE" }`.
 
 ### Request shape (POST /prompt)
@@ -51,7 +51,7 @@ Your parser should handle these line by line:
 
 ### Error codes you may see
 - Validation
-  - `MODEL_NOT_VISION_CAPABLE`: Use `gpt-5.1` or `gpt-5.2` for images.
+  - `MODEL_NOT_VISION_CAPABLE`: Use `gpt-5.2` for images.
   - `TOO_MANY_IMAGES`: Max 5 images.
   - `MISSING_IMAGE_URL`, `INVALID_IMAGE_ITEM`, `INVALID_IMAGE_DETAIL`.
   - `UNSUPPORTED_IMAGE_URL_SCHEME`: Only `data:` or `https:`.

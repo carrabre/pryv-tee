@@ -2,19 +2,19 @@
 
 Secure Flask + Gunicorn application designed to run inside a Trusted Execution Environment (TEE) while brokering chat requests between a front-end client, Pinata IPFS storage, Stripe subscriptions, and multiple AI providers.
 
-> **Start here**: see the repo root [`README.md`](../README.md) for the canonical, end-to-end codebase overview. This `docs/README.md` is the documentation index.
+> **Start here**: see [`docs/root/README.md`](./root/README.md) for the canonical backend overview. This `docs/README.md` is the documentation index.
 
 ## 🧭 Repository Layout
 
 ### Core Application (Root Directory)
 - `app.py` – primary Flask app: chat streaming (`POST /prompt`), chat/state CRUD, Stripe webhooks, and network-hardening aware responses.
-- `ai_functions.py` – PII-aware prompt handling, streaming helpers, pricing calculations, and provider-specific logic for OpenAI, xAI (Grok), and Anthropic.
+- `ai_functions.py` – PII-aware prompt handling, streaming helpers, pricing calculations, and provider-specific logic for OpenAI, xAI (Grok), Anthropic, and Gemini.
 - `models.py` – canonical model catalog with provider metadata, base URLs, and plan pricing.
 - `pinata.py` – Pinata Cloud adapters for chats, histories, subscriptions, Stripe interaction, and controlled retries via `SecureHTTPXClient`.
 - `secure_openai_client.py` / `secure_anthropic_client.py` / `secure_http.py` – network-hardening compliant HTTP clients wrapping `openai`, `anthropic`, and generic HTTP/S requests.
 - `plans.py`, `user_functions.py`, `utils.py`, `data_structures.py` – plan limits, request accounting, helpers, and validation utilities.
 - `crypto_functions.py` – wallet address hashing and signature verification.
-- `templates/` – success & debug HTML helpers (e.g., `templates/debug_prompt.html` for manual prompt exercises).
+- `templates/` – success/debug HTML helpers used by local and subscription flows.
 - `static/` – static assets (logos, etc.).
 - `Dockerfile`, `docker-compose*.yml`, `run_local.py`, `wsgi.py` – deployment and local bootstrap assets.
 
@@ -27,6 +27,7 @@ Secure Flask + Gunicorn application designed to run inside a Trusted Execution E
 - **docs/guides/** – implementation and feature guides
   - `network-hardening-playbook.md` – reference checklist the HTTP client wrappers implement
   - `chat-retrieval-guide.md` – chat history and retrieval patterns
+  - `CHAT_PINNING_UI_GUIDE.md` – pin/unpin integration for mobile and web chat lists
   - `WEB_SEARCH_GUIDE.md` – web search integration guide
   - `GROK_SEARCH_IMPLEMENTATION.md` – xAI Grok search implementation
   - `MOBILE_APP_INTEGRATION.md` – mobile app integration patterns
@@ -37,6 +38,8 @@ Secure Flask + Gunicorn application designed to run inside a Trusted Execution E
   - `FRONTEND_FIX_REQUIRED.md` – known frontend issues
 - **docs/** – quick start guides
   - `README.md` – this file
+  - `SUPPORTED_MODELS.md` – current backend-supported model IDs (synced with `models.py`)
+  - `HARD_PAYWALL_FRONTEND_README.md` – frontend enforcement pattern for paid-only app access
   - `FRONTEND_CLAUDE_OPUS_4_6_INTEGRATION.md` – frontend updates required to add Claude Opus 4.6
   - `QUICK_START_WEB_SEARCH.md` – quick start for web search
   - `WEB_SEARCH_SETUP_COMPLETE.md` – web search setup completion guide
@@ -76,7 +79,7 @@ All AI calls share a hardened transport layer created by `create_secure_openai_c
 - **Endpoints used**:
   - `POST /responses` via `OpenAI.responses.create` for non-streaming tasks (summaries, titles).
   - `POST /responses` + server-sent events via `OpenAI.responses.stream` for streaming assistant replies in `stream_ai_response`.
-- **Models**: `gpt-5.1`, `gpt-5.2` – defined in `models.py` with per-model pricing and plan metadata.
+- **Models**: `gpt-5.2` – defined in `models.py` with per-model pricing and plan metadata.
 - **Token accounting**: uses local `tiktoken` encoders for OpenAI models; pricing is derived from model metadata in `calculate_price_for_text`.
 
 ### Usage examples (Node.js)
@@ -136,7 +139,7 @@ for await (const event of response) {
 - **Base URL**: `https://api.anthropic.com`
 - **Endpoints used**:
   - Streaming via `Anthropic.messages.stream` for assistant replies in `stream_ai_response`.
-- **Models**: `claude-sonnet-4-5`, `claude-opus-4-5`, `claude-opus-4-6` – defined in `models.py` with pricing and web search support.
+- **Models**: `claude-sonnet-4-5`, `claude-opus-4-6` – defined in `models.py` with pricing and web search support.
 - **Vision**: the backend converts `images` into base64 blocks for Anthropic when using `data:` URLs or fetches `https:` images and encodes them server-side.
 - **Tools**: when `tools` includes `web_search`, the server maps it to Anthropic's `web_search_20250305` tool.
 
@@ -145,7 +148,7 @@ for await (const event of response) {
 - **Endpoints used**:
   - Streaming via `models/{id}:streamGenerateContent?alt=sse&key=...` using server-side SSE in `stream_ai_response`.
   - Non-streaming via `models/{id}:generateContent`.
-- **Models**: `gemini-3-pro-preview` – defined in `models.py` (legacy `gemini-2.5-*` ids are mapped).
+- **Models**: `gemini-3.1-pro-preview` – defined in `models.py`.
 - **Grounding & URL Context**: when `tools` includes `web_search`, the server enables Google Search grounding. When `urls` are provided, the server hints Gemini's UrlContext tool.
 - **Metadata**: final NDJSON line may include `geminiMetadata` (grounding/url context/usage). It can also be fetched via `GET /prompt/metadata?requestId=...` shortly after the stream.
 
@@ -161,16 +164,16 @@ for await (const event of response) {
 - Env flags:
   - `PII_SCORE_THRESHOLD` (default `0.35`; range `0.0–1.0`; lower = more aggressive, higher = stricter)
   - `PII_ENTITIES` (comma-separated allowlist to restrict detection, e.g. `PERSON,EMAIL_ADDRESS,PHONE_NUMBER`)
-  - `PII_IMAGE_REDACTION` (`1` = ON, `0`/unset = OFF; enables OCR-based redaction for images)
+  - `PII_IMAGE_REDACTION` (`1` = ON/default, `0` = OFF; controls server-side image OCR redaction)
   - `PII_JSON_MODE` (`1` = ON; anonymize only string values inside JSON while preserving structure)
   - `PII_STYLE` (`placeholders` | `labels`): text style for anonymization; media is masked (overlay reserved for future)
 
 Notes:
-- PDF redaction is always enforced server-side using the same Presidio pipeline (text layer first, raster fallback). Use the variables above to tune detection sensitivity and output style.
+- PDF redaction runs server-side by default using the same Presidio pipeline (text layer first, raster fallback). Clients can override with `skipPiiRedaction.pdf` for trusted flows.
 - Ensure spaCy model and OCR are available: `en_core_web_lg` for Presidio (spaCy), and Tesseract for OCR-based image redaction when enabled.
 - Image redaction applies to both `data:` and `https:` URLs; `https:` images are fetched server-side and converted to `data:` after redaction.
 - PDF redaction attempts text-layer redactions first; on failure, it rasterizes pages, redacts images, and rebuilds a PDF.
-- If a redaction step fails, requests fail closed by default. Use `PII_IMAGE_FAIL_OPEN=1` only in controlled environments to allow pass-through.
+- If image redaction fails, requests fail closed by default. Use `PII_IMAGE_FAIL_OPEN=1` only in controlled environments to allow image pass-through.
 
 
 ## 🧪 Local Development
@@ -185,13 +188,13 @@ Notes:
 3. **Run the server**
    - Simplest: `python run_local.py` (loads `.env`, binds to `0.0.0.0:8000`, disables Flask reloader).
    - Alternatively: `FLASK_APP=app:create_app flask run --debug`.
-4. **Manual testing**: open `http://localhost:8000/stripe-test` or `http://localhost:8000/debug-prompt` (DEBUG only) to exercise integrations.
+4. **Manual testing**: open `http://localhost:8000/stripe-test` (DEBUG only) to exercise billing integrations.
 
 ## ⚙️ Configuration & Secrets
 | Variable | Purpose |
 | --- | --- |
 | `OPENAI_API_KEY` | Server-side key for OpenAI Responses API. |
-| `XAI_API_KEY` | Key for xAI Grok endpoints (`chat/completions`, `tokenize-text`). |
+| `XAI_API_KEY` | Key for xAI Grok endpoints (`responses`, `tokenize-text`). |
 | `CLAUDE_API_KEY` | Server-side key for Anthropic Messages API. |
 | `PNT_GATEWAY_HOST`, `PNT_JWT` | Pinata gateway hostname and JWT for authenticated API access. |
 | `PLAN_MAX_USD_SPENT_FREE/BASIC/PRO` | Monthly USD caps per tier, used during request pre-flight checks. |
@@ -231,7 +234,7 @@ Notes:
       - `modelId`: string (must exist in `models.py`)
       - `userId`: string (≥10 chars; ETH addresses are salted to user hash)
       - `chatId`: string (≥10 chars)
-      - Optional: `context`: string; `tools`: `[{ type: string }]` or `[string]`; `images`: `[{ url: string, detail?: "low"|"high"|"auto" }]`; `urls`: `string[]` (Gemini URL Context); `pdfs`: `[{ base64: string, fileName?: string }]` (Anthropic/xAI only); `attachmentIds`: `string[]` (OpenAI Files); `noSave`: boolean; `noPiiRedaction`: boolean
+      - Optional: `context`: string; `tools`: `[{ type: string }]` or `[string]`; `images`: `[{ url: string, detail?: "low"|"high"|"auto" }]`; `urls`: `string[]` (Gemini URL Context); `pdfs`: `[{ base64: string, fileName?: string }]`; `attachmentIds`: `string[]` (OpenAI file IDs); `noSave`: boolean; `noPiiRedaction`: boolean (legacy); `skipPiiRedaction`: boolean or `{ text?: boolean, pdf?: boolean, image?: boolean }`; `piiEntities`: `string[]`; `piiConfig`: object
     - Streaming response: `application/x-ndjson` lines
       - First line: `{ piiParameters, assistantMessageId, jobId, requestId }`
       - Stream lines: `{ w: ["array", "of", "words"] }`
@@ -241,11 +244,13 @@ Notes:
       - Up to 5 images; each item must be `{ url, detail? }`
       - `data:` URIs allowed up to ~1.5 MiB (decoded payload)
       - Only `https://` URLs; max URL length 8192; `detail` must be one of `low|high|auto`
-      - Vision is supported for OpenAI, xAI, and Anthropic providers; others are rejected
+      - Vision is supported for OpenAI, xAI, Anthropic, and Gemini providers
     - PDF input rules:
-      - Anthropic: inline `pdfs` supported; ≤32 MiB per file and ≤100 pages each; combined `pdfs` payload ≤35 MiB.
-      - xAI: inline `pdfs` accepted; server converts pages to inline JPEG data URLs before sending.
-      - OpenAI: use `attachmentIds` (upload flow planned); inline `pdfs` are rejected.
+      - Max `pdfs` per request: `3`; combined payload limit: `35 MiB`.
+      - Anthropic: ≤32 MiB per file and ≤100 estimated pages.
+      - Gemini: ≤15 MiB per file.
+      - xAI: inline `pdfs` are converted to inline JPEG page images (first 8 pages) before provider calls.
+      - OpenAI: inline `pdfs` are converted to `input_file` parts; `attachmentIds` are also accepted for pre-uploaded files.
       - Note: for each `pdfs` item the server accepts either `base64` or `base_64` as the key for backward-compatibility with request key normalization.
   - `GET /chat?userId=<id>&chatId=<id>` → returns chat document
   - `DELETE /chat` (JSON body: `{ userId, chatId }`) → 204
@@ -397,11 +402,13 @@ export function buildPromptBody(params: {
 ```
 
 ### Media inputs (images and PDFs)
-- Images: supported for OpenAI, xAI, Anthropic. Use small `data:` URLs (≤~1.5 MiB decoded) or `https:` URLs (≤8192 chars). Up to 5 images.
+- Images: supported for OpenAI, xAI, Anthropic, and Gemini. Use small `data:` URLs (≤~1.5 MiB decoded) or `https:` URLs (≤8192 chars). Up to 5 images.
 - PDFs:
-  - Anthropic: inline base64 `pdfs` supported (≤32 MiB/file, ≤100 pages). Combined ≤35 MiB.
-  - xAI: inline `pdfs` accepted; server converts to JPEG data URLs before sending.
-  - OpenAI: use `attachmentIds` (upload endpoint planned); inline `pdfs` not supported.
+  - Max `pdfs` per request: `3`; combined payload limit: `35 MiB`.
+  - Anthropic: inline base64 `pdfs` supported (≤32 MiB/file, ≤100 pages).
+  - Gemini: inline base64 `pdfs` supported (≤15 MiB/file).
+  - xAI: inline `pdfs` accepted; server converts to JPEG page images (first 8 pages) before sending.
+  - OpenAI: inline `pdfs` are supported via server-side `input_file` conversion; `attachmentIds` are also accepted.
   - Note: for each `pdfs` item, the server accepts either `base64` or `base_64` as the key to accommodate snake_case normalization on the wire.
 
 ### Error cases to handle in UI

@@ -25,11 +25,16 @@ class Chat(TypedDict):
     pii_parameters: dict[str, str]
 
 
-class ChatHistoryItem(TypedDict):
+class ChatHistoryItemRequiredFields(TypedDict):
     id: str
     title: str
     created_at: int
     updated_at: int
+
+
+class ChatHistoryItem(ChatHistoryItemRequiredFields, total=False):
+    is_pinned: bool
+    pinned_at: int | None
 
 
 ChatHistory = list[ChatHistoryItem]

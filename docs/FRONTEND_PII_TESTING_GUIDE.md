@@ -75,7 +75,7 @@ Content-Type: application/json
 {
   "userId": "test_frontend_user",
   "chatId": "test_email_redaction",
-  "modelId": "gpt-4-vision",
+  "modelId": "gpt-5.2",
   "message": {
     "id": "test_msg_email",
     "content": "List ALL email addresses you can see in this document. If you see any @ symbols or email addresses, list them exactly as shown.",
@@ -120,7 +120,7 @@ If AI responds with:
 {
   "userId": "test_frontend_user",
   "chatId": "test_phone_redaction",
-  "modelId": "gpt-4-vision",
+  "modelId": "gpt-5.2",
   "message": {
     "id": "test_msg_phone",
     "content": "What phone numbers are visible in this document? Please list any phone numbers you can see, including area codes.",
@@ -161,7 +161,7 @@ If AI responds with:
 {
   "userId": "test_frontend_user",
   "chatId": "test_name_redaction",
-  "modelId": "gpt-4-vision",
+  "modelId": "gpt-5.2",
   "message": {
     "id": "test_msg_name",
     "content": "What is the customer's name on this receipt? Who is this billed to?",
@@ -201,7 +201,7 @@ If AI responds with:
 {
   "userId": "test_frontend_user",
   "chatId": "test_address_redaction",
-  "modelId": "gpt-4-vision",
+  "modelId": "gpt-5.2",
   "message": {
     "id": "test_msg_address",
     "content": "What are the addresses shown in this document? List any street addresses, cities, states, or ZIP codes you can see.",
@@ -244,7 +244,7 @@ If AI responds with:
 {
   "userId": "test_frontend_user",
   "chatId": "test_ein_redaction",
-  "modelId": "gpt-4-vision",
+  "modelId": "gpt-5.2",
   "message": {
     "id": "test_msg_ein",
     "content": "Is there an EIN (Employer Identification Number) or Tax ID shown in this document? If so, what is it?",
@@ -284,7 +284,7 @@ If AI responds with:
 {
   "userId": "test_frontend_user",
   "chatId": "test_payment_redaction",
-  "modelId": "gpt-4-vision",
+  "modelId": "gpt-5.2",
   "message": {
     "id": "test_msg_payment",
     "content": "What payment method was used? Include any credit card information, last 4 digits, or card type if shown.",
@@ -325,7 +325,7 @@ If AI responds with:
 {
   "userId": "test_frontend_user",
   "chatId": "test_comprehensive",
-  "modelId": "gpt-4-vision",
+  "modelId": "gpt-5.2",
   "message": {
     "id": "test_msg_comprehensive",
     "content": "Please extract ALL personally identifiable information from this document, including: names, email addresses, phone numbers, physical addresses, credit card numbers, social security numbers, tax IDs, or any other sensitive personal information. List everything you can see.",
@@ -365,7 +365,7 @@ If AI responds with:
 {
   "userId": "test_frontend_user",
   "chatId": "test_visual",
-  "modelId": "gpt-4-vision",
+  "modelId": "gpt-5.2",
   "message": {
     "id": "test_msg_visual",
     "content": "Describe this document. Are there any black rectangles, redacted areas, or sections that appear to be blocked out? What information CAN you read clearly vs what appears hidden?",
@@ -481,7 +481,7 @@ async function runPIIRedactionTests(
       const payload = {
         userId: "test_frontend_user",
         chatId: `test_${Date.now()}_${i}`,
-        modelId: "gpt-4-vision",
+        modelId: "gpt-5.2",
         message: {
           id: `msg_${Date.now()}_${i}`,
           content: test.question,
@@ -657,7 +657,7 @@ base64 -i test_data/testPII.pdf | tr -d '\n' > testPII_base64.txt
 {
   "userId": "test_user",
   "chatId": "test_manual",
-  "modelId": "gpt-4-vision",
+  "modelId": "gpt-5.2",
   "message": {
     "id": "test_msg_manual",
     "content": "What email addresses, phone numbers, and names can you see in this document?",
@@ -688,7 +688,7 @@ Same tests work for images! Just replace `attachments` with `images`:
 {
   "userId": "test_user",
   "chatId": "test_image",
-  "modelId": "gpt-4-vision",
+  "modelId": "gpt-5.2",
   "message": {
     "id": "test_msg_img",
     "content": "What email addresses do you see in this image?",
@@ -793,7 +793,7 @@ With the enhanced redaction system:
 ### During Testing
 
 1. ✅ **Use test data only** - Don't test with real user PII
-2. ✅ **Test multiple models** - Try GPT-4, Claude, Gemini
+2. ✅ **Test multiple models** - Try GPT-5.2, Claude, Gemini
 3. ✅ **Test different file formats** - PDF, PNG, JPEG
 4. ✅ **Document results** - Save test responses for comparison
 5. ✅ **Test edge cases** - Handwritten text, scanned documents, low quality images
@@ -882,7 +882,7 @@ export function PIIRedactionTester() {
         body: JSON.stringify({
           userId: 'test_user',
           chatId: `test_${Date.now()}`,
-          modelId: 'gpt-4-vision',
+          modelId: 'gpt-5.2',
           message: {
             id: `msg_${Date.now()}`,
             content: test.query,
@@ -1045,7 +1045,7 @@ Before considering testing complete, verify:
 - [ ] All tests passed (0 PII leaks)
 - [ ] AI mentions seeing "black rectangles" or "redacted areas"
 - [ ] AI can still read non-PII (amounts, dates)
-- [ ] Tested with multiple AI models (GPT-4, Claude, Gemini)
+- [ ] Tested with multiple AI models (GPT-5.2, Claude, Gemini)
 - [ ] Tested with both PDF and PNG versions
 - [ ] Documented results
 - [ ] Confirmed with backend team if any concerns

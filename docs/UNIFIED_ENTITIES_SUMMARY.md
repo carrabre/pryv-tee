@@ -87,7 +87,7 @@ All three redaction types (text, image, PDF) now use the **same comprehensive en
 const payload = {
   userId: "user_123",
   chatId: "chat_456",
-  modelId: "gpt-4-vision",
+  modelId: "gpt-5.2",
   message: { content: "Analyze this", /* ... */ },
   images: [{ url: "data:image/png;base64,..." }]
   // No piiEntities = redacts all 24 types (default)

@@ -12,7 +12,7 @@ Before using, verify the Claude model ID in `models.py` is correct:
 2. Common model IDs (as of early 2025):
    - `claude-sonnet-4-5` - Claude 4.5 Sonnet (latest)
    - `claude-3.5-sonnet-20241022` - Claude 3.5 Sonnet
-   - `claude-opus-4-5` - Claude 4.5 Opus
+   - `claude-opus-4-6` - Claude 4.5 Opus
 
 3. Update `models.py` if needed:
 ```python
@@ -213,7 +213,7 @@ Your implementation also supports web search for:
 ### Google Gemini
 - Uses `{"google_search": {}}` tool (REST API format)
 - Native Gemini web search with grounding
-- Enabled for `gemini-3-pro-preview` (legacy `gemini-2.5-*` ids are mapped)
+- Enabled for `gemini-3.1-pro-preview`
 - Supports multimodal inputs (text + images)
 
 ### xAI (Grok)
@@ -223,7 +223,7 @@ Your implementation also supports web search for:
 
 ### OpenAI
 - Uses Responses API tools parameter
-- Enabled for `gpt-5.1` and `gpt-5.2`
+- Enabled for `gpt-5.2`
 
 ## Testing
 

@@ -36,7 +36,7 @@ from utils import (
     now,
     sanitize_for_logging,
 )
-from typing import Optional
+from typing import Any, Optional
 import threading
 from collections import defaultdict, deque
 import hmac
@@ -99,6 +99,21 @@ _cid_download_link_cache = TTLCache(ttl_seconds=900, max_size=3000)
 _cid_json_cache = TTLCache(ttl_seconds=30, max_size=3000)
 _chat_inflight_events: dict[str, threading.Event] = {}
 _chat_inflight_lock = threading.Lock()
+_chat_history_write_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
+
+MAX_PINNED_CHATS = 5
+
+
+class ChatHistoryNotFoundError(Exception):
+    pass
+
+
+class ChatHistoryItemNotFoundError(Exception):
+    pass
+
+
+class MaxPinnedChatsReachedError(Exception):
+    pass
 
 
 def _deep_copy_json(value: any):
@@ -1097,6 +1112,73 @@ def delete_chat(user_id: str, chat_id: str):
     _invalidate_chat_read_caches(user_id, chat_id)
 
 
+def _coerce_int(value: Any, default: int) -> int:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        return int(value)
+    return default
+
+
+def _normalize_chat_history_item(item: Any, *, default_time: int) -> dict | None:
+    if not isinstance(item, dict):
+        return None
+
+    chat_id = item.get("id")
+    if not isinstance(chat_id, str) or len(chat_id) < MIN_UUID_LENGTH:
+        return None
+
+    title = item.get("title")
+    if not isinstance(title, str):
+        title = ""
+
+    created_at = _coerce_int(item.get("created_at"), default_time)
+    updated_at = _coerce_int(item.get("updated_at"), created_at)
+
+    is_pinned = bool(item.get("is_pinned", False))
+    pinned_at: int | None = None
+    if is_pinned:
+        pinned_at = _coerce_int(item.get("pinned_at"), updated_at)
+
+    return {
+        "id": chat_id,
+        "title": title,
+        "created_at": created_at,
+        "updated_at": updated_at,
+        "is_pinned": is_pinned,
+        "pinned_at": pinned_at,
+    }
+
+
+def _normalize_chat_history(chat_history: Any) -> ChatHistory:
+    default_time = now()
+    if not isinstance(chat_history, list):
+        return []
+
+    normalized: ChatHistory = []
+    for item in chat_history:
+        normalized_item = _normalize_chat_history_item(item, default_time=default_time)
+        if isinstance(normalized_item, dict):
+            normalized.append(normalized_item)
+    return normalized
+
+
+def _sort_chat_history(chat_history: ChatHistory) -> ChatHistory:
+    def _sort_key(item: dict):
+        is_pinned = bool(item.get("is_pinned", False))
+        pinned_at = _coerce_int(item.get("pinned_at"), 0) if is_pinned else 0
+        updated_at = _coerce_int(item.get("updated_at"), 0)
+        created_at = _coerce_int(item.get("created_at"), 0)
+        return (
+            0 if is_pinned else 1,
+            -pinned_at,
+            -updated_at,
+            -created_at,
+        )
+
+    return sorted(chat_history, key=_sort_key)
+
+
 def update_chat_history(
     user_id: str,
     chat_id: str,
@@ -1122,8 +1204,93 @@ def update_chat_history(
 
     current_time = now()
 
-    # Get existing history
-    file = get_chat_history_file(user_id)
+    form_data = {
+        "network": PNT_NETWORK,
+        "group_id": current_app.config["PNT_CHAT_HISTORIES_GROUP_ID"],
+        "keyvalues": json.dumps({"user_id": user_id}),
+        "name": PNT_CHAT_HISTORY_FILE_NAME,
+    }
+
+    with _chat_history_write_locks[user_id]:
+        # Get existing history
+        file = get_chat_history_file(user_id, bypass_cache=True)
+
+        if file is None:
+            # Create a new chat history
+            chat_history_item = {
+                "id": chat_id,
+                "title": generate_title(clean_context, pii_parameters),
+                "created_at": current_time,
+                "updated_at": current_time,
+                "is_pinned": False,
+                "pinned_at": None,
+            }
+
+            save_res = save_json(
+                [chat_history_item],
+                form_data=form_data,
+            )
+            _chat_history_cache.invalidate(f"chat_history:{user_id}")
+            dbg(
+                "✨ update_chat_history: Created new chat history for "
+                f"user_id={user_id} with 1 chat, status={save_res.status_code}"
+            )
+            return
+
+        # Get complete chat history from existing file
+        chat_history: ChatHistory = _normalize_chat_history(get_json_from_cid(file["cid"]))
+        existing_count = len(chat_history)
+
+        # Look if entry already exists
+        chat_history_item = next(
+            (item for item in chat_history if item["id"] == chat_id), None
+        )
+
+        if chat_history_item:
+            chat_history_item["updated_at"] = current_time
+            action = "updated"
+        else:
+            chat_history_item = {
+                "id": chat_id,
+                "title": generate_title(clean_context, pii_parameters),
+                "created_at": current_time,
+                "updated_at": current_time,
+                "is_pinned": False,
+                "pinned_at": None,
+            }
+            chat_history.append(chat_history_item)
+            action = "added"
+
+        replace_json(
+            _sort_chat_history(chat_history),
+            form_data=form_data,
+            old_file_id=file["id"],
+        )
+        # Invalidate chat history cache after update
+        _chat_history_cache.invalidate(f"chat_history:{user_id}")
+        if action == "updated":
+            dbg(
+                "🔄 update_chat_history: Updated existing chat in history for "
+                f"user_id={user_id}, total chats={existing_count}"
+            )
+        else:
+            dbg(
+                "➕ update_chat_history: Added new chat to history for "
+                f"user_id={user_id}, total chats now={existing_count + 1}"
+            )
+
+
+def set_chat_history_pin_state(user_id: str, chat_id: str, *, is_pinned: bool):
+    validate_user_id(user_id)
+    validate_chat_id(chat_id)
+
+    if not isinstance(is_pinned, bool):
+        raise ValueError("is_pinned must be a boolean.")
+
+    if not current_app.config.get("PNT_CHAT_HISTORIES_GROUP_ID"):
+        if not ensure_pinata_groups_initialized():
+            dbg("Pinata not configured; skipping set_chat_history_pin_state")
+            raise ChatHistoryNotFoundError("Chat history not found.")
 
     form_data = {
         "network": PNT_NETWORK,
@@ -1132,58 +1299,48 @@ def update_chat_history(
         "name": PNT_CHAT_HISTORY_FILE_NAME,
     }
 
-    if file is None:
-        # Create a new chat history
-        chat_history_item = {
-            "id": chat_id,
-            "title": generate_title(clean_context, pii_parameters),
-            "created_at": current_time,
-            "updated_at": current_time,
-        }
+    with _chat_history_write_locks[user_id]:
+        file = get_chat_history_file(user_id, bypass_cache=True)
+        if file is None:
+            raise ChatHistoryNotFoundError("Chat history not found.")
 
-        save_res = save_json(
-            [chat_history_item],
+        chat_history: ChatHistory = _normalize_chat_history(get_json_from_cid(file["cid"]))
+        chat_history_item = next((item for item in chat_history if item["id"] == chat_id), None)
+        if chat_history_item is None:
+            raise ChatHistoryItemNotFoundError("Chat not found in history.")
+
+        pinned_count = sum(1 for item in chat_history if item.get("is_pinned"))
+        current_time = now()
+
+        if is_pinned and not chat_history_item.get("is_pinned"):
+            if pinned_count >= MAX_PINNED_CHATS:
+                raise MaxPinnedChatsReachedError(
+                    f"You can pin at most {MAX_PINNED_CHATS} chats."
+                )
+            chat_history_item["is_pinned"] = True
+            chat_history_item["pinned_at"] = current_time
+        elif (not is_pinned) and (
+            chat_history_item.get("is_pinned") or chat_history_item.get("pinned_at") is not None
+        ):
+            chat_history_item["is_pinned"] = False
+            chat_history_item["pinned_at"] = None
+
+        sorted_history = _sort_chat_history(chat_history)
+        replace_json(
+            sorted_history,
             form_data=form_data,
+            old_file_id=file["id"],
         )
-        dbg(f"✨ update_chat_history: Created new chat history for user_id={user_id} with 1 chat, status={save_res.status_code}")
-    else:
-        # Get complete chat history from existent file
-        chat_history: ChatHistory = get_json_from_cid(file["cid"])
-        existing_count = len(chat_history) if isinstance(chat_history, list) else 0
+        _chat_history_cache.invalidate(f"chat_history:{user_id}")
 
-        # Look if entry already exists
-        chat_history_item = next(
-            (item for item in chat_history if item["id"] == chat_id), None
-        )
-
-        # If found entry, update it with latest timestamp
-        if chat_history_item:
-            chat_history_item["updated_at"] = current_time
-            replace_json(
-                chat_history,
-                form_data=form_data,
-                old_file_id=file["id"],
-            )
-            # Invalidate chat history cache after update
-            _chat_history_cache.invalidate(f"chat_history:{user_id}")
-            dbg(f"🔄 update_chat_history: Updated existing chat in history for user_id={user_id}, total chats={existing_count}")
-        # Otherwise, add a whole new entry
-        if not chat_history_item:
-            chat_history_item = {
-                "id": chat_id,
-                "title": generate_title(clean_context, pii_parameters),
-                "created_at": current_time,
-                "updated_at": current_time,
-            }
-            chat_history.append(chat_history_item)
-            replace_json(
-                chat_history,
-                form_data=form_data,
-                old_file_id=file["id"],
-            )
-            # Invalidate chat history cache after update
-            _chat_history_cache.invalidate(f"chat_history:{user_id}")
-            dbg(f"➕ update_chat_history: Added new chat to history for user_id={user_id}, total chats now={existing_count + 1}")
+        pinned_count_after = sum(1 for item in sorted_history if item.get("is_pinned"))
+        return {
+            "chat_id": chat_id,
+            "is_pinned": bool(chat_history_item.get("is_pinned")),
+            "pinned_at": chat_history_item.get("pinned_at"),
+            "pinned_count": pinned_count_after,
+            "max_pinned_chats": MAX_PINNED_CHATS,
+        }
 
 
 def get_chat_history(user_id: str):
@@ -1197,8 +1354,10 @@ def get_chat_history(user_id: str):
         dbg(f"📚 get_chat_history: No chat history file found for user_id={user_id}, returning empty.")
         return []
 
-    chat_history: ChatHistory = get_json_from_cid(file["cid"])
-    chat_count = len(chat_history) if isinstance(chat_history, list) else 0
+    chat_history: ChatHistory = _sort_chat_history(
+        _normalize_chat_history(get_json_from_cid(file["cid"]))
+    )
+    chat_count = len(chat_history)
     dbg(f"📚 get_chat_history: Found {chat_count} chats for user_id={user_id}")
 
     return chat_history
@@ -1262,24 +1421,27 @@ def remove_from_chat_history(user_id: str, chat_id: str):
     ):
         raise ValueError("Invalid parameters.")
 
-    file = get_chat_history_file(user_id)
-    chat_history: ChatHistory = get_json_from_cid(file["cid"])
+    with _chat_history_write_locks[user_id]:
+        file = get_chat_history_file(user_id, bypass_cache=True)
+        if file is None:
+            return
 
-    chat_history = [item for item in chat_history if item["id"] != chat_id]
+        chat_history: ChatHistory = _normalize_chat_history(get_json_from_cid(file["cid"]))
+        filtered_history = [item for item in chat_history if item["id"] != chat_id]
 
-    replace_json(
-        chat_history,
-        form_data={
-            "network": PNT_NETWORK,
-            "group_id": current_app.config["PNT_CHAT_HISTORIES_GROUP_ID"],
-            "keyvalues": json.dumps({"user_id": user_id}),
-            "name": PNT_CHAT_HISTORY_FILE_NAME,
-        },
-        old_file_id=file["id"],
-    )
-    
-    # Invalidate chat history cache after removal
-    _chat_history_cache.invalidate(f"chat_history:{user_id}")
+        replace_json(
+            _sort_chat_history(filtered_history),
+            form_data={
+                "network": PNT_NETWORK,
+                "group_id": current_app.config["PNT_CHAT_HISTORIES_GROUP_ID"],
+                "keyvalues": json.dumps({"user_id": user_id}),
+                "name": PNT_CHAT_HISTORY_FILE_NAME,
+            },
+            old_file_id=file["id"],
+        )
+
+        # Invalidate chat history cache after removal
+        _chat_history_cache.invalidate(f"chat_history:{user_id}")
 
 
 def delete_chat_history(user_id: str):
@@ -1293,7 +1455,7 @@ def delete_chat_history(user_id: str):
         return
 
     # Delete all individual chats
-    chat_history: ChatHistory = get_json_from_cid(file["cid"])
+    chat_history: ChatHistory = _normalize_chat_history(get_json_from_cid(file["cid"]))
     for chat in chat_history:
         chat_id = chat.get("id") if isinstance(chat, dict) else chat
         if not chat_id:

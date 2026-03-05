@@ -40,7 +40,7 @@ def test_anthropic_native_web_search():
     # Common model IDs:
     # - claude-sonnet-4-5 (Claude 4.5 Sonnet)
     # - claude-3.5-sonnet-20241022 (Claude 3.5 Sonnet)
-    # - claude-opus-4-5 (Claude 4.5 Opus)
+    # - claude-opus-4-6 (Claude 4.6 Opus)
     
     MODEL_ID = "claude-sonnet-4-5"  # Update this if needed
     

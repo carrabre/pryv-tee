@@ -43,7 +43,7 @@ Secure Flask/Gunicorn service designed to run inside a **Trusted Execution Envir
 - `scripts/test/`: small test scripts (web search, Stripe server, Apple IAP error handling)
 
 ### Tests
-- `tests/`: PII redaction tests and API integration tests (`tests/README.md`)
+- `tests/`: PII redaction tests and API integration tests (guide: `docs/tests/README.md`)
 
 ---
 
@@ -289,7 +289,7 @@ Pinata groups are created on startup (best-effort) and their IDs are stored in F
 
 Shapes (high-level):
 - **Chat**: `{ messages: [{ id, content, role, created_at, summary?, model_id? }], pii_parameters: { "<EMAIL_ADDRESS_1>": "real@example.com", ... } }`
-- **Chat history**: `[ { id, title, created_at, updated_at }, ... ]`
+- **Chat history**: `[ { id, title, created_at, updated_at, is_pinned, pinned_at }, ... ]`
 - **User**: `{ tier, usd_spent_in_period, period_begin_time, spent_on_model, requests_by_model }`
 - **Subscription**: `{ provider, status, subscription_id, plan_id, tier, current_period_start, current_period_end, ... }`
 
@@ -309,7 +309,7 @@ Performance notes:
 
 ## Testing
 
-See `tests/README.md` for the PII test suite. Common commands:
+See `docs/tests/README.md` for the PII test suite. Common commands:
 
 ```bash
 python tests/test_basic_redaction.py
@@ -346,7 +346,7 @@ See existing docs for deeper deployment guidance:
 
 ## More documentation (deep dives)
 
-This root README is the canonical entrypoint; detailed guides live in `docs/`.
+This backend README is the canonical entrypoint; detailed guides live in `docs/`.
 
 High-signal starting points:
 - API integration: `docs/api/FRONTEND_API_GUIDE.md`

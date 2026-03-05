@@ -154,10 +154,11 @@ Open these files and verify:
 
 ## Security Notes
 
-⚠️ **PII redaction is ALWAYS enforced server-side** per memory #10638076
+⚠️ **PII redaction is server-side by default** on `/prompt` and `/v1/*` flows.
 
-- Redaction cannot be disabled via environment variables
-- If redaction libraries are missing, requests FAIL (do not process)
+- Request-level overrides exist for trusted callers (`skipPiiRedaction` and legacy `noPiiRedaction`)
+- Image preprocessing can be toggled with `PII_IMAGE_REDACTION` and fail-open fallback `PII_IMAGE_FAIL_OPEN=1`
+- If core redaction libraries are missing, requests fail closed by default
 - Black rectangles provide irreversible pixel-level removal
 - Metadata and hidden content are scrubbed from PDFs
 
@@ -180,7 +181,7 @@ Install pytesseract: `pip install pytesseract`
 
 ### Tests pass but PII still visible
 This is a CRITICAL SECURITY ISSUE. Check:
-1. Score threshold (default 0.6 for images, 0.35 for PDFs)
+1. Score threshold (default `0.35` for images, `0.45` for PDFs unless overridden)
 2. Entity types being checked
 3. OCR configuration
 4. Presidio model accuracy
@@ -218,4 +219,3 @@ When adding new PII test cases:
 3. Update this README with test description
 4. Document expected PII entities
 5. Ensure tests verify actual PII removal (not just processing)
-

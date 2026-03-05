@@ -1,11 +1,12 @@
 # Test Data Directory
 
-This directory contains test input files for PII redaction testing.
+This folder documents the test fixtures used for PII redaction tests.
+The actual fixture files live in repository-root `test_data/`.
 
 ## Files
 
 ### Receipt Test Data
-- **testPII.pdf** - Receipt PDF containing multiple PII types
+- **`test_data/testPII.pdf`** - Receipt PDF containing multiple PII types
   - Names: Jane Doe
   - Emails: hi@cursor.com, jane.doe@example.com
   - Phone: +1 831-425-9504
@@ -13,10 +14,10 @@ This directory contains test input files for PII redaction testing.
   - Payment: Mastercard 4242
   - EIN: 87-4436547
 
-- **testPII.png** - Same receipt as PNG image format
+- **`test_data/testPII.png`** - Same receipt as PNG image format
 
 ### Face Detection Test Data
-- **clueless.jpg** - Movie poster with 3 visible faces
+- **`test_data/clueless.jpg`** - Movie poster with 3 visible faces
   - Tests face detection and blurring
   - No text-based PII
 
@@ -32,4 +33,3 @@ python tests/test_pii_validation.py
 ## Privacy Note
 
 These test files contain synthetic PII for testing purposes only.
-

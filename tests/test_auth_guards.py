@@ -46,6 +46,10 @@ class TestAuthGuards(unittest.TestCase):
         with flask_app.test_client() as client:
             r = client.delete("/chat", json=payload)
             self.assertEqual(r.status_code, 401, r.data[:200])
+            r_pin = client.post("/chat-history/pin", json=payload)
+            self.assertEqual(r_pin.status_code, 401, r_pin.data[:200])
+            r_unpin = client.post("/chat-history/unpin", json=payload)
+            self.assertEqual(r_unpin.status_code, 401, r_unpin.data[:200])
             r2 = client.delete("/chat-history", json={"userId": "test_user_guard_12345"})
             self.assertEqual(r2.status_code, 401, r2.data[:200])
 
