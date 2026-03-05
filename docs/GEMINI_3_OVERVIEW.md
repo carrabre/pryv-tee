@@ -12,11 +12,11 @@ Explore our [collection of Gemini 3 apps](https://aistudio.google.com/app/apps?s
 
 ## Meet Gemini 3 Pro
 
-`gemini-3-pro-preview` is the first model in the Gemini 3 series. It excels at complex reasoning, multimodal grounding, and flows that mix structured outputs with tools (web search, URL context, code execution).
+`gemini-3.1-pro-preview` is the first model in the Gemini 3 series. It excels at complex reasoning, multimodal grounding, and flows that mix structured outputs with tools (web search, URL context, code execution).
 
 | Model ID | Context Window (In / Out) | Knowledge Cutoff | Pricing (Input / Output)\* |
 |----------|---------------------------|------------------|-----------------------------|
-| **gemini-3-pro-preview** | 1M / 64K | Jan 2025 | $2 / $12 (<200k tokens)·$4 / $18 (>200k tokens) |
+| **gemini-3.1-pro-preview** | 1M / 64K | Jan 2025 | $2 / $12 (<200k tokens)·$4 / $18 (>200k tokens) |
 
 \*Pricing is per 1 million tokens. Multimodal inputs may have different rates; review the [Gemini models page](https://ai.google.dev/gemini-api/docs/models/gemini) for the latest pricing and quotas.
 
@@ -55,7 +55,7 @@ import base64
 client = genai.Client(http_options={'api_version': 'v1alpha'})
 
 response = client.models.generate_content(
-    model="gemini-3-pro-preview",
+    model="gemini-3.1-pro-preview",
     contents=[
         types.Content(
             parts=[
@@ -84,7 +84,7 @@ const ai = new GoogleGenAI({ apiVersion: "v1alpha" });
 
 async function run() {
   const response = await ai.models.generateContent({
-    model: "gemini-3-pro-preview",
+    model: "gemini-3.1-pro-preview",
     contents: [
       {
         parts: [
@@ -112,7 +112,7 @@ run();
 #### REST
 
 ```bash
-curl "https://generativelanguage.googleapis.com/v1alpha/models/gemini-3-pro-preview:generateContent" \
+curl "https://generativelanguage.googleapis.com/v1alpha/models/gemini-3.1-pro-preview:generateContent" \
   -H "x-goog-api-key: $GEMINI_API_KEY" \
   -H 'Content-Type: application/json' \
   -X POST \
@@ -185,7 +185,7 @@ class MatchResult(BaseModel):
 client = genai.Client()
 
 response = client.models.generate_content(
-    model="gemini-3-pro-preview",
+    model="gemini-3.1-pro-preview",
     contents="Search for all details for the latest Euro.",
     config={
         "tools": [
@@ -218,7 +218,7 @@ const matchSchema = z.object({
 
 async function run() {
   const response = await ai.models.generateContent({
-    model: "gemini-3-pro-preview",
+    model: "gemini-3.1-pro-preview",
     contents: "Search for all details for the latest Euro.",
     config: {
       tools: [
@@ -240,7 +240,7 @@ run();
 ### REST structured outputs + tools
 
 ```bash
-curl "https://generativelanguage.googleapis.com/v1beta/models/gemini-3-pro-preview:generateContent" \
+curl "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-pro-preview:generateContent" \
   -H "x-goog-api-key: $GEMINI_API_KEY" \
   -H 'Content-Type: application/json' \
   -X POST \
@@ -297,7 +297,7 @@ Learn more in the [prompt engineering guide](https://ai.google.dev/gemini-api/do
 
 1. **What is the knowledge cutoff for Gemini 3 Pro?** January 2025. Use [Search Grounding](https://ai.google.dev/gemini-api/docs/google-search) for newer information.
 2. **What are the context window limits?** 1 million tokens for input and up to 64k tokens for output.
-3. **Is there a free tier?** Try the model for free in Google AI Studio; there is currently no free tier for `gemini-3-pro-preview` in the Gemini API.
+3. **Is there a free tier?** Try the model for free in Google AI Studio; there is currently no free tier for `gemini-3.1-pro-preview` in the Gemini API.
 4. **Will old `thinking_budget` code work?** Yes, but do not send `thinking_budget` and `thinking_level` together.
 5. **Does Gemini 3 support the Batch API?** Yes, see the [Batch API docs](https://ai.google.dev/gemini-api/docs/batch-api).
 6. **Is Context Caching supported?** Yes. Gemini 3 caches conversations that exceed 2,048 tokens; see the [caching docs](https://ai.google.dev/gemini-api/docs/caching?lang=python).
@@ -305,5 +305,5 @@ Learn more in the [prompt engineering guide](https://ai.google.dev/gemini-api/do
 
 ## Next steps
 
-1. Get started with the [Gemini 3 Cookbook](https://colab.research.google.com/github/google-gemini/cookbook/blob/main/quickstarts/Get_started.ipynb#templateParams=%7B%22MODEL_ID%22%3A+%22gemini-3-pro-preview%22%7D)
+1. Get started with the [Gemini 3 Cookbook](https://colab.research.google.com/github/google-gemini/cookbook/blob/main/quickstarts/Get_started.ipynb#templateParams=%7B%22MODEL_ID%22%3A+%22gemini-3.1-pro-preview%22%7D)
 2. Review the [thinking levels cookbook guide](https://colab.research.google.com/github/google-gemini/cookbook/blob/main/quickstarts/Get_started_thinking_REST.ipynb#gemini3) to migrate from `thinking_budget` to `thinking_level`.

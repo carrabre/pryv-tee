@@ -4,8 +4,8 @@ Simple cost calculator to estimate API costs for different models and text input
 This demonstrates the cost calculation logic without requiring full system setup.
 
 Usage:
-    python cost_calculator.py "Your input text" "Expected output text" gpt-4o
-    python cost_calculator.py "Hello" "Hi there!" gpt-4.1-nano
+    python cost_calculator.py "Your input text" "Expected output text" gpt-5.2
+    python cost_calculator.py "Hello" "Hi there!" gemini-3.1-pro-preview
 """
 
 import sys
@@ -18,20 +18,11 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 # Model pricing (per 1M tokens) - same as models.py
 MODEL_PRICES = {
-    "gpt-5.1": {"input": 1.25, "output": 10.00, "provider": "openai"},
     "gpt-5.2": {"input": 1.25, "output": 10.00, "provider": "openai"},
-    "gpt-4o": {"input": 2.50, "output": 10.00, "provider": "openai"},
-    "gpt-4.1-mini": {"input": 0.40, "output": 1.60, "provider": "openai"},
-    "gpt-4.1-nano": {"input": 0.10, "output": 0.40, "provider": "openai"},
-    "o3": {"input": 2.00, "output": 8.00, "provider": "openai"},
-    "o3-mini": {"input": 1.10, "output": 4.40, "provider": "openai"},
-    "grok-2-1212": {"input": 2.00, "output": 10.00, "provider": "xai"},
-    "grok-3-mini": {"input": 0.30, "output": 0.50, "provider": "xai"},
     "grok-4-1-fast-reasoning": {"input": 3.00, "output": 15.00, "provider": "xai"},
     "claude-sonnet-4-5": {"input": 3.00, "output": 15.00, "provider": "anthropic"},
-    "claude-opus-4-5": {"input": 15.00, "output": 75.00, "provider": "anthropic"},
     "claude-opus-4-6": {"input": 15.00, "output": 75.00, "provider": "anthropic"},
-    "claude-opus-4-1": {"input": 15.00, "output": 75.00, "provider": "anthropic"},
+    "gemini-3.1-pro-preview": {"input": 2.00, "output": 12.00, "provider": "google"},
 }
 
 def estimate_tokens(text: str) -> int:
@@ -165,7 +156,7 @@ def main():
     if len(sys.argv) < 2:
         print("Usage:")
         print("  python cost_calculator.py <input_text> [output_text] [model]")
-        print("  python cost_calculator.py 'Hello world' 'Hi there!' gpt-4o")
+        print("  python cost_calculator.py 'Hello world' 'Hi there!' gpt-5.2")
         print("  python cost_calculator.py 'Compare models' 'Here is comparison' --compare")
         print("\nAvailable models:")
         for model in MODEL_PRICES.keys():

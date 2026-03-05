@@ -36,13 +36,12 @@ Update your frontend model types (for example in `models.ts`):
 
 ```ts
 export type ModelId =
-  | "gpt-5.1"
   | "gpt-5.2"
   | "grok-4-1-fast-reasoning"
   | "claude-sonnet-4-5"
-  | "claude-opus-4-5"
   | "claude-opus-4-6"
-  | "gemini-3-pro-preview";
+  | "gemini-3.1-pro-preview"
+  | "gemini-3.1-pro-preview";
 ```
 
 Update your display catalog (if you have one):
@@ -50,7 +49,7 @@ Update your display catalog (if you have one):
 ```ts
 export const MODEL_OPTIONS = [
   { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5", provider: "anthropic" },
-  { id: "claude-opus-4-5", label: "Claude Opus 4.5", provider: "anthropic" },
+  { id: "claude-opus-4-6", label: "Claude Opus 4.5", provider: "anthropic" },
   { id: "claude-opus-4-6", label: "Claude Opus 4.6", provider: "anthropic" },
 ];
 ```

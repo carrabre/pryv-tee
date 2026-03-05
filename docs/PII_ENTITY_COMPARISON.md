@@ -273,7 +273,7 @@ When sending data to `/prompt`:
 const payload = {
   userId: "user_123",
   chatId: "chat_456",
-  modelId: "gpt-4-vision",
+  modelId: "gpt-5.2",
   message: {
     id: "msg_789",
     // Text content - uses ALL entities

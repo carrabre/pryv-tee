@@ -185,7 +185,7 @@ export GOOGLE_SEARCH_CSE_ID='your-cse-id'
 Your implementation also supports web search for:
 
 ### Google Gemini
-- Models: `gemini-3-pro-preview` (legacy `gemini-2.5-*` ids are mapped)
+- Models: `gemini-3.1-pro-preview`
 - Tool: `{"google_search": {}}` (REST API format)
 - Status: ✅ Enabled
 - Vision: ✅ Supported (inline_data format)
@@ -196,7 +196,7 @@ Your implementation also supports web search for:
 - Status: ✅ Enabled
 
 ### OpenAI
-- Models: `gpt-5.1`, `gpt-5.2`
+- Models: `gpt-5.2`
 - Tool: Responses API tools parameter
 - Status: ✅ Enabled
 

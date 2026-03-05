@@ -75,13 +75,6 @@ models: dict[ModelId, Model] = {
         "supports_file_search": True,
         "max_context_window": 1000000,
     },
-    "gpt-4o": {
-        # ... existing fields ...
-        "capabilities": ["text", "vision", "tools"],
-        "supports_web_search": True,
-        "supports_file_search": True,
-        "max_context_window": 128000,
-    },
     # Update all other models...
 }
 ```

@@ -122,7 +122,7 @@ class TestStreamingSmoothness(unittest.TestCase):
         env = {"STREAM_MIN_BUFFER_CHARS": "32", "STREAM_FLUSH_MS": "0", "STREAM_EAGER_FIRST_CHUNK": "1"}
         with patch.dict(os.environ, env, clear=False):
             with patch("ai_functions.create_secure_openai_client", return_value=fake_openai):
-                gen = ai_functions.stream_ai_response("Hello world", "gpt-5.1", None)
+                gen = ai_functions.stream_ai_response("Hello world", "gpt-5.2", None)
                 self._assert_eager_first_chunk(gen)
 
     def test_xai_eager_first_chunk(self):
@@ -156,6 +156,5 @@ class TestStreamingSmoothness(unittest.TestCase):
         with patch.dict(os.environ, env, clear=False):
             with patch("ai_functions.create_secure_openai_client", return_value=object()):
                 with patch.object(ai_functions, "ai_httpx", fake_httpx):
-                    gen = ai_functions.stream_ai_response("Hello world", "gemini-3-pro-preview", None)
+                    gen = ai_functions.stream_ai_response("Hello world", "gemini-3.1-pro-preview", None)
                     self._assert_eager_first_chunk(gen)
-

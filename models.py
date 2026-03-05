@@ -8,15 +8,13 @@ CLAUDE_API_KEY = os.environ.get("CLAUDE_API_KEY")
 GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY")
 
 ModelId = Literal[
-    "gpt-5.1",
     "gpt-5.2",
     "grok-4-1-fast-reasoning",
     # Anthropic identifiers
     "claude-sonnet-4-5",
-    "claude-opus-4-5",
     "claude-opus-4-6",
     # Google Gemini models
-    "gemini-3-pro-preview",
+    "gemini-3.1-pro-preview",
 ]
 
 Provider = Literal["openai", "xai", "anthropic", "google"]
@@ -37,17 +35,6 @@ class Model(TypedDict):
 # Should always be kept in-sync with `models.ts` in `pryv-chat-ui`,
 # except for server-side variables.
 models: dict[ModelId, Model] = {
-    "gpt-5.1": {
-        "id": "gpt-5.1",
-        "name": "GPT 5.1",
-        "description": "OpenAI's GPT 5.1 model",
-        "provider": "openai",
-        "base_url": None,
-        "api_key": OPENAI_API_KEY,
-        "input_price": 1.25,
-        "output_price": 10,
-        "supports_web_search": True,
-    },
     "gpt-5.2": {
         "id": "gpt-5.2",
         "name": "GPT 5.2",
@@ -83,18 +70,6 @@ models: dict[ModelId, Model] = {
         "output_price": 15, # $15 per 1M output tokens
         "supports_web_search": True,
     },
-    "claude-opus-4-5": {
-        # Use the Anthropic API name directly (no version suffix)
-        "id": "claude-opus-4-5",
-        "name": "Claude Opus 4.5",
-        "description": "Anthropic Opus 4.5 (premium reasoning, web search + vision)",
-        "provider": "anthropic",
-        "base_url": None,
-        "api_key": CLAUDE_API_KEY,
-        "input_price": 15,  # $15 per 1M input tokens (parity with prior Opus)
-        "output_price": 75, # $75 per 1M output tokens
-        "supports_web_search": True,
-    },
     "claude-opus-4-6": {
         # Use the Anthropic API name directly (no version suffix)
         "id": "claude-opus-4-6",
@@ -108,10 +83,10 @@ models: dict[ModelId, Model] = {
         "supports_web_search": True,
     },
     # Google Gemini models (prices are per 1M tokens; adjust to your plan)
-    "gemini-3-pro-preview": {
-        "id": "gemini-3-pro-preview",
-        "name": "Gemini 3 Pro (Preview)",
-        "description": "Google Gemini 3 Pro (preview) – high-reasoning multimodal model",
+    "gemini-3.1-pro-preview": {
+        "id": "gemini-3.1-pro-preview",
+        "name": "Gemini 3.1 Pro (Preview)",
+        "description": "Google Gemini 3.1 Pro (preview) – improved Gemini 3 generation",
         "provider": "google",
         "base_url": "https://generativelanguage.googleapis.com",
         "api_key": GOOGLE_API_KEY,

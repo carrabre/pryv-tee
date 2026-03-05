@@ -387,7 +387,7 @@
   ---|---|---|---|---
   userId | string | required | Hashed user ID or wallet address | min length 10
   chatId | string | required | Chat identifier | min length 10
-  modelId | string | required | Model identifier | gpt-5.1, gpt-5.2, grok-4-1-fast-reasoning, claude-sonnet-4-5, claude-opus-4-5, claude-opus-4-6, gemini-3-pro-preview; legacy: gemini-2.5-pro, gemini-2.5-flash (mapped to gemini-3-pro-preview)
+  modelId | string | required | Model identifier | gpt-5.2, grok-4-1-fast-reasoning, claude-sonnet-4-5, claude-opus-4-6, gemini-3.1-pro-preview
   message | PromptMessage | required | Message to send | See PromptMessage
   context | string | optional | Prior context string | Not specified in input
   tools | array | optional | Tool list (strings or PromptTool objects) | Not specified in input
@@ -424,7 +424,7 @@
   ---|---|---|---|---
   userId | string | required | Hashed user ID or wallet address | min length 10
   chatId | string | required | Chat identifier | min length 10
-  modelId | string | required | Model identifier | gpt-5.1, gpt-5.2, grok-4-1-fast-reasoning, claude-sonnet-4-5, claude-opus-4-5, claude-opus-4-6, gemini-3-pro-preview; legacy: gemini-2.5-pro, gemini-2.5-flash
+  modelId | string | required | Model identifier | gpt-5.2, grok-4-1-fast-reasoning, claude-sonnet-4-5, claude-opus-4-6, gemini-3.1-pro-preview
   message | PromptMessage | required | Message to send | See PromptMessage
   context | string | optional | Prior context string | Not specified in input
   tools | array | optional | Tool list (strings or PromptTool objects) | Not specified in input
@@ -1925,7 +1925,7 @@ curl -N -X POST https://<host>/prompt \
 ```
 
 **Changelog / Notes**
-- Legacy model ids gemini-2.5-pro and gemini-2.5-flash are accepted and mapped to gemini-3-pro-preview.
+- Legacy Gemini 2.5 aliases are no longer accepted. Use `gemini-3.1-pro-preview`.
 - Default piiEntities list conflicts across docs. Code (ai_functions.py) enables 24 entities by default; docs/api/FRONTEND_API_GUIDE.md lists 16. Use piiEntities to be explicit if this matters.
 
 #### GET /prompt/metadata
@@ -2149,7 +2149,7 @@ curl -i -X DELETE https://<host>/chat \
 
 #### GET /chat-history
 **Summary:** List chat history for a user.
-**Description:** Returns a list of chats (id, title, created_at, updated_at).
+**Description:** Returns a list of chats with pin metadata. Results are server-sorted (pinned chats first).
 **Auth required:** Yes (wallet auth or API key)
 **Scopes/Permissions:** Not specified in input
 **Rate limit:** Not specified in input
@@ -2183,7 +2183,9 @@ curl -i -X DELETE https://<host>/chat \
     "id": "0b134f3b-2b25-4d6f-8b02-8c7f3b0e5d85",
     "title": "Document summary",
     "created_at": 1766282400000,
-    "updated_at": 1766282460000
+    "updated_at": 1766282460000,
+    "is_pinned": true,
+    "pinned_at": 1766282465000
   }
 ]
 ```
@@ -2196,6 +2198,81 @@ curl -i -X DELETE https://<host>/chat \
 ```bash
 curl -i "https://<host>/chat-history?userId=b3364e1ca362ceb687d1dbec96363e201bb73a12c73ce8becaad98264f61e2ac"
 ```
+
+#### POST /chat-history/pin
+**Summary:** Pin a chat in history.
+**Description:** Marks one chat as pinned (`is_pinned=true`) and moves pinned chats to the top. Maximum pinned chats per user is 5.
+**Wallet auth action:** `chat_history_write`
+**Auth required:** Yes (wallet auth or API key)
+**Scopes/Permissions:** Not specified in input
+**Rate limit:** Not specified in input
+
+**Request**
+- **Path parameters**
+  - None
+- **Query parameters**
+  - None
+- **Header parameters**
+  - Content-Type: application/json
+- **Request body**
+  - Content-Type(s): application/json
+  - Schema: `{ userId: string, chatId: string }`
+  - Example JSON body:
+```json
+{
+  "userId": "b3364e1ca362ceb687d1dbec96363e201bb73a12c73ce8becaad98264f61e2ac",
+  "chatId": "0b134f3b-2b25-4d6f-8b02-8c7f3b0e5d85"
+}
+```
+
+**Responses**
+- **200** - Updated pin state
+  - Example response body:
+```json
+{
+  "chatId": "0b134f3b-2b25-4d6f-8b02-8c7f3b0e5d85",
+  "isPinned": true,
+  "pinnedAt": 1766282465000,
+  "pinnedCount": 3,
+  "maxPinnedChats": 5
+}
+```
+- **400** - Missing/invalid parameters or pin cap reached
+- **404** - Chat history or chat id not found
+
+**Errors**
+- `MAX_PINNED_CHATS_REACHED` when trying to pin more than 5 chats.
+
+#### POST /chat-history/unpin
+**Summary:** Unpin a chat in history.
+**Description:** Marks one chat as unpinned (`is_pinned=false`) and clears `pinned_at`.
+**Wallet auth action:** `chat_history_write`
+**Auth required:** Yes (wallet auth or API key)
+**Scopes/Permissions:** Not specified in input
+**Rate limit:** Not specified in input
+
+**Request**
+- **Path parameters**
+  - None
+- **Query parameters**
+  - None
+- **Header parameters**
+  - Content-Type: application/json
+- **Request body**
+  - Content-Type(s): application/json
+  - Schema: `{ userId: string, chatId: string }`
+  - Example JSON body:
+```json
+{
+  "userId": "b3364e1ca362ceb687d1dbec96363e201bb73a12c73ce8becaad98264f61e2ac",
+  "chatId": "0b134f3b-2b25-4d6f-8b02-8c7f3b0e5d85"
+}
+```
+
+**Responses**
+- **200** - Updated pin state
+- **400** - Missing or invalid parameters
+- **404** - Chat history or chat id not found
 
 #### DELETE /chat-history
 **Summary:** Delete all chat history for a user.

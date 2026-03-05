@@ -22,10 +22,14 @@ def _get_float_env(var_name: str, default: float | None = None) -> float | None:
         return default
 
 
+FREE_PLAN_MAX_USD_SPENT = 0
+
+
 plans: dict[UserTier, Plan] = {
     "free": {
         "tier": "free",
-        "max_usd_spent": _get_float_env("PLAN_MAX_USD_SPENT_FREE", 0) or 0,
+        # Hard paywall: free tier is always non-usable.
+        "max_usd_spent": FREE_PLAN_MAX_USD_SPENT,
         "plan_id": None,
         "product_id": None,
     },

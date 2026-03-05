@@ -218,7 +218,7 @@ data_url = f"data:image/png;base64,{b64}"
 payload = {
     "userId": "test_user_id_12345",
     "chatId": "test_chat_id_67890",
-    "modelId": "gpt-5.2",  # or grok-4-1-fast-reasoning, claude-sonnet-4-5, gemini-2.5-pro
+    "modelId": "gpt-5.2",  # or grok-4-1-fast-reasoning, claude-sonnet-4-5, gemini-3.1-pro-preview
     "message": {
         "id": "test_msg_id",
         "content": "What text do you see in this image?",
@@ -347,7 +347,7 @@ providers = [
     "gpt-5.2",              # OpenAI
     "grok-4-1-fast-reasoning",  # xAI
     "claude-sonnet-4-5",  # Anthropic
-    "gemini-2.5-pro"      # Google Gemini
+    "gemini-3.1-pro-preview"      # Google Gemini
 ]
 
 for model_id in providers:

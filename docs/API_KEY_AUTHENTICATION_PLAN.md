@@ -1038,7 +1038,7 @@ Example:
   "object": "list",
   "data": [
     {
-      "id": "gpt-5.1",
+      "id": "gpt-5.2",
       "object": "model",
       "created": 1677610602,
       "owned_by": "pryv"
@@ -1062,13 +1062,13 @@ Example:
       "owned_by": "pryv"
     },
     {
-      "id": "claude-opus-4-5",
+      "id": "claude-opus-4-6",
       "object": "model",
       "created": 1677610602,
       "owned_by": "pryv"
     },
     {
-      "id": "gemini-3-pro-preview",
+      "id": "gemini-3.1-pro-preview",
       "object": "model",
       "created": 1677610602,
       "owned_by": "pryv"
@@ -2394,7 +2394,7 @@ Example:
   "object": "list",
   "data": [
     {
-      "id": "gpt-5.1",
+      "id": "gpt-5.2",
       "object": "model",
       "created": 1677610602,
       "owned_by": "pryv"
@@ -2418,25 +2418,25 @@ Example:
       "owned_by": "pryv"
     },
     {
-      "id": "claude-opus-4-5",
+      "id": "claude-opus-4-6",
       "object": "model",
       "created": 1677610602,
       "owned_by": "pryv"
     },
     {
-      "id": "gemini-2.5-pro",
+      "id": "claude-opus-4-6",
       "object": "model",
       "created": 1677610602,
       "owned_by": "pryv"
     },
     {
-      "id": "gemini-2.5-flash",
+      "id": "gemini-3.1-pro-preview",
       "object": "model",
       "created": 1677610602,
       "owned_by": "pryv"
     },
     {
-      "id": "gemini-3-pro-preview",
+      "id": "gemini-3.1-pro-preview",
       "object": "model",
       "created": 1677610602,
       "owned_by": "pryv"
@@ -2726,4 +2726,3 @@ GET /api/v1/keys/{key_id}/usage?walletAddress=0x...&message=Pryv%20API%20key%20m
 8) Error catalog + consistent responses.
 9) Docs/examples.
 10) Tests (unit → integration → load/security).
-

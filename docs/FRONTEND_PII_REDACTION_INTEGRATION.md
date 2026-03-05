@@ -220,7 +220,7 @@ const response = await fetch('https://your-server.com/prompt', {
   body: JSON.stringify({
     userId: "user_123",
     chatId: "chat_456",
-    modelId: "gpt-4-vision",
+    modelId: "gpt-5.2",
     message: {
       id: "msg_789",
       content: "What do you see in this image?",
@@ -471,7 +471,7 @@ interface PromptRequest {
 const request: PromptRequest = {
   userId: "user_abc123",
   chatId: "chat_xyz789",
-  modelId: "gpt-4-vision-preview",
+  modelId: "gpt-5.2",
   message: {
     id: "msg_" + Date.now(),
     content: "Analyze this receipt and tell me the total amount",
@@ -522,7 +522,7 @@ const base64Pdf = await fileToBase64(pdfFile);
 const payload = {
   userId: "user_123",
   chatId: "chat_456",
-  modelId: "gpt-4-vision",
+  modelId: "gpt-5.2",
   message: {
     id: "msg_789",
     content: "Summarize this document",
@@ -725,7 +725,7 @@ export function ChatWithImages() {
     const payload = {
       userId: 'user_123',
       chatId: 'chat_456',
-      modelId: 'gpt-4-vision-preview',
+      modelId: 'gpt-5.2',
       message: userMessage,
       ...(image && {
         images: [{

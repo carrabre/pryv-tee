@@ -17,7 +17,7 @@ The frontend can **control which PII entities** are redacted by passing a `piiEn
 const payload = {
   userId: "user_123",
   chatId: "chat_456",
-  modelId: "gpt-4-vision",
+  modelId: "gpt-5.2",
   message: {
     content: "Analyze this document",
     // ... other fields
@@ -34,7 +34,7 @@ const payload = {
 const payload = {
   userId: "user_123",
   chatId: "chat_456",
-  modelId: "gpt-4-vision",
+  modelId: "gpt-5.2",
   message: {
     content: "Analyze this document",
     // ... other fields
@@ -142,7 +142,7 @@ Keep dates, locations, and receipt numbers visible:
 const payload = {
   userId: "user_123",
   chatId: "chat_456",
-  modelId: "gpt-4-vision",
+  modelId: "gpt-5.2",
   message: {
     id: "msg_789",
     content: "What's the total amount on this invoice?",
@@ -418,7 +418,7 @@ export function ConfigurableRedactionUpload() {
     const payload = {
       userId: "user_123",
       chatId: "chat_456",
-      modelId: "gpt-4-vision",
+      modelId: "gpt-5.2",
       message: {
         id: `msg_${Date.now()}`,
         content: "Analyze this document",
@@ -780,7 +780,7 @@ const payload = {
 const payload = {
   userId: "user_123",
   chatId: "chat_456",
-  modelId: "gpt-4-vision",
+  modelId: "gpt-5.2",
   message: { /* ... */ },
   images: [{ url: "..." }]
   // No piiEntities = all entities redacted (same as before)

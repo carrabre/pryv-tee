@@ -6,7 +6,7 @@ This document explains, end-to-end, how we stop personally identifiable informat
 
 ## Audience & TL;DR
 - Audience: Security reviewers, integrators, auditors, and customers who want to know exactly how we prevent PII from reaching OpenAI.
-- TL;DR: Every OpenAI-bound request goes through server-side PII anonymization/redaction (text, images, PDFs). Fail-closed: if redaction fails, we abort. Only redacted data is stored. Transport to OpenAI uses a hardened HTTP client.
+- TL;DR: OpenAI-bound requests use server-side PII anonymization/redaction by default (text, images, PDFs). Image/PDF failures are fail-closed by default. Transport to OpenAI uses a hardened HTTP client.
 
 ---
 
@@ -23,7 +23,7 @@ This document explains, end-to-end, how we stop personally identifiable informat
       - `tools`: `[{ type: string }]` or `[string]`
       - `images`: `[{ url: string, detail?: "low"|"high"|"auto" }]`
       - `urls`: `string[]` (Gemini URL context)
-      - `pdfs`: `[{ base64: string, fileName?: string }]` (Anthropic/xAI inline; OpenAI uses `attachmentIds`)
+      - `pdfs`: `[{ base64: string, fileName?: string }]` (supported for OpenAI/Anthropic/xAI/Gemini)
       - `attachmentIds`: `string[]` (OpenAI file references)
       - `noSave`: boolean (skip persistence)
       - `noPiiRedaction`: boolean (bypass PII controls; **only for trusted/internal use**)
@@ -34,7 +34,7 @@ This document explains, end-to-end, how we stop personally identifiable informat
     - Final: `{ complete: true, limitReached?, geminiMetadata? }` or `{ error: { code, message } }`
 
 ### Retrieval / metadata
-- `GET /chat?userId=<id>&chatId=<id>` → chat document (redacted content only)
+- `GET /chat?userId=<id>&chatId=<id>` → chat document (app chat messages + `piiParameters` map)
 - `GET /chat-history?userId=<id>` → list of chats
 - `DELETE /chat` (JSON `{ userId, chatId }`) → delete chat
 - `DELETE /chat-history` (JSON `{ userId }`) → delete all chats
@@ -154,7 +154,7 @@ def redact_pdf_base64(b64_pdf: str, style: str = "placeholders", max_pages: int 
 Uses hardened client; only redacted/placeholderized text and redacted media are sent. Remote images are converted to redacted data URLs before dispatch.
 
 6) **Persistence** (`pinata.py`)  
-Only redacted content (text placeholders, redacted media) is stored on Pinata/IPFS. Originals are never persisted.
+For app chat flows, user/assistant messages are persisted for chat history and `pii_parameters` maps are stored for deterministic reinsertion. Redacted prompt/media artifacts are what gets sent upstream to OpenAI.
 
 ---
 
@@ -188,9 +188,9 @@ Runtime dependencies:
 ---
 
 ## Fail-Safes & Guarantees
-- **Server-enforced**: Redaction/anonymization happens in the backend; clients cannot bypass unless `noPiiRedaction` is explicitly set.
-- **Fail-closed**: Any redaction/anonymization error returns an error and aborts the OpenAI call.
-- **No persistence of originals**: Processing is in-memory; only redacted outputs are stored.
+- **Server-enforced by default**: Redaction/anonymization happens in the backend before OpenAI calls.
+- **Fail-closed by default**: Redaction/anonymization errors abort the OpenAI call unless explicitly configured otherwise (for example `PII_IMAGE_FAIL_OPEN=1`).
+- **Overrides exist for trusted clients**: request-level toggles (`skipPiiRedaction`, legacy `noPiiRedaction`) can bypass selected redaction steps.
 - **Deterministic placeholders**: Text placeholders are stable per request to allow downstream reinsertion if needed.
 - **Remote image handling**: `https://` images are fetched, redacted, converted to data URLs, then sent; original URLs are not forwarded to OpenAI.
 - **Metadata scrub**: PDFs have metadata, embeds, JS, and form fields removed.
@@ -211,12 +211,12 @@ Runtime dependencies:
 - PDF redaction engine + metadata scrub: `utils.py::redact_pdf_base64`
 - Custom recognizers + entity list: `pii_recognizers.py`
 - Hardened OpenAI transport: `secure_openai_client.py`
-- Storage (redacted only): `pinata.py`
+- Storage + chat persistence: `pinata.py`
 
 ---
 
 ## Safety Toggle (use sparingly)
-- `noPiiRedaction: true` (request flag) — **Disables all redaction/anonymization for that request.** Only set in trusted/internal contexts when you accept that PII may reach OpenAI.
+- `skipPiiRedaction` (object or boolean) and legacy `noPiiRedaction` are request-level bypass controls. Use only for trusted/internal flows.
 
 ---
 

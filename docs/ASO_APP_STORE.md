@@ -38,10 +38,10 @@ Privacy protections you can trust:
 - Strips common tracking headers (cookies, referrers, IP-forwarding headers) so providers see the Pryv gateway instead of your device IP
 
 Secure multi-model AI chat:
-- Real-time streaming with GPT-5.2 and GPT-5.1
-- Claude Sonnet 4.5 and Claude Opus 4.5
-- Gemini 2.5 Pro / Flash and Gemini 3 Pro (preview)
-- Grok 3 and grok-4-1-fast-reasoning
+- Real-time streaming with GPT-5.2
+- Claude Sonnet 4.5 and Claude Opus 4.6
+- Gemini 3.1 Pro (preview)
+- Grok 4.1 Fast Reasoning (`grok-4-1-fast-reasoning`)
 - Toggle web search on or off for a more locked-down workflow
 
 Attach context safely:

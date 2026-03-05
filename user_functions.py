@@ -5,9 +5,11 @@ from utils import now
 
 
 def create_new_user() -> User:
+    # New users start with no free allowance under the hard paywall policy.
+    free_limit = float(plans["free"]["max_usd_spent"] or 0)
     return {
         "tier": "free",
-        "usd_spent_in_period": 0,
+        "usd_spent_in_period": free_limit,
         "period_begin_time": now(),
         "spent_on_model": {},
         "requests_by_model": {},
