@@ -17,8 +17,8 @@ Your code uses Anthropic's built-in `web_search_20250305` tool, which means:
 
 **`models.py` (line 96-109):**
 ```python
-"claude-sonnet-4-5": {
-    "id": "claude-sonnet-4-5",  # Anthropic API model ID
+"claude-sonnet-4-6": {
+    "id": "claude-sonnet-4-6",  # Anthropic API model ID
     "supports_web_search": True,          # Web search enabled!
     ...
 }
@@ -63,7 +63,7 @@ const response = await fetch('/api/prompt', {
   },
   body: JSON.stringify({
     message: "What are the latest AI developments?",
-    model: "claude-sonnet-4-5",
+    model: "claude-sonnet-4-6",
     tools: ["web_search"]  // <-- Enables web search!
   })
 });
@@ -84,12 +84,12 @@ const response = await fetch('/api/prompt', {
 Verify the model ID in `models.py` matches Anthropic's latest:
 
 1. Visit: https://docs.anthropic.com/en/docs/about-claude/models
-2. Find the latest model ID (e.g., `claude-sonnet-4-5`)
+2. Find the latest model ID (e.g., `claude-sonnet-4-6`)
 3. Update `models.py` if needed:
 
 ```python
-"claude-sonnet-4-5": {
-    "id": "claude-sonnet-4-5",  # <-- Update if needed
+"claude-sonnet-4-6": {
+    "id": "claude-sonnet-4-6",  # <-- Update if needed
     ...
 }
 ```
@@ -123,7 +123,7 @@ curl -X POST http://localhost:5000/api/prompt \
   -H "Authorization: Bearer YOUR_TOKEN" \
   -d '{
     "message": "What happened in the news today?",
-    "model": "claude-sonnet-4-5",
+    "model": "claude-sonnet-4-6",
     "tools": ["web_search"]
   }'
 ```
@@ -216,7 +216,7 @@ Your implementation also supports web search for:
 ```json
 {
   "message": "What's the weather today?",
-  "model": "claude-sonnet-4-5",
+  "model": "claude-sonnet-4-6",
   "tools": ["web_search"]
 }
 ```

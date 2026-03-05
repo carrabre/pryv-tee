@@ -33,7 +33,7 @@ def test_anthropic_native_web_search():
         
         # Make a request with web search enabled
         response = client.messages.create(
-            model="claude-sonnet-4-20250514",  # or claude-sonnet-4-5-20250305
+            model="claude-sonnet-4-6",
             max_tokens=1024,
             messages=[{
                 "role": "user",
@@ -135,9 +135,9 @@ def test_app_integration():
         from models import models
         
         # Check if Claude model has web search enabled
-        claude_model = models.get("claude-sonnet-4-5")
+        claude_model = models.get("claude-sonnet-4-6")
         if not claude_model:
-            print("❌ claude-sonnet-4-5 not found in models")
+            print("❌ claude-sonnet-4-6 not found in models")
             return False
             
         print(f"✅ Model: {claude_model['name']}")
@@ -159,7 +159,7 @@ def test_app_integration():
         print("\nTo use web search, send a request like this:")
         print(json.dumps({
             "message": "What are the latest AI developments?",
-            "model": "claude-sonnet-4-5",
+            "model": "claude-sonnet-4-6",
             "tools": ["web_search"]  # or [{"type": "web_search"}]
         }, indent=2))
         
@@ -196,4 +196,3 @@ if __name__ == "__main__":
         print("   3. Results are incorporated into the response seamlessly")
     else:
         print("\n⚠️  Some issues detected. Check the output above for details.")
-

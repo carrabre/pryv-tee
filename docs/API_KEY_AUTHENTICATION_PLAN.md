@@ -990,7 +990,7 @@ Example:
 
 ```json
 {
-  "model": "claude-sonnet-4-5",
+  "model": "claude-sonnet-4-6",
   "messages": [
     {
       "role": "user",
@@ -1056,7 +1056,7 @@ Example:
       "owned_by": "pryv"
     },
     {
-      "id": "claude-sonnet-4-5",
+      "id": "claude-sonnet-4-6",
       "object": "model",
       "created": 1677610602,
       "owned_by": "pryv"
@@ -2346,7 +2346,7 @@ Example:
 
 ```json
 {
-  "model": "claude-sonnet-4-5",
+  "model": "claude-sonnet-4-6",
   "messages": [
     {
       "role": "user",
@@ -2412,7 +2412,7 @@ Example:
       "owned_by": "pryv"
     },
     {
-      "id": "claude-sonnet-4-5",
+      "id": "claude-sonnet-4-6",
       "object": "model",
       "created": 1677610602,
       "owned_by": "pryv"

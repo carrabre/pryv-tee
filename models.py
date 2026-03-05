@@ -11,7 +11,7 @@ ModelId = Literal[
     "gpt-5.2",
     "grok-4-1-fast-reasoning",
     # Anthropic identifiers
-    "claude-sonnet-4-5",
+    "claude-sonnet-4-6",
     "claude-opus-4-6",
     # Google Gemini models
     "gemini-3.1-pro-preview",
@@ -58,11 +58,11 @@ models: dict[ModelId, Model] = {
         # Supports web + X search tools via Responses API
         "supports_web_search": True,
     },
-    "claude-sonnet-4-5": {
+    "claude-sonnet-4-6": {
         # Use the Anthropic API name directly (no version suffix)
-        "id": "claude-sonnet-4-5",
-        "name": "Claude Sonnet 4.5",
-        "description": "Anthropic Sonnet 4.5 (web search + vision)",
+        "id": "claude-sonnet-4-6",
+        "name": "Claude Sonnet 4.6",
+        "description": "Anthropic Sonnet 4.6 (web search + vision)",
         "provider": "anthropic",
         "base_url": None,
         "api_key": CLAUDE_API_KEY,
@@ -78,7 +78,7 @@ models: dict[ModelId, Model] = {
         "provider": "anthropic",
         "base_url": None,
         "api_key": CLAUDE_API_KEY,
-        "input_price": 15,  # $15 per 1M input tokens (same as Opus 4.5)
+        "input_price": 15,  # $15 per 1M input tokens (same as Opus 4.6)
         "output_price": 75, # $75 per 1M output tokens
         "supports_web_search": True,
     },

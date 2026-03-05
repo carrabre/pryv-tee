@@ -39,7 +39,7 @@ Privacy protections you can trust:
 
 Secure multi-model AI chat:
 - Real-time streaming with GPT-5.2
-- Claude Sonnet 4.5 and Claude Opus 4.6
+- Claude Sonnet 4.6 and Claude Opus 4.6
 - Gemini 3.1 Pro (preview)
 - Grok 4.1 Fast Reasoning (`grok-4-1-fast-reasoning`)
 - Toggle web search on or off for a more locked-down workflow

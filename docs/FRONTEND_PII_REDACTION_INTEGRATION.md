@@ -272,7 +272,7 @@ const response = await fetch('/prompt', {
   body: JSON.stringify({
     userId: "user_123",
     chatId: "chat_456",
-    modelId: "claude-sonnet-4-5",
+    modelId: "claude-sonnet-4-6",
     message: {
       id: "msg_789",
       content: "Analyze this financial document",
@@ -354,7 +354,7 @@ const response = await fetch('/prompt', {
   body: JSON.stringify({
     userId: "user_123",
     chatId: "chat_456",
-    modelId: "claude-sonnet-4-5",
+    modelId: "claude-sonnet-4-6",
     message: {
       id: "msg_789",
       content: "Review this receipt: john@example.com, Total: $50",
