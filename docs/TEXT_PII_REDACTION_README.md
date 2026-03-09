@@ -1,74 +1,87 @@
 # Text PII Redaction
 
-This backend redacts text PII before model calls by default.
+Text redaction is on by default in the shared payload builder used by:
 
-## How it works
+- `POST /prompt`
+- `POST /pii/preview`
+- `POST /v1/chat/completions`
+- `POST /v1/pii/preview`
 
-For `POST /prompt` and `/v1/*` request builders:
+## Current behavior
 
-1. The server reads `message.content`.
-2. It runs Presidio-based anonymization.
-3. Detected values are replaced with deterministic placeholders like `<EMAIL_ADDRESS_1>`.
-4. A placeholder map (`pii_parameters`) is carried with the chat so assistant output can be reinserted for the app response path.
+The server reads the user text, runs Presidio-based detection, and replaces matched values with placeholders such as `<EMAIL_ADDRESS_1>`.
 
-Core function: `anonymize_prompt(...)` in `ai_functions.py`.
+The resulting artifacts include:
 
-## Default entity coverage
+- `clean_prompt`
+- `pii_parameters`
+- provider-ready `content_for_model`
 
-Default text redaction uses an aggressive list, including:
+For app chat flows, placeholder maps can later be used to reinsert values into assistant output.
 
-- Contact: `EMAIL_ADDRESS`, `PHONE_NUMBER`, `ADDRESS`, `LOCATION`, `IP_ADDRESS`, `URL`, `PERSON`
-- Financial/government IDs: `CREDIT_CARD`, `CREDIT_CARD_LAST4`, `US_SSN`, `US_EIN`, `US_BANK_NUMBER`, `IBAN_CODE`, `US_DRIVER_LICENSE`, `US_PASSPORT`, `US_ITIN`, `UK_NHS`, `UK_NINO`
-- Other sensitive values: `DATE`, `DATE_TIME`, `CRYPTO`, `RECEIPT_NUMBER`, `MEDICAL_LICENSE`, `NRP`
+## Entity coverage
 
-## Request-level controls
+The active aggressive list includes common classes such as:
 
-- `piiEntities: string[]`
-  - Overrides the default entity list for the request.
-- `skipPiiRedaction`
-  - Boolean: skip text/pdf/image redaction.
-  - Object: `{ text?: boolean, pdf?: boolean, image?: boolean }`.
-- `noPiiRedaction` (legacy)
-  - Still accepted. Prefer `skipPiiRedaction`.
+- names and contact data
+- addresses and locations
+- URLs and IP addresses
+- dates and timestamps
+- payment and bank identifiers
+- SSN, EIN, passport, driver-license, and other government identifiers
+- crypto and receipt-related identifiers
 
-Use these only in trusted/internal flows.
+Custom recognizers in `pii_recognizers.py` extend the stock Presidio set.
 
 ## JSON mode
 
-If `PII_JSON_MODE=1` (or request config enables JSON mode), the server tries to parse prompt text as JSON and anonymizes only string leaves while preserving object structure.
+If `PII_JSON_MODE=1`, the server attempts JSON-aware anonymization so object structure can survive while string leaves are sanitized.
 
-Optional per-request tuning is supported through `piiConfig.jsonMode`.
+This is useful for prompts that embed structured payloads.
 
-## Placeholder behavior
+## Request controls
 
-- Placeholders are deterministic per request/chat merge context.
-- Repeated values map to the same placeholder.
-- Existing chat placeholders are reused when possible to keep history consistent.
+- `piiEntities`
+- `skipPiiRedaction`
+- `noPiiRedaction`
+- `piiConfig`
 
-## Environment knobs
+These flags still exist in current code, but they should not be treated as safe for arbitrary callers.
 
-- `PII_ENTITIES`
-  - Comma-separated default entity allowlist.
-- `PII_JSON_MODE`
-  - `1` enables JSON-structure-preserving mode.
-- `PII_SCORE_THRESHOLD`
-  - Used by JSON-mode helper paths and other media redaction helpers.
+## Known caveats
 
-## Important notes
+The current security review calls out two important gaps:
 
-- Text redaction is server-side default behavior, not client-enforced behavior.
-- Legacy bypass flags still exist for compatibility; keep them off for untrusted clients.
-- Prompt persistence and provider dispatch are separate concerns: chat history can keep app messages, while provider input uses the redacted prompt.
+- text redaction can fail open on some exception paths
+- bypass flags are still accepted from callers on both app and public API routes
+
+That means this feature is best described as a default privacy control, not a perfect hard guarantee.
+
+## Persistence note
+
+Redacted provider input and persisted chat history are not the same thing.
+
+- provider dispatch uses the cleaned prompt
+- app persistence still stores chats and `pii_parameters` in Pinata-backed JSON
+
+See `docs/root/TEE_SERVER_SECURITY_REVIEW_2026-03-05.md` for the plaintext-persistence caveat.
+
+## Good uses
+
+- default user chat prompts
+- prompts that may contain addresses, phone numbers, or emails
+- prompts where the frontend wants a preview-and-approve step before inference
 
 ## Quick checks
 
 ```bash
-python tests/test_pii_validation.py
-python tests/test_pii_preview_approval.py
+python -m pytest tests/test_pii_preview_approval.py
+python -m pytest tests/test_pii_validation.py
 ```
 
-Related docs:
+## Related docs
 
 - `docs/IMAGE_PII_REDACTION_README.md`
 - `docs/PDF_PII_REDACTION_README.md`
 - `docs/OPENAI_INFERENCE_PII_README.md`
+- `docs/root/TEE_SERVER_SECURITY_REVIEW_2026-03-05.md`

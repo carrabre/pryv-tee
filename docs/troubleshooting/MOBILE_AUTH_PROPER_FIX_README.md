@@ -1,132 +1,81 @@
-# Mobile Sign-In: Proper Fix Only
+# Mobile Wallet Auth: Current Contract
 
-This README describes the permanent fix for mobile wallet sign-in and old-chat retrieval.
-It intentionally excludes temporary workarounds.
+This is the current mobile integration contract for wallet-auth sign-in and old-chat retrieval.
 
-## Scope
+## What still matters
 
-Applies to the mobile app (`expo-starter`) calling the Pryv TEE API.
+The backend still expects wallet auth on `GET` routes as query parameters and on `POST /prompt` in the JSON body.
 
-## Root Cause
-
-The backend expects wallet auth fields on `GET` endpoints as query parameters:
+For protected `GET` requests, send:
 
 - `walletAddress`
 - `message`
 - `signature`
 
-In the current mobile code, those query params are conditionally included behind `EXPO_PUBLIC_ALLOW_LEGACY_AUTH_QUERY`.
-When that flag is `false` (default), `GET` requests can miss required auth fields and fail auth.
+For `POST /prompt`, send:
 
-## Non-Negotiable Contract
+- `walletAddress`
+- `authMessage`
+- `signature`
+- hashed `userId`
 
-1. `GET /user-hash` only.
-2. `/user-hash` action must be `user_hash` (or `user_read` only as legacy fallback).
-3. Never call `/user-hash` from `/chat-history`, `/chat`, or `/prompt` paths.
-4. Fresh auth message + signature for every request.
-5. Use hashed user ID from `/user-hash` as `userId` for chat endpoints.
-6. For `GET` endpoints, send auth in query params: `walletAddress`, `message`, `signature`.
-7. For `POST /prompt`, send auth in JSON body: `authMessage`, `signature`.
+## Required request pattern
 
-Auth message format:
+1. Call `GET /user-hash` first.
+2. Use the returned hashed user ID for chat routes.
+3. Generate a fresh signed message per endpoint call.
+4. Use endpoint-specific actions in the signed message.
+
+Message format:
 
 ```text
 Pryv TEE | action=<action> | nonce=<uuid> | ts=<iso8601>
 ```
 
-## Proper Fix Implementation
+## Correct action mapping
 
-### 1) Always include query auth on protected `GET` endpoints
+- `/user-hash` -> `user_hash`
+- `/chat-history` -> `chat_history_read`
+- `/chat` -> `chat_read`
+- `/prompt` -> `prompt`
 
-Update mobile code to set query params unconditionally for:
+Do not reuse one signature across multiple endpoints.
 
-- `/user-hash`
-- `/user`
-- `/chat-history`
-- `/chat`
+## Implementation rules
 
-Do not gate this behavior by `EXPO_PUBLIC_ALLOW_LEGACY_AUTH_QUERY`.
+- always include query auth on protected mobile `GET` routes
+- never call `POST /user-hash`
+- never send the raw wallet address as `userId` to chat endpoints
+- cache the hashed user ID by normalized wallet address
+- dedupe concurrent `/user-hash` lookups
+- clear wallet-scoped caches on disconnect or account switch
 
-Target files in mobile app repo:
+## Response parsing
 
-- `providers/AccountProvider.tsx`
-- `hooks/useChatHistory.ts`
-
-### 2) Keep `/prompt` auth in JSON body
-
-`POST /prompt` must continue sending:
-
-- `walletAddress`
-- `authMessage`
-- `signature`
-- `userId` (hashed)
-
-Target file in mobile app repo:
-
-- `hooks/useChat.ts`
-
-### 3) Parse `/user-hash` response defensively
-
-Accept response keys in this order:
+When reading `/user-hash`, accept:
 
 1. `userHash`
 2. `user_hash`
 3. `userId`
 
-Then validate hash format (64 hex chars) before caching/using it.
+Then validate before caching.
 
-Target file in mobile app repo:
+## Known security mismatch
 
-- `providers/AccountProvider.tsx`
+The runtime currently still exposes `GET /api/mobile/subscription-status` with weaker auth than the test suite expects. Do not treat that as proof that the rest of the mobile auth contract can be relaxed.
 
-### 4) Enforce action-per-endpoint correctness
+The main chat and user flows should still follow the stricter wallet-auth rules above.
 
-- `/user-hash` -> `action=user_hash`
-- `/chat-history` -> `action=chat_history_read`
-- `/chat` -> `action=chat_read`
-- `/prompt` -> `action=prompt`
+## Quick checklist
 
-Never reuse one signed message across different endpoints.
+- no `POST /user-hash`
+- no reuse of nonce/signature across endpoints
+- `/chat-history` and `/chat` use query auth
+- `/prompt` uses body auth plus hashed `userId`
+- returning users can load old chats without a second sign-in dance
 
-### 5) Keep hash caching and in-flight dedupe
+## Related docs
 
-For `userId` lookup:
-
-- Cache per normalized wallet address.
-- Dedupe concurrent `/user-hash` requests.
-- Clear wallet-scoped cache on account switch/disconnect.
-
-This prevents duplicate signatures and improves cold-start latency.
-
-## Reference Helper (mobile)
-
-```ts
-function attachWalletQueryAuth(
-  url: URL,
-  walletAddress: string,
-  authMessage: string,
-  signature: string
-) {
-  url.searchParams.set("walletAddress", walletAddress);
-  url.searchParams.set("message", authMessage);
-  url.searchParams.set("signature", signature);
-}
-```
-
-Use this helper for all protected `GET` requests above.
-
-## What Not To Do
-
-- Do not rely on `EXPO_PUBLIC_ALLOW_LEGACY_AUTH_QUERY` for core TEE auth paths.
-- Do not send `POST /user-hash`.
-- Do not call `/user-hash` with `action=prompt` or `action=chat_history_read`.
-- Do not pass raw wallet address as `userId` to chat endpoints.
-- Do not reuse nonce/signature across endpoints.
-
-## Verification Checklist
-
-- Backend shows no `POST /user-hash`.
-- Backend shows no `/user-hash` calls with non-user actions.
-- Sign-in produces valid hashed user ID.
-- Returning users load chat history without manual refresh.
-- `GET /chat-history` and `GET /chat` succeed with fresh per-request signatures.
+- `docs/troubleshooting/FRONTEND_AUTH_REQUEST_FIX_README.md`
+- `docs/guides/chat-retrieval-guide.md`
+- `docs/FRONTEND_WALLET_AUTH_WEB_TS.md`

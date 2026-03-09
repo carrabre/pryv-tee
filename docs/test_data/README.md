@@ -1,35 +1,53 @@
-# Test Data Directory
+# Test Fixtures
 
-This folder documents the test fixtures used for PII redaction tests.
-The actual fixture files live in repository-root `test_data/`.
+This folder documents the fixtures that support the redaction and media tests. The actual fixture files live in repo-root `test_data/`.
 
-## Files
+## Main fixtures
 
-### Receipt Test Data
-- **`test_data/testPII.pdf`** - Receipt PDF containing multiple PII types
-  - Names: Alex Carrabre
-  - Emails: hi@cursor.com, alexcarrabre@gmail.com
-  - Phone: +1 831-425-9504
-  - Addresses: 801 West End Avenue, 2 Marina Boulevard
-  - Payment: Mastercard 1137
-  - EIN: 87-4436547
+### Receipt fixtures
 
-- **`test_data/testPII.png`** - Same receipt as PNG image format
+- `test_data/testPII.png`: receipt image used for OCR-driven image redaction checks
+- `test_data/testPII.pdf`: PDF version of the same receipt for text-layer and raster-fallback PDF redaction checks
 
-### Face Detection Test Data
-- **`test_data/clueless.jpg`** - Movie poster with 3 visible faces
-  - Tests face detection and blurring
-  - No text-based PII
+These fixtures contain synthetic but realistic values such as:
 
-## Usage
+- names
+- email addresses
+- phone numbers
+- street addresses
+- payment details
+- receipt and tax identifiers
 
-These files are used by the test suite to verify PII redaction:
+### Face fixture
+
+- `test_data/clueless.jpg`: image with visible faces used by the optional face-detection and blur path
+
+## Tests that use these fixtures
+
+- `tests/test_basic_redaction.py`
+- `tests/test_pii_receipt_redaction.py`
+- `tests/test_pii_validation.py`
+- `tests/test_visual_comparison.py`
+
+## Expected usage
 
 ```bash
-python tests/test_pii_receipt_redaction.py
-python tests/test_pii_validation.py
+python -m pytest tests/test_pii_receipt_redaction.py
+python -m pytest tests/test_pii_validation.py
 ```
 
-## Privacy Note
+## Output artifacts
 
-These test files contain synthetic PII for testing purposes only.
+Some tests generate local comparison files such as:
+
+- redacted PNGs
+- redacted PDFs
+- side-by-side comparison images
+
+These are test outputs, not source fixtures.
+
+## Notes
+
+- The redaction suite assumes Tesseract and the required Python imaging/PDF dependencies are available.
+- The fixtures are useful for regression testing OCR behavior, PDF metadata scrubbing, and face masking.
+- If you add new fixture files, also update `docs/tests/README.md` so the test surface stays discoverable.
