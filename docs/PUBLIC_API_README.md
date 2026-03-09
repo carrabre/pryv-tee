@@ -1,160 +1,166 @@
-# Public API (Prepaid Credits + API Keys)
+# Public API
 
-This document describes the **new public developer API** added to this repo. It is **separate from** the existing UI/internal endpoints (`/prompt`, `/pii/preview`, etc.).
+The public developer API is separate from the app subscription flow. It is API-key-authenticated and prepaid-credit-billed.
 
-## What’s new
-- **OpenAI-compatible surface** (API-key authenticated):
-  - `GET /v1/models`
-  - `GET /v1/models/{id}`
-  - `POST /v1/chat/completions` (JSON + SSE streaming)
-  - `POST /v1/pii/preview` (paid preview)
-- **Wallet-auth key management + billing** (anti-replay signatures):
-  - `POST /api/v1/keys` (create key; returns key once)
-  - `GET /api/v1/keys` (list keys)
-  - `DELETE /api/v1/keys/{key_id}` (revoke key)
-  - `GET /api/v1/billing/credit-packs` (list credit packs)
-  - `POST /api/v1/billing/checkout` (create Stripe checkout session for credits)
-  - `GET /api/v1/billing/success` (checkout success page)
-  - `GET /api/v1/billing/cancel` (checkout cancel page)
-  - `GET /api/v1/billing/balance` (balance in microusd)
-  - `GET /api/v1/billing/ledger` (ledger entries)
-  - `POST /api/v1/dev/seed-key` (debug-only helper)
-  - `POST /api/v1/dev/credit` (debug-only helper)
+## Surface area
 
-## Separation: internal vs public
-- **Internal/UI API** (existing): `/prompt`, `/pii/preview`, subscription entitlement, spend caps, NDJSON streaming.
-- **Public API** (new): `/v1/*` and `/api/v1/*`, gated by API keys + prepaid credits.
+### Models
 
-Operationally, you should expose `/v1/*` and `/api/v1/*` on a **separate hostname** at the edge (recommended), but the backend supports running both on one host.
+- `GET /v1/models`
+- `GET /v1/models/<model_id>`
 
-## Authentication
+These return an OpenAI-style model list/detail. Current models come from `models.py`:
 
-### API-key auth (public `/v1/*`)
-Send:
-`Authorization: Bearer <api_key>`
+- `gpt-5.4`
+- `gpt-5.4-pro`
+- `grok-4-1-fast-reasoning`
+- `claude-sonnet-4-6`
+- `claude-opus-4-6`
+- `gemini-3.1-pro-preview`
 
-Keys are created via `POST /api/v1/keys` and are **only returned once**.
+### Inference
 
-### Wallet auth (key mgmt + billing `/api/v1/*`)
-These endpoints require:
+- `POST /v1/chat/completions`
+- `POST /v1/pii/preview`
+
+### Key management and billing
+
+- `POST /api/v1/keys`
+- `GET /api/v1/keys`
+- `DELETE /api/v1/keys/<key_id>`
+- `GET /api/v1/billing/credit-packs`
+- `POST /api/v1/billing/checkout`
+- `GET /api/v1/billing/success`
+- `GET /api/v1/billing/cancel`
+- `GET /api/v1/billing/balance`
+- `GET /api/v1/billing/ledger`
+
+Debug-only helpers also exist for seeding keys and credits.
+
+## Auth
+
+### `/v1/*`
+
+Use bearer auth:
+
+```http
+Authorization: Bearer <api_key>
+```
+
+Keys are returned only once at creation time.
+
+### `/api/v1/*`
+
+Billing and key-management routes use wallet auth with nonce and timestamp replay protection.
+
+Expected fields:
+
 - `walletAddress`
 - `message`
 - `signature`
 
-The message must include **anti-replay fields**:
-- `action=<action>`
+The signed message should include:
+
+- `action=...`
 - `nonce=<uuid>`
 - `ts=<iso8601>`
-- (optional) `keyId=<key_id>` for revoke
 
-Example template:
+## Billing model
 
-`Pryv API key mgmt | action=create | keyId= | nonce=<uuid> | ts=<iso8601>`
+Balances are tracked in microusd.
 
-## Prepaid credits model
-- Accounts hold a **balance in microusd** (1e-6 USD).
-- Every public API request can debit the balance.
-- If balance is insufficient, the API responds with **402** and `code=insufficient_credits`.
+- `1 USD = 1,000,000 microusd`
+- insufficient balance returns `402`
+- the public API uses prepaid credits, not app subscription state
 
-### Preview billing
-`POST /v1/pii/preview` is billed at a **fixed $0.05** per call:
-- `$0.05` = `50_000 microusd`
+### Chat billing
 
-## Pricing: how it’s computed “under the hood”
+`POST /v1/chat/completions` charges:
 
-### Source of truth: `models.py`
-Each model in `models.py` has:
-- `input_price`: USD per **1M input tokens**
-- `output_price`: USD per **1M output tokens**
+1. estimated input cost up front
+2. streamed or non-streamed output cost afterward
+3. provider cost multiplied by `API_PRICE_MARGIN_MULTIPLIER` with a default of `1.25`
 
-### Cost computation: `calculate_price_for_text(...)`
-The server estimates token counts using the existing pricing helper:
-- `calculate_price_for_text(text, "input"|"output", model_id)`
+The current estimator is text-based and uses `calculate_price_for_text(...)`, so multimodal requests may not perfectly match provider-side metering yet.
 
-This returns the **provider-cost USD** for that text (based on `models.py` pricing).
+### PII preview billing
 
-### Customer charge = provider cost × margin
-For `/v1/chat/completions`, the server charges:
-- `customer_cost = provider_cost * margin_multiplier`
-- Default `margin_multiplier = 1.25` (25% margin)
-- Configurable via env: `API_PRICE_MARGIN_MULTIPLIER` (default `"1.25"`)
+`POST /v1/pii/preview` is billed as a fixed paid preview operation.
 
-Charges are converted to microusd and rounded up.
+### Credit purchase
 
-### Important note on multimodal/PDF costs
-The current pricing uses `calculate_price_for_text(...)`, which is **text-based**.
-If you send images/PDFs, upstream providers may charge more than this estimator captures. The system still works (it will debit based on what we can measure today), but you may want to extend metering later to include provider-returned token usage / multimodal metering for perfect accuracy.
+`POST /api/v1/billing/checkout` accepts either:
 
-## Stripe credit packs
-Credit packs are configured via:
-- `API_CREDIT_PACKS_JSON` (recommended), e.g.:
-  - `[{"id":"pack_10","stripe_price_id":"price_...","credit_microusd":10000000}]`
+- `packId`
+- `usdAmount`
+- `amountUsd`
+- `amount_usd`
 
-or via individual env vars:
-- `API_CREDIT_PRICE_ID_10`
-- `API_CREDIT_PRICE_ID_50`
-- `API_CREDIT_PRICE_ID_200`
+Configured packs are typically sourced from `API_CREDIT_PACKS_JSON`.
 
-### Arbitrary amounts (Option B)
-`POST /api/v1/billing/checkout` also supports user-entered amounts:
-- `usdAmount` (or `amountUsd` / `amount_usd`)
+`GET /api/v1/billing/credit-packs` is intentionally public so clients can render pricing without wallet auth.
 
-Server enforces a min/max:
-- `API_CREDIT_MIN_USD` (default `1.00`)
-- `API_CREDIT_MAX_USD` (default `1000000.00`)
+## `POST /v1/chat/completions`
 
-Credits are minted as microusd derived from charged cents:
-- `credit_microusd = unit_amount_cents * 10_000`
+This endpoint is OpenAI-style but not a strict clone. It supports the normal top-level fields like:
 
-The flow:
-1) Client calls `POST /api/v1/billing/checkout` (wallet-auth) with `packId`
-2) Server returns Stripe Checkout `url`
-3) Stripe webhook `checkout.session.completed` credits the account when `metadata.kind=api_credits`
+- `model`
+- `messages`
+- `stream`
+- `max_tokens`
 
-## Quickstart (curl)
+It also supports repo-specific extensions:
 
-### 1) Create an API key
-You must sign a strict anti-replay message with the user wallet.
+- `tools`
+- `urls`
+- `pdfs`
+- `piiEntities`
+- `skipPiiRedaction`
+- `noPiiRedaction`
+- `piiConfig`
 
-### 2) Buy credits
-Call:
-- `POST /api/v1/billing/checkout` with `packId` or `usdAmount`
+Images are extracted from OpenAI-style `messages[].content` parts of type `image_url`.
 
-### 3) Call chat completions
-Non-stream:
-- `POST /v1/chat/completions` with Bearer auth
+### Streaming
 
-Streaming:
-- `POST /v1/chat/completions` with `stream=true` returns SSE (`text/event-stream`)
+If `stream=true`, the endpoint returns `text/event-stream` with OpenAI-like chunk events followed by `data: [DONE]`.
 
-## Request extensions (supported)
+### Non-streaming
 
-### `/v1/chat/completions`
-In addition to standard OpenAI fields (`model`, `messages`, `stream`, `max_tokens`), the server accepts:
-- `tools`: `[{ "type": "web_search" }]` or `["web_search"]`
-- `urls`: string[] (Gemini URL context)
-- `pdfs`: `[{ base64, fileName? }]` (or `base_64`)
-- `piiEntities`: string[] (restrict which entities are redacted)
-- `skipPiiRedaction`: boolean or `{ text?: boolean, pdf?: boolean, image?: boolean }`
-- `noPiiRedaction`: legacy boolean (skip text redaction)
-- `piiConfig`: `{ preview?: { includeRedactedMedia?: boolean }, image?: { scoreThreshold?: number } }`
+If `stream=false`, the endpoint returns an OpenAI-style `chat.completion` JSON object.
 
-### `/v1/pii/preview`
-Accepts the same fields as `/v1/chat/completions` (model + messages required), and returns:
-- `preview.provider`, `preview.modelId`, `preview.cleanPrompt`
-- `preview.contentForModel` (redacted prompt for provider)
-- `preview.normalizedTools`
+## `POST /v1/pii/preview`
 
-## Billing endpoint details
-- `GET /api/v1/billing/credit-packs` does **not** require wallet auth and only returns `id` + `creditMicrousd`.
-- `POST /api/v1/billing/checkout` accepts `packId` or `usdAmount` (with optional `successRedirect` / `cancelRedirect`).
-- `GET /api/v1/billing/ledger` accepts optional `yearMonth=YYYY-MM` (defaults to current month).
+This endpoint reuses the same redaction/build pipeline but does not call the provider. It returns a preview of what would be sent upstream, including the resolved provider and the cleaned prompt.
 
-## Files added/changed
-- `api_key_functions.py`: API key generation + lookup hash (peppered SHA-256) + optional bcrypt.
-- `api_auth.py`: Bearer auth decorator `require_api_key`.
-- `wallet_auth.py`: anti-replay wallet auth verifier (nonce + timestamp).
-- `rate_limiter.py`: per-key RPM/TPM sliding-window limiter.
-- `pinata.py`: new account/ledger/key storage helpers + Pinata groups for public API.
-- `data_structures.py`: new TypedDicts for accounts/ledger/api keys.
-- `app.py`: new `/v1/*` and `/api/v1/*` routes + Stripe webhook crediting.
+Use it when you want a paid preview gate before inference.
+
+## Separation from app routes
+
+The app routes:
+
+- `POST /prompt`
+- `POST /pii/preview`
+- subscription status and mobile billing routes
+
+are for the first-party product flow and are not the same billing/auth model as the public API.
+
+Keep the public API mentally separate:
+
+- public API: API key + prepaid credits
+- app product: wallet auth and subscription entitlement
+
+## Operational notes
+
+- `pinata.py` persists API accounts, ledgers, and keys alongside the older chat/subscription data sets.
+- Rate limiting is applied per key.
+- The public model list is generated from the live server catalog, not a separate static file.
+
+## Security note
+
+The public API uses the same shared redaction builder as the app routes. The repo security review still calls out two important caveats:
+
+- bypass flags are currently accepted from callers
+- text redaction still has a fail-open exception path
+
+Do not describe this API as a perfect zero-leak boundary until those issues are fixed in code.

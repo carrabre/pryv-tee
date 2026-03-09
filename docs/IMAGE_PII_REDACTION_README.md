@@ -1,83 +1,75 @@
 # Image PII Redaction
 
-This backend redacts image PII server-side before provider calls (by default).
+Image redaction is a server-side preprocessing step for model requests that include images.
 
-## Supported model providers
+## Supported providers
 
-Image inputs are accepted for providers:
+Current image-capable routing exists for:
 
 - OpenAI
 - xAI
 - Anthropic
-- Google Gemini
+- Gemini
 
-## Accepted image input formats
+## Accepted input
 
-Per image item:
+Per image:
 
-- `data:` URL (decoded payload must be <= ~1.5 MiB)
-- `https://` URL (max length 8192)
-- Optional `detail`: `low | high | auto`
+- `data:` URL
+- `https://` URL
+- optional `detail` of `low`, `high`, or `auto`
 
-Request max: `5` images.
+Current request cap: 5 images.
 
 ## Pipeline
 
-1. Input validation (count, scheme, size).
-2. Server-side fetch/normalize for `https://` URLs.
-3. OCR-based PII detection (Presidio Image Redactor + Tesseract).
-4. Pixel redaction for detected text entities.
-5. Optional face blur pipeline (OpenCV / face_recognition controls).
-6. Re-encode redacted output (PNG by default; xAI path may re-encode/compress to JPEG).
+1. validate count, scheme, and size
+2. fetch and normalize remote `https://` images server-side
+3. OCR the image with Tesseract-backed helpers
+4. run Presidio entity detection
+5. mask detected text regions
+6. optionally apply face blur tuning from `piiConfig.image.faces`
+7. re-encode the redacted image before provider dispatch
 
-Core helpers live in `utils.py` (`redact_base64_image`, `redact_image_with_style`, `apply_face_blur`).
+Main helpers live in `utils.py`.
 
-## Default detection behavior
+## Tuning
 
-- Uses aggressive entity list (aligned with text/PDF defaults unless overridden).
-- Default OCR settings include `--psm 6 --oem 3`.
-- Default threshold falls back to `PII_SCORE_THRESHOLD` (default `0.35`).
+Important inputs and flags:
 
-## Request-level controls
-
-- `piiEntities: string[]`
-  - Restrict entities for this request.
-- `skipPiiRedaction.image`
-  - Skip image redaction for trusted flows.
+- `piiEntities`
 - `piiConfig.image`
-  - Supports score threshold and face-detection tuning (`faces.method`, `faces.model`, `faces.detectionStrength`, `faces.blurStrength`, etc.).
-
-## Environment controls
-
 - `PII_IMAGE_REDACTION`
-  - `1` (default): image redaction enabled.
-  - `0`: skip image redaction globally.
 - `PII_SCORE_THRESHOLD`
-  - Default detection threshold when request override is absent.
 - `PII_IMAGE_FAIL_OPEN`
-  - `0` (default): fail-closed on image redaction errors.
-  - `1`: allow pass-through image bytes if redaction fails (trusted/internal only).
 
-## Failure behavior
+## Failure mode
 
-- Default: request returns `IMAGE_REDACTION_FAILED` when image redaction cannot be completed.
-- With `PII_IMAGE_FAIL_OPEN=1`: image redaction helper may pass through original image bytes.
+The intended default is fail-closed. If image redaction fails, the request should error instead of sending the raw image upstream.
 
-## Provider-specific notes
+However, there is still an explicit `PII_IMAGE_FAIL_OPEN=1` escape hatch in current code. Treat that as internal-only and risky.
 
-- xAI path enforces provider image size compatibility by validating/compressing data URLs.
-- Anthropic/Gemini/OpenAI receive redacted media from the same shared preprocessing path.
+## Request-level caveat
 
-## Quick checks
+Callers can still request `skipPiiRedaction.image` in the current shared builder. That is one of the hardening gaps noted by the security review.
+
+## Provider notes
+
+- xAI can require extra image normalization and compression work
+- OpenAI, Anthropic, and Gemini all receive already-processed media from the shared preprocessing path
+- video uploads use a separate frame-summarization path and are not the same as sending raw still images
+
+## Tests
 
 ```bash
-python tests/test_basic_redaction.py
-python tests/test_api_integration.py
-python tests/test_pii_validation.py
+python -m pytest tests/test_basic_redaction.py
+python -m pytest tests/test_pii_validation.py
+python -m pytest tests/test_pii_preview_approval.py
 ```
 
-Related docs:
+## Related docs
 
 - `docs/TEXT_PII_REDACTION_README.md`
 - `docs/PDF_PII_REDACTION_README.md`
 - `docs/tests/README.md`
+- `docs/root/TEE_SERVER_SECURITY_REVIEW_2026-03-05.md`

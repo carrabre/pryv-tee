@@ -1,221 +1,110 @@
-# PII Redaction Tests
+# Test Suite Overview
 
-This directory contains comprehensive tests for PII (Personally Identifiable Information) redaction functionality.
+This directory is no longer just the PII test area. It now covers auth, streaming, model catalog, public API billing math, mobile billing security, webhook security, chat pinning, and media redaction.
 
-## Test Files
+## High-signal tests
 
-### Core Functionality Tests
+### Auth and access control
 
-- **`test_basic_redaction.py`** - Basic image redaction with synthetic PII
-- **`test_api_integration.py`** - API endpoint tests (requires server running)
-- **`test_performance.py`** - Performance benchmarks
-- **`test_visual_comparison.py`** - Visual comparison generation
+- `test_auth_guards.py`: asserts that protected app routes reject missing auth.
+- `test_wallet_auth_replay.py`: wallet-auth replay protection coverage.
+- `test_apple_iap_verify_auth.py`: Apple verification auth behavior.
+- `test_apple_iap_notifications_security.py`: Apple notification security checks.
+- `test_webhook_security.py`: Stripe webhook handling and validation expectations.
+- `test_redirect_validation.py`: redirect allowlist behavior for billing and mobile flows.
 
-### Receipt Redaction Tests (Real PII Data)
+### Prompting, jobs, and streaming
 
-- **`test_pii_receipt_redaction.py`** - Tests redaction on `testPII.png` and `testPII.pdf`
-  - Redacts real receipt containing names, emails, addresses, phone numbers, payment info
-  - Generates before/after comparison images
-  - Outputs test_png_original.png, test_png_redacted.png, test_pdf_redacted.pdf
+- `test_prompt_stream_resilience.py`: async prompt acceptance, cancel idempotency, partial persistence, and job metadata behavior.
+- `test_streaming_smoothness.py`: eager first chunk behavior and provider fallback behavior when deltas are missing.
+- `test_api_integration.py`: broader API-level integration coverage.
 
-- **`test_pii_validation.py`** - Advanced validation using OCR
-  - Extracts text from redacted images/PDFs using OCR
-  - Verifies that PII is actually removed (not just processed)
-  - Checks for PII leaks in redacted outputs
-  - Validates metadata scrubbing
+### PII flows
 
-### Master Test Runner
+- `test_pii_preview_approval.py`: preview, draft digest, approval token, and prompt handoff.
+- `test_basic_redaction.py`: baseline image redaction.
+- `test_pii_receipt_redaction.py`: receipt fixture coverage for image and PDF redaction.
+- `test_pii_validation.py`: OCR-based leak detection for redacted outputs.
+- `test_visual_comparison.py`: before/after visual artifact generation.
 
-- **`run_all_pii_tests.py`** - Runs all PII tests in sequence
-  - Comprehensive test suite
-  - Summary report at the end
+### Catalog, billing, and product behavior
 
-## Running Tests
+- `test_models_catalog.py`: verifies the current model catalog, including removal of `gpt-5.2`.
+- `test_public_api_billing_math.py`: prepaid credit math and public API billing paths.
+- `test_chat_pinning.py`: pin and unpin behavior in chat-history persistence.
+- `test_performance.py`: performance-oriented redaction checks.
 
-### Individual Tests
+## Current model expectations
+
+The tests reflect the current catalog in `models.py`:
+
+- `gpt-5.4`
+- `gpt-5.4-pro`
+- `grok-4-1-fast-reasoning`
+- `claude-sonnet-4-6`
+- `claude-opus-4-6`
+- `gemini-3.1-pro-preview`
+
+## Recommended commands
+
+Run targeted tests while changing a subsystem:
 
 ```bash
-# Basic redaction test
-python tests/test_basic_redaction.py
-
-# Receipt redaction test
-python tests/test_pii_receipt_redaction.py
-
-# PII validation test (OCR-based verification)
-python tests/test_pii_validation.py
-
-# API integration test (requires server running)
-python tests/test_api_integration.py
+python -m pytest tests/test_auth_guards.py
+python -m pytest tests/test_pii_preview_approval.py
+python -m pytest tests/test_prompt_stream_resilience.py
+python -m pytest tests/test_streaming_smoothness.py
+python -m pytest tests/test_models_catalog.py
 ```
 
-### Run All Tests
+For the media-redaction path:
 
 ```bash
-# Run the complete test suite
-python tests/run_all_pii_tests.py
+python -m pytest tests/test_basic_redaction.py
+python -m pytest tests/test_pii_receipt_redaction.py
+python -m pytest tests/test_pii_validation.py
 ```
 
-## Prerequisites
-
-### Required Dependencies
+For server-backed integration:
 
 ```bash
-# Core redaction libraries
-pip install presidio-analyzer presidio-image-redactor
-pip install spacy pytesseract pillow PyMuPDF
-
-# Download spaCy language model
-python -m spacy download en_core_web_lg
-
-# Install Tesseract OCR
-# macOS:
-brew install tesseract
-
-# Ubuntu/Debian:
-sudo apt-get install tesseract-ocr
-
-# Windows:
-# Download from: https://github.com/UB-Mannheim/tesseract/wiki
+python -m pytest tests/test_api_integration.py
 ```
 
-### Optional (Enhanced Features)
+## Environment notes
+
+Many unit-style tests set their own lightweight env defaults, but media tests still depend on local tooling:
+
+- `en_core_web_lg`
+- Tesseract OCR
+- Pillow
+- PyMuPDF
+- Presidio packages
+
+Optional for better face handling:
 
 ```bash
-# Face detection and blurring
 pip install opencv-python face_recognition
 ```
 
-## Test Data
+## Fixtures
 
-The tests use real receipt data from:
-- **`testPII.png`** - Receipt image containing multiple PII types
-- **`testPII.pdf`** - Same receipt in PDF format
+Receipt and image fixtures are documented in `docs/test_data/README.md`. The main redaction fixture pair is:
 
-### PII Contained in Test Files
+- `test_data/testPII.png`
+- `test_data/testPII.pdf`
 
-- **Names**: Jane Doe
-- **Emails**: hi@cursor.com, jane.doe@example.com
-- **Phone**: +1 831-425-9504
-- **Addresses**: 
-  - 801 West End Avenue, New York, NY 10025
-  - 123 Example Street, Springfield, EX 00000
-- **Payment**: Mastercard ending in 4242
-- **Receipt Number**: 1234-5678
+## What these tests are trying to protect
 
-## Expected Behavior
+- auth should be required for user-bound routes
+- stream first-token latency should stay low
+- cancellation should be safe and idempotent
+- draft-based PII preview/approval should stay compatible
+- model docs should stay aligned with the live catalog
+- redacted media should not leak obvious OCR-visible PII
 
-### Image Redaction (`redact_base64_image`)
+## Important caveat
 
-1. **OCR Text Extraction**: Tesseract extracts all visible text
-2. **PII Detection**: Presidio identifies PII entities
-3. **Black Rectangle Masking**: PII replaced with black rectangles
-4. **Face Blurring** (if opencv installed): Faces detected and blurred
-5. **Output**: PNG with irreversibly redacted PII
+Some tests describe the intended hardening target rather than the fully matched current runtime. In particular, the security review and auth tests call out gaps around `GET /prompt/metadata` and `GET /api/mobile/subscription-status`.
 
-### PDF Redaction (`redact_pdf_base64`)
-
-1. **Text Layer Analysis**: Extracts text with bounding boxes
-2. **PII Detection**: Presidio analyzes each line
-3. **Redaction Annotations**: Adds redaction marks to PDF
-4. **Content Removal**: Applies redactions (truly removes text)
-5. **Security Scrubbing**: Removes metadata, embedded files, JavaScript
-6. **Output**: Secure PDF with redacted content
-
-## Validation Tests
-
-The `test_pii_validation.py` script uses OCR to verify redaction quality:
-
-1. Redacts the test images/PDFs
-2. Runs OCR on the redacted outputs
-3. Searches for original PII in the extracted text
-4. **PASSES** if no PII is found
-5. **FAILS** if any PII leaks through
-
-This ensures that redaction actually removes PII, not just processes it.
-
-## Manual Verification
-
-After running tests, manually inspect the generated files:
-
-```
-test_png_original.png      # Original receipt (PII visible)
-test_png_redacted.png      # Redacted receipt (PII as black rectangles)
-test_pii_comparison.png    # Side-by-side comparison
-test_pdf_redacted.pdf      # Redacted PDF
-```
-
-Open these files and verify:
-- ✅ Names are black rectangles
-- ✅ Email addresses are black rectangles
-- ✅ Phone numbers are black rectangles
-- ✅ Street addresses are black rectangles
-- ✅ Payment info is black rectangles
-- ✅ Non-PII text remains visible
-
-## Security Notes
-
-⚠️ **PII redaction is server-side by default** on `/prompt` and `/v1/*` flows.
-
-- Request-level overrides exist for trusted callers (`skipPiiRedaction` and legacy `noPiiRedaction`)
-- Image preprocessing can be toggled with `PII_IMAGE_REDACTION` and fail-open fallback `PII_IMAGE_FAIL_OPEN=1`
-- If core redaction libraries are missing, requests fail closed by default
-- Black rectangles provide irreversible pixel-level removal
-- Metadata and hidden content are scrubbed from PDFs
-
-## Troubleshooting
-
-### "Tesseract not found"
-Install Tesseract OCR for your platform (see Prerequisites above)
-
-### "SpaCy model not found"
-Download the English model: `python -m spacy download en_core_web_lg`
-
-### "presidio-image-redactor not found"
-Install: `pip install presidio-image-redactor presidio-analyzer`
-
-### "PyMuPDF not available"
-Install: `pip install PyMuPDF`
-
-### "OCR validation skipped"
-Install pytesseract: `pip install pytesseract`
-
-### Tests pass but PII still visible
-This is a CRITICAL SECURITY ISSUE. Check:
-1. Score threshold (default `0.35` for images, `0.45` for PDFs unless overridden)
-2. Entity types being checked
-3. OCR configuration
-4. Presidio model accuracy
-
-## CI/CD Integration
-
-To run tests in CI/CD:
-
-```bash
-# Install system dependencies
-apt-get update
-apt-get install -y tesseract-ocr
-
-# Install Python dependencies
-pip install -r requirements.txt
-python -m spacy download en_core_web_lg
-
-# Run test suite (non-interactive mode)
-yes "" | python tests/run_all_pii_tests.py || true
-python tests/test_pii_receipt_redaction.py < /dev/null
-python tests/test_pii_validation.py < /dev/null
-```
-
-## Exit Codes
-
-- `0` - All tests passed
-- `1` - One or more tests failed or security issue detected
-
-## Contributing
-
-When adding new PII test cases:
-
-1. Add test data files to project root (or tests/data/)
-2. Create corresponding test in tests/
-3. Update this README with test description
-4. Document expected PII entities
-5. Ensure tests verify actual PII removal (not just processing)
+When a test and docs disagree with runtime behavior, treat the test as the desired contract and the security review as the current-state warning.

@@ -1,162 +1,110 @@
 # Hard Paywall Frontend Guide
 
-This guide explains how to enforce a strict paid-only experience in the frontend when the backend blocks `POST /prompt` for users without an active subscription.
+Use this guide for the first-party app flow, not the public API.
 
-## Goal
+## Product split
 
-- No free tier UX.
-- No unauthenticated or unsubscribed access to chat UI/actions.
-- Clear path to checkout and back to app.
+There are now two monetization surfaces in the repo:
 
-## Backend Behavior You Should Rely On
+- app chat flow: `POST /prompt`, gated by active subscription
+- public developer API: `/v1/*`, gated by prepaid credits and API keys
 
-The backend now enforces a hard paywall on `POST /prompt`:
+Do not mix them in the UI. A consumer paywall should only care about the subscription-gated app routes.
 
-- If user is not actively subscribed, it returns `402` with:
-  - `code: "SUBSCRIPTION_REQUIRED"`
-  - `subscription_required: true`
-  - `ui_state` (usually `"free"`)
-- If subscription verification fails transiently, it can return `503` with:
-  - `code: "SUBSCRIPTION_CHECK_FAILED"`
+## Backend behavior
 
-Keep `/v1/chat/completions` (API key flow) separate; that path remains credit-based and should not drive consumer app paywall UI.
+For unsubscribed users, `POST /prompt` can return `402` with:
 
-## Frontend Integration Pattern
+- `code: "SUBSCRIPTION_REQUIRED"`
+- `subscription_required: true`
+- `ui_state`
 
-Use a centralized entitlement check and a centralized prompt-call wrapper.
+Transient subscription lookup problems can return a retry-style error instead of granting access.
 
-### 1) Gate app entry with subscription status
+## Recommended flow
 
-On app load (and when user identity changes), call:
+### 1. Gate app entry
 
-- `GET /subscription-status?userId=<id>`
+On startup and on account changes, fetch subscription state for the user and decide whether to show:
 
-If `has_subscription !== true`, redirect to your subscribe/paywall screen immediately.
+- chat
+- paywall
+- pending activation
+- retry state
 
-```typescript
-type SubscriptionStatus = {
-  has_subscription: boolean
-  ui_state?: string
-  tier?: 'free' | 'basic' | 'pro' | string
-}
+### 2. Guard every prompt call
 
-export async function requireSubscriptionOrRedirect(
-  userId: string,
-  redirectToCheckout: () => void
-) {
-  const res = await fetch(`/subscription-status?userId=${encodeURIComponent(userId)}`)
-  if (!res.ok) throw new Error(`subscription-status failed: ${res.status}`)
-  const status = (await res.json()) as SubscriptionStatus
+Even if the route is protected, still handle `402 SUBSCRIPTION_REQUIRED` from `POST /prompt`.
 
-  if (!status.has_subscription) {
-    redirectToCheckout()
-    return false
-  }
-  return true
-}
-```
+### 3. Centralize checkout
 
-### 2) Guard every prompt call
+Use one canonical paywall entry point and one canonical checkout path. The backend routes you typically need are:
 
-Even with route guards, always handle paywall responses from `/prompt` defensively.
+- `POST /stripe/create-checkout-session`
+- `POST /stripe/create-portal-session`
+- `GET /subscription-status`
+- `GET /subscription-details`
 
-```typescript
-type PromptErrorPayload = {
-  error?: string
-  code?: string
-  subscription_required?: boolean
-  ui_state?: string
-}
+### 4. Poll after checkout
 
-export async function callPromptWithPaywallGuard(
-  payload: unknown,
-  onSubscriptionRequired: () => void
-) {
-  const res = await fetch('/prompt', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  })
+After the user returns from checkout:
 
-  if (res.status === 402) {
-    const body = (await res.json()) as PromptErrorPayload
-    if (body.code === 'SUBSCRIPTION_REQUIRED' || body.subscription_required) {
-      onSubscriptionRequired()
-      return null
-    }
-  }
+1. show an activation state
+2. poll subscription status with short backoff
+3. unlock chat only when the entitlement is active
 
-  if (!res.ok) {
-    const text = await res.text()
-    throw new Error(`prompt failed: ${res.status} ${text}`)
-  }
+## Mobile and Apple IAP
 
-  return res
-}
-```
+The entitlement model is now broader than older Stripe-only docs:
 
-### 3) Use one canonical paywall route
+- Stripe remains the main web checkout path
+- Apple IAP verification and notifications update the same effective entitlement state
+- Expo/mobile subscription routing is documented in `docs/guides/EXPO_REACT_NATIVE_SUBSCRIPTIONS.md`
 
-Create a single route/screen, for example:
+Your paywall UI should treat the entitlement as unified, even if acquisition came from different purchase rails.
 
-- `/subscribe`
+## UI rules
 
-Responsibilities:
+- do not show a free-tier counter
+- do not imply free chat access exists
+- make upgrade and manage-billing entry points obvious
+- translate `SUBSCRIPTION_REQUIRED` into product UI, not a raw toast
+- keep the public API product separate from app subscription copy
 
-- Explain paid-only policy.
-- Show plans (`basic`, `pro`) and CTA buttons.
-- Start Stripe checkout via `POST /stripe/create-checkout-session`.
+## Suggested state machine
 
-### 4) Post-checkout refresh pattern
-
-After redirect back from Stripe success URL:
-
-1. Show a temporary "activating subscription" state.
-2. Poll `/subscription-status` with backoff (2s, 4s, 8s, 16s, ... max attempts).
-3. Navigate user to chat only after `has_subscription === true`.
-
-This avoids race conditions while webhook updates are still being processed.
-
-## Recommended App State Model
-
-Track entitlement state explicitly:
-
-- `loading_subscription`
-- `subscribed`
+- `loading_entitlement`
 - `subscription_required`
 - `subscription_pending_activation`
+- `subscribed`
+- `subscription_error`
 
-Render chat only in `subscribed`.
+Only render full chat in `subscribed`.
 
-## UX Rules for Hard Paywall
+## Edge cases
 
-- Do not render "free usage left" copy.
-- Do not show trial/free onboarding paths.
-- Replace generic errors with upgrade CTA when code is `SUBSCRIPTION_REQUIRED`.
-- Keep "Manage Billing" visible for subscribed users via portal session flow.
+### Just-upgraded users
 
-## Edge Cases
+Expect a brief delay between checkout success and final entitlement visibility. Poll instead of assuming immediate success.
 
-- Existing free-tier users: should be treated as blocked and routed to checkout.
-- Cancelled subscriptions:
-  - If backend reports not active, block chat immediately.
-  - If backend reports active-until-period-end, let chat work until expiration and show renewal messaging.
-- Transient `503 SUBSCRIPTION_CHECK_FAILED`:
-  - Show retry UI and avoid granting access optimistically.
+### Expired or canceled users
 
-## Implementation Checklist
+If backend state says inactive, block chat immediately. If the backend says active until period end, you can allow access while showing renewal messaging.
 
-- Add route guard before chat routes/pages.
-- Add `/prompt` response guard for `402 SUBSCRIPTION_REQUIRED`.
-- Add centralized redirect to `/subscribe`.
-- Remove all free-tier/trial UI text and branches.
-- Add post-checkout subscription polling.
-- Test with:
-  - unsubscribed account,
-  - subscribed account,
-  - recently-upgraded account (webhook delay).
+### Mobile helper endpoint
 
-## Related Docs
+`GET /api/mobile/subscription-status` exists today, but the security review flags it as under-protected in current runtime code. Use it carefully and expect auth hardening to change this contract.
+
+## Practical checklist
+
+- gate chat routes before render
+- guard `POST /prompt`
+- centralize subscribe and manage-billing actions
+- support both Stripe and Apple entitlement refresh paths
+- test unsubscribed, subscribed, canceled, and just-upgraded flows
+
+## Related docs
 
 - `docs/STRIPE_BILLING_FRONTEND.md`
+- `docs/guides/EXPO_REACT_NATIVE_SUBSCRIPTIONS.md`
 - `docs/api/FRONTEND_API_GUIDE.md`

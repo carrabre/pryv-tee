@@ -1,90 +1,73 @@
 # PDF PII Redaction
 
-PDF inputs are supported and redacted server-side by default before model dispatch.
+PDFs are accepted by the shared prompt builder and are redacted before provider dispatch by default.
 
 ## Supported providers
-
-PDF parts are accepted for:
 
 - OpenAI
 - xAI
 - Anthropic
-- Google Gemini
+- Gemini
 
-## Request limits and validation
+## Limits
 
-Common limits:
+Current common limits:
 
-- Max PDFs per request: `3`
-- Combined PDF payload limit: `35 MiB`
+- up to 3 PDFs per request
+- combined PDF payload limit of 35 MiB
 
-Provider-specific limits:
+Additional provider checks apply for Anthropic and Gemini, and xAI converts PDFs into page images before provider calls.
 
-- Anthropic: <= `32 MiB` per file and <= `100` estimated pages per file
-- Gemini: <= `15 MiB` per file
-- xAI/OpenAI: validated against common limits; xAI path converts PDF pages to images before provider call
+## Pipeline
 
-## Redaction pipeline
+Primary helper: `redact_pdf_base64(...)` in `utils.py`.
 
-Core helper: `redact_pdf_base64(...)` in `utils.py`.
+### Tier 1: text-layer redaction
 
-Tier 1 (preferred): text-layer redaction
+1. parse the PDF with PyMuPDF
+2. detect PII in extracted text
+3. place redaction annotations
+4. apply real removals
+5. scrub metadata, form fields, embeds, and JavaScript
 
-1. Parse PDF with PyMuPDF.
-2. Analyze text lines for PII with Presidio.
-3. Add redaction annotations and apply true content redactions.
-4. Scrub metadata/embeds/annotations/JavaScript/form data.
+### Tier 2: raster fallback
 
-Tier 2 fallback: raster path
-
-1. Render pages to JPEG images.
-2. Run image redaction on each page image.
-3. Rebuild PDF from redacted pages.
-4. Re-apply metadata/security scrubbing.
+1. render pages to images
+2. run image redaction per page
+3. rebuild the PDF
+4. scrub metadata again
 
 If both tiers fail, the request errors with `PDF_REDACTION_FAILED`.
 
-## Request-level controls
+## Request controls
 
-- `piiEntities: string[]`
-  - Restrict entities for this request.
-- `skipPiiRedaction.pdf`
-  - Skip PDF redaction for trusted flows.
+- `piiEntities`
 - `piiConfig.pdf`
-  - `maxPages`
-  - `scoreThreshold`
+- `skipPiiRedaction.pdf`
 
-## Environment controls
-
-- `PII_STYLE`
-  - Passed into PDF redaction helper (currently mostly for consistency with text/media styling controls).
-- `PII_SCORE_THRESHOLD`
-  - Default fallback threshold for PDF detection (defaults to `0.45` if no request override).
-- `PII_ENTITIES`
-  - Comma-separated default entity list override.
+As with other PII controls, the skip path still exists in current code and should not be treated as a strong external guarantee.
 
 ## Provider mapping after redaction
 
-- OpenAI: redacted PDF is converted to `input_file` part for Responses API.
-- xAI: redacted PDF pages are converted to inline JPEG images (first 8 pages in xAI conversion path).
-- Anthropic: redacted PDF is sent as a document block (`application/pdf`).
-- Gemini: redacted PDF is sent as inline PDF data.
+- OpenAI: converted into `input_file` parts
+- xAI: converted into JPEG page images
+- Anthropic: sent as document blocks
+- Gemini: sent as inline PDF data
 
-## Failure behavior
+## Failure mode
 
-- Default: fail-closed (`PDF_REDACTION_FAILED`) if preprocessing cannot complete.
-- There is no dedicated PDF fail-open equivalent to `PII_IMAGE_FAIL_OPEN`.
+The PDF path is designed to fail closed. Unlike image redaction, there is no dedicated PDF fail-open env escape hatch.
 
-## Quick checks
+## Tests
 
 ```bash
-python tests/test_pii_receipt_redaction.py
-python tests/test_pii_validation.py
-python tests/test_api_integration.py
+python -m pytest tests/test_pii_receipt_redaction.py
+python -m pytest tests/test_pii_validation.py
 ```
 
-Related docs:
+## Related docs
 
 - `docs/TEXT_PII_REDACTION_README.md`
 - `docs/IMAGE_PII_REDACTION_README.md`
 - `docs/OPENAI_INFERENCE_PII_README.md`
+- `docs/root/TEE_SERVER_SECURITY_REVIEW_2026-03-05.md`
