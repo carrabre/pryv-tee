@@ -265,6 +265,22 @@ Key env groups:
 - wallet hashing: `WALLET_HASH_SALT`
 - Stripe and Apple IAP variables as needed
 
+## Direct AWS Nitro deployment
+
+The repo now includes a repo-owned direct AWS Nitro Enclaves deployment flow:
+
+```bash
+./deploy.sh
+```
+
+High-signal notes:
+
+- Caddy stays on the parent EC2 instance; the enclave stays on port `5000`.
+- The deploy builds and signs the EIF on the parent instance, verifies it, and restarts the managed Nitro systemd units.
+- Runtime app secrets are fetched from AWS Secrets Manager on the operator machine, encrypted with KMS, and decrypted inside the enclave during bootstrap.
+
+See `docs/NITRO_DEPLOYMENT.md` for the required env vars, secret bundle schema, AWS prerequisites, and the Marlin-to-direct-AWS operational changes.
+
 ## Tests
 
 See `docs/tests/README.md`.
@@ -280,8 +296,10 @@ Recent tests worth knowing about:
 ## Related docs
 
 - `docs/README.md`
+- `docs/NITRO_DEPLOYMENT.md`
 - `docs/PUBLIC_API_README.md`
-- `docs/HARD_PAYWALL_FRONTEND_README.md`
+- `docs/api/FRONTEND_API_GUIDE.md`
+- `docs/STRIPE_BILLING_FRONTEND.md`
 - `docs/tests/README.md`
 - `docs/TEXT_PII_REDACTION_README.md`
 - `docs/IMAGE_PII_REDACTION_README.md`

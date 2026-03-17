@@ -8,7 +8,8 @@ CLAUDE_API_KEY = os.environ.get("CLAUDE_API_KEY")
 GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY")
 
 ModelId = Literal[
-    "gpt-5.2",
+    "gpt-5.4",
+    "gpt-5.4-pro",
     "grok-4-1-fast-reasoning",
     # Anthropic identifiers
     "claude-sonnet-4-6",
@@ -25,25 +26,36 @@ class Model(TypedDict):
     name: str
     description: str
     provider: Provider
-    base_url: str
+    base_url: str | None
     api_key: str | None
-    input_price: int
-    output_price: int
+    input_price: float
+    output_price: float
     supports_web_search: bool
 
 
 # Should always be kept in-sync with `models.ts` in `pryv-chat-ui`,
 # except for server-side variables.
 models: dict[ModelId, Model] = {
-    "gpt-5.2": {
-        "id": "gpt-5.2",
-        "name": "GPT 5.2",
-        "description": "OpenAI's GPT 5.2 model",
+    "gpt-5.4": {
+        "id": "gpt-5.4",
+        "name": "GPT 5.4",
+        "description": "OpenAI's GPT 5.4 model",
         "provider": "openai",
         "base_url": None,
         "api_key": OPENAI_API_KEY,
-        "input_price": 1.25,
-        "output_price": 10,
+        "input_price": 2.5,
+        "output_price": 15,
+        "supports_web_search": True,
+    },
+    "gpt-5.4-pro": {
+        "id": "gpt-5.4-pro",
+        "name": "GPT 5.4 Pro",
+        "description": "OpenAI's GPT 5.4 Pro model",
+        "provider": "openai",
+        "base_url": None,
+        "api_key": OPENAI_API_KEY,
+        "input_price": 30,
+        "output_price": 180,
         "supports_web_search": True,
     },
     "grok-4-1-fast-reasoning": {
@@ -53,8 +65,10 @@ models: dict[ModelId, Model] = {
         "provider": "xai",
         "base_url": "https://api.x.ai/v1",
         "api_key": XAI_API_KEY,
-        "input_price": 3,
-        "output_price": 15,
+        # Official xAI pricing is $0.20 / 1M input tokens and
+        # $0.50 / 1M output tokens for the fast reasoning tier.
+        "input_price": 0.20,
+        "output_price": 0.50,
         # Supports web + X search tools via Responses API
         "supports_web_search": True,
     },
@@ -78,11 +92,11 @@ models: dict[ModelId, Model] = {
         "provider": "anthropic",
         "base_url": None,
         "api_key": CLAUDE_API_KEY,
-        "input_price": 15,  # $15 per 1M input tokens (same as Opus 4.6)
-        "output_price": 75, # $75 per 1M output tokens
+        "input_price": 5,   # $5 per 1M input tokens
+        "output_price": 25, # $25 per 1M output tokens
         "supports_web_search": True,
     },
-    # Google Gemini models (prices are per 1M tokens; adjust to your plan)
+    # Google Gemini text-token pricing is per 1M tokens.
     "gemini-3.1-pro-preview": {
         "id": "gemini-3.1-pro-preview",
         "name": "Gemini 3.1 Pro (Preview)",
@@ -90,8 +104,8 @@ models: dict[ModelId, Model] = {
         "provider": "google",
         "base_url": "https://generativelanguage.googleapis.com",
         "api_key": GOOGLE_API_KEY,
-        "input_price": 2,   # placeholder; update per Google pricing
-        "output_price": 12, # placeholder; update per Google pricing
+        "input_price": 2,
+        "output_price": 12,
         "supports_web_search": True,
     },
 }

@@ -1,3 +1,4 @@
+import json
 import os
 import ipaddress
 import re
@@ -9,10 +10,12 @@ from urllib.parse import urlparse
 import httpx
 import base64
 from typing import List, Tuple, Any
+from spacy_runtime import detect_spacy_model_name
 
 DEBUG = os.environ.get("FLASK_DEBUG", "0") == "1"
 DISABLE_DEBUG_LOGS = os.environ.get("DISABLE_DEBUG_LOGS", "0") == "1"
 DISABLE_STRIPE_LOGS = os.environ.get("DISABLE_STRIPE_LOGS", "0") == "1"
+ENABLE_RUNTIME_DIAGNOSTIC_LOGS = os.environ.get("ENABLE_RUNTIME_DIAGNOSTIC_LOGS", "1") == "1"
 DEBUG_LOGS_ENABLED = DEBUG and not DISABLE_DEBUG_LOGS
 
 MONTH_MILLISECONDS = 2_592_000_000
@@ -132,6 +135,38 @@ def _debug_logger(*args, **kwargs):
 
 def _noop_logger(*args, **kwargs):
     return None
+
+
+def compact_id(value: Any, prefix: int = 12, suffix: int = 4) -> str | None:
+    if value is None:
+        return None
+    try:
+        text = str(value).strip()
+    except Exception:
+        return None
+    if not text:
+        return None
+    if len(text) <= (prefix + suffix + 3):
+        return text
+    return f"{text[:prefix]}...{text[-suffix:]}"
+
+
+def runtime_log(event: str, payload: Any = None, *, level: str = "INFO"):
+    if not ENABLE_RUNTIME_DIAGNOSTIC_LOGS:
+        return
+    try:
+        record = {
+            "ts_ms": now(),
+            "level": str(level or "INFO").upper(),
+            "event": str(event or "runtime"),
+            "payload": sanitize_for_logging(payload or {}),
+        }
+        print("[RUNTIME]", json.dumps(record, sort_keys=True, separators=(",", ":")), flush=True)
+    except Exception:
+        try:
+            print("[RUNTIME]", str(event), flush=True)
+        except Exception:
+            pass
 
 
 if DEBUG_LOGS_ENABLED:
@@ -1221,8 +1256,7 @@ def build_presidio_analyzer():
     from presidio_analyzer import AnalyzerEngine
     from presidio_analyzer.nlp_engine import SpacyNlpEngine
     
-    # Use spaCy English pipeline (large model for best accuracy)
-    nlp_engine = SpacyNlpEngine(models={"en": "en_core_web_lg"})
+    nlp_engine = SpacyNlpEngine(models={"en": detect_spacy_model_name()})
     analyzer = AnalyzerEngine(nlp_engine=nlp_engine, supported_languages=["en"])
     
     # Add custom pattern recognizers for aggressive detection
@@ -1458,7 +1492,7 @@ def redact_pdf_base64(
         # (Custom recognizers are too aggressive for PDF text extraction)
         from presidio_analyzer import AnalyzerEngine
         from presidio_analyzer.nlp_engine import SpacyNlpEngine
-        nlp_engine = SpacyNlpEngine(models={"en": "en_core_web_lg"})
+        nlp_engine = SpacyNlpEngine(models={"en": detect_spacy_model_name()})
         analyzer = AnalyzerEngine(nlp_engine=nlp_engine, supported_languages=["en"])
         
         page_count = min(len(doc), max_pages)

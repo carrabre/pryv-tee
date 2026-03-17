@@ -39,12 +39,45 @@ All of the variables above are documented in `docs/README.md#configuration--secr
 | `GET /stripe/price-details` | Enrich UI with amount/currency/interval for each tier. | none | 200 + `{ prices: { tier: {...} } }` |
 | `POST /stripe/create-checkout-session` (alias `/api/subscribe`) | Creates a subscription Checkout session and stores `user_id` metadata. | JSON `{ userId, priceId? , tier?, successRedirect?, cancelRedirect? }` | 200 + `{ sessionId, url }` |
 | `POST /stripe/create-portal-session` | Generates a Stripe Billing Portal link for an existing customer. | JSON `{ userId?, subscriptionId?, returnUrl? }` + wallet auth (or API key) | 200 + `{ url }` |
-| `GET /subscription-status?userId=...` | Indicates whether the user currently has an active subscription. | `userId` query param + wallet auth (or API key) | 200 + `{ has_subscription, status, tier }` |
+| `GET /subscription-status?userId=...` | Returns the server's unified entitlement snapshot for the account. | `userId` query param + wallet auth (or API key) | 200 + `{ has_subscription, status, tier, ui_state, provider, expires_at, ... }` |
 | `GET /subscription-details?userId=...` | Fetches the full Stripe subscription payload (server-to-server). | `userId` query param + wallet auth (or API key) | Stripe JSON |
 
 > Tip: hit `http://localhost:8000/stripe-test` in DEBUG mode to see each endpoint wired together in plain JavaScript before porting to your TypeScript UI.
 >
 > Note: wallet auth requires `walletAddress`, `message`, and `signature` (anti-replay). In local dev, `LOCAL_DEV_AUTH_BYPASS=1` can bypass signature checks for loopback requests.
+
+## What `/subscription-status` returns
+`GET /subscription-status?userId=...` is the main account-status read endpoint on the server. It returns the normalized subscription view used by the UI, regardless of whether the entitlement came from Stripe or Apple IAP.
+
+Example response:
+
+```json
+{
+  "has_subscription": true,
+  "status": "active",
+  "subscription_id": "sub_123",
+  "expires_at": 1768888000000,
+  "plan_id": "price_abc",
+  "tier": "pro",
+  "cancel_at_period_end": false,
+  "cancel_at": null,
+  "has_pending_update": false,
+  "ui_state": "subscribed_pro",
+  "previous_plan_id": null,
+  "previous_tier": null,
+  "plan_change": null,
+  "plan_changed_at": null,
+  "current_period_end": 1768888000000,
+  "current_period_start": 1766296000000,
+  "provider": "stripe",
+  "updated_at": 1766296005000
+}
+```
+
+Notes:
+- If the account has no active subscription, the server returns `has_subscription: false`, `tier: "free"`, `ui_state: "free"`, and `provider: null`.
+- When the entitlement comes from Apple, the payload may also include `apple: { environment, original_transaction_id }`.
+- `ui_state` is what the frontend should branch on for UX details like active, cancelled-at-period-end, upgraded, or downgraded states.
 
 ## TypeScript helper module
 
@@ -77,6 +110,53 @@ async function fetchJson<T>(
 }
 
 export type StripeTier = 'basic' | 'pro'
+
+export type SubscriptionStatus = {
+  has_subscription: boolean
+  status: string | null
+  subscription_id?: string | null
+  expires_at?: number | null
+  plan_id?: string | null
+  tier: 'free' | StripeTier | string
+  cancel_at_period_end?: boolean
+  cancel_at?: number | null
+  has_pending_update?: boolean
+  ui_state: string
+  previous_plan_id?: string | null
+  previous_tier?: string | null
+  plan_change?: 'upgrade' | 'downgrade' | string | null
+  plan_changed_at?: number | null
+  current_period_end?: number | null
+  current_period_start?: number | null
+  provider: 'stripe' | 'apple' | string | null
+  updated_at?: number | null
+  apple?: {
+    environment?: string | null
+    original_transaction_id?: string | null
+  }
+}
+
+type AuthContext =
+  | { apiKey: string }
+  | { walletAddress: string; message: string; signature: string }
+
+function buildAuthedPath(path: string, auth: AuthContext) {
+  const url = new URL(`${API_BASE}${path}`)
+  const headers: HeadersInit = {}
+
+  if ('apiKey' in auth) {
+    headers.Authorization = `Bearer ${auth.apiKey}`
+  } else {
+    url.searchParams.set('walletAddress', auth.walletAddress)
+    url.searchParams.set('message', auth.message)
+    url.searchParams.set('signature', auth.signature)
+  }
+
+  return {
+    path: `${url.pathname}${url.search}`,
+    headers
+  }
+}
 
 export async function listPriceIds() {
   return fetchJson<{ prices: Record<string, string> }>('/stripe/prices')
@@ -120,20 +200,30 @@ export async function startSubscriptionCheckout(
 
 export async function openBillingPortal(
   userId: string,
-  returnUrl: string
+  returnUrl: string,
+  auth: AuthContext
 ) {
+  const { headers } = buildAuthedPath('/', auth)
   const { url } = await fetchJson<{ url: string }>(
     '/stripe/create-portal-session',
     {
       method: 'POST',
+      headers,
       body: JSON.stringify({ userId, returnUrl })
     }
   )
   window.location.assign(url)
 }
 
-export async function getSubscriptionStatus(userId: string) {
-  return fetchJson(`/subscription-status?userId=${encodeURIComponent(userId)}`)
+export async function getSubscriptionStatus(
+  userId: string,
+  auth: AuthContext
+) {
+  const { path, headers } = buildAuthedPath(
+    `/subscription-status?userId=${encodeURIComponent(userId)}`,
+    auth
+  )
+  return fetchJson<SubscriptionStatus>(path, { headers })
 }
 ```
 
@@ -173,7 +263,13 @@ Only show the portal button when `getSubscriptionStatus` reports an active subsc
 ```typescript
 import { openBillingPortal } from '@/lib/stripeBilling'
 
-function ManageBillingButton({ userId }: { userId: string }) {
+function ManageBillingButton({
+  userId,
+  walletAuth
+}: {
+  userId: string
+  walletAuth: { walletAddress: string; message: string; signature: string }
+}) {
   const [loading, setLoading] = useState(false)
 
   return (
@@ -184,7 +280,8 @@ function ManageBillingButton({ userId }: { userId: string }) {
         try {
           await openBillingPortal(
             userId,
-            'https://app.pryv.xyz/payments/manage'
+            'https://app.pryv.xyz/payments/manage',
+            walletAuth
           )
         } finally {
           setLoading(false)
@@ -202,7 +299,7 @@ The server now defaults `returnUrl` to `https://pryv.xyz/manage` and validates a
 `returnUrl` must be an allowlisted origin (see note above). Stripe will push the customer back there after they change plans, download invoices, or update cards.
 
 ## Reading subscription state for UI logic
-- `GET /subscription-status?userId=...` → quick boolean + Tier (fast, cached in Pinata).
+- `GET /subscription-status?userId=...` → unified account entitlement snapshot (`has_subscription`, `tier`, `ui_state`, `provider`, `expires_at`, and related metadata), cached in Pinata.
 - `GET /subscription-details?userId=...` → live Stripe payload (use sparingly if you need `current_period_end`, `items`, etc.).
 
 Typical UI pattern:
@@ -229,11 +326,12 @@ After a successful Stripe checkout, the webhook may take a few seconds to proces
 ```typescript
 async function pollSubscriptionStatus(
   userId: string,
+  auth: AuthContext,
   maxAttempts = 5,
   initialDelay = 2000
 ) {
   for (let i = 0; i < maxAttempts; i++) {
-    const status = await getSubscriptionStatus(userId)
+    const status = await getSubscriptionStatus(userId, auth)
     if (status.has_subscription) {
       return status
     }

@@ -1,0 +1,16 @@
+__DOMAIN_NAME__ {
+    tls {
+        issuer acme {
+            dir https://acme-v02.api.letsencrypt.org/directory
+            test_dir https://acme-v02.api.letsencrypt.org/directory
+            disable_tlsalpn_challenge
+        }
+    }
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'"
+    }
+    reverse_proxy 127.0.0.1:__PARENT_PROXY_PORT__
+}

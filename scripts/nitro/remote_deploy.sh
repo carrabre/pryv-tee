@@ -1,0 +1,461 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: remote_deploy.sh --staging-dir <dir>
+EOF
+}
+
+STAGING_DIR=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --staging-dir)
+      STAGING_DIR="${2:-}"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown argument: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ -z "$STAGING_DIR" ]]; then
+  echo "--staging-dir is required." >&2
+  exit 1
+fi
+if [[ "${EUID}" -ne 0 ]]; then
+  echo "remote_deploy.sh must run as root." >&2
+  exit 1
+fi
+
+DEPLOY_ENV_PATH="${STAGING_DIR}/deploy.env"
+if [[ ! -f "$DEPLOY_ENV_PATH" ]]; then
+  echo "Missing deploy env file: ${DEPLOY_ENV_PATH}" >&2
+  exit 1
+fi
+
+# shellcheck disable=SC1090
+source "$DEPLOY_ENV_PATH"
+
+SRC_DIR="${STAGING_DIR}/src"
+SECRET_BLOB_PATH="${STAGING_DIR}/enclave-secrets.bin"
+SIGNING_CERT_REMOTE_PATH="${STAGING_DIR}/signing-cert.pem"
+SIGNING_KEY_REMOTE_PATH="${STAGING_DIR}/signing-key.pem"
+KMSTOOL_REMOTE_PATH="${STAGING_DIR}/kmstool_enclave_cli"
+
+REMOTE_BASE_DIR="${REMOTE_BASE_DIR:-/opt/pryv}"
+REMOTE_RELEASES_DIR="${REMOTE_BASE_DIR}/releases"
+CURRENT_LINK="${REMOTE_BASE_DIR}/current"
+REMOTE_RELEASE_NAME="${REMOTE_RELEASE_NAME:?REMOTE_RELEASE_NAME is required}"
+RELEASE_DIR="${REMOTE_RELEASES_DIR}/${REMOTE_RELEASE_NAME}"
+ARTIFACTS_STORAGE_ROOT="${ARTIFACTS_STORAGE_ROOT:-}"
+ARTIFACTS_DIR=""
+RENDERED_DIR="${RELEASE_DIR}/deployment/nitro/rendered"
+RUN_ENCLAVE_CONFIG_PATH="${CURRENT_LINK}/deployment/nitro/rendered/run-enclave.json"
+EIF_PATH="${CURRENT_LINK}/artifacts/${EIF_OUTPUT_NAME}"
+ENCLAVE_ID_FILE="/run/pryv/enclave-id"
+NITRO_ENV_FILE="/etc/pryv/nitro.env"
+TMP_BUILD_ROOT=""
+PREVIOUS_CURRENT="$(readlink -f "$CURRENT_LINK" 2>/dev/null || true)"
+if [[ "$PREVIOUS_CURRENT" == "$CURRENT_LINK" ]]; then
+  PREVIOUS_CURRENT=""
+fi
+ROLLED_FORWARD=0
+CADDY_RELOAD_NEEDED=0
+
+cleanup() {
+  local exit_code=$?
+  if [[ -f "$SIGNING_KEY_REMOTE_PATH" ]]; then
+    shred -u "$SIGNING_KEY_REMOTE_PATH" 2>/dev/null || rm -f "$SIGNING_KEY_REMOTE_PATH"
+  fi
+  if [[ -f "${RELEASE_DIR}/.signing-key.pem" ]]; then
+    shred -u "${RELEASE_DIR}/.signing-key.pem" 2>/dev/null || rm -f "${RELEASE_DIR}/.signing-key.pem"
+  fi
+  rm -f "${RELEASE_DIR}/.signing-cert.pem"
+  rm -rf "$TMP_BUILD_ROOT"
+  if [[ $exit_code -ne 0 && $ROLLED_FORWARD -eq 1 && -n "$PREVIOUS_CURRENT" ]]; then
+    ln -sfn "$PREVIOUS_CURRENT" "$CURRENT_LINK"
+    systemctl stop pryv-enclave.service 2>/dev/null || true
+    systemctl stop pryv-parent-bridge.service 2>/dev/null || true
+    systemctl stop pryv-egress-proxy.service 2>/dev/null || true
+    systemctl start pryv-kms-proxy.service 2>/dev/null || true
+    systemctl start pryv-egress-proxy.service 2>/dev/null || true
+    systemctl start pryv-parent-bridge.service 2>/dev/null || true
+    systemctl start pryv-enclave.service 2>/dev/null || true
+  fi
+  exit "$exit_code"
+}
+trap cleanup EXIT
+
+mkdir -p "$REMOTE_RELEASES_DIR" /etc/pryv /run/pryv
+
+choose_artifacts_storage_root() {
+  if [[ -n "$ARTIFACTS_STORAGE_ROOT" ]]; then
+    return
+  fi
+
+  local root_size_kib
+  root_size_kib="$(df -Pk / | awk 'NR==2 {print $2}')"
+  if [[ -n "$root_size_kib" && "$root_size_kib" -lt $((16 * 1024 * 1024)) ]]; then
+    ARTIFACTS_STORAGE_ROOT="/tmp/pryv-artifacts"
+  else
+    ARTIFACTS_STORAGE_ROOT="${REMOTE_BASE_DIR}/artifacts"
+  fi
+}
+
+choose_tmp_build_root() {
+  if [[ -n "$TMP_BUILD_ROOT" ]]; then
+    return
+  fi
+
+  local tmp_avail_kib root_avail_kib
+  tmp_avail_kib="$(df -Pk /tmp | awk 'NR==2 {print $4}')"
+  root_avail_kib="$(df -Pk / | awk 'NR==2 {print $4}')"
+
+  if [[ -n "$root_avail_kib" && -n "$tmp_avail_kib" && "$root_avail_kib" -gt "$tmp_avail_kib" ]]; then
+    TMP_BUILD_ROOT="${REMOTE_BASE_DIR}/build-work/${REMOTE_RELEASE_NAME}"
+  else
+    TMP_BUILD_ROOT="/tmp/pryv-nitro-build-${REMOTE_RELEASE_NAME}"
+  fi
+}
+
+write_nitro_env_file() {
+  local vsock_proxy_bin
+  vsock_proxy_bin="$(command -v vsock-proxy 2>/dev/null || true)"
+  cat > "$NITRO_ENV_FILE" <<EOF
+AWS_REGION="${AWS_REGION}"
+DOMAIN_NAME="${DOMAIN_NAME}"
+ENCLAVE_NAME="${ENCLAVE_NAME}"
+ENCLAVE_CID="${ENCLAVE_CID}"
+ENCLAVE_CPU_COUNT="${ENCLAVE_CPU_COUNT}"
+ENCLAVE_MEMORY_MIB="${ENCLAVE_MEMORY_MIB}"
+ALLOCATOR_CPU_COUNT="${ENCLAVE_CPU_COUNT}"
+ALLOCATOR_MEMORY_MIB="${ENCLAVE_MEMORY_MIB}"
+APP_PORT="${APP_PORT}"
+APP_VSOCK_PORT="${APP_PORT}"
+PARENT_PROXY_PORT="${PARENT_PROXY_PORT}"
+PARENT_EGRESS_PROXY_PORT="${PARENT_EGRESS_PROXY_PORT}"
+PARENT_EGRESS_VSOCK_PORT="${PARENT_EGRESS_PROXY_PORT}"
+PARENT_CREDENTIALS_VSOCK_PORT="${PARENT_CREDENTIALS_VSOCK_PORT}"
+KMS_PROXY_PORT="${KMS_PROXY_PORT}"
+PARENT_VSOCK_CID="3"
+PRYV_DEPLOY_USER="${PRYV_DEPLOY_USER}"
+DOCKER_IMAGE_NAME="${DOCKER_IMAGE_NAME}"
+EIF_OUTPUT_NAME="${EIF_OUTPUT_NAME}"
+EIF_PATH="${EIF_PATH}"
+RUN_ENCLAVE_CONFIG_PATH="${RUN_ENCLAVE_CONFIG_PATH}"
+ENCLAVE_ID_FILE="${ENCLAVE_ID_FILE}"
+PRYV_NITRO_ENV_FILE="${NITRO_ENV_FILE}"
+VSOCK_PROXY_BIN="${vsock_proxy_bin}"
+EOF
+}
+
+fetch_instance_profile_credentials_json() {
+  local token role_name payload
+  token="$(fetch_imds_token)"
+  role_name="$(
+    curl -fsS "http://169.254.169.254/latest/meta-data/iam/security-credentials/" \
+      -H "X-aws-ec2-metadata-token: ${token}"
+  )"
+  [[ -n "$role_name" ]] || return 1
+
+  payload="$(
+    curl -fsS "http://169.254.169.254/latest/meta-data/iam/security-credentials/${role_name}" \
+      -H "X-aws-ec2-metadata-token: ${token}"
+  )"
+  printf '%s' "$payload" | jq --arg role_name "$role_name" '. + {RoleName: $role_name}'
+}
+
+write_enclave_runtime_config() {
+  local credentials_json access_key_id secret_access_key session_token expiration role_name
+  credentials_json="$(fetch_instance_profile_credentials_json)"
+  access_key_id="$(printf '%s' "$credentials_json" | jq -r '.AccessKeyId')"
+  secret_access_key="$(printf '%s' "$credentials_json" | jq -r '.SecretAccessKey')"
+  session_token="$(printf '%s' "$credentials_json" | jq -r '.Token')"
+  expiration="$(printf '%s' "$credentials_json" | jq -r '.Expiration // empty')"
+  role_name="$(printf '%s' "$credentials_json" | jq -r '.RoleName // empty')"
+
+  jq -n \
+    --arg aws_region "$AWS_REGION" \
+    --arg domain_name "$DOMAIN_NAME" \
+    --arg app_port "$APP_PORT" \
+    --arg app_vsock_port "$APP_PORT" \
+    --arg parent_egress_proxy_port "$PARENT_EGRESS_PROXY_PORT" \
+    --arg parent_credentials_vsock_port "$PARENT_CREDENTIALS_VSOCK_PORT" \
+    --arg kms_proxy_port "$KMS_PROXY_PORT" \
+    --arg parent_vsock_cid "3" \
+    --arg aws_access_key_id "$access_key_id" \
+    --arg aws_secret_access_key "$secret_access_key" \
+    --arg aws_session_token "$session_token" \
+    --arg aws_credential_expiration "$expiration" \
+    --arg aws_role_name "$role_name" \
+    '{
+      env: {
+        AWS_REGION: $aws_region,
+        DOMAIN_NAME: $domain_name,
+        APP_PORT: $app_port,
+        APP_VSOCK_PORT: $app_vsock_port,
+        PARENT_EGRESS_PROXY_PORT: $parent_egress_proxy_port,
+        PARENT_CREDENTIALS_VSOCK_PORT: $parent_credentials_vsock_port,
+        KMS_PROXY_PORT: $kms_proxy_port,
+        PARENT_VSOCK_CID: $parent_vsock_cid,
+        AWS_ACCESS_KEY_ID: $aws_access_key_id,
+        AWS_SECRET_ACCESS_KEY: $aws_secret_access_key,
+        AWS_SESSION_TOKEN: $aws_session_token,
+        AWS_CREDENTIAL_EXPIRATION: $aws_credential_expiration,
+        AWS_ROLE_NAME: $aws_role_name
+      }
+    }' > "${RELEASE_DIR}/deployment/nitro/release/enclave-runtime.json"
+}
+
+fetch_imds_token() {
+  curl -fsS -X PUT "http://169.254.169.254/latest/api/token" \
+    -H "X-aws-ec2-metadata-token-ttl-seconds: 21600"
+}
+
+ensure_instance_profile() {
+  local token role_name
+  token="$(fetch_imds_token)"
+  role_name="$(
+    curl -fsS "http://169.254.169.254/latest/meta-data/iam/security-credentials/" \
+      -H "X-aws-ec2-metadata-token: ${token}" 2>/dev/null || true
+  )"
+  if [[ -z "$role_name" ]]; then
+    echo "This EC2 instance does not have an IAM instance profile. Attach a role that allows kms:Decrypt and kms:DescribeKey on ${ENCLAVE_CONFIG_KMS_KEY_ARN}." >&2
+    exit 1
+  fi
+}
+
+ensure_nitro_ready() {
+  if [[ ! -e /dev/nitro_enclaves ]]; then
+    echo "Nitro Enclaves is not enabled on this EC2 instance. Enable the enclave option on the instance and reboot before deploying." >&2
+    exit 1
+  fi
+}
+
+write_nitro_env_file
+bash "${SRC_DIR}/scripts/nitro/bootstrap_parent.sh" "$NITRO_ENV_FILE"
+write_nitro_env_file
+ensure_instance_profile
+ensure_nitro_ready
+choose_artifacts_storage_root
+choose_tmp_build_root
+ARTIFACTS_DIR="${ARTIFACTS_STORAGE_ROOT}/${REMOTE_RELEASE_NAME}"
+
+rm -rf "$RELEASE_DIR"
+mkdir -p "$RELEASE_DIR"
+cp -R "$SRC_DIR"/. "$RELEASE_DIR"/
+chmod +x "$RELEASE_DIR"/scripts/nitro/*.sh "$RELEASE_DIR"/scripts/nitro/*.py
+mkdir -p "$ARTIFACTS_DIR" "$RENDERED_DIR" "${RELEASE_DIR}/deployment/nitro/release"
+ln -sfn "$ARTIFACTS_DIR" "${RELEASE_DIR}/artifacts"
+cp "$SECRET_BLOB_PATH" "${RELEASE_DIR}/deployment/nitro/release/enclave-secrets.bin"
+write_enclave_runtime_config
+if [[ -f "$KMSTOOL_REMOTE_PATH" ]]; then
+  install -m 0755 "$KMSTOOL_REMOTE_PATH" "${RELEASE_DIR}/deployment/nitro/release/kmstool_enclave_cli"
+fi
+
+if [[ -n "${SIGNING_PRIVATE_KEY_PATH:-}" ]]; then
+  install -m 0600 "$SIGNING_KEY_REMOTE_PATH" "${RELEASE_DIR}/.signing-key.pem"
+  SIGNING_KEY_BUILD_PATH="${RELEASE_DIR}/.signing-key.pem"
+else
+  echo "SIGNING_PRIVATE_KEY_PATH is required for this implementation." >&2
+  exit 1
+fi
+
+install -m 0644 "$SIGNING_CERT_REMOTE_PATH" "${RELEASE_DIR}/.signing-cert.pem"
+SIGNING_CERT_BUILD_PATH="${RELEASE_DIR}/.signing-cert.pem"
+
+render_run_enclave_config() {
+  sed \
+    -e "s|__ENCLAVE_NAME__|${ENCLAVE_NAME}|g" \
+    -e "s|__EIF_PATH__|${EIF_PATH}|g" \
+    -e "s|__ENCLAVE_CPU_COUNT__|${ENCLAVE_CPU_COUNT}|g" \
+    -e "s|__ENCLAVE_MEMORY_MIB__|${ENCLAVE_MEMORY_MIB}|g" \
+    -e "s|__ENCLAVE_CID__|${ENCLAVE_CID}|g" \
+    "${RELEASE_DIR}/deployment/nitro/run-enclave.json.tmpl" > \
+    "${RENDERED_DIR}/run-enclave.json"
+}
+
+install_units() {
+  install -m 0644 \
+    "${RELEASE_DIR}/deployment/nitro/systemd/pryv-enclave.service" \
+    /etc/systemd/system/pryv-enclave.service
+  install -m 0644 \
+    "${RELEASE_DIR}/deployment/nitro/systemd/pryv-egress-proxy.service" \
+    /etc/systemd/system/pryv-egress-proxy.service
+  install -m 0644 \
+    "${RELEASE_DIR}/deployment/nitro/systemd/pryv-parent-bridge.service" \
+    /etc/systemd/system/pryv-parent-bridge.service
+  install -m 0644 \
+    "${RELEASE_DIR}/deployment/nitro/systemd/pryv-kms-proxy.service" \
+    /etc/systemd/system/pryv-kms-proxy.service
+  systemctl daemon-reload
+  systemctl enable \
+    pryv-enclave.service \
+    pryv-egress-proxy.service \
+    pryv-parent-bridge.service \
+    pryv-kms-proxy.service
+}
+
+verify_eif() {
+  local eif_description_path cert_pcr_path measured_pcr8 cert_pcr8
+  eif_description_path="${ARTIFACTS_DIR}/describe-eif.json"
+  cert_pcr_path="${ARTIFACTS_DIR}/cert-pcrs.json"
+
+  nitro-cli describe-eif --eif-path "${ARTIFACTS_DIR}/${EIF_OUTPUT_NAME}" > "$eif_description_path"
+  nitro-cli pcr --signing-certificate "$SIGNING_CERT_BUILD_PATH" > "$cert_pcr_path"
+
+  measured_pcr8="$(jq -r '.. | .PCR8? // empty' "$eif_description_path" | head -n1)"
+  cert_pcr8="$(jq -r '.. | .PCR8? // empty' "$cert_pcr_path" | head -n1)"
+  if [[ -z "$measured_pcr8" || -z "$cert_pcr8" ]]; then
+    echo "Unable to extract PCR8 from EIF verification output." >&2
+    exit 1
+  fi
+  if [[ "$measured_pcr8" != "$cert_pcr8" ]]; then
+    echo "EIF signing certificate PCR8 does not match the measured EIF PCR8." >&2
+    exit 1
+  fi
+
+  jq -n \
+    --arg release "$REMOTE_RELEASE_NAME" \
+    --arg eif_path "${ARTIFACTS_DIR}/${EIF_OUTPUT_NAME}" \
+    --arg pcr8 "$measured_pcr8" \
+    --arg aws_region "$AWS_REGION" \
+    --arg domain "$DOMAIN_NAME" \
+    '{
+      release: $release,
+      eifPath: $eif_path,
+      pcr8: $pcr8,
+      awsRegion: $aws_region,
+      domainName: $domain
+    }' > "${ARTIFACTS_DIR}/release-manifest.json"
+}
+
+build_release() {
+  local tmp_eif_path nitro_cli_home
+  cd "$RELEASE_DIR"
+  docker build --pull -t "${DOCKER_IMAGE_NAME}:${REMOTE_RELEASE_NAME}" .
+
+  nitro_cli_home="${TMP_BUILD_ROOT}/home"
+  tmp_eif_path="${TMP_BUILD_ROOT}/${EIF_OUTPUT_NAME}"
+  rm -rf "$TMP_BUILD_ROOT"
+  mkdir -p "$nitro_cli_home"
+
+  HOME="$nitro_cli_home" nitro-cli build-enclave \
+    --docker-uri "${DOCKER_IMAGE_NAME}:${REMOTE_RELEASE_NAME}" \
+    --output-file "$tmp_eif_path" \
+    --private-key "$SIGNING_KEY_BUILD_PATH" \
+    --signing-certificate "$SIGNING_CERT_BUILD_PATH"
+
+  local eif_size_mib minimum_memory
+  docker image rm "${DOCKER_IMAGE_NAME}:${REMOTE_RELEASE_NAME}" >/dev/null 2>&1 || true
+  docker builder prune -af >/dev/null 2>&1 || true
+
+  eif_size_mib="$(( ( $(stat -c%s "$tmp_eif_path") + 1048575 ) / 1048576 ))"
+  minimum_memory="$(( eif_size_mib * 4 ))"
+  if (( ENCLAVE_MEMORY_MIB < minimum_memory )); then
+    ENCLAVE_MEMORY_MIB="$minimum_memory"
+    write_nitro_env_file
+    PRYV_SKIP_PACKAGE_INSTALL=1 bash "${RELEASE_DIR}/scripts/nitro/bootstrap_parent.sh" --configure-only "$NITRO_ENV_FILE"
+  fi
+
+  install -m 0644 "$tmp_eif_path" "${ARTIFACTS_DIR}/${EIF_OUTPUT_NAME}"
+  render_run_enclave_config
+  verify_eif
+  shred -u "$SIGNING_KEY_BUILD_PATH" 2>/dev/null || rm -f "$SIGNING_KEY_BUILD_PATH"
+  rm -f "$SIGNING_CERT_BUILD_PATH"
+}
+
+configure_caddy_if_needed() {
+  local caddyfile managed_dir managed_snippet_path snippet_rendered
+  if ! command -v caddy >/dev/null 2>&1; then
+    echo "Caddy is not installed; skipping Caddy integration."
+    return
+  fi
+  caddyfile="/etc/caddy/Caddyfile"
+  managed_dir="/etc/caddy/conf.d"
+  managed_snippet_path="${managed_dir}/pryv-nitro-proxy.caddy"
+  mkdir -p "$managed_dir"
+
+  if [[ ! -f "$caddyfile" ]]; then
+    return
+  fi
+
+  if grep -Fq "$DOMAIN_NAME" "$caddyfile"; then
+    if grep -Fq "127.0.0.1:${PARENT_PROXY_PORT}" "$caddyfile"; then
+      return
+    fi
+    echo "Existing Caddyfile already manages ${DOMAIN_NAME}; leaving it unchanged."
+    return
+  fi
+
+  snippet_rendered="$(sed \
+    -e "s|__DOMAIN_NAME__|${DOMAIN_NAME}|g" \
+    -e "s|__PARENT_PROXY_PORT__|${PARENT_PROXY_PORT}|g" \
+    "${RELEASE_DIR}/deployment/nitro/caddy/pryv-nitro-proxy.caddy.tmpl")"
+
+  if [[ ! -f "$managed_snippet_path" ]] || [[ "$(cat "$managed_snippet_path")" != "$snippet_rendered" ]]; then
+    printf '%s\n' "$snippet_rendered" > "$managed_snippet_path"
+    CADDY_RELOAD_NEEDED=1
+  fi
+
+  if ! grep -Fq "import /etc/caddy/conf.d/*.caddy" "$caddyfile"; then
+    printf '\nimport /etc/caddy/conf.d/*.caddy\n' >> "$caddyfile"
+    CADDY_RELOAD_NEEDED=1
+  fi
+}
+
+ensure_caddy_running() {
+  if ! command -v caddy >/dev/null 2>&1; then
+    return
+  fi
+
+  if [[ "$CADDY_RELOAD_NEEDED" -eq 1 ]]; then
+    systemctl reload caddy.service 2>/dev/null || systemctl restart caddy.service
+    return
+  fi
+
+  if ! systemctl is-active --quiet caddy.service; then
+    systemctl start caddy.service
+  fi
+}
+
+wait_for_local_health() {
+  local attempt status
+  for attempt in $(seq 1 30); do
+    status="$(curl -sS -o /tmp/pryv-health.json -w '%{http_code}' "http://127.0.0.1:${PARENT_PROXY_PORT}/health/presidio" || true)"
+    if [[ "$status" == "200" ]]; then
+      return
+    fi
+    sleep 2
+  done
+  echo "Local parent-side health check failed after deployment." >&2
+  exit 1
+}
+
+install_units
+build_release
+
+ln -sfn "$RELEASE_DIR" "$CURRENT_LINK"
+ROLLED_FORWARD=1
+
+systemctl stop pryv-enclave.service 2>/dev/null || true
+systemctl stop pryv-parent-bridge.service 2>/dev/null || true
+systemctl stop pryv-egress-proxy.service 2>/dev/null || true
+systemctl restart pryv-kms-proxy.service
+systemctl restart pryv-egress-proxy.service
+systemctl restart pryv-parent-bridge.service
+systemctl start pryv-enclave.service
+
+wait_for_local_health
+configure_caddy_if_needed
+ensure_caddy_running
+
+rm -f "$SIGNING_CERT_REMOTE_PATH"

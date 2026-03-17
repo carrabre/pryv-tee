@@ -30,10 +30,12 @@ from utils import (
     MIN_CID_LENGTH,
     MIN_USER_ID_LENGTH,
     MIN_UUID_LENGTH,
+    compact_id,
     dbg,
     dbg_stripe,
     generate_uuid,
     now,
+    runtime_log,
     sanitize_for_logging,
 )
 from typing import Any, Optional
@@ -301,6 +303,7 @@ PNT_USER_FILE_NAME = "user.json"
 PNT_ERROR_LOG_FILE_NAME = "error-log.json"
 PNT_API_KEYS_FILE_NAME = "api-keys.json"
 PNT_API_ACCOUNT_FILE_NAME = "api-account.json"
+PNT_APPLE_IAP_EVENT_FILE_NAME = "apple-iap-event.json"
 
 # Stripe configuration
 STRIPE_API_BASE = "https://api.stripe.com/v1"
@@ -362,6 +365,7 @@ def setup_pinata():
         "PNT_CHAT_HISTORIES_GROUP_ID": "chat_histories",
         "PNT_PROMPT_JOBS_GROUP_ID": "prompt_jobs",
         "PNT_USER_SUBSCRIPTIONS_GROUP_ID": "user_subscriptions",
+        "PNT_APPLE_IAP_EVENTS_GROUP_ID": "apple_iap_events",
         "PNT_USERS": "users",
         "PNT_ERROR_LOGS": "error_logs",
         # Public API surface (API keys + prepaid billing)
@@ -420,6 +424,7 @@ def ensure_pinata_groups_initialized() -> bool:
             "PNT_CHAT_HISTORIES_GROUP_ID",
             "PNT_PROMPT_JOBS_GROUP_ID",
             "PNT_USER_SUBSCRIPTIONS_GROUP_ID",
+            "PNT_APPLE_IAP_EVENTS_GROUP_ID",
             "PNT_USERS",
             "PNT_ERROR_LOGS",
         ]
@@ -1112,6 +1117,65 @@ def delete_chat(user_id: str, chat_id: str):
     _invalidate_chat_read_caches(user_id, chat_id)
 
 
+def delete_all_chats(user_id: str) -> int:
+    """Delete all chat files for a user and return number of deleted files."""
+    if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
+        raise ValueError("Invalid parameters.")
+
+    if not current_app.config.get("PNT_CHATS_GROUP_ID"):
+        if not ensure_pinata_groups_initialized():
+            dbg("Pinata not configured; skipping delete_all_chats")
+            _chat_file_cache.invalidate_prefix(f"chat_file:{user_id}:")
+            _chat_payload_cache.invalidate_prefix(f"chat_payload:{user_id}:")
+            return 0
+
+    get_res = pinata_httpx.get(
+        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+        params={
+            "group": current_app.config["PNT_CHATS_GROUP_ID"],
+            "keyvalues[user_id]": user_id,
+            "limit": 999,
+            "order": "DESC",
+        },
+    )
+    files, error = safe_pinata_response(get_res, f"delete_all_chats({user_id})")
+    if error:
+        dbg(f"❌ delete_all_chats error: {error}")
+        _chat_file_cache.invalidate_prefix(f"chat_file:{user_id}:")
+        _chat_payload_cache.invalidate_prefix(f"chat_payload:{user_id}:")
+        return 0
+
+    deleted_file_count = 0
+    deleted_chat_ids: set[str] = set()
+    touched_chat_ids: set[str] = set()
+    dbg(f"Found {len(files)} chat files for user-wide deletion.")
+
+    for file in files:
+        file_id = file.get("id")
+        if not isinstance(file_id, str) or not file_id:
+            continue
+        res = pinata_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file_id}")
+        dbg("File deletion", res.status_code)
+        if res.status_code in (200, 204):
+            deleted_file_count += 1
+
+        kv = file.get("keyvalues") or {}
+        if isinstance(kv, dict):
+            chat_id = kv.get("chat_id")
+            if isinstance(chat_id, str) and len(chat_id) >= MIN_UUID_LENGTH:
+                touched_chat_ids.add(chat_id)
+                if res.status_code in (200, 204):
+                    deleted_chat_ids.add(chat_id)
+
+    for chat_id in touched_chat_ids:
+        _invalidate_chat_read_caches(user_id, chat_id)
+    _chat_file_cache.invalidate_prefix(f"chat_file:{user_id}:")
+    _chat_payload_cache.invalidate_prefix(f"chat_payload:{user_id}:")
+    if deleted_chat_ids:
+        return len(deleted_chat_ids)
+    return deleted_file_count
+
+
 def _coerce_int(value: Any, default: int) -> int:
     if isinstance(value, bool):
         return default
@@ -1445,22 +1509,16 @@ def remove_from_chat_history(user_id: str, chat_id: str):
 
 
 def delete_chat_history(user_id: str):
-    """Deletes the whole chat history for user."""
+    """Delete all chats for a user and remove the chat history file."""
     if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
         raise ValueError("Invalid parameters.")
 
-    file = get_chat_history_file(user_id)
+    deleted_chat_files = delete_all_chats(user_id)
+    file = get_chat_history_file(user_id, bypass_cache=True)
 
     if file is None:
-        return
-
-    # Delete all individual chats
-    chat_history: ChatHistory = _normalize_chat_history(get_json_from_cid(file["cid"]))
-    for chat in chat_history:
-        chat_id = chat.get("id") if isinstance(chat, dict) else chat
-        if not chat_id:
-            continue
-        delete_chat(user_id, chat_id)
+        _chat_history_cache.invalidate(f"chat_history:{user_id}")
+        return deleted_chat_files
 
     # Delete the chat history file
     delete_res = pinata_httpx.delete(
@@ -1470,6 +1528,7 @@ def delete_chat_history(user_id: str):
     
     # Invalidate chat history cache after deletion
     _chat_history_cache.invalidate(f"chat_history:{user_id}")
+    return deleted_chat_files
 
 
 # ============================================================================
@@ -1548,6 +1607,32 @@ def find_user_id_by_app_account_token(app_account_token: str) -> Optional[str]:
     """Try to locate the userId for an Apple subscription by app_account_token.
     Used by ASSN webhooks to map notifications back to users.
     """
+    if not isinstance(app_account_token, str) or len(app_account_token) < MIN_UUID_LENGTH:
+        return None
+
+    try:
+        res = pinata_httpx.get(
+            f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+            params={
+                "limit": 1,
+                "group": current_app.config["PNT_USERS"],
+                "keyvalues[apple_app_account_token]": app_account_token,
+                "order": "DESC",
+            },
+        )
+        files = res.json().get("data", {}).get("files", [])
+    except Exception:
+        files = []
+
+    for file in files:
+        try:
+            kv = file.get("keyvalues") or {}
+            uid = kv.get("user_id")
+            if uid and isinstance(uid, str) and len(uid) >= MIN_USER_ID_LENGTH:
+                return uid
+        except Exception:
+            continue
+
     try:
         res = pinata_httpx.get(
             f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
@@ -1577,6 +1662,170 @@ def find_user_id_by_app_account_token(app_account_token: str) -> Optional[str]:
         except Exception:
             continue
     return None
+
+
+def _apple_iap_event_keyvalues(event: dict) -> dict[str, str]:
+    keyvalues: dict[str, str] = {}
+    for key in (
+        "notification_uuid",
+        "original_transaction_id",
+        "transaction_id",
+        "notification_type",
+        "processing_state",
+        "event_source",
+        "user_id",
+        "app_account_token",
+    ):
+        value = event.get(key)
+        if isinstance(value, str) and value:
+            keyvalues[key] = value
+    return keyvalues
+
+
+def _list_apple_iap_event_files() -> list[dict]:
+    if not current_app.config.get("PNT_APPLE_IAP_EVENTS_GROUP_ID"):
+        if not ensure_pinata_groups_initialized():
+            return []
+    try:
+        res = pinata_httpx.get(
+            f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+            params={
+                "limit": 999,
+                "group": current_app.config["PNT_APPLE_IAP_EVENTS_GROUP_ID"],
+                "order": "DESC",
+            },
+        )
+        files = res.json().get("data", {}).get("files", [])
+        if isinstance(files, list):
+            return files
+    except Exception:
+        pass
+    return []
+
+
+def find_apple_iap_event_by_notification_uuid(notification_uuid: str) -> Optional[dict]:
+    if not isinstance(notification_uuid, str) or not notification_uuid:
+        return None
+    for file in _list_apple_iap_event_files():
+        try:
+            kv = file.get("keyvalues") or {}
+            if kv.get("notification_uuid") != notification_uuid:
+                continue
+            cid = file.get("cid")
+            if not cid:
+                continue
+            data = get_json_from_cid(cid)
+            if isinstance(data, dict):
+                data["_file_id"] = file.get("id")
+                data["_cid"] = cid
+                return data
+        except Exception:
+            continue
+    return None
+
+
+def save_apple_iap_event(event: dict) -> dict:
+    if not isinstance(event, dict):
+        raise ValueError("Apple IAP event payload must be a dict")
+    if not current_app.config.get("PNT_APPLE_IAP_EVENTS_GROUP_ID"):
+        if not ensure_pinata_groups_initialized():
+            raise ValueError("Pinata not configured for Apple IAP events")
+
+    event_record = dict(event)
+    now_ms = now()
+    event_record.setdefault("created_at", now_ms)
+    event_record["updated_at"] = now_ms
+
+    existing = None
+    notification_uuid = event_record.get("notification_uuid")
+    if isinstance(notification_uuid, str) and notification_uuid:
+        existing = find_apple_iap_event_by_notification_uuid(notification_uuid)
+        if existing:
+            existing_file_id = existing.get("_file_id")
+            merged = dict(existing)
+            merged.pop("_file_id", None)
+            merged.pop("_cid", None)
+            merged.update(event_record)
+            event_record = merged
+            result = replace_json(
+                event_record,
+                form_data={
+                    "network": PNT_NETWORK,
+                    "group_id": current_app.config["PNT_APPLE_IAP_EVENTS_GROUP_ID"],
+                    "keyvalues": json.dumps(_apple_iap_event_keyvalues(event_record)),
+                    "name": PNT_APPLE_IAP_EVENT_FILE_NAME,
+                },
+                old_file_id=existing_file_id,
+            )
+            event_record["_file_id"] = result
+            return event_record
+
+    response = save_json(
+        event_record,
+        form_data={
+            "network": PNT_NETWORK,
+            "group_id": current_app.config["PNT_APPLE_IAP_EVENTS_GROUP_ID"],
+            "keyvalues": json.dumps(_apple_iap_event_keyvalues(event_record)),
+            "name": PNT_APPLE_IAP_EVENT_FILE_NAME,
+        },
+    )
+    try:
+        event_record["_file_id"] = response.json()["data"]["id"]
+    except Exception:
+        pass
+    return event_record
+
+
+def mark_apple_iap_event_processing_state(
+    event: dict,
+    *,
+    processing_state: str,
+    user_id: str | None = None,
+    error: str | None = None,
+) -> dict:
+    updated = dict(event or {})
+    updated.pop("_cid", None)
+    updated["processing_state"] = processing_state
+    updated["updated_at"] = now()
+    if user_id:
+        updated["user_id"] = user_id
+    if processing_state == "processed":
+        updated["processed_at"] = now()
+        updated.pop("last_error", None)
+    elif error:
+        updated["last_error"] = error
+    return save_apple_iap_event(updated)
+
+
+def get_pending_apple_iap_events(
+    *,
+    original_transaction_id: str | None = None,
+    app_account_token: str | None = None,
+) -> list[dict]:
+    pending_states = {"unresolved", "pending_reconcile", "pending_user_resolution"}
+    matched: list[dict] = []
+    for file in _list_apple_iap_event_files():
+        try:
+            cid = file.get("cid")
+            if not cid:
+                continue
+            data = get_json_from_cid(cid)
+            if not isinstance(data, dict):
+                continue
+            state = str(data.get("processing_state") or "").lower()
+            if state not in pending_states:
+                continue
+            if original_transaction_id and data.get("original_transaction_id") == original_transaction_id:
+                data["_file_id"] = file.get("id")
+                matched.append(data)
+                continue
+            if app_account_token and data.get("app_account_token") == app_account_token:
+                data["_file_id"] = file.get("id")
+                matched.append(data)
+        except Exception:
+            continue
+    matched.sort(key=lambda item: int(item.get("created_at") or 0))
+    return matched
 
 
 def save_user_subscription(
@@ -1665,6 +1914,7 @@ def save_user_subscription(
         
         # Add Apple-specific fields
         if provider == "apple":
+            subscription_record["latest_transaction_id"] = subscription_id
             if original_transaction_id:
                 subscription_record["original_transaction_id"] = original_transaction_id
             if tier:
@@ -1807,6 +2057,26 @@ def save_user_subscription(
             
             # Handle Apple-specific metadata
             if provider == "apple":
+                apple_top_level_fields = {
+                    "environment": webhook_data.get("environment"),
+                    "app_account_token": webhook_data.get("app_account_token"),
+                    "latest_transaction_id": webhook_data.get("latest_transaction_id") or subscription_id,
+                    "subscription_group_identifier": webhook_data.get("subscription_group_identifier"),
+                    "apple_status": webhook_data.get("apple_status"),
+                    "expires_at": webhook_data.get("expires_at"),
+                    "grace_period_expires_at": webhook_data.get("grace_period_expires_at"),
+                    "auto_renew_status": webhook_data.get("auto_renew_status"),
+                    "last_seen_at": webhook_data.get("last_seen_at"),
+                    "raw_last_transaction_jws": webhook_data.get("raw_last_transaction_jws") or webhook_data.get("last_signed_transaction"),
+                    "raw_last_notification_jws": webhook_data.get("raw_last_notification_jws"),
+                    "last_notification_uuid": webhook_data.get("last_notification_uuid"),
+                    "last_notification_type": webhook_data.get("last_notification_type") or webhook_data.get("recent_notification_type"),
+                    "last_reconciled_at": webhook_data.get("last_reconciled_at"),
+                }
+                for field_name, field_value in apple_top_level_fields.items():
+                    if field_value is not None:
+                        subscription_record[field_name] = field_value
+
                 # If the client passed an invalid original_transaction_id, try to recover it
                 if (not original_transaction_id or original_transaction_id == "0") and webhook_data.get("last_signed_transaction"):
                     try:
@@ -1831,7 +2101,15 @@ def save_user_subscription(
                         subscription_record["plan_id"] = normalized.product_id
                         subscription_record["tier"] = normalized.tier
                         subscription_record["subscription_id"] = normalized.subscription_id
+                        subscription_record["latest_transaction_id"] = normalized.latest_transaction_id
                         subscription_record["original_transaction_id"] = normalized.original_transaction_id
+                        subscription_record["expires_at"] = normalized.expires_at_ms
+                        subscription_record["app_account_token"] = normalized.app_account_token
+                        subscription_record["subscription_group_identifier"] = normalized.subscription_group_identifier
+                        subscription_record["auto_renew_status"] = normalized.auto_renew_status
+                        subscription_record["grace_period_expires_at"] = normalized.grace_period_expires_at_ms
+                        subscription_record["last_seen_at"] = normalized.last_seen_at_ms
+                        subscription_record["raw_last_transaction_jws"] = normalized.raw_signed_transaction
                         extracted_plan_id = normalized.product_id
                         current_tier = normalized.tier
                         # Update period bounds if missing
@@ -1843,10 +2121,13 @@ def save_user_subscription(
                         dbg_stripe(f"⚠️ Failed to re-normalize Apple transaction: {e}")
 
                 apple_metadata = {
-                    "environment": webhook_data.get("environment"),
+                    "environment": subscription_record.get("environment"),
                     "recent_notification_type": webhook_data.get("recent_notification_type"),
-                    "last_signed_transaction": webhook_data.get("last_signed_transaction"),
-                    "app_account_token": webhook_data.get("app_account_token"),
+                    "last_signed_transaction": subscription_record.get("raw_last_transaction_jws") or webhook_data.get("last_signed_transaction"),
+                    "app_account_token": subscription_record.get("app_account_token"),
+                    "normalized_status": status,
+                    "auto_renew_status": subscription_record.get("auto_renew_status"),
+                    "grace_period_expires_at": subscription_record.get("grace_period_expires_at"),
                 }
                 # Only store non-None values
                 apple_metadata = {k: v for k, v in apple_metadata.items() if v is not None}
@@ -1924,6 +2205,20 @@ def save_user_subscription(
                         "customer_id",
                         "provider",
                         "original_transaction_id",
+                        "latest_transaction_id",
+                        "environment",
+                        "app_account_token",
+                        "subscription_group_identifier",
+                        "apple_status",
+                        "expires_at",
+                        "grace_period_expires_at",
+                        "auto_renew_status",
+                        "last_seen_at",
+                        "raw_last_transaction_jws",
+                        "raw_last_notification_jws",
+                        "last_notification_uuid",
+                        "last_notification_type",
+                        "last_reconciled_at",
                         "wallet_address",  # For minting on renewals
                     ]
                 }
@@ -1942,6 +2237,13 @@ def save_user_subscription(
             {"user_id": user_id, "subscription_id": subscription_id},
         )
 
+        subscription_keyvalues = {"user_id": user_id}
+        if provider == "apple":
+            if isinstance(subscription_record.get("original_transaction_id"), str):
+                subscription_keyvalues["original_transaction_id"] = subscription_record.get("original_transaction_id")
+            if isinstance(subscription_record.get("app_account_token"), str):
+                subscription_keyvalues["app_account_token"] = subscription_record.get("app_account_token")
+
         saved_file_id = None
         try:
             if existing_file:
@@ -1952,7 +2254,7 @@ def save_user_subscription(
                     form_data={
                         "network": PNT_NETWORK,
                         "group_id": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
-                        "keyvalues": json.dumps({"user_id": user_id}),
+                        "keyvalues": json.dumps(subscription_keyvalues),
                         "name": PNT_STRIPE_SUB_FILE_NAME,
                     },
                     old_file_id=existing_file["id"],
@@ -1966,7 +2268,7 @@ def save_user_subscription(
                     form_data={
                         "network": PNT_NETWORK,
                         "group_id": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
-                        "keyvalues": json.dumps({"user_id": user_id}),
+                        "keyvalues": json.dumps(subscription_keyvalues),
                         "name": PNT_STRIPE_SUB_FILE_NAME,
                     },
                 )
@@ -2000,9 +2302,23 @@ def save_user_subscription(
 def get_user_subscription(user_id: str):
     """Get user's subscription from IPFS."""
     dbg_stripe(f"🔍 get_user_subscription called for user: {str(user_id)[:16]}...")
+    runtime_log(
+        "subscription.lookup.start",
+        {
+            "uid_ref": compact_id(user_id),
+        },
+    )
 
     if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
         dbg_stripe(f"❌ Invalid user_id in get_user_subscription")
+        runtime_log(
+            "subscription.lookup.reject",
+            {
+                "uid_ref": compact_id(user_id),
+                "reason": "INVALID_USER_ID",
+            },
+            level="WARNING",
+        )
         raise ValueError("Invalid user_id")
 
     dbg_stripe(f"📁 Looking for subscription file...")
@@ -2011,11 +2327,48 @@ def get_user_subscription(user_id: str):
 
     if file is None:
         dbg_stripe(f"📭 No subscription file found")
+        runtime_log(
+            "subscription.lookup.empty",
+            {
+                "uid_ref": compact_id(user_id),
+            },
+        )
         return None
 
     dbg_stripe(f"📋 Fetching JSON from CID: {file.get('cid')}")
-    subscription_data = get_json_from_cid(file["cid"])
+    runtime_log(
+        "subscription.lookup.file",
+        {
+            "uid_ref": compact_id(user_id),
+            "file_id_ref": compact_id(file.get("id"), 10, 4),
+            "cid_ref": compact_id(file.get("cid"), 12, 6),
+        },
+    )
+    try:
+        subscription_data = get_json_from_cid(file["cid"])
+    except Exception as exc:
+        runtime_log(
+            "subscription.lookup.error",
+            {
+                "uid_ref": compact_id(user_id),
+                "file_id_ref": compact_id(file.get("id"), 10, 4),
+                "cid_ref": compact_id(file.get("cid"), 12, 6),
+                "error": str(exc),
+            },
+            level="ERROR",
+        )
+        raise
     dbg_stripe("📋 Subscription data loaded from IPFS")
+    runtime_log(
+        "subscription.lookup.ok",
+        {
+            "uid_ref": compact_id(user_id),
+            "provider": subscription_data.get("provider") if isinstance(subscription_data, dict) else None,
+            "status": subscription_data.get("status") if isinstance(subscription_data, dict) else None,
+            "tier": subscription_data.get("tier") if isinstance(subscription_data, dict) else None,
+            "sub_ref": compact_id(subscription_data.get("subscription_id"), 10, 4) if isinstance(subscription_data, dict) else None,
+        },
+    )
     return subscription_data
 
 
@@ -2024,12 +2377,29 @@ def get_user_subscription_file(user_id: str, bypass_cache: bool = False):
     if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
         raise ValueError("Invalid user_id")
 
+    runtime_log(
+        "subscription.file_lookup.start",
+        {
+            "uid_ref": compact_id(user_id),
+            "bypass_cache": bool(bypass_cache),
+            "group_present": bool(current_app.config.get("PNT_USER_SUBSCRIPTIONS_GROUP_ID")),
+        },
+    )
+
     # Check cache first
     cache_key = f"subscription:{user_id}"
     if not bypass_cache:
         cached = _subscription_cache.get(cache_key)
         if cached is not None:
             dbg_stripe(f"📦 Subscription cache hit for {user_id}")
+            runtime_log(
+                "subscription.file_lookup.cache",
+                {
+                    "uid_ref": compact_id(user_id),
+                    "hit": True,
+                    "empty": cached == "__NONE__",
+                },
+            )
             return cached if cached != "__NONE__" else None
 
     try:
@@ -2043,25 +2413,73 @@ def get_user_subscription_file(user_id: str, bypass_cache: bool = False):
         )
     except Exception as e:
         dbg_stripe(f"❌ get_user_subscription_file transport error: {e}")
+        runtime_log(
+            "subscription.file_lookup.transport_error",
+            {
+                "uid_ref": compact_id(user_id),
+                "error": str(e),
+            },
+            level="ERROR",
+        )
         return None
+
+    runtime_log(
+        "subscription.file_lookup.response",
+        {
+            "uid_ref": compact_id(user_id),
+            "http_status": getattr(res, "status_code", None),
+        },
+    )
 
     # Use safe response parsing
     files, error = safe_pinata_response(res, f"get_user_subscription_file({user_id})")
     if error:
         dbg_stripe(f"❌ get_user_subscription_file error for {str(user_id)[:16]}...: {error}")
+        runtime_log(
+            "subscription.file_lookup.error",
+            {
+                "uid_ref": compact_id(user_id),
+                "http_status": getattr(res, "status_code", None),
+                "error": error,
+            },
+            level="ERROR",
+        )
         return None
 
     if len(files) == 0:
         _subscription_cache.set(cache_key, "__NONE__")
+        runtime_log(
+            "subscription.file_lookup.empty",
+            {
+                "uid_ref": compact_id(user_id),
+                "http_status": getattr(res, "status_code", None),
+            },
+        )
         return None
 
     if len(files) > 1:
         dbg_stripe(
             f"Multiple subscription files found for user {user_id}, using latest"
         )
+        runtime_log(
+            "subscription.file_lookup.multiple",
+            {
+                "uid_ref": compact_id(user_id),
+                "count": len(files),
+            },
+            level="WARNING",
+        )
 
     result = files[0]  # Most recent
     _subscription_cache.set(cache_key, result)
+    runtime_log(
+        "subscription.file_lookup.ok",
+        {
+            "uid_ref": compact_id(user_id),
+            "file_id_ref": compact_id(result.get("id"), 10, 4),
+            "cid_ref": compact_id(result.get("cid"), 12, 6),
+        },
+    )
     return result
 
 
@@ -2070,11 +2488,31 @@ def get_subscription_from_stripe(subscription_id: str):
     if not isinstance(subscription_id, str) or not subscription_id.startswith("sub_"):
         raise ValueError("Invalid subscription_id")
 
+    runtime_log(
+        "subscription.stripe.fetch.start",
+        {"sub_ref": compact_id(subscription_id, 10, 4)},
+    )
     response = stripe_httpx.get(f"{STRIPE_API_BASE}/subscriptions/{subscription_id}")
 
     if response.status_code == 200:
+        runtime_log(
+            "subscription.stripe.fetch.ok",
+            {
+                "sub_ref": compact_id(subscription_id, 10, 4),
+                "http_status": response.status_code,
+            },
+        )
         return response.json()
     else:
+        runtime_log(
+            "subscription.stripe.fetch.error",
+            {
+                "sub_ref": compact_id(subscription_id, 10, 4),
+                "http_status": response.status_code,
+                "body": response.text[:256],
+            },
+            level="ERROR",
+        )
         response.raise_for_status()
 
 
@@ -2086,10 +2524,23 @@ def check_user_has_active_subscription(user_id: str):
     """
 
     # Normalize wallet inputs to stored hash format to keep lookups consistent
+    raw_user_id = user_id
     user_id = _normalize_user_hash(user_id)
+    runtime_log(
+        "subscription.check.start",
+        {
+            "uid_ref": compact_id(user_id),
+            "raw_uid_ref": compact_id(raw_user_id),
+        },
+    )
 
     if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
         dbg_stripe(f"❌ Invalid user_id validation failed")
+        runtime_log(
+            "subscription.check.reject",
+            {"reason": "INVALID_USER_ID", "uid_ref": compact_id(user_id)},
+            level="WARNING",
+        )
         raise ValueError("Invalid user_id")
 
     user_subscription = get_user_subscription(user_id)
@@ -2097,11 +2548,27 @@ def check_user_has_active_subscription(user_id: str):
 
     if not user_subscription:
         dbg_stripe(f"📭 No subscription found, returning false")
+        runtime_log(
+            "subscription.check.empty",
+            {"uid_ref": compact_id(user_id)},
+        )
         return {"has_subscription": False, "status": None, "tier": "free", "ui_state": "free", "provider": None}
 
     # Determine provider (default to stripe for backwards compatibility)
     provider = user_subscription.get("provider") or "stripe"
     dbg_stripe(f"📱 Provider: {provider}")
+    runtime_log(
+        "subscription.check.record",
+        {
+            "uid_ref": compact_id(user_id),
+            "provider": provider,
+            "status": user_subscription.get("status"),
+            "tier": user_subscription.get("tier"),
+            "plan": user_subscription.get("plan_id"),
+            "sub_ref": compact_id(user_subscription.get("subscription_id"), 10, 4),
+            "updated_at": user_subscription.get("updated_at"),
+        },
+    )
 
     # Backfill/refresh period fields based on provider
     try:
@@ -2122,18 +2589,19 @@ def check_user_has_active_subscription(user_id: str):
                             dbg_stripe(f"🔧 Recovered original_transaction_id from stored JWS: {recovered}")
                             environment = stored_apple.get("environment", "Production")
                             normalized = normalize_from_signed_transaction(last_signed_tx, product_id=user_subscription.get("plan_id") or "", environment=environment)
+                            from apple_iap import subscription_update_from_entitlement
                             # Persist recovered identifiers and normalized tier/plan
                             save_user_subscription(
                                 user_id=user_id,
                                 subscription_id=normalized.subscription_id or subscription_id or "apple",
                                 status=normalized.status,
-                                webhook_data={
-                                    "current_period_start": normalized.current_period_start_ms,
-                                    "current_period_end": normalized.current_period_end_ms,
-                                    "environment": environment,
-                                    "recent_notification_type": "RECOVERED",
-                                    "last_signed_transaction": last_signed_tx,
-                                    "app_account_token": stored_apple.get("app_account_token"),
+                                webhook_data=subscription_update_from_entitlement(
+                                    normalized,
+                                    notification_type="RECOVERED",
+                                )
+                                | {
+                                    "app_account_token": stored_apple.get("app_account_token")
+                                    or normalized.app_account_token,
                                     "wallet_address": user_subscription.get("wallet_address"),
                                 },
                                 provider="apple",
@@ -2159,6 +2627,15 @@ def check_user_has_active_subscription(user_id: str):
                 dbg_stripe(f"🔄 Apple subscription data is stale (>6h old)")
         
         if provider == "stripe" and need_periods and subscription_id and STRIPE_SECRET_KEY:
+            runtime_log(
+                "subscription.check.refresh",
+                {
+                    "uid_ref": compact_id(user_id),
+                    "provider": provider,
+                    "reason": "missing_period_bounds",
+                    "sub_ref": compact_id(subscription_id, 10, 4),
+                },
+            )
             fresh = get_subscription_from_stripe(subscription_id)
             # Persist enriched data (conversion to ms handled inside save_user_subscription)
             save_user_subscription(
@@ -2171,6 +2648,16 @@ def check_user_has_active_subscription(user_id: str):
             # Reload to reflect updated fields
             user_subscription = get_user_subscription(user_id) or user_subscription
         elif provider == "apple" and (need_periods or is_stale):
+            runtime_log(
+                "subscription.check.refresh",
+                {
+                    "uid_ref": compact_id(user_id),
+                    "provider": provider,
+                    "reason": "missing_period_bounds" if need_periods else "stale_record",
+                    "sub_ref": compact_id(subscription_id, 10, 4),
+                    "original_tx_ref": compact_id(user_subscription.get("original_transaction_id"), 10, 4),
+                },
+            )
             # Refresh Apple subscription from App Store Server API
             original_transaction_id = user_subscription.get("original_transaction_id")
             apple_metadata = user_subscription.get("apple") or {}
@@ -2194,7 +2681,7 @@ def check_user_has_active_subscription(user_id: str):
             # Only attempt refresh if we have a valid transaction ID
             if original_transaction_id and original_transaction_id != "0" and len(original_transaction_id) >= 10:
                 try:
-                    from apple_iap import fetch_latest_apple_entitlement
+                    from apple_iap import fetch_latest_apple_entitlement, subscription_update_from_entitlement
                     
                     dbg_stripe("🍎 Refreshing Apple subscription")
                     entitlement = fetch_latest_apple_entitlement(original_transaction_id, environment)
@@ -2211,14 +2698,15 @@ def check_user_has_active_subscription(user_id: str):
                             user_id=user_id,
                             subscription_id=entitlement.subscription_id,
                             status=entitlement.status,
-                            webhook_data={
-                                "current_period_start": entitlement.current_period_start_ms,
-                                "current_period_end": entitlement.current_period_end_ms,
-                                "environment": entitlement.environment,
-                                "recent_notification_type": "REFRESH",
-                                "last_signed_transaction": entitlement.raw_signed_transaction,
-                                "app_account_token": existing_app_account_token,  # Preserve from existing
-                                "wallet_address": existing_wallet_address,  # Preserve for minting
+                            webhook_data=subscription_update_from_entitlement(
+                                entitlement,
+                                notification_type="REFRESH",
+                                last_reconciled_at_ms=now(),
+                            )
+                            | {
+                                "app_account_token": existing_app_account_token
+                                or entitlement.app_account_token,
+                                "wallet_address": existing_wallet_address,
                             },
                             provider="apple",
                             original_transaction_id=entitlement.original_transaction_id,
@@ -2226,18 +2714,52 @@ def check_user_has_active_subscription(user_id: str):
                             plan_id=entitlement.product_id,
                         )
                         dbg_stripe(f"✅ Subscription refreshed and saved with preserved wallet_address: {existing_wallet_address is not None}")
+                        runtime_log(
+                            "subscription.check.refresh.ok",
+                            {
+                                "uid_ref": compact_id(user_id),
+                                "provider": provider,
+                                "status": entitlement.status,
+                                "tier": entitlement.tier,
+                                "sub_ref": compact_id(entitlement.subscription_id, 10, 4),
+                                "original_tx_ref": compact_id(entitlement.original_transaction_id, 10, 4),
+                            },
+                        )
                         # Reload to reflect updated fields
                         user_subscription = get_user_subscription(user_id) or user_subscription
                 except ImportError:
                     dbg_stripe("⚠️ apple_iap module not available for refresh")
                 except Exception as e:
                     dbg_stripe(f"⚠️ Apple subscription refresh failed: {e}")
+                    runtime_log(
+                        "subscription.check.refresh.error",
+                        {
+                            "uid_ref": compact_id(user_id),
+                            "provider": provider,
+                            "sub_ref": compact_id(subscription_id, 10, 4),
+                            "original_tx_ref": compact_id(original_transaction_id, 10, 4),
+                            "error": str(e),
+                        },
+                        level="ERROR",
+                    )
     except Exception as e:
         dbg_stripe(f"⚠️ Backfill of period fields failed: {e}")
+        runtime_log(
+            "subscription.check.backfill.error",
+            {
+                "uid_ref": compact_id(user_id),
+                "provider": provider,
+                "error": str(e),
+            },
+            level="ERROR",
+        )
 
     # Check if status indicates active subscription
     status = user_subscription.get("status")
-    is_active = status in ["active", "trialing"]
+    if provider == "apple":
+        is_active = status in ["active", "grace_period", "billing_retry"]
+    else:
+        is_active = status in ["active", "trialing"]
 
     # Derive tier and UI state
     plan_id = user_subscription.get("plan_id")
@@ -2252,6 +2774,8 @@ def check_user_has_active_subscription(user_id: str):
     expires_at = None
     if cancel_at_period_end and cancel_at_val:
         expires_at = cancel_at_val
+    elif provider == "apple" and user_subscription.get("expires_at"):
+        expires_at = user_subscription.get("expires_at")
     elif current_period_end:
         expires_at = current_period_end
 
@@ -2311,6 +2835,19 @@ def check_user_has_active_subscription(user_id: str):
             "tier": result.get("tier"),
             "provider": result.get("provider"),
             "ui_state": result.get("ui_state"),
+        },
+    )
+    runtime_log(
+        "subscription.check.result",
+        {
+            "uid_ref": compact_id(user_id),
+            "provider": provider,
+            "has_subscription": result.get("has_subscription"),
+            "status": result.get("status"),
+            "tier": result.get("tier"),
+            "ui_state": result.get("ui_state"),
+            "plan": result.get("plan_id"),
+            "sub_ref": compact_id(result.get("subscription_id"), 10, 4),
         },
     )
 
@@ -2524,11 +3061,23 @@ def verify_webhook_signature(payload: bytes | str, signature: str) -> bool:
 
 def get_user(user_id: str) -> tuple[User, str | None]:
     validate_user_id(user_id)
+    runtime_log(
+        "user.lookup.start",
+        {
+            "uid_ref": compact_id(user_id),
+        },
+    )
 
     file = get_user_file(user_id)
 
     if file is None:
         dbg("No previous user data found, returning new user.")
+        runtime_log(
+            "user.lookup.empty",
+            {
+                "uid_ref": compact_id(user_id),
+            },
+        )
         return (create_new_user(), None)
 
     try:
@@ -2536,13 +3085,40 @@ def get_user(user_id: str) -> tuple[User, str | None]:
     except Exception as e:
         dbg(f"get_user transport error: {e}")
         # Gracefully fall back to a new user to avoid 500s on transient errors
+        runtime_log(
+            "user.lookup.error",
+            {
+                "uid_ref": compact_id(user_id),
+                "file_id_ref": compact_id(file.get("id"), 10, 4),
+                "cid_ref": compact_id(file.get("cid"), 12, 6),
+                "error": str(e),
+            },
+            level="ERROR",
+        )
         return (create_new_user(), None)
 
+    runtime_log(
+        "user.lookup.ok",
+        {
+            "uid_ref": compact_id(user_id),
+            "file_id_ref": compact_id(file.get("id"), 10, 4),
+            "cid_ref": compact_id(file.get("cid"), 12, 6),
+            "tier": user.get("tier") if isinstance(user, dict) else None,
+        },
+    )
     return (user, file["id"])
 
 
 def get_user_file(user_id: str, bypass_cache: bool = False):
     validate_user_id(user_id)
+    runtime_log(
+        "user.file_lookup.start",
+        {
+            "uid_ref": compact_id(user_id),
+            "bypass_cache": bool(bypass_cache),
+            "group_present": bool(current_app.config.get("PNT_USERS")),
+        },
+    )
 
     # Check cache first
     cache_key = f"user:{user_id}"
@@ -2550,6 +3126,14 @@ def get_user_file(user_id: str, bypass_cache: bool = False):
         cached = _user_cache.get(cache_key)
         if cached is not None:
             dbg(f"📦 User cache hit for {user_id}")
+            runtime_log(
+                "user.file_lookup.cache",
+                {
+                    "uid_ref": compact_id(user_id),
+                    "hit": True,
+                    "empty": cached == "__NONE__",
+                },
+            )
             return cached if cached != "__NONE__" else None
 
     try:
@@ -2563,23 +3147,71 @@ def get_user_file(user_id: str, bypass_cache: bool = False):
         )
     except Exception as e:
         dbg(f"get_user_file transport error: {e}")
+        runtime_log(
+            "user.file_lookup.transport_error",
+            {
+                "uid_ref": compact_id(user_id),
+                "error": str(e),
+            },
+            level="ERROR",
+        )
         return None
+
+    runtime_log(
+        "user.file_lookup.response",
+        {
+            "uid_ref": compact_id(user_id),
+            "http_status": getattr(res, "status_code", None),
+        },
+    )
 
     # Use safe response parsing
     files, error = safe_pinata_response(res, f"get_user_file({user_id})")
     if error:
         dbg(f"❌ get_user_file error for {user_id}: {error}")
+        runtime_log(
+            "user.file_lookup.error",
+            {
+                "uid_ref": compact_id(user_id),
+                "http_status": getattr(res, "status_code", None),
+                "error": error,
+            },
+            level="ERROR",
+        )
         return None
 
     if len(files) == 0:
         _user_cache.set(cache_key, "__NONE__")
+        runtime_log(
+            "user.file_lookup.empty",
+            {
+                "uid_ref": compact_id(user_id),
+                "http_status": getattr(res, "status_code", None),
+            },
+        )
         return None
 
     if len(files) > 1:
         dbg(f"There should not be more than one file for user, found {len(files)}")
+        runtime_log(
+            "user.file_lookup.multiple",
+            {
+                "uid_ref": compact_id(user_id),
+                "count": len(files),
+            },
+            level="WARNING",
+        )
 
     file = files[0]
     _user_cache.set(cache_key, file)
+    runtime_log(
+        "user.file_lookup.ok",
+        {
+            "uid_ref": compact_id(user_id),
+            "file_id_ref": compact_id(file.get("id"), 10, 4),
+            "cid_ref": compact_id(file.get("cid"), 12, 6),
+        },
+    )
     return file
 
 
@@ -2594,12 +3226,17 @@ def save_user(user: User, user_id: str, old_file_id: str = None):
 
     dbg(f"Replacing user file on IPFS")
 
+    keyvalues = {"user_id": user_id}
+    apple_app_account_token = user.get("apple_app_account_token")
+    if isinstance(apple_app_account_token, str) and len(apple_app_account_token) >= MIN_UUID_LENGTH:
+        keyvalues["apple_app_account_token"] = apple_app_account_token
+
     result = replace_json(
         json_data=user,
         form_data={
             "network": PNT_NETWORK,
             "group_id": current_app.config["PNT_USERS"],
-            "keyvalues": json.dumps({"user_id": user_id}),
+            "keyvalues": json.dumps(keyvalues),
             "name": PNT_USER_FILE_NAME,
         },
         old_file_id=old_file_id,
@@ -2609,6 +3246,19 @@ def save_user(user: User, user_id: str, old_file_id: str = None):
     _user_cache.invalidate(f"user:{user_id}")
     
     return result
+
+
+def get_or_create_user_apple_app_account_token(user_id: str) -> str:
+    validate_user_id(user_id)
+    user_id = _normalize_user_hash(user_id)
+    user, old_user_file_id = get_user(user_id)
+    existing = user.get("apple_app_account_token")
+    if isinstance(existing, str) and len(existing) >= MIN_UUID_LENGTH:
+        return existing
+    new_token = generate_uuid()
+    user["apple_app_account_token"] = new_token
+    save_user(user, user_id, old_user_file_id)
+    return new_token
 
 
 def delete_user(user_id: str):
@@ -2673,36 +3323,16 @@ def delete_user_account(user_id: str) -> dict:
     
     # Step 1: Delete all chats and chat history
     try:
+        result["deleted"]["chats"] = delete_all_chats(user_id)
+    except Exception as e:
+        error_msg = f"Error deleting chats: {e}"
+        dbg(f"❌ {error_msg}")
+        result["errors"].append(error_msg)
+        result["success"] = False
+
+    try:
         file = get_chat_history_file(user_id, bypass_cache=True)
         if file:
-            # Get chat count before deletion
-            try:
-                chat_history: ChatHistory = get_json_from_cid(file["cid"])
-                if isinstance(chat_history, list):
-                    result["deleted"]["chats"] = len(chat_history)
-            except Exception as e:
-                dbg(f"⚠️ Could not count chats before deletion: {e}")
-            
-            # Delete all individual chats first
-            try:
-                chat_history: ChatHistory = get_json_from_cid(file["cid"])
-                for chat in chat_history:
-                    chat_id = chat.get("id") if isinstance(chat, dict) else chat
-                    if not chat_id:
-                        continue
-                    try:
-                        delete_chat(user_id, chat_id)
-                    except Exception as e:
-                        error_msg = f"Failed to delete chat {chat_id}: {e}"
-                        dbg(f"⚠️ {error_msg}")
-                        result["errors"].append(error_msg)
-                        result["success"] = False
-            except Exception as e:
-                error_msg = f"Failed to load chat history for deletion: {e}"
-                dbg(f"⚠️ {error_msg}")
-                result["errors"].append(error_msg)
-            
-            # Delete the chat history file
             try:
                 delete_res = pinata_httpx.delete(
                     f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file['id']}"

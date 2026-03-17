@@ -22,4 +22,6 @@ tests/
 docs/
 
 # Development scripts
-scripts/
+scripts/*
+!scripts/nitro/
+!scripts/nitro/**

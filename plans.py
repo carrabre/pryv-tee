@@ -49,18 +49,10 @@ plans: dict[UserTier, Plan] = {
 
 
 # Apple In-App Purchase product ID to tier mapping
-# These match the product IDs configured in App Store Connect
-# Supports multiple billing periods (weekly, monthly, yearly) for each tier
+# These match the active product IDs configured in App Store Connect.
 APPLE_PRODUCT_TIER_MAP: dict[str, UserTier] = {
-    # Weekly subscriptions
-    "pryv.basic.weekly": "basic",
-    "pryv.pro.weekly": "pro",
-    # Monthly subscriptions (default)
     "pryv.basic": "basic",
     "pryv.pro": "pro",
-    # Yearly subscriptions (if added later)
-    "pryv.basic.yearly": "basic",
-    "pryv.pro.yearly": "pro",
 }
 
 

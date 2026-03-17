@@ -180,7 +180,7 @@
 ```json
 {
   "tier": "basic",
-  "requestsLeft": {"gpt-5.2": 14},
+  "requestsLeft": {"gpt-5.4": 14},
   "usdSpentInPeriod": 3.2,
   "maxUsdSpent": 20,
   "usdLeftInPeriod": 16.8,
@@ -200,7 +200,7 @@
 {
   "user": {
     "tier": "basic",
-    "requestsLeft": {"gpt-5.2": 14},
+    "requestsLeft": {"gpt-5.4": 14},
     "usdSpentInPeriod": 3.2,
     "maxUsdSpent": 20,
     "usdLeftInPeriod": 16.8,
@@ -284,7 +284,7 @@
   "id": "8b0a8f55-2f27-4f0a-93c4-9d7b2b8f4b1e",
   "content": "Here is a summary...",
   "summary": "Previously, we talked about...",
-  "model_id": "gpt-5.2",
+  "model_id": "gpt-5.4",
   "role": "assistant",
   "created_at": 1766282405000
 }
@@ -387,7 +387,7 @@
   ---|---|---|---|---
   userId | string | required | Hashed user ID or wallet address | min length 10
   chatId | string | required | Chat identifier | min length 10
-  modelId | string | required | Model identifier | gpt-5.2, grok-4-1-fast-reasoning, claude-sonnet-4-6, claude-opus-4-6, gemini-3.1-pro-preview
+  modelId | string | required | Model identifier | gpt-5.4, gpt-5.4-pro, grok-4-1-fast-reasoning, claude-sonnet-4-6, claude-opus-4-6, gemini-3.1-pro-preview
   message | PromptMessage | required | Message to send | See PromptMessage
   context | string | optional | Prior context string | Not specified in input
   tools | array | optional | Tool list (strings or PromptTool objects) | Not specified in input
@@ -404,7 +404,7 @@
 {
   "userId": "b3364e1ca362ceb687d1dbec96363e201bb73a12c73ce8becaad98264f61e2ac",
   "chatId": "0b134f3b-2b25-4d6f-8b02-8c7f3b0e5d85",
-  "modelId": "gpt-5.2",
+  "modelId": "gpt-5.4",
   "message": {
     "id": "b6f3845c-9b39-4a45-a387-3a1e2a1b7ad9",
     "content": "My email is john@example.com",
@@ -424,7 +424,7 @@
   ---|---|---|---|---
   userId | string | required | Hashed user ID or wallet address | min length 10
   chatId | string | required | Chat identifier | min length 10
-  modelId | string | required | Model identifier | gpt-5.2, grok-4-1-fast-reasoning, claude-sonnet-4-6, claude-opus-4-6, gemini-3.1-pro-preview
+  modelId | string | required | Model identifier | gpt-5.4, gpt-5.4-pro, grok-4-1-fast-reasoning, claude-sonnet-4-6, claude-opus-4-6, gemini-3.1-pro-preview
   message | PromptMessage | required | Message to send | See PromptMessage
   context | string | optional | Prior context string | Not specified in input
   tools | array | optional | Tool list (strings or PromptTool objects) | Not specified in input
@@ -444,7 +444,7 @@
 {
   "userId": "b3364e1ca362ceb687d1dbec96363e201bb73a12c73ce8becaad98264f61e2ac",
   "chatId": "0b134f3b-2b25-4d6f-8b02-8c7f3b0e5d85",
-  "modelId": "gpt-5.2",
+  "modelId": "gpt-5.4",
   "message": {
     "id": "b6f3845c-9b39-4a45-a387-3a1e2a1b7ad9",
     "content": "Summarize this.",
@@ -474,7 +474,7 @@
   "draftDigest": "e3b0c44298fc1c149afbf4c8996fb924...",
   "preview": {
     "provider": "openai",
-    "modelId": "gpt-5.2",
+    "modelId": "gpt-5.4",
     "cleanPrompt": "My email is <EMAIL_ADDRESS_1>",
     "contentForModel": [{"type": "input_text", "text": "My email is <EMAIL_ADDRESS_1>"}],
     "normalizedTools": [{"type": "web_search"}]
@@ -983,7 +983,7 @@ curl -i "https://<host>/user-hash?walletAddress=0x817312E75736A5301e44BbD1A5d537
 curl -N -X POST https://<host>/prompt \
   -H "Content-Type: application/json" \
   -H "X-Request-Id: <uuid>" \
-  -d '{"userId":"<userHash>","chatId":"<chatId>","modelId":"gpt-5.2","message":{"id":"<msgId>","content":"Hello","role":"user","createdAt":1766282400000}}'
+  -d '{"userId":"<userHash>","chatId":"<chatId>","modelId":"gpt-5.4","message":{"id":"<msgId>","content":"Hello","role":"user","createdAt":1766282400000}}'
 ```
  
 **Step 3: Fetch history and chat**
@@ -1011,7 +1011,7 @@ const form = new FormData();
 form.append("payload", JSON.stringify({
   userId: "<userHash>",
   chatId: "<chatId>",
-  modelId: "gpt-5.2",
+  modelId: "gpt-5.4",
   message: {
     id: "<msgId>",
     content: "What is happening in this video?",
@@ -1048,7 +1048,7 @@ const res = await fetch("https://<host>/prompt", {
 ```bash
 curl -i -X POST https://<host>/pii/preview \
   -H "Content-Type: application/json" \
-  -d '{"userId":"<userHash>","chatId":"<chatId>","modelId":"gpt-5.2","message":{"id":"<msgId>","content":"My email is john@example.com","role":"user","createdAt":1766282400000}}'
+  -d '{"userId":"<userHash>","chatId":"<chatId>","modelId":"gpt-5.4","message":{"id":"<msgId>","content":"My email is john@example.com","role":"user","createdAt":1766282400000}}'
 ```
 2) Approve draft
 ```bash
@@ -1060,7 +1060,7 @@ curl -i -X POST https://<host>/pii/approve \
 ```bash
 curl -N -X POST https://<host>/prompt \
   -H "Content-Type: application/json" \
-  -d '{"userId":"<userHash>","chatId":"<chatId>","modelId":"gpt-5.2","message":{"id":"<msgId>","content":"My email is john@example.com","role":"user","createdAt":1766282400000},"piiDraftId":"<draftId>","piiApprovalToken":"<approvalToken>"}'
+  -d '{"userId":"<userHash>","chatId":"<chatId>","modelId":"gpt-5.4","message":{"id":"<msgId>","content":"My email is john@example.com","role":"user","createdAt":1766282400000},"piiDraftId":"<draftId>","piiApprovalToken":"<approvalToken>"}'
 ```
  
 ### Frontend Integration: Billing (Stripe)
@@ -1367,7 +1367,7 @@ curl -i "https://<host>/user-hash?walletAddress=0x817312E75736A5301e44BbD1A5d537
 {
   "user": {
     "tier": "basic",
-    "requestsLeft": {"gpt-5.2": 14},
+    "requestsLeft": {"gpt-5.4": 14},
     "usdSpentInPeriod": 3.2,
     "maxUsdSpent": 20,
     "usdLeftInPeriod": 16.8,
@@ -1578,7 +1578,7 @@ curl -i -X OPTIONS https://<host>/pii/approve \
 {
   "userId": "b3364e1ca362ceb687d1dbec96363e201bb73a12c73ce8becaad98264f61e2ac",
   "chatId": "0b134f3b-2b25-4d6f-8b02-8c7f3b0e5d85",
-  "modelId": "gpt-5.2",
+  "modelId": "gpt-5.4",
   "message": {
     "id": "b6f3845c-9b39-4a45-a387-3a1e2a1b7ad9",
     "content": "My email is john@example.com",
@@ -1602,7 +1602,7 @@ curl -i -X OPTIONS https://<host>/pii/approve \
   "draftDigest": "e3b0c44298fc1c149afbf4c8996fb924...",
   "preview": {
     "provider": "openai",
-    "modelId": "gpt-5.2",
+    "modelId": "gpt-5.4",
     "cleanPrompt": "My email is <EMAIL_ADDRESS_1>",
     "contentForModel": [{"type": "input_text", "text": "My email is <EMAIL_ADDRESS_1>"}],
     "normalizedTools": [{"type": "web_search"}]
@@ -1649,7 +1649,7 @@ curl -i -X OPTIONS https://<host>/pii/approve \
 ```bash
 curl -i -X POST https://<host>/pii/preview \
   -H "Content-Type: application/json" \
-  -d '{"userId":"b3364e1ca362ceb687d1dbec96363e201bb73a12c73ce8becaad98264f61e2ac","chatId":"0b134f3b-2b25-4d6f-8b02-8c7f3b0e5d85","modelId":"gpt-5.2","message":{"id":"b6f3845c-9b39-4a45-a387-3a1e2a1b7ad9","content":"My email is john@example.com","role":"user","createdAt":1766282400000}}'
+  -d '{"userId":"b3364e1ca362ceb687d1dbec96363e201bb73a12c73ce8becaad98264f61e2ac","chatId":"0b134f3b-2b25-4d6f-8b02-8c7f3b0e5d85","modelId":"gpt-5.4","message":{"id":"b6f3845c-9b39-4a45-a387-3a1e2a1b7ad9","content":"My email is john@example.com","role":"user","createdAt":1766282400000}}'
 ```
 
 **Changelog / Notes**
@@ -1819,7 +1819,7 @@ curl -i -X OPTIONS https://<host>/prompt \
 {
   "userId": "b3364e1ca362ceb687d1dbec96363e201bb73a12c73ce8becaad98264f61e2ac",
   "chatId": "0b134f3b-2b25-4d6f-8b02-8c7f3b0e5d85",
-  "modelId": "gpt-5.2",
+  "modelId": "gpt-5.4",
   "message": {
     "id": "b6f3845c-9b39-4a45-a387-3a1e2a1b7ad9",
     "content": "Summarize this.",
@@ -1921,7 +1921,7 @@ curl -i -X OPTIONS https://<host>/prompt \
 curl -N -X POST https://<host>/prompt \
   -H "Content-Type: application/json" \
   -H "X-Request-Id: d3c95059-3d89-4df0-a1b2-1f9e0c6c74c6" \
-  -d '{"userId":"b3364e1ca362ceb687d1dbec96363e201bb73a12c73ce8becaad98264f61e2ac","chatId":"0b134f3b-2b25-4d6f-8b02-8c7f3b0e5d85","modelId":"gpt-5.2","message":{"id":"b6f3845c-9b39-4a45-a387-3a1e2a1b7ad9","content":"Summarize this.","role":"user","createdAt":1766282400000}}'
+  -d '{"userId":"b3364e1ca362ceb687d1dbec96363e201bb73a12c73ce8becaad98264f61e2ac","chatId":"0b134f3b-2b25-4d6f-8b02-8c7f3b0e5d85","modelId":"gpt-5.4","message":{"id":"b6f3845c-9b39-4a45-a387-3a1e2a1b7ad9","content":"Summarize this.","role":"user","createdAt":1766282400000}}'
 ```
 
 **Changelog / Notes**
