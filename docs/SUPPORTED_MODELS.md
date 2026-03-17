@@ -2,21 +2,37 @@
 
 Source of truth: `models.py` in this repo and `GET /v1/models` at runtime.
 
-Last updated: March 5, 2026.
+Last updated: March 16, 2026.
 
 ## Current model IDs
 
 | Model ID | Provider | Web Search |
 |---|---|---|
-| `gpt-5.2` | OpenAI | ✅ |
+| `gpt-5.4` | OpenAI | ✅ |
+| `gpt-5.4-pro` | OpenAI | ✅ |
 | `grok-4-1-fast-reasoning` | xAI | ✅ |
 | `claude-sonnet-4-6` | Anthropic | ✅ |
 | `claude-opus-4-6` | Anthropic | ✅ |
 | `gemini-3.1-pro-preview` | Google | ✅ |
 
+## Current server pricing
+
+These are the prices currently configured in the server for text-token billing, in USD per 1M tokens.
+
+| Model ID | Input | Output |
+|---|---:|---:|
+| `gpt-5.4` | 2.50 | 15.00 |
+| `gpt-5.4-pro` | 30.00 | 180.00 |
+| `grok-4-1-fast-reasoning` | 0.20 | 0.50 |
+| `claude-sonnet-4-6` | 3.00 | 15.00 |
+| `claude-opus-4-6` | 5.00 | 25.00 |
+| `gemini-3.1-pro-preview` | 2.00 | 12.00 |
+
 ## Notes
 
-- OpenAI model support is currently `gpt-5.2` only.
+- OpenAI model support is `gpt-5.4` and `gpt-5.4-pro`.
+- Default OpenAI model is `gpt-5.4`.
 - Claude support is `claude-sonnet-4-6` and `claude-opus-4-6` only (4.5 variants removed).
 - Gemini 2.5 aliases are not supported.
 - To avoid hardcoding model IDs on clients, fetch `GET /v1/models`.
+- The server currently prices only text tokens. It does not separately account for provider-specific image, audio, long-context, or web-search surcharges.

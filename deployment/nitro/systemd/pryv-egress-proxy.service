@@ -1,0 +1,16 @@
+[Unit]
+Description=Pryv parent-side outbound CONNECT proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/pryv/nitro.env
+ExecStart=/bin/sh -lc 'exec /usr/bin/python3 /opt/pryv/current/scripts/nitro/http_connect_proxy.py --listen-host 127.0.0.1 --listen-port "${PARENT_EGRESS_PROXY_PORT}"'
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

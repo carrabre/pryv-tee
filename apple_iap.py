@@ -1,461 +1,652 @@
 """
-Apple In-App Purchase (IAP) helper module.
+Apple In-App Purchase (IAP) helpers.
 
-Handles JWS verification, entitlement normalization, and App Store Server API
-interactions for auto-renewable subscriptions.
-
-Mirrors the Stripe subscription infrastructure for provider-agnostic entitlements.
+This module wraps Apple's official Python server library while preserving the
+existing Flask + Pinata integration points used by the rest of the app.
 """
+
+from __future__ import annotations
 
 import base64
 import json
 import os
-import time
 import threading
-import hmac
 from dataclasses import dataclass
-from typing import Optional
-import jwt
-import httpx
+from pathlib import Path
+from typing import Any, Optional
 
-from utils import dbg, now
+import attr
 
-# Try to import algorithm classes from PyJWT
-# These are only available when cryptography is installed
+from plans import APPLE_PRODUCT_TIER_MAP
+from utils import DEBUG, dbg, now
+
 try:
-    from jwt.algorithms import ECAlgorithm, RSAAlgorithm
-    _ALGORITHMS_AVAILABLE = True
-except ImportError:
-    _ALGORITHMS_AVAILABLE = False
-    ECAlgorithm = None
-    RSAAlgorithm = None
+    from appstoreserverlibrary.api_client import AppStoreServerAPIClient
+    from appstoreserverlibrary.models.AutoRenewStatus import AutoRenewStatus
+    from appstoreserverlibrary.models.Environment import Environment
+    from appstoreserverlibrary.models.NotificationHistoryRequest import (
+        NotificationHistoryRequest,
+    )
+    from appstoreserverlibrary.models.NotificationTypeV2 import NotificationTypeV2
+    from appstoreserverlibrary.models.Status import Status
+    from appstoreserverlibrary.models.Subtype import Subtype
+    from appstoreserverlibrary.models.TransactionHistoryRequest import (
+        Order,
+        TransactionHistoryRequest,
+    )
+    from appstoreserverlibrary.signed_data_verifier import SignedDataVerifier
+
+    _OFFICIAL_APPLE_LIBRARY_AVAILABLE = True
+except Exception:  # pragma: no cover - exercised via configuration validation
+    AppStoreServerAPIClient = None
+    AutoRenewStatus = None
+    Environment = None
+    NotificationHistoryRequest = None
+    NotificationTypeV2 = None
+    Order = None
+    SignedDataVerifier = None
+    Status = None
+    Subtype = None
+    TransactionHistoryRequest = None
+    _OFFICIAL_APPLE_LIBRARY_AVAILABLE = False
+
+
+def _env_str(*names: str, default: str = "") -> str:
+    for name in names:
+        value = os.environ.get(name)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return default
+
+
+def _env_bool(*names: str, default: bool = False) -> bool:
+    for name in names:
+        value = os.environ.get(name)
+        if value is None:
+            continue
+        return str(value).strip().lower() in {"1", "true", "yes", "on"}
+    return default
+
+
+def _env_int(*names: str) -> int | None:
+    for name in names:
+        value = os.environ.get(name)
+        if value is None:
+            continue
+        try:
+            return int(str(value).strip())
+        except Exception:
+            continue
+    return None
+
 
 # -----------------------------------------------------------------------------
 # Configuration
 # -----------------------------------------------------------------------------
 
-APPLE_IAP_ENABLED = os.environ.get("APPLE_IAP_ENABLED", "false").lower() == "true"
-APPLE_APP_BUNDLE_ID = os.environ.get("APPLE_APP_BUNDLE_ID", "")
-APPLE_IAP_KEY_ID = os.environ.get("APPLE_IAP_KEY_ID", "")
-APPLE_IAP_ISSUER_ID = os.environ.get("APPLE_IAP_ISSUER_ID", "")
-APPLE_IAP_PRIVATE_KEY = os.environ.get("APPLE_IAP_PRIVATE_KEY", "")
-APPLE_IAP_NOTIFICATION_SECRET = os.environ.get("APPLE_IAP_NOTIFICATION_SECRET", "")
+APPLE_IAP_ENABLED = _env_bool("APPLE_IAP_ENABLED", default=False)
 
-# App Store Server API endpoints
-APPLE_PRODUCTION_URL = "https://api.storekit.itunes.apple.com"
-APPLE_SANDBOX_URL = "https://api.storekit-sandbox.itunes.apple.com"
+APPLE_BUNDLE_ID = _env_str("APPLE_BUNDLE_ID", "APPLE_APP_BUNDLE_ID", default="")
+APPLE_APP_BUNDLE_ID = APPLE_BUNDLE_ID  # Backwards-compat alias
 
-# Apple public keys URL for JWS verification
-# Note: Apple StoreKit 2 uses EC keys (ES256), not RSA
-# For production: https://api.storekit.itunes.apple.com/inApps/v1/keys (requires auth)
-# For sandbox: https://api.storekit-sandbox.itunes.apple.com/inApps/v1/keys (requires auth)
-# Xcode sandbox transactions use a local key "Apple_Xcode_Key" that's not publicly available
-APPLE_PUBLIC_KEYS_URL_PRODUCTION = "https://api.storekit.itunes.apple.com/inApps/v1/keys"
-APPLE_PUBLIC_KEYS_URL_SANDBOX = "https://api.storekit-sandbox.itunes.apple.com/inApps/v1/keys"
-APPLE_PUBLIC_KEYS_URL_SIGNIN = "https://appleid.apple.com/auth/keys"  # For Sign in with Apple
+APPLE_KEY_ID = _env_str("APPLE_KEY_ID", "APPLE_IAP_KEY_ID", default="")
+APPLE_ISSUER_ID = _env_str("APPLE_ISSUER_ID", "APPLE_IAP_ISSUER_ID", default="")
+APPLE_APP_ID = _env_int("APPLE_APP_ID", "APPLE_APPLE_ID")
 
-# Allow unsafe decode only in explicitly configured local sandbox testing.
-APPLE_ALLOW_SANDBOX_UNSAFE = (
-    os.environ.get(
-        "APPLE_IAP_ALLOW_UNSAFE_SANDBOX",
-        os.environ.get("APPLE_ALLOW_SANDBOX_UNSAFE", "false"),
-    ).lower()
-    == "true"
+APPLE_IAP_PRIVATE_KEY_PATH = _env_str(
+    "APPLE_IAP_PRIVATE_KEY_PATH",
+    "APPLE_PRIVATE_KEY_PATH",
+    default="",
+)
+APPLE_IAP_PRIVATE_KEY = _env_str("APPLE_IAP_PRIVATE_KEY", default="")
+APPLE_ROOT_CERT_DIR = _env_str(
+    "APPLE_ROOT_CERT_DIR",
+    default="/run/secrets/apple/root_certs",
 )
 
-# Import product tier mapping from plans.py for consistency
-# Can also be referenced directly from plans.py: from plans import APPLE_PRODUCT_TIER_MAP
-# Supports multiple billing periods (weekly, monthly, yearly) for each tier
-APPLE_PRODUCT_TIER_MAP = {
-    # Weekly subscriptions
-    "pryv.basic.weekly": "basic",
-    "pryv.pro.weekly": "pro",
-    # Monthly subscriptions (default)
-    "pryv.basic": "basic",
-    "pryv.pro": "pro",
-    # Yearly subscriptions (if added later)
-    "pryv.basic.yearly": "basic",
-    "pryv.pro.yearly": "pro",
-}
-# Note: Keep in sync with plans.py APPLE_PRODUCT_TIER_MAP
+APPLE_ENV_DEFAULT = _env_str("APPLE_ENV_DEFAULT", default="Production")
 
-# Status mapping from Apple to internal
-APPLE_ACTIVE_STATUSES = {"SUBSCRIBED", "IN_GRACE_PERIOD", "IN_BILLING_RETRY"}
-APPLE_CANCELED_STATUSES = {"EXPIRED", "GRACE_PERIOD_EXPIRED", "REVOKED"}
+APPLE_NOTIFICATIONS_SANDBOX_ENABLED = _env_bool(
+    "APPLE_NOTIFICATIONS_SANDBOX_ENABLED", default=True
+)
+APPLE_NOTIFICATIONS_PRODUCTION_ENABLED = _env_bool(
+    "APPLE_NOTIFICATIONS_PRODUCTION_ENABLED", default=True
+)
 
-# Cache for Apple public keys
-_apple_keys_cache: dict = {}
-_apple_keys_cache_lock = threading.Lock()
-_APPLE_KEYS_CACHE_TTL_SECONDS = 3600  # 1 hour
+APPLE_ALLOW_SANDBOX_UNSAFE = _env_bool(
+    "APPLE_IAP_ALLOW_UNSAFE_SANDBOX",
+    "APPLE_ALLOW_SANDBOX_UNSAFE",
+    default=False,
+)
+
+# Deprecated compatibility only. The notification route no longer relies on a
+# custom shared secret.
+APPLE_IAP_NOTIFICATION_SECRET = _env_str("APPLE_IAP_NOTIFICATION_SECRET", default="")
+
+APPLE_ACTIVE_STATUSES = {"active", "grace_period", "billing_retry"}
+APPLE_TERMINAL_STATUSES = {"expired", "revoked", "refunded"}
+
+_APPLE_RUNTIME_LOCK = threading.RLock()
+_APPLE_ROOT_CERTS_CACHE: list[bytes] | None = None
+_APPLE_VERIFIERS: dict[str, SignedDataVerifier] = {}
+_APPLE_API_CLIENTS: dict[str, AppStoreServerAPIClient] = {}
+_APPLE_DEGRADED_VALIDATION_WARNED = False
 
 
 def dbg_apple(*args):
-    """Debug logging for Apple IAP."""
     dbg("[Apple IAP]", *args)
-
-
-# -----------------------------------------------------------------------------
-# Data Classes
-# -----------------------------------------------------------------------------
 
 
 @dataclass
 class AppleEntitlement:
-    """Normalized Apple subscription entitlement."""
-    provider: str  # always "apple"
-    subscription_id: str  # latest transactionId
-    original_transaction_id: str  # stable identifier for the subscription
-    product_id: str  # e.g., pryv.pro
-    tier: str  # mapped via APPLE_PRODUCT_TIER_MAP
-    status: str  # "active" | "canceled"
+    provider: str
+    subscription_id: str
+    latest_transaction_id: str
+    original_transaction_id: str
+    product_id: str
+    tier: str
+    status: str
+    normalized_status: str
     current_period_start_ms: int
     current_period_end_ms: int
-    environment: str  # Sandbox / Production
+    expires_at_ms: int
+    grace_period_expires_at_ms: int | None
+    auto_renew_status: bool | None
+    environment: str
+    subscription_group_identifier: str | None
+    app_account_token: str | None
+    apple_status: str | None
+    last_seen_at_ms: int
     raw_signed_transaction: str
+    raw_signed_renewal_info: str
+    raw_signed_notification: str
 
 
-# -----------------------------------------------------------------------------
-# JWT Generation for App Store Server API
-# -----------------------------------------------------------------------------
+def _normalize_environment_name(environment: Any) -> str:
+    if Environment is not None and isinstance(environment, Environment):
+        return str(environment.value)
+    text = str(environment or "").strip()
+    if not text:
+        return "Production"
+    normalized = text.lower()
+    if normalized in {"sandbox"}:
+        return "Sandbox"
+    if normalized in {"xcode"}:
+        return "Xcode"
+    if normalized in {"localtesting", "local_testing"}:
+        return "LocalTesting"
+    return "Production"
 
 
-def _generate_app_store_jwt() -> str:
-    """
-    Generate a JWT for authenticating with the App Store Server API.
-    
-    Uses ES256 algorithm with the private key from App Store Connect.
-    """
-    if not APPLE_IAP_KEY_ID or not APPLE_IAP_ISSUER_ID or not APPLE_IAP_PRIVATE_KEY:
-        raise ValueError("Apple IAP credentials not configured")
-    
-    now_ts = int(time.time())
-    
-    payload = {
-        "iss": APPLE_IAP_ISSUER_ID,
-        "iat": now_ts,
-        "exp": now_ts + 3600,  # 1 hour expiry
-        "aud": "appstoreconnect-v1",
-        "bid": APPLE_APP_BUNDLE_ID,
-    }
-    
-    headers = {
-        "alg": "ES256",
-        "kid": APPLE_IAP_KEY_ID,
-        "typ": "JWT",
-    }
-    
-    # Handle escaped newlines in the private key
-    private_key = APPLE_IAP_PRIVATE_KEY.replace("\\n", "\n")
-    
-    token = jwt.encode(payload, private_key, algorithm="ES256", headers=headers)
-    return token
+def _coerce_environment(environment: Any):
+    if Environment is None:
+        return None
+    normalized = _normalize_environment_name(environment)
+    if normalized == "Sandbox":
+        return Environment.SANDBOX
+    if normalized == "Xcode":
+        return Environment.XCODE
+    if normalized == "LocalTesting":
+        return Environment.LOCAL_TESTING
+    return Environment.PRODUCTION
 
 
-# -----------------------------------------------------------------------------
-# Apple Public Keys for JWS Verification
-# -----------------------------------------------------------------------------
+def _environment_supports_official_verification(environment: str) -> bool:
+    return environment in {"Production", "Sandbox"}
 
 
-def _get_apple_public_keys(environment: str = "Production") -> dict:
-    """
-    Fetch and cache Apple's public keys for JWS verification.
-    
-    Args:
-        environment: "Sandbox" or "Production" - determines which API endpoint to use
-    
-    Returns a dict mapping key IDs to public keys.
-    
-    Note: Apple StoreKit 2 transactions are signed with EC keys (ES256).
-    The App Store Server API /inApps/v1/keys endpoint requires authentication.
-    For Xcode sandbox testing, transactions are signed with "Apple_Xcode_Key"
-    which is a local Xcode key not available from any Apple endpoint.
-    """
-    global _apple_keys_cache
-    
-    cache_key = f"keys_{environment}"
-    
-    with _apple_keys_cache_lock:
-        cached_at = _apple_keys_cache.get("_cached_at", 0)
-        if time.time() - cached_at < _APPLE_KEYS_CACHE_TTL_SECONDS:
-            keys = _apple_keys_cache.get(cache_key)
-            if keys:
-                return keys
-        
-        dbg_apple(f"Fetching Apple public keys for {environment}...")
-        
-        keys = {}
-        
-        # Check if algorithm classes are available
-        if not _ALGORITHMS_AVAILABLE:
-            dbg_apple("⚠️ PyJWT algorithm classes not available (cryptography may not be installed)")
-            dbg_apple("⚠️ JWS verification will only work for Xcode sandbox transactions with unsafe decode")
-            _apple_keys_cache = {cache_key: keys, "_cached_at": time.time()}
-            return keys
-        
-        # First, try to fetch from App Store Server API (requires auth, has StoreKit keys)
-        if APPLE_IAP_KEY_ID and APPLE_IAP_ISSUER_ID and APPLE_IAP_PRIVATE_KEY:
-            try:
-                api_token = _generate_app_store_jwt()
-                base_url = _get_api_base_url(environment)
-                keys_url = f"{base_url}/inApps/v1/keys"
-                
-                headers = {
-                    "Authorization": f"Bearer {api_token}",
-                    "Content-Type": "application/json",
-                }
-                
-                dbg_apple(f"Fetching StoreKit keys from: {keys_url}")
-                response = httpx.get(keys_url, headers=headers, timeout=30)
-                
-                if response.status_code == 200:
-                    jwks = response.json()
-                    
-                    for key_data in jwks.get("keys", []):
-                        kid = key_data.get("kid")
-                        kty = key_data.get("kty", "EC")  # StoreKit uses EC keys
-                        if kid:
-                            try:
-                                # Convert JWK to key object based on key type
-                                if kty == "EC":
-                                    public_key = ECAlgorithm.from_jwk(json.dumps(key_data))
-                                else:
-                                    public_key = RSAAlgorithm.from_jwk(json.dumps(key_data))
-                                keys[kid] = public_key
-                                dbg_apple(f"✅ Loaded StoreKit key: {kid} ({kty})")
-                            except Exception as key_err:
-                                dbg_apple(f"Failed to parse StoreKit key {kid}: {key_err}")
-                    
-                    dbg_apple(f"Fetched {len(keys)} keys from App Store Server API")
-                else:
-                    dbg_apple(f"⚠️ App Store Server API returned {response.status_code}: {response.text[:200]}")
-                    
-            except Exception as e:
-                dbg_apple(f"Error fetching StoreKit keys from App Store Server API: {e}")
-        
-        # Fallback: Try to fetch from Sign in with Apple (for reference/fallback)
-        # Note: These keys may not match StoreKit transaction keys, but can help with some cases
-        if not keys:
-            try:
-                dbg_apple("Falling back to Sign in with Apple keys endpoint...")
-                response = httpx.get(APPLE_PUBLIC_KEYS_URL_SIGNIN, timeout=30)
-                response.raise_for_status()
-                jwks = response.json()
-                
-                for key_data in jwks.get("keys", []):
-                    kid = key_data.get("kid")
-                    kty = key_data.get("kty", "RSA")
-                    if kid:
-                        try:
-                            # Convert JWK to key object based on key type
-                            if kty == "EC":
-                                public_key = ECAlgorithm.from_jwk(json.dumps(key_data))
-                            else:
-                                public_key = RSAAlgorithm.from_jwk(json.dumps(key_data))
-                            keys[kid] = public_key
-                        except Exception as key_err:
-                            dbg_apple(f"Failed to parse key {kid}: {key_err}")
-                
-                dbg_apple(f"Fetched {len(keys)} keys from Sign in with Apple endpoint")
-                
-            except Exception as e:
-                dbg_apple(f"Error fetching Apple public keys: {e}")
-        
-        _apple_keys_cache = {cache_key: keys, "_cached_at": time.time()}
-        return keys
+def _unsafe_local_verification_allowed(environment: str, allow_unsafe_fallback: bool) -> bool:
+    if environment not in {"Sandbox", "Xcode", "LocalTesting"}:
+        return False
+    if not DEBUG:
+        return False
+    return bool(allow_unsafe_fallback or APPLE_ALLOW_SANDBOX_UNSAFE)
 
 
-# -----------------------------------------------------------------------------
-# JWS Verification and Decoding
-# -----------------------------------------------------------------------------
+def get_allowed_product_ids() -> list[str]:
+    return sorted(APPLE_PRODUCT_TIER_MAP.keys())
 
 
-def verify_jws_and_decode(signed_transaction: str, allow_unsafe_fallback: bool = False, environment: str = "Production") -> dict:
-    """
-    Verify an Apple JWS signed transaction and decode its payload.
-    
-    Args:
-        signed_transaction: JWS string from StoreKit
-        allow_unsafe_fallback: If True, allow unsafe decode when verification fails
-                               (useful for Xcode sandbox testing)
-        environment: "Sandbox" or "Production" - used to fetch correct public keys
-        
-    Returns:
-        Decoded payload dict
-        
-    Raises:
-        ValueError: If verification fails and unsafe fallback not allowed
-    """
-    if not signed_transaction:
-        raise ValueError("Empty signed transaction")
-    
-    # Split JWS into header, payload, signature
-    parts = signed_transaction.split(".")
-    if len(parts) != 3:
-        raise ValueError("Invalid JWS format")
-    
-    # Decode header to get key ID with proper base64 padding
+def _product_tier(product_id: str | None) -> str:
+    if not product_id:
+        return "basic"
+    return APPLE_PRODUCT_TIER_MAP.get(product_id, "basic")
+
+
+def _normalize_auto_renew_status(value: Any) -> bool | None:
+    if value is None:
+        return None
     try:
-        header_b64 = parts[0]
-        # Add padding if needed (base64url requires padding for decoding)
-        padding = 4 - len(header_b64) % 4
-        if padding != 4:
-            header_b64 += "=" * padding
-        
-        header_data = base64.urlsafe_b64decode(header_b64)
-        header = json.loads(header_data)
-    except Exception as e:
-        dbg_apple(f"❌ Failed to decode JWS header: {e}")
-        dbg_apple(f"Header part (first 100 chars): {parts[0][:100]}")
-        raise ValueError(f"Failed to decode JWS header: {e}")
-    
-    kid = header.get("kid")
-    alg = header.get("alg", "ES256")
-    x5c = header.get("x5c")  # Certificate chain (sometimes present)
-    
-    dbg_apple(f"JWS header: kid={kid}, alg={alg}, x5c_present={bool(x5c)}, full_header={json.dumps(header)}")
-    
-    # CRITICAL: If kid is None, this is a problem - log full header for debugging
-    if kid is None:
-        dbg_apple(f"❌ CRITICAL: JWS header missing 'kid' field. Full header: {json.dumps(header, indent=2)}")
-        dbg_apple(f"❌ This may indicate a malformed transaction or unsupported JWS format")
-        dbg_apple(f"❌ Transaction preview (first 200 chars): {signed_transaction[:200]}...")
-        
-        # Check if this might be a restore transaction or old format
-        # Some restore operations might send transactions in different formats
-        if x5c:
-            dbg_apple(f"⚠️ Header has x5c (certificate chain) but no kid - might be legacy format")
-            # Try to use x5c for verification if available (though this is unusual)
-            dbg_apple(f"⚠️ Attempting to handle transaction with x5c but no kid")
-        
-        # Check for common configuration issues
-        dbg_apple(f"🔍 Troubleshooting checklist:")
-        dbg_apple(f"   - Are products configured in App Store Connect?")
-        dbg_apple(f"   - Are products approved and available for purchase?")
-        dbg_apple(f"   - Is the bundle ID correct? (Expected: {APPLE_APP_BUNDLE_ID})")
-        dbg_apple(f"   - Is the client using StoreKit 2 (not StoreKit 1)?")
-        dbg_apple(f"   - Is the environment correct? (Sandbox vs Production)")
-        
-        error_msg = (
-            "JWS header missing 'kid' (key ID) field. Transaction cannot be verified.\n\n"
-            "Common causes:\n"
-            "1. Products not configured/approved in App Store Connect\n"
-            "2. Using StoreKit 1 format instead of StoreKit 2\n"
-            "3. Bundle ID mismatch between app and App Store Connect\n"
-            "4. Products not available in the current environment (Sandbox/Production)\n"
-            "5. Malformed transaction from the client\n"
-            "6. Restore operation using unsupported format\n\n"
-            "Troubleshooting steps:\n"
-            "- Verify products exist and are approved in App Store Connect\n"
-            "- Ensure bundle ID matches: {}\n"
-            "- Check that client is using StoreKit 2 APIs\n"
-            "- Verify environment matches (Sandbox vs Production)\n"
-            "- Check server logs for full transaction header details"
-        ).format(APPLE_APP_BUNDLE_ID or "not configured")
-        raise ValueError(error_msg)
-    
-    # Check for Xcode sandbox key - this key is local to Xcode and can't be verified server-side
-    is_xcode_sandbox = kid == "Apple_Xcode_Key"
-    if is_xcode_sandbox:
-        dbg_apple("🧪 Detected Xcode sandbox transaction (Apple_Xcode_Key)")
-        allow_local_sandbox_unsafe = (
-            environment == "Sandbox"
-            and (allow_unsafe_fallback or APPLE_ALLOW_SANDBOX_UNSAFE)
-            and os.environ.get("FLASK_DEBUG", "0") == "1"
+        if AutoRenewStatus is not None and isinstance(value, AutoRenewStatus):
+            return value == AutoRenewStatus.ON
+    except Exception:
+        pass
+    if isinstance(value, bool):
+        return value
+    try:
+        return int(value) == 1
+    except Exception:
+        return None
+
+
+def _enum_name(value: Any) -> str | None:
+    if value is None:
+        return None
+    if hasattr(value, "name") and isinstance(getattr(value, "name"), str):
+        return getattr(value, "name")
+    if hasattr(value, "value") and isinstance(getattr(value, "value"), str):
+        return getattr(value, "value")
+    if isinstance(value, str):
+        return value
+    if isinstance(value, int):
+        return str(value)
+    return None
+
+
+def _attr_to_dict(value: Any) -> Any:
+    if value is None:
+        return None
+    if attr.has(value.__class__):
+        return {field.name: _attr_to_dict(getattr(value, field.name)) for field in attr.fields(value.__class__)}
+    if isinstance(value, list):
+        return [_attr_to_dict(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_attr_to_dict(item) for item in value)
+    if hasattr(value, "value"):
+        enum_value = getattr(value, "value")
+        if isinstance(enum_value, (str, int, float, bool)) or enum_value is None:
+            return enum_value
+    return value
+
+
+def _load_private_key_bytes() -> bytes:
+    if APPLE_IAP_PRIVATE_KEY_PATH:
+        private_key_path = Path(APPLE_IAP_PRIVATE_KEY_PATH)
+        if private_key_path.exists():
+            return private_key_path.read_bytes()
+    if APPLE_IAP_PRIVATE_KEY:
+        return APPLE_IAP_PRIVATE_KEY.replace("\\n", "\n").encode("utf-8")
+    raise ValueError("Apple private key not configured")
+
+
+def load_root_certificates() -> list[bytes]:
+    global _APPLE_ROOT_CERTS_CACHE
+    with _APPLE_RUNTIME_LOCK:
+        if _APPLE_ROOT_CERTS_CACHE is not None:
+            return list(_APPLE_ROOT_CERTS_CACHE)
+        cert_dir = Path(APPLE_ROOT_CERT_DIR)
+        certs: list[bytes] = []
+        if cert_dir.is_dir():
+            for path in sorted(cert_dir.iterdir()):
+                if path.suffix.lower() not in {".cer", ".crt", ".der", ".pem"}:
+                    continue
+                certs.append(path.read_bytes())
+        if not certs:
+            raise ValueError(f"No Apple root certificates found in {APPLE_ROOT_CERT_DIR}")
+        _APPLE_ROOT_CERTS_CACHE = certs
+        return list(certs)
+
+
+def _require_official_library() -> None:
+    if not _OFFICIAL_APPLE_LIBRARY_AVAILABLE:
+        raise RuntimeError(
+            "Apple official server library not installed. Add app-store-server-library to the environment."
         )
-        if allow_local_sandbox_unsafe:
-            dbg_apple("⚠️ Using unsafe decode for Xcode sandbox transaction")
-            return decode_jws_payload_unsafe(signed_transaction)
-        else:
-            raise ValueError(
-                "Xcode sandbox transactions cannot be verified server-side. "
-                "Unsafe decode is allowed only in FLASK_DEBUG=1 sandbox testing when APPLE_ALLOW_SANDBOX_UNSAFE=true."
-            )
-    
-    # Get Apple's public keys for the correct environment
-    public_keys = _get_apple_public_keys(environment)
-    
-    if kid in public_keys:
-        public_key = public_keys[kid]
-        try:
-            payload = jwt.decode(
-                signed_transaction,
-                public_key,
-                algorithms=[alg],
-                options={"verify_aud": False}
-            )
-            dbg_apple(f"✅ JWS verified successfully with key: {kid}")
-            return payload
-        except jwt.exceptions.InvalidSignatureError:
-            raise ValueError("Invalid JWS signature")
-        except Exception as e:
-            dbg_apple(f"JWS verification failed: {e}")
-            raise ValueError(f"JWS verification failed: {e}")
-    else:
-        # Key not found - this could be an attack or stale cache
-        # Refresh keys and retry once
-        dbg_apple(f"⚠️ Key {kid} not found in cache (have {len(public_keys)} keys), refreshing Apple keys...")
-        dbg_apple(f"Available key IDs: {list(public_keys.keys())[:10]}...")  # Log first 10 for debugging
-        
-        # Force refresh by clearing cache
-        global _apple_keys_cache
-        with _apple_keys_cache_lock:
-            _apple_keys_cache = {}
-        
-        # Retry with fresh keys
-        public_keys = _get_apple_public_keys(environment)
-        
-        if kid in public_keys:
-            public_key = public_keys[kid]
-            try:
-                payload = jwt.decode(
-                    signed_transaction,
-                    public_key,
-                    algorithms=[alg],
-                    options={"verify_aud": False}
-                )
-                dbg_apple(f"✅ Verified after key refresh with key: {kid}")
-                return payload
-            except jwt.exceptions.InvalidSignatureError:
-                raise ValueError("Invalid JWS signature")
-            except Exception as e:
-                raise ValueError(f"JWS verification failed: {e}")
-        
-        # Still not found - provide detailed error
-        dbg_apple(f"❌ Key {kid} not found even after refresh")
-        dbg_apple(f"Available keys after refresh: {list(public_keys.keys())}")
-        raise ValueError(f"Unknown signing key: {kid}. Transaction cannot be verified. Available keys: {list(public_keys.keys())[:5]}...")
+
+
+def _verifier_cache_key(environment: str) -> str:
+    return _normalize_environment_name(environment)
+
+
+def _get_verifier(environment: Any) -> SignedDataVerifier:
+    _require_official_library()
+    environment_name = _normalize_environment_name(environment)
+    if not _environment_supports_official_verification(environment_name):
+        raise ValueError(f"Official Apple verification is not available for {environment_name}")
+    with _APPLE_RUNTIME_LOCK:
+        cached = _APPLE_VERIFIERS.get(environment_name)
+        if cached is not None:
+            return cached
+        env_enum = _coerce_environment(environment_name)
+        app_apple_id = APPLE_APP_ID if environment_name == "Production" else None
+        verifier = SignedDataVerifier(
+            root_certificates=load_root_certificates(),
+            enable_online_checks=True,
+            environment=env_enum,
+            bundle_id=APPLE_BUNDLE_ID,
+            app_apple_id=app_apple_id,
+        )
+        _APPLE_VERIFIERS[environment_name] = verifier
+        return verifier
+
+
+def _get_api_client(environment: Any) -> AppStoreServerAPIClient:
+    _require_official_library()
+    environment_name = _normalize_environment_name(environment)
+    if not _environment_supports_official_verification(environment_name):
+        raise ValueError(f"Official Apple API client is not available for {environment_name}")
+    with _APPLE_RUNTIME_LOCK:
+        cached = _APPLE_API_CLIENTS.get(environment_name)
+        if cached is not None:
+            return cached
+        env_enum = _coerce_environment(environment_name)
+        client = AppStoreServerAPIClient(
+            _load_private_key_bytes(),
+            APPLE_KEY_ID,
+            APPLE_ISSUER_ID,
+            APPLE_BUNDLE_ID,
+            env_enum,
+        )
+        _APPLE_API_CLIENTS[environment_name] = client
+        return client
+
+
+def _apple_iap_prerequisite_issues() -> list[str]:
+    issues: list[str] = []
+    if not _OFFICIAL_APPLE_LIBRARY_AVAILABLE:
+        issues.append("Apple official server library is not installed")
+    if not APPLE_BUNDLE_ID:
+        issues.append("APPLE_BUNDLE_ID is required")
+    if not APPLE_KEY_ID:
+        issues.append("APPLE_KEY_ID is required")
+    if not APPLE_ISSUER_ID:
+        issues.append("APPLE_ISSUER_ID is required")
+    if not (APPLE_IAP_PRIVATE_KEY_PATH or APPLE_IAP_PRIVATE_KEY):
+        issues.append("APPLE_IAP_PRIVATE_KEY_PATH or APPLE_IAP_PRIVATE_KEY is required")
+    if not APPLE_ROOT_CERT_DIR:
+        issues.append("APPLE_ROOT_CERT_DIR is required")
+    if (
+        APPLE_APP_ID is None
+        and (
+            _normalize_environment_name(APPLE_ENV_DEFAULT) == "Production"
+            or APPLE_NOTIFICATIONS_PRODUCTION_ENABLED
+        )
+    ):
+        issues.append("APPLE_APP_ID is required")
+    return issues
+
+
+def _apple_iap_path_issues() -> list[str]:
+    issues: list[str] = []
+    if (
+        APPLE_IAP_PRIVATE_KEY_PATH
+        and not Path(APPLE_IAP_PRIVATE_KEY_PATH).exists()
+        and not APPLE_IAP_PRIVATE_KEY
+    ):
+        issues.append(f"Apple private key path not found: {APPLE_IAP_PRIVATE_KEY_PATH}")
+    if APPLE_ROOT_CERT_DIR and not Path(APPLE_ROOT_CERT_DIR).is_dir():
+        issues.append(f"Apple root certificate directory not found: {APPLE_ROOT_CERT_DIR}")
+    return issues
+
+
+def _warn_local_debug_degraded_validation(prerequisite_issues: list[str]) -> None:
+    global _APPLE_DEGRADED_VALIDATION_WARNED
+    with _APPLE_RUNTIME_LOCK:
+        if _APPLE_DEGRADED_VALIDATION_WARNED:
+            return
+        _APPLE_DEGRADED_VALIDATION_WARNED = True
+    dbg_apple(
+        "WARNING: Apple IAP local debug startup is using degraded validation. "
+        "Official verification, notifications, and reconciliation remain unavailable "
+        "until the Apple private key and root certificates are configured."
+    )
+    if prerequisite_issues:
+        dbg_apple("Missing official Apple IAP prerequisites:", prerequisite_issues)
+
+
+def validate_apple_iap_configuration() -> list[str]:
+    if not APPLE_IAP_ENABLED:
+        return []
+
+    prerequisite_issues = _apple_iap_prerequisite_issues()
+    if DEBUG and prerequisite_issues:
+        if "APPLE_BUNDLE_ID is required" in prerequisite_issues:
+            return ["APPLE_BUNDLE_ID is required"]
+        _warn_local_debug_degraded_validation(prerequisite_issues)
+        return []
+
+    return prerequisite_issues + _apple_iap_path_issues()
 
 
 def decode_jws_payload_unsafe(signed_jws: str) -> dict:
-    """
-    Decode JWS payload without verification.
-    
-    Use only for extracting data when signature verification is handled separately
-    or in sandbox/testing environments.
-    """
     if not signed_jws:
         raise ValueError("Empty JWS")
-    
     parts = signed_jws.split(".")
     if len(parts) != 3:
         raise ValueError("Invalid JWS format")
-    
     try:
-        # Add padding if needed
         payload_b64 = parts[1]
         padding = 4 - len(payload_b64) % 4
         if padding != 4:
             payload_b64 += "=" * padding
-        
         payload_data = base64.urlsafe_b64decode(payload_b64)
         return json.loads(payload_data)
-    except Exception as e:
-        raise ValueError(f"Failed to decode JWS payload: {e}")
+    except Exception as exc:
+        raise ValueError(f"Failed to decode JWS payload: {exc}") from exc
 
 
-# -----------------------------------------------------------------------------
-# Entitlement Normalization
-# -----------------------------------------------------------------------------
+def _decode_official_signed_transaction(
+    signed_transaction: str,
+    *,
+    environment: str,
+):
+    verifier = _get_verifier(environment)
+    return verifier.verify_and_decode_signed_transaction(signed_transaction)
+
+
+def _decode_official_notification(
+    signed_payload: str,
+    *,
+    environment: str,
+):
+    verifier = _get_verifier(environment)
+    return verifier.verify_and_decode_notification(signed_payload)
+
+
+def _decode_official_renewal_info(
+    signed_renewal_info: str,
+    *,
+    environment: str,
+):
+    verifier = _get_verifier(environment)
+    return verifier.verify_and_decode_renewal_info(signed_renewal_info)
+
+
+def verify_jws_and_decode(
+    signed_transaction: str,
+    allow_unsafe_fallback: bool = False,
+    environment: str = "Production",
+) -> dict:
+    if not signed_transaction:
+        raise ValueError("Empty signed transaction")
+    environment_name = _normalize_environment_name(environment)
+    if _environment_supports_official_verification(environment_name):
+        try:
+            decoded = _decode_official_signed_transaction(
+                signed_transaction,
+                environment=environment_name,
+            )
+            return _attr_to_dict(decoded) or {}
+        except Exception:
+            if _unsafe_local_verification_allowed(environment_name, allow_unsafe_fallback):
+                return decode_jws_payload_unsafe(signed_transaction)
+            raise
+    if _unsafe_local_verification_allowed(environment_name, allow_unsafe_fallback):
+        return decode_jws_payload_unsafe(signed_transaction)
+    raise ValueError(f"Unsupported Apple transaction environment: {environment_name}")
+
+
+def _status_from_components(
+    *,
+    status: Any = None,
+    transaction: Any = None,
+    renewal: Any = None,
+    notification_type: str | None = None,
+    subtype: str | None = None,
+    expires_at_ms: int = 0,
+    grace_period_expires_at_ms: int | None = None,
+) -> tuple[str, str | None]:
+    notification_type = _enum_name(notification_type) or notification_type
+    subtype = _enum_name(subtype) or subtype
+    status_name = _enum_name(status)
+
+    if notification_type in {"REFUND", "REFUND_REVERSED", "CONSUMPTION_REQUEST"}:
+        return "refunded", status_name or notification_type
+    if notification_type == "REVOKE" or getattr(transaction, "revocationDate", None):
+        return "revoked", status_name or notification_type or "REVOKED"
+
+    if status is not None and Status is not None:
+        try:
+            if status == Status.ACTIVE:
+                return "active", "ACTIVE"
+            if status == Status.BILLING_GRACE_PERIOD:
+                return "grace_period", "BILLING_GRACE_PERIOD"
+            if status == Status.BILLING_RETRY:
+                return "billing_retry", "BILLING_RETRY"
+            if status == Status.EXPIRED:
+                return "expired", "EXPIRED"
+            if status == Status.REVOKED:
+                return "revoked", "REVOKED"
+        except Exception:
+            pass
+
+    now_ms = now()
+    if grace_period_expires_at_ms and grace_period_expires_at_ms > now_ms:
+        return "grace_period", status_name or subtype or "GRACE_PERIOD"
+
+    if getattr(renewal, "isInBillingRetryPeriod", None):
+        return "billing_retry", status_name or subtype or "BILLING_RETRY"
+
+    if notification_type == "DID_FAIL_TO_RENEW" and subtype == "GRACE_PERIOD":
+        return "grace_period", status_name or "BILLING_GRACE_PERIOD"
+    if notification_type == "DID_FAIL_TO_RENEW":
+        return "billing_retry", status_name or "BILLING_RETRY"
+    if notification_type == "GRACE_PERIOD_EXPIRED":
+        return "expired", status_name or "GRACE_PERIOD_EXPIRED"
+    if notification_type == "EXPIRED":
+        return "expired", status_name or "EXPIRED"
+
+    if expires_at_ms:
+        if expires_at_ms > now_ms:
+            return "active", status_name or "ACTIVE"
+        return "expired", status_name or "EXPIRED"
+
+    return "unknown", status_name
+
+
+def _validated_product_id(
+    *,
+    verified_product_id: str | None,
+    fallback_product_id: str | None,
+) -> str:
+    product_id = verified_product_id or fallback_product_id or ""
+    if not product_id:
+        raise ValueError("Apple transaction missing productId")
+    if product_id not in APPLE_PRODUCT_TIER_MAP:
+        raise ValueError(f"Apple productId is not allowed: {product_id}")
+    return product_id
+
+
+def build_entitlement_from_decoded(
+    *,
+    transaction: Any = None,
+    renewal: Any = None,
+    status: Any = None,
+    notification_type: str | None = None,
+    subtype: str | None = None,
+    fallback_product_id: str | None = None,
+    raw_signed_transaction: str = "",
+    raw_signed_renewal_info: str = "",
+    raw_signed_notification: str = "",
+) -> AppleEntitlement:
+    original_transaction_id = (
+        getattr(transaction, "originalTransactionId", None)
+        or getattr(renewal, "originalTransactionId", None)
+        or getattr(transaction, "transactionId", None)
+        or ""
+    )
+    latest_transaction_id = (
+        getattr(transaction, "transactionId", None)
+        or getattr(transaction, "webOrderLineItemId", None)
+        or getattr(transaction, "appTransactionId", None)
+        or original_transaction_id
+        or ""
+    )
+    environment = _normalize_environment_name(
+        getattr(transaction, "environment", None)
+        or getattr(renewal, "environment", None)
+        or APPLE_ENV_DEFAULT
+    )
+    product_id = _validated_product_id(
+        verified_product_id=(
+            getattr(transaction, "productId", None)
+            or getattr(renewal, "autoRenewProductId", None)
+            or getattr(renewal, "productId", None)
+        ),
+        fallback_product_id=fallback_product_id,
+    )
+    tier = _product_tier(product_id)
+    current_period_start_ms = int(
+        getattr(transaction, "purchaseDate", None)
+        or getattr(renewal, "recentSubscriptionStartDate", None)
+        or 0
+    )
+    expires_at_ms = int(
+        getattr(transaction, "expiresDate", None)
+        or getattr(renewal, "renewalDate", None)
+        or 0
+    )
+    grace_period_expires_at_ms_raw = getattr(renewal, "gracePeriodExpiresDate", None)
+    grace_period_expires_at_ms = (
+        int(grace_period_expires_at_ms_raw) if grace_period_expires_at_ms_raw else None
+    )
+    normalized_status, apple_status = _status_from_components(
+        status=status,
+        transaction=transaction,
+        renewal=renewal,
+        notification_type=notification_type,
+        subtype=subtype,
+        expires_at_ms=expires_at_ms,
+        grace_period_expires_at_ms=grace_period_expires_at_ms,
+    )
+    app_account_token = (
+        getattr(transaction, "appAccountToken", None)
+        or getattr(renewal, "appAccountToken", None)
+    )
+    subscription_group_identifier = getattr(
+        transaction, "subscriptionGroupIdentifier", None
+    )
+    return AppleEntitlement(
+        provider="apple",
+        subscription_id=str(latest_transaction_id or original_transaction_id or ""),
+        latest_transaction_id=str(latest_transaction_id or original_transaction_id or ""),
+        original_transaction_id=str(original_transaction_id or latest_transaction_id or ""),
+        product_id=product_id,
+        tier=tier,
+        status=normalized_status,
+        normalized_status=normalized_status,
+        current_period_start_ms=current_period_start_ms,
+        current_period_end_ms=expires_at_ms,
+        expires_at_ms=expires_at_ms,
+        grace_period_expires_at_ms=grace_period_expires_at_ms,
+        auto_renew_status=_normalize_auto_renew_status(
+            getattr(renewal, "autoRenewStatus", None)
+        ),
+        environment=environment,
+        subscription_group_identifier=str(subscription_group_identifier)
+        if subscription_group_identifier is not None
+        else None,
+        app_account_token=str(app_account_token) if app_account_token else None,
+        apple_status=apple_status,
+        last_seen_at_ms=int(
+            getattr(transaction, "signedDate", None)
+            or getattr(renewal, "signedDate", None)
+            or now()
+        ),
+        raw_signed_transaction=raw_signed_transaction,
+        raw_signed_renewal_info=raw_signed_renewal_info,
+        raw_signed_notification=raw_signed_notification,
+    )
 
 
 def normalize_from_signed_transaction(
@@ -463,405 +654,410 @@ def normalize_from_signed_transaction(
     product_id: str,
     environment: str = "Production",
 ) -> AppleEntitlement:
-    """
-    Normalize a signed Apple transaction to an AppleEntitlement.
-    
-    Args:
-        signed_transaction: JWS from StoreKit
-        product_id: Apple product ID (e.g., pryv.pro)
-        environment: "Sandbox" or "Production"
-        
-    Returns:
-        AppleEntitlement with normalized fields
-        
-    Raises:
-        ValueError: If transaction is invalid or cannot be parsed
-    """
-    # SECURITY: strict verification by default. Unsafe sandbox mode is only allowed
-    # for explicit local testing.
-    allow_unsafe_sandbox = (
-        APPLE_ALLOW_SANDBOX_UNSAFE
-        and os.environ.get("FLASK_DEBUG", "0") == "1"
-        and environment == "Sandbox"
-    )
-
-    try:
+    if not signed_transaction:
+        raise ValueError("signedTransaction is required")
+    environment_name = _normalize_environment_name(environment)
+    if _environment_supports_official_verification(environment_name):
+        try:
+            transaction = _decode_official_signed_transaction(
+                signed_transaction,
+                environment=environment_name,
+            )
+            if APPLE_BUNDLE_ID and getattr(transaction, "bundleId", None) != APPLE_BUNDLE_ID:
+                raise ValueError("Bundle ID mismatch")
+            return build_entitlement_from_decoded(
+                transaction=transaction,
+                fallback_product_id=product_id,
+                raw_signed_transaction=signed_transaction,
+            )
+        except Exception:
+            if not _unsafe_local_verification_allowed(environment_name, allow_unsafe_fallback=True):
+                raise
+    if _unsafe_local_verification_allowed(environment_name, allow_unsafe_fallback=True):
         payload = verify_jws_and_decode(
             signed_transaction,
-            allow_unsafe_fallback=allow_unsafe_sandbox,
-            environment=environment,
+            allow_unsafe_fallback=True,
+            environment=environment_name,
         )
-    except ValueError as e:
-        dbg_apple(f"❌ JWS verification failed and unsafe fallback not allowed: {e}")
-        raise
-    
-    # SECURITY: Verify bundle ID matches our app
-    transaction_bundle_id = payload.get("bundleId")
-    if APPLE_APP_BUNDLE_ID and transaction_bundle_id:
-        if transaction_bundle_id != APPLE_APP_BUNDLE_ID:
-            dbg_apple(f"❌ Bundle ID mismatch: expected {APPLE_APP_BUNDLE_ID}, got {transaction_bundle_id}")
-            raise ValueError(f"Invalid bundle ID: {transaction_bundle_id}")
-    
-    dbg_apple(f"Decoded transaction payload: {json.dumps(payload, indent=2)[:500]}...")
-    
-    # Extract transaction fields
-    # Prefer Apple's stable transaction identifiers; avoid "0" placeholders from Xcode sandbox
-    transaction_id = str(
-        payload.get("transactionId")
-        or payload.get("webOrderLineItemId")
-        or payload.get("appTransactionId")
-        or ""
+        payload_bundle_id = payload.get("bundleId")
+        if APPLE_BUNDLE_ID and payload_bundle_id and payload_bundle_id != APPLE_BUNDLE_ID:
+            raise ValueError("Bundle ID mismatch")
+        tx = type("UnsafeAppleTransaction", (), payload)()
+        return build_entitlement_from_decoded(
+            transaction=tx,
+            fallback_product_id=product_id,
+            raw_signed_transaction=signed_transaction,
+        )
+    raise ValueError(
+        "Xcode/local Apple transactions can only be decoded in FLASK_DEBUG=1 with APPLE_ALLOW_SANDBOX_UNSAFE=true."
     )
-    original_transaction_id = str(
-        payload.get("originalTransactionId")
-        or payload.get("appTransactionId")
-        or transaction_id
-        or ""
-    )
-    # If Apple sends "0" (seen in Xcode sandbox), fall back to the best available non-zero id
-    if original_transaction_id == "0" and transaction_id and transaction_id != "0":
-        original_transaction_id = transaction_id
-    
-    # Apple timestamps are in milliseconds
-    purchase_date_ms = payload.get("purchaseDate", 0)
-    expires_date_ms = payload.get("expiresDate", 0)
-    
-    # If timestamps look like seconds, convert to ms
-    if purchase_date_ms and purchase_date_ms < 10_000_000_000_000:
-        purchase_date_ms = int(purchase_date_ms)
-    if expires_date_ms and expires_date_ms < 10_000_000_000_000:
-        expires_date_ms = int(expires_date_ms)
-    
-    # Determine subscription status
-    # Check for revocation first
-    revocation_date = payload.get("revocationDate")
-    if revocation_date:
-        internal_status = "canceled"
-    else:
-        # Check expiration
-        now_ms = now()
-        if expires_date_ms and expires_date_ms > now_ms:
-            internal_status = "active"
-        else:
-            internal_status = "canceled"
-    
-    # Map product to tier
-    actual_product_id = payload.get("productId", product_id)
-    tier = APPLE_PRODUCT_TIER_MAP.get(actual_product_id, "basic")
-    
-    return AppleEntitlement(
-        provider="apple",
-        subscription_id=transaction_id,
-        original_transaction_id=original_transaction_id,
-        product_id=actual_product_id,
-        tier=tier,
-        status=internal_status,
-        current_period_start_ms=int(purchase_date_ms) if purchase_date_ms else 0,
-        current_period_end_ms=int(expires_date_ms) if expires_date_ms else 0,
-        environment=environment,
-        raw_signed_transaction=signed_transaction,
-    )
-
-
-def normalize_apple_status(apple_status: str) -> str:
-    """
-    Map Apple subscription status to internal status.
-    
-    Args:
-        apple_status: Status from App Store Server API
-        
-    Returns:
-        "active" or "canceled"
-    """
-    if apple_status in APPLE_ACTIVE_STATUSES:
-        return "active"
-    return "canceled"
-
-
-# -----------------------------------------------------------------------------
-# App Store Server API
-# -----------------------------------------------------------------------------
-
-
-def _get_api_base_url(environment: str = "Production") -> str:
-    """Get the appropriate API URL based on environment."""
-    if environment == "Sandbox":
-        return APPLE_SANDBOX_URL
-    return APPLE_PRODUCTION_URL
 
 
 def extract_transaction_id_from_jws(signed_transaction: str) -> Optional[str]:
-    """
-    Extract originalTransactionId from a stored JWS without full verification.
-    Useful for recovering transaction IDs from stored transactions.
-    
-    Args:
-        signed_transaction: JWS string
-        
-    Returns:
-        originalTransactionId if found, None otherwise
-    """
     try:
         payload = decode_jws_payload_unsafe(signed_transaction)
         return payload.get("originalTransactionId") or payload.get("transactionId")
-    except Exception as e:
-        dbg_apple(f"⚠️ Failed to extract transaction ID from JWS: {e}")
+    except Exception as exc:
+        dbg_apple("Failed to extract transaction id from JWS", str(exc))
         return None
+
+
+def _entitlement_rank(entitlement: AppleEntitlement) -> tuple[int, int, int]:
+    status_rank = {
+        "active": 5,
+        "grace_period": 4,
+        "billing_retry": 3,
+        "unknown": 2,
+        "expired": 1,
+        "revoked": 0,
+        "refunded": 0,
+    }.get(entitlement.normalized_status, 0)
+    return (
+        status_rank,
+        int(entitlement.expires_at_ms or 0),
+        int(entitlement.last_seen_at_ms or 0),
+    )
 
 
 def fetch_latest_apple_entitlement(
     original_transaction_id: str,
     environment: str = "Production",
 ) -> Optional[AppleEntitlement]:
-    """
-    Fetch the latest subscription state from the App Store Server API.
-    
-    Args:
-        original_transaction_id: Stable Apple transaction ID
-        environment: "Sandbox" or "Production"
-        
-    Returns:
-        AppleEntitlement if found, None otherwise
-    """
-    # Validate transaction ID - "0" is not a valid Apple transaction ID
-    if not original_transaction_id or original_transaction_id == "0" or len(original_transaction_id) < 10:
-        dbg_apple(f"⚠️ Invalid original_transaction_id: {original_transaction_id}")
+    if not original_transaction_id:
         return None
-    
-    if not APPLE_IAP_KEY_ID or not APPLE_IAP_ISSUER_ID or not APPLE_IAP_PRIVATE_KEY:
-        dbg_apple("⚠️ App Store Server API credentials not configured")
-        return None
-    
-    try:
-        api_token = _generate_app_store_jwt()
-        base_url = _get_api_base_url(environment)
-        
-        headers = {
-            "Authorization": f"Bearer {api_token}",
-            "Content-Type": "application/json",
-        }
-        
-        # First try to get subscription status
-        status_url = f"{base_url}/inApps/v1/subscriptions/{original_transaction_id}"
-        dbg_apple(f"Fetching subscription status from: {status_url}")
-        
-        response = httpx.get(status_url, headers=headers, timeout=30)
-        
-        if response.status_code == 200:
-            data = response.json()
-            dbg_apple(f"Subscription status response: {json.dumps(data, indent=2)[:500]}...")
-            
-            # Extract the latest transaction from the response
-            # Structure: { data: [{ lastTransactions: [{ signedTransactionInfo, status }] }] }
-            subscription_groups = data.get("data", [])
-            
-            for group in subscription_groups:
-                last_transactions = group.get("lastTransactions", [])
-                for tx in last_transactions:
-                    signed_tx = tx.get("signedTransactionInfo")
-                    apple_status = tx.get("status", "")
-                    
-                    if signed_tx:
-                        entitlement = normalize_from_signed_transaction(
-                            signed_tx,
-                            product_id="",  # Will be extracted from payload
-                            environment=environment,
-                        )
-                        # Override status with the API-provided status
-                        entitlement.status = normalize_apple_status(apple_status)
-                        return entitlement
-            
-            dbg_apple("No transactions found in subscription status response")
-            return None
-        
-        elif response.status_code == 404:
-            dbg_apple(f"Subscription not found: {original_transaction_id}")
-            return None
-        else:
-            dbg_apple(f"App Store API error: {response.status_code} - {response.text}")
-            return None
-        
-    except Exception as e:
-        dbg_apple(f"Error fetching Apple entitlement: {e}")
-        return None
+    environment_name = _normalize_environment_name(environment)
+    client = _get_api_client(environment_name)
+    verifier = _get_verifier(environment_name)
+    response = client.get_all_subscription_statuses(original_transaction_id)
+    best: AppleEntitlement | None = None
+    for group in getattr(response, "data", []) or []:
+        for item in getattr(group, "lastTransactions", []) or []:
+            transaction = None
+            renewal = None
+            signed_tx = getattr(item, "signedTransactionInfo", None) or ""
+            signed_renewal = getattr(item, "signedRenewalInfo", None) or ""
+            if signed_tx:
+                transaction = verifier.verify_and_decode_signed_transaction(signed_tx)
+            if signed_renewal:
+                renewal = verifier.verify_and_decode_renewal_info(signed_renewal)
+            entitlement = build_entitlement_from_decoded(
+                transaction=transaction,
+                renewal=renewal,
+                status=getattr(item, "status", None),
+                fallback_product_id=(
+                    getattr(transaction, "productId", None)
+                    or getattr(renewal, "autoRenewProductId", None)
+                ),
+                raw_signed_transaction=signed_tx,
+                raw_signed_renewal_info=signed_renewal,
+            )
+            if best is None or _entitlement_rank(entitlement) > _entitlement_rank(best):
+                best = entitlement
+    return best
 
 
 def fetch_transaction_history(
     original_transaction_id: str,
     environment: str = "Production",
 ) -> list[dict]:
-    """
-    Fetch transaction history for a subscription from App Store Server API.
-    
-    Args:
-        original_transaction_id: Stable Apple transaction ID
-        environment: "Sandbox" or "Production"
-        
-    Returns:
-        List of decoded transaction payloads
-    """
-    if not APPLE_IAP_KEY_ID or not APPLE_IAP_ISSUER_ID or not APPLE_IAP_PRIVATE_KEY:
-        dbg_apple("⚠️ App Store Server API credentials not configured")
+    if not original_transaction_id:
         return []
-    
-    try:
-        api_token = _generate_app_store_jwt()
-        base_url = _get_api_base_url(environment)
-        
-        headers = {
-            "Authorization": f"Bearer {api_token}",
-            "Content-Type": "application/json",
-        }
-        
-        history_url = f"{base_url}/inApps/v1/history/{original_transaction_id}"
-        dbg_apple(f"Fetching transaction history from: {history_url}")
-        
-        response = httpx.get(history_url, headers=headers, timeout=30)
-        
-        if response.status_code == 200:
-            data = response.json()
-            signed_transactions = data.get("signedTransactions", [])
-            
-            transactions = []
-            for signed_tx in signed_transactions:
-                try:
-                    payload = decode_jws_payload_unsafe(signed_tx)
-                    transactions.append(payload)
-                except Exception as e:
-                    dbg_apple(f"Failed to decode transaction: {e}")
-            
-            return transactions
-        else:
-            dbg_apple(f"History API error: {response.status_code} - {response.text}")
-            return []
-        
-    except Exception as e:
-        dbg_apple(f"Error fetching transaction history: {e}")
-        return []
+    environment_name = _normalize_environment_name(environment)
+    client = _get_api_client(environment_name)
+    verifier = _get_verifier(environment_name)
+    revision = None
+    history: list[dict] = []
+    while True:
+        response = client.get_transaction_history(
+            original_transaction_id,
+            revision,
+            TransactionHistoryRequest(sort=Order.ASCENDING),
+        )
+        for signed_tx in getattr(response, "signedTransactions", []) or []:
+            decoded = verifier.verify_and_decode_signed_transaction(signed_tx)
+            payload = _attr_to_dict(decoded) or {}
+            payload["_signedTransaction"] = signed_tx
+            history.append(payload)
+        revision = getattr(response, "revision", None)
+        if not getattr(response, "hasMore", False):
+            break
+    return history
 
 
-# -----------------------------------------------------------------------------
-# User Lookup Helpers
-# -----------------------------------------------------------------------------
+def fetch_notification_history(
+    *,
+    environment: str = "Production",
+    start_date_ms: int | None = None,
+    end_date_ms: int | None = None,
+    transaction_id: str | None = None,
+    only_failures: bool | None = None,
+) -> list[dict]:
+    environment_name = _normalize_environment_name(environment)
+    client = _get_api_client(environment_name)
+    pagination_token = None
+    notifications: list[dict] = []
+    while True:
+        response = client.get_notification_history(
+            pagination_token,
+            NotificationHistoryRequest(
+                startDate=start_date_ms,
+                endDate=end_date_ms,
+                transactionId=transaction_id,
+                onlyFailures=only_failures,
+            ),
+        )
+        for item in getattr(response, "notificationHistory", []) or []:
+            signed_payload = getattr(item, "signedPayload", None)
+            if not signed_payload:
+                continue
+            payload, detected_environment = decode_notification_payload_details(
+                signed_payload
+            )
+            payload_dict = _attr_to_dict(payload) or {}
+            payload_dict["_signedPayload"] = signed_payload
+            payload_dict["_detectedEnvironment"] = detected_environment
+            notifications.append(payload_dict)
+        pagination_token = getattr(response, "paginationToken", None)
+        if not getattr(response, "hasMore", False):
+            break
+    return notifications
+
+
+def decode_notification_payload_details(signed_payload: str):
+    if not signed_payload:
+        raise ValueError("signedPayload is required")
+    environments_to_try: list[str] = []
+    if APPLE_NOTIFICATIONS_PRODUCTION_ENABLED:
+        environments_to_try.append("Production")
+    if APPLE_NOTIFICATIONS_SANDBOX_ENABLED:
+        environments_to_try.append("Sandbox")
+    if not environments_to_try:
+        environments_to_try = ["Production", "Sandbox"]
+    last_error: Exception | None = None
+    for environment_name in environments_to_try:
+        try:
+            payload = _decode_official_notification(
+                signed_payload,
+                environment=environment_name,
+            )
+            return payload, environment_name
+        except Exception as exc:
+            last_error = exc
+    raise ValueError(f"Invalid Apple notification payload: {last_error}")
+
+
+def decode_notification_payload(signed_payload: str) -> dict:
+    payload, environment = decode_notification_payload_details(signed_payload)
+    payload_dict = _attr_to_dict(payload) or {}
+    payload_dict["_detectedEnvironment"] = environment
+    return payload_dict
+
+
+def decode_signed_notification_components(
+    signed_payload: str,
+) -> tuple[Any, Any, Any, str]:
+    payload, detected_environment = decode_notification_payload_details(signed_payload)
+    data = getattr(payload, "data", None)
+    transaction = None
+    renewal = None
+    if data and getattr(data, "signedTransactionInfo", None):
+        transaction = _decode_official_signed_transaction(
+            data.signedTransactionInfo,
+            environment=detected_environment,
+        )
+    if data and getattr(data, "signedRenewalInfo", None):
+        renewal = _decode_official_renewal_info(
+            data.signedRenewalInfo,
+            environment=detected_environment,
+        )
+    return payload, transaction, renewal, detected_environment
+
+
+def notification_to_entitlement(signed_payload: str) -> AppleEntitlement | None:
+    payload, transaction, renewal, _detected_environment = decode_signed_notification_components(
+        signed_payload
+    )
+    data = getattr(payload, "data", None)
+    signed_tx = getattr(data, "signedTransactionInfo", None) if data else None
+    signed_renewal = getattr(data, "signedRenewalInfo", None) if data else None
+    if not transaction and not renewal:
+        return None
+    return build_entitlement_from_decoded(
+        transaction=transaction,
+        renewal=renewal,
+        status=getattr(data, "status", None) if data else None,
+        notification_type=getattr(payload, "notificationType", None),
+        subtype=getattr(payload, "subtype", None),
+        fallback_product_id=(
+            getattr(transaction, "productId", None)
+            or getattr(renewal, "autoRenewProductId", None)
+        ),
+        raw_signed_transaction=signed_tx or "",
+        raw_signed_renewal_info=signed_renewal or "",
+        raw_signed_notification=signed_payload,
+    )
+
+
+def get_subscription_status_for_user_context(user_id: str) -> dict:
+    from pinata import get_or_create_user_apple_app_account_token
+
+    return {
+        "appAccountToken": get_or_create_user_apple_app_account_token(user_id),
+        "productIds": get_allowed_product_ids(),
+    }
 
 
 def find_user_by_app_account_token(app_account_token: str) -> Optional[str]:
-    """
-    Find user_id by app_account_token stored in subscription records.
-    
-    This is used by ASSN webhooks to resolve the user when we receive
-    notifications without a user_id.
-    
-    Args:
-        app_account_token: UUID sent by client during purchase
-        
-    Returns:
-        user_id if found, None otherwise
-    """
-    # Import here to avoid circular dependency
     from pinata import find_user_id_by_app_account_token as pinata_find
-    
+
     return pinata_find(app_account_token)
 
 
 def find_user_by_original_transaction_id(original_transaction_id: str) -> Optional[str]:
-    """
-    Find user_id by original_transaction_id in subscription records.
-    
-    Args:
-        original_transaction_id: Apple's stable transaction ID
-        
-    Returns:
-        user_id if found, None otherwise
-    """
-    # Import here to avoid circular dependency
     from pinata import find_user_id_by_original_transaction_id as pinata_find
-    
+
     return pinata_find(original_transaction_id)
 
 
-# -----------------------------------------------------------------------------
-# Notification Verification
-# -----------------------------------------------------------------------------
+def notification_already_processed(notification_uuid: str) -> bool:
+    from pinata import find_apple_iap_event_by_notification_uuid
 
-
-def verify_notification_secret(provided_secret: str) -> bool:
-    """
-    Verify the X-Apple-Notification-Secret header.
-    
-    Args:
-        provided_secret: Secret from request header
-        
-    Returns:
-        True if valid, False otherwise
-    """
-    if not APPLE_IAP_NOTIFICATION_SECRET:
-        dbg_apple("❌ APPLE_IAP_NOTIFICATION_SECRET not configured")
+    if not notification_uuid:
         return False
-    if not isinstance(provided_secret, str):
+    event = find_apple_iap_event_by_notification_uuid(notification_uuid)
+    if not event:
         return False
-    return hmac.compare_digest(provided_secret, APPLE_IAP_NOTIFICATION_SECRET)
-
-
-def decode_notification_payload(signed_payload: str) -> dict:
-    """
-    Decode an ASSN v2 notification payload.
-    
-    Args:
-        signed_payload: JWS from webhook body
-        
-    Returns:
-        Decoded notification dict with notificationType, subtype, data, etc.
-    """
-    # For notifications, we primarily care about the payload structure
-    # Apple notifications contain: notificationType, subtype, data
-    # data contains: signedTransactionInfo, signedRenewalInfo, appAppleId, etc.
-    
-    # Try Production first (most common)
-    try:
-        payload = verify_jws_and_decode(signed_payload, environment="Production")
-        return payload
-    except ValueError as e:
-        dbg_apple(f"⚠️ Notification verification failed for Production: {e}")
-    
-    # Try Sandbox if Production failed
-    try:
-        payload = verify_jws_and_decode(signed_payload, environment="Sandbox")
-        dbg_apple("✅ Notification verified with Sandbox keys")
-        return payload
-    except ValueError as e:
-        dbg_apple(f"⚠️ Notification verification failed for Sandbox: {e}")
-
-    raise ValueError("Notification verification failed for Production and Sandbox")
-
-
-# -----------------------------------------------------------------------------
-# Utility Functions
-# -----------------------------------------------------------------------------
+    state = str((event.get("processing_state") or "")).lower()
+    return state in {"processed", "ignored", "duplicate"}
 
 
 def is_renewal_notification(notification_type: str) -> bool:
-    """
-    Check if a notification type indicates a successful renewal.
-    
-    These notification types should trigger minting/reward logic.
-    """
-    renewal_types = {
-        "DID_RENEW",
-        "DID_RECOVER",
-        "SUBSCRIBED",  # Initial subscription
+    return notification_type in {"DID_RENEW", "DID_RECOVER", "SUBSCRIBED"}
+
+
+def verify_notification_secret(provided_secret: str) -> bool:
+    if not APPLE_IAP_NOTIFICATION_SECRET:
+        return False
+    if not isinstance(provided_secret, str):
+        return False
+    return provided_secret == APPLE_IAP_NOTIFICATION_SECRET
+
+
+def _subscription_update_from_entitlement(
+    entitlement: AppleEntitlement,
+    *,
+    notification_uuid: str | None = None,
+    notification_type: str | None = None,
+    raw_signed_notification: str = "",
+    last_reconciled_at_ms: int | None = None,
+) -> dict:
+    apple_metadata = {
+        "environment": entitlement.environment,
+        "recent_notification_type": notification_type,
+        "last_signed_transaction": entitlement.raw_signed_transaction,
+        "app_account_token": entitlement.app_account_token,
+        "normalized_status": entitlement.normalized_status,
+        "auto_renew_status": entitlement.auto_renew_status,
+        "grace_period_expires_at": entitlement.grace_period_expires_at_ms,
     }
-    return notification_type in renewal_types
+    return {
+        "current_period_start": entitlement.current_period_start_ms,
+        "current_period_end": entitlement.current_period_end_ms,
+        "environment": entitlement.environment,
+        "recent_notification_type": notification_type,
+        "last_signed_transaction": entitlement.raw_signed_transaction,
+        "app_account_token": entitlement.app_account_token,
+        "latest_transaction_id": entitlement.latest_transaction_id,
+        "subscription_group_identifier": entitlement.subscription_group_identifier,
+        "apple_status": entitlement.apple_status,
+        "expires_at": entitlement.expires_at_ms,
+        "grace_period_expires_at": entitlement.grace_period_expires_at_ms,
+        "auto_renew_status": entitlement.auto_renew_status,
+        "last_seen_at": entitlement.last_seen_at_ms,
+        "raw_last_transaction_jws": entitlement.raw_signed_transaction,
+        "raw_last_notification_jws": raw_signed_notification or entitlement.raw_signed_notification,
+        "last_notification_uuid": notification_uuid,
+        "last_notification_type": notification_type,
+        "last_reconciled_at": last_reconciled_at_ms,
+        "apple_metadata": apple_metadata,
+    }
 
 
-def get_tier_for_product(product_id: str) -> str:
-    """
-    Get the subscription tier for an Apple product ID.
-    
-    Args:
-        product_id: Apple product identifier
-        
-    Returns:
-        Tier string ("basic" or "pro"), defaults to "basic"
-    """
-    return APPLE_PRODUCT_TIER_MAP.get(product_id, "basic")
+def subscription_update_from_entitlement(
+    entitlement: AppleEntitlement,
+    *,
+    notification_uuid: str | None = None,
+    notification_type: str | None = None,
+    raw_signed_notification: str = "",
+    last_reconciled_at_ms: int | None = None,
+) -> dict:
+    return _subscription_update_from_entitlement(
+        entitlement,
+        notification_uuid=notification_uuid,
+        notification_type=notification_type,
+        raw_signed_notification=raw_signed_notification,
+        last_reconciled_at_ms=last_reconciled_at_ms,
+    )
+
+
+def replay_pending_apple_events(
+    *,
+    user_id: str,
+    original_transaction_id: str,
+    app_account_token: str | None = None,
+) -> int:
+    from pinata import (
+        get_pending_apple_iap_events,
+        mark_apple_iap_event_processing_state,
+        save_user_subscription,
+    )
+
+    if not user_id:
+        return 0
+    replayed = 0
+    for event in get_pending_apple_iap_events(
+        original_transaction_id=original_transaction_id,
+        app_account_token=app_account_token,
+    ):
+        signed_payload = event.get("raw_jws") or ""
+        if not signed_payload:
+            continue
+        try:
+            entitlement = notification_to_entitlement(signed_payload)
+            if entitlement is None:
+                mark_apple_iap_event_processing_state(
+                    event,
+                    processing_state="pending_reconcile",
+                    user_id=user_id,
+                    error="Notification did not contain transaction or renewal data",
+                )
+                continue
+            save_user_subscription(
+                user_id=user_id,
+                subscription_id=entitlement.subscription_id,
+                status=entitlement.status,
+                webhook_data=_subscription_update_from_entitlement(
+                    entitlement,
+                    notification_uuid=event.get("notification_uuid"),
+                    notification_type=event.get("notification_type"),
+                    raw_signed_notification=signed_payload,
+                ),
+                provider="apple",
+                original_transaction_id=entitlement.original_transaction_id,
+                tier=entitlement.tier,
+                plan_id=entitlement.product_id,
+            )
+            mark_apple_iap_event_processing_state(
+                event,
+                processing_state="processed",
+                user_id=user_id,
+            )
+            replayed += 1
+        except Exception as exc:
+            mark_apple_iap_event_processing_state(
+                event,
+                processing_state="error",
+                user_id=user_id,
+                error=str(exc),
+            )
+    return replayed

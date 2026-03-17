@@ -17,6 +17,7 @@ import logging
 import subprocess
 import sys
 import resource
+import traceback
 from urllib.parse import urlparse
 
 from flask import (
@@ -43,9 +44,6 @@ from ai_functions import (
 )
 from crypto_functions import salt_wallet_address, verify_signature
 from models import models
-# Rewards are currently disabled.
-# from minting_config import is_minting_configured
-# from minting_service import process_subscription_award, get_tier_from_subscription
 from api_auth import require_api_key
 from rate_limiter import build_rate_limiter
 from api_key_functions import (
@@ -53,7 +51,7 @@ from api_key_functions import (
     generate_api_key,
     verify_api_key_bcrypt,
 )
-from wallet_auth import verify_wallet_auth_message
+from wallet_auth import verify_wallet_auth_message, wallet_auth_diagnostics
 from pinata import (
     MAX_PINNED_CHATS,
     ChatHistoryItemNotFoundError,
@@ -94,6 +92,7 @@ from pinata import (
     find_user_id_by_subscription_id,
 )
 from plans import plans
+from spacy_runtime import detect_spacy_model_name
 from user_functions import calc_requests_left
 from utils import (
     DEBUG,
@@ -107,6 +106,7 @@ from utils import (
     MAX_IMAGES_PER_REQUEST,
     DEBUG_LOGS_ENABLED,
     camelize_json,
+    compact_id,
     dbg,
     dbg_stripe,
     estimate_data_uri_bytes,
@@ -114,6 +114,7 @@ from utils import (
     make_pii_placeholder,
     multireplace,
     now,
+    runtime_log,
     snakeize_json,
     split_pii_placeholder,
 )
@@ -1054,6 +1055,31 @@ def _normalize_user_id(user_id: str | None) -> str | None:
     return user_id
 
 
+def _persist_account_diagnostic(event: str, payload: dict | None = None, *, level: str = "INFO") -> None:
+    runtime_log(event, payload, level=level)
+
+    if os.environ.get("PINATA_ACCOUNT_DIAGNOSTIC_LOGS_ENABLED", "1") != "1":
+        return
+
+    try:
+        endpoint = request.path
+    except Exception:
+        endpoint = "/account-diagnostic"
+
+    try:
+        payload = dict(payload or {})
+        keyvalues = {"event": event, "level": str(level or "INFO").upper(), "route": endpoint}
+        req_ref = payload.get("req")
+        if req_ref:
+            keyvalues["req"] = str(req_ref)
+        reason = payload.get("reason")
+        if reason:
+            keyvalues["reason"] = str(reason)
+        elog_on_pinata(endpoint, {"event": event, "level": level, **payload}, keyvalues=keyvalues)
+    except Exception:
+        pass
+
+
 def _api_key_user_id_from_request():
     auth_header = request.headers.get("Authorization")
     if not auth_header:
@@ -1103,7 +1129,26 @@ def _wallet_user_id_from_request(*, expected_action: str):
     auth_message = src.get("authMessage") or src.get("auth_message")
     message = auth_message if isinstance(auth_message, str) and auth_message else (src.get("message") or request.args.get("message"))
     signature = src.get("signature") or request.args.get("signature")
+    auth_diag = wallet_auth_diagnostics(
+        wallet_address=wallet_address,
+        message=message,
+        signature=signature,
+    )
     if not isinstance(wallet_address, str) or not isinstance(message, str) or not isinstance(signature, str):
+        runtime_log(
+            "auth.request.reject",
+            {
+                "route": request.path,
+                "method": request.method,
+                "expected_action": expected_action,
+                "reason": "MISSING_WALLET_AUTH_FIELDS",
+                "has_wallet": isinstance(wallet_address, str),
+                "has_message": isinstance(message, str),
+                "has_signature": isinstance(signature, str),
+                **auth_diag,
+            },
+            level="WARNING",
+        )
         return None, ({"error": "Missing wallet auth fields"}, 401)
     res = verify_wallet_auth_message(
         wallet_address=wallet_address,
@@ -1112,7 +1157,27 @@ def _wallet_user_id_from_request(*, expected_action: str):
         expected_action=expected_action,
     )
     if not res.ok:
+        runtime_log(
+            "auth.request.reject",
+            {
+                "route": request.path,
+                "method": request.method,
+                "expected_action": expected_action,
+                "reason": res.code,
+                **auth_diag,
+            },
+            level="WARNING",
+        )
         return None, ({"error": "Invalid wallet auth", "code": res.code}, 403)
+    runtime_log(
+        "auth.request.accept",
+        {
+            "route": request.path,
+            "method": request.method,
+            "expected_action": expected_action,
+            **auth_diag,
+        },
+    )
     return salt_wallet_address(wallet_address.lower()), None
 
 
@@ -1156,21 +1221,109 @@ def _require_user_auth(expected_user_id: str | None, *, expected_action: str | N
     normalized_expected = _normalize_user_id(expected_user_id)
     bypass_user_id = _local_dev_auth_bypass(expected_user_id)
     if bypass_user_id is not None:
+        runtime_log(
+            "auth.require.accept",
+            {
+                "route": request.path,
+                "method": request.method,
+                "mode": "local_dev_bypass",
+                "expected_action": expected_action,
+                "uid_ref": compact_id(bypass_user_id),
+            },
+        )
         return bypass_user_id, None
     api_user_id, api_err = _api_key_user_id_from_request()
     if api_err is not None:
+        runtime_log(
+            "auth.require.reject",
+            {
+                "route": request.path,
+                "method": request.method,
+                "mode": "api_key",
+                "expected_action": expected_action,
+                "reason": api_err[0].get("error") if isinstance(api_err, tuple) and isinstance(api_err[0], dict) else "API_KEY_ERROR",
+            },
+            level="WARNING",
+        )
         return None, api_err
     if isinstance(api_user_id, str) and api_user_id:
         if isinstance(normalized_expected, str) and normalized_expected and api_user_id != normalized_expected:
+            runtime_log(
+                "auth.require.reject",
+                {
+                    "route": request.path,
+                    "method": request.method,
+                    "mode": "api_key",
+                    "expected_action": expected_action,
+                    "reason": "USER_MISMATCH",
+                    "uid_ref": compact_id(api_user_id),
+                    "expected_uid_ref": compact_id(normalized_expected),
+                },
+                level="WARNING",
+            )
             return None, ({"error": "Unauthorized"}, 403)
+        runtime_log(
+            "auth.require.accept",
+            {
+                "route": request.path,
+                "method": request.method,
+                "mode": "api_key",
+                "expected_action": expected_action,
+                "uid_ref": compact_id(api_user_id),
+            },
+        )
         return api_user_id, None
     if not expected_action:
+        runtime_log(
+            "auth.require.reject",
+            {
+                "route": request.path,
+                "method": request.method,
+                "mode": "wallet",
+                "reason": "MISSING_EXPECTED_ACTION",
+            },
+            level="WARNING",
+        )
         return None, ({"error": "Missing wallet auth action"}, 401)
     wallet_user_id, wallet_err = _wallet_user_id_from_request(expected_action=expected_action)
     if wallet_err is not None:
+        runtime_log(
+            "auth.require.reject",
+            {
+                "route": request.path,
+                "method": request.method,
+                "mode": "wallet",
+                "expected_action": expected_action,
+                "reason": wallet_err[0].get("code") if isinstance(wallet_err, tuple) and isinstance(wallet_err[0], dict) and wallet_err[0].get("code") else wallet_err[0].get("error") if isinstance(wallet_err, tuple) and isinstance(wallet_err[0], dict) else "WALLET_AUTH_ERROR",
+            },
+            level="WARNING",
+        )
         return None, wallet_err
     if isinstance(normalized_expected, str) and normalized_expected and wallet_user_id != normalized_expected:
+        runtime_log(
+            "auth.require.reject",
+            {
+                "route": request.path,
+                "method": request.method,
+                "mode": "wallet",
+                "expected_action": expected_action,
+                "reason": "USER_MISMATCH",
+                "uid_ref": compact_id(wallet_user_id),
+                "expected_uid_ref": compact_id(normalized_expected),
+            },
+            level="WARNING",
+        )
         return None, ({"error": "Unauthorized"}, 403)
+    runtime_log(
+        "auth.require.accept",
+        {
+            "route": request.path,
+            "method": request.method,
+            "mode": "wallet",
+            "expected_action": expected_action,
+            "uid_ref": compact_id(wallet_user_id),
+        },
+    )
     return wallet_user_id, None
 
 
@@ -1213,6 +1366,18 @@ def create_app():
         if DEBUG:
             raise EnvironmentError(f"Missing required environment variables: {missing_vars}")
 
+    try:
+        from apple_iap import APPLE_IAP_ENABLED, validate_apple_iap_configuration
+
+        if APPLE_IAP_ENABLED:
+            apple_iap_issues = validate_apple_iap_configuration()
+            if apple_iap_issues:
+                apple_iap_msg = "Apple IAP configuration invalid: " + "; ".join(apple_iap_issues)
+                app.logger.error(apple_iap_msg)
+                raise EnvironmentError(apple_iap_msg)
+    except Exception:
+        raise
+
     # Restrict CORS to trusted origins only and ensure preflight works for /prompt
     allowed_origins = [
         "http://localhost:8743",
@@ -1248,8 +1413,16 @@ def create_app():
         vary_header=True,
     )
 
-    with app.app_context():
-        setup_pinata()
+    def _run_pinata_setup() -> None:
+        with app.app_context():
+            setup_pinata()
+
+    # Nitro enclaves should come up even if parent-proxied egress is slow.
+    # Pinata group initialization remains best-effort and can complete after boot.
+    if os.environ.get("NITRO_ENCLAVE_MODE") == "1":
+        threading.Thread(target=_run_pinata_setup, name="pinata-setup", daemon=True).start()
+    else:
+        _run_pinata_setup()
 
     public_rate_limiter = build_rate_limiter()
     # Presidio dependency checks (spaCy model and Tesseract OCR)
@@ -1260,9 +1433,8 @@ def create_app():
         }
         # spaCy model
         try:
-            import spacy  # type: ignore
             try:
-                spacy.load("en_core_web_lg")
+                detect_spacy_model_name()
                 pres_deps["spacy_model"] = True
             except Exception:
                 pres_deps["spacy_model"] = False
@@ -1279,15 +1451,64 @@ def create_app():
     def _req_timing_start():
         try:
             request._start_time = time.time()
+            request._runtime_request_id = request.headers.get("X-Request-Id") or generate_uuid()
+            diagnostic_paths = {
+                "/user",
+                "/user-hash",
+                "/subscription-status",
+                "/subscription-details",
+                "/apple-iap/verify",
+                "/apple-iap/notifications",
+            }
+            if request.path in diagnostic_paths:
+                forwarded = request.headers.get("X-Forwarded-For", "")
+                client_ip = forwarded.split(",")[0].strip() if forwarded else request.remote_addr
+                runtime_log(
+                    "http.request.start",
+                    {
+                        "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                        "route": request.path,
+                        "method": request.method,
+                        "ip": client_ip,
+                        "origin": request.headers.get("Origin"),
+                        "content_type": request.content_type,
+                        "content_length": request.content_length,
+                        "query_keys": sorted(list(request.args.keys())),
+                        "has_authorization": bool(request.headers.get("Authorization")),
+                    },
+                )
         except Exception:
             pass
 
     @app.after_request
     def _req_timing_end(response):
         try:
+            req_id = getattr(request, "_runtime_request_id", None)
+            if req_id:
+                response.headers["X-Request-Id"] = req_id
             if hasattr(request, "_start_time"):
                 dur_ms = int((time.time() - request._start_time) * 1000)
                 dbg("REQ", request.method, request.path, f"{dur_ms}ms")
+                diagnostic_paths = {
+                    "/user",
+                    "/user-hash",
+                    "/subscription-status",
+                    "/subscription-details",
+                    "/apple-iap/verify",
+                    "/apple-iap/notifications",
+                }
+                if request.path in diagnostic_paths:
+                    runtime_log(
+                        "http.request.end",
+                        {
+                            "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                            "route": request.path,
+                            "method": request.method,
+                            "status": response.status_code,
+                            "dur_ms": dur_ms,
+                            "content_type": response.mimetype,
+                        },
+                    )
                 # Hint intermediaries/clients to flush early
                 if response.mimetype == "application/x-ndjson":
                     response.headers["X-Accel-Buffering"] = "no"
@@ -1371,6 +1592,22 @@ def create_app():
             raise err
 
         code = getattr(err, "code", 500)
+        try:
+            runtime_log(
+                "http.request.exception",
+                {
+                    "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                    "route": request.path,
+                    "method": request.method,
+                    "status": code,
+                    "error_type": err.__class__.__name__,
+                    "error": str(err),
+                    "trace": traceback.format_exc(limit=8),
+                },
+                level="ERROR",
+            )
+        except Exception:
+            pass
         return (
             """
                 <p style='font-family: "San Francisco", "Helvetica Neue", "Segoe UI", Calibri, Ubuntu, "Liberation Sans", sans-serif;'>
@@ -1407,6 +1644,19 @@ def create_app():
         wallet_address = request.args.get("walletAddress")
         message = request.args.get("message")
         signature = request.args.get("signature")
+        auth_diag = wallet_auth_diagnostics(
+            wallet_address=wallet_address,
+            message=message,
+            signature=signature,
+        )
+        _persist_account_diagnostic(
+            "auth.user_hash.start",
+            {
+                "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                "route": request.path,
+                **auth_diag,
+            },
+        )
 
         if (
             not isinstance(wallet_address, str)
@@ -1440,9 +1690,27 @@ def create_app():
                     legacy_ok = False
             if not legacy_ok:
                 dbg("[AUTH] ❌ Wallet auth failed", {"wallet": wallet_address, "code": res.code})
+                _persist_account_diagnostic(
+                    "auth.user_hash.reject",
+                    {
+                        "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                        "reason": res.code,
+                        "allow_legacy": allow_legacy,
+                        **auth_diag,
+                    },
+                    level="WARNING",
+                )
                 return {"error": "Failed to verify."}, 403
 
         user_hash = salt_wallet_address(wallet_address)
+        _persist_account_diagnostic(
+            "auth.user_hash.ok",
+            {
+                "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                **auth_diag,
+                "uid_ref": compact_id(user_hash),
+            },
+        )
 
         return {"user_hash": user_hash}, 200
 
@@ -1450,11 +1718,40 @@ def create_app():
     def get_u():
         user_hash_raw = request.args.get("userHash")
         user_hash = _normalize_user_id(user_hash_raw) or user_hash_raw
+        _persist_account_diagnostic(
+            "auth.user.start",
+            {
+                "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                "route": request.path,
+                "raw_uid_ref": compact_id(user_hash_raw),
+                "uid_ref": compact_id(user_hash),
+                "normalized_from_wallet": bool(user_hash_raw and user_hash_raw != user_hash),
+            },
+        )
         _, auth_err = _require_user_auth(user_hash, expected_action="user_read")
         if auth_err is not None:
+            _persist_account_diagnostic(
+                "auth.user.reject",
+                {
+                    "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                    "uid_ref": compact_id(user_hash),
+                    "reason": auth_err[0].get("code") if isinstance(auth_err, tuple) and isinstance(auth_err[0], dict) and auth_err[0].get("code") else auth_err[0].get("error") if isinstance(auth_err, tuple) and isinstance(auth_err[0], dict) else "AUTH_ERROR",
+                },
+                level="WARNING",
+            )
             return auth_err
 
         (user, _) = get_user(user_hash)
+        _persist_account_diagnostic(
+            "auth.user.ok",
+            {
+                "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                "uid_ref": compact_id(user_hash),
+                "tier": user.get("tier"),
+                "has_requests_by_model": bool(user.get("requests_by_model")),
+                "period_begin_time": user.get("period_begin_time"),
+            },
+        )
 
         public_user = {}
         public_user["tier"] = user["tier"]
@@ -2176,11 +2473,11 @@ def create_app():
         summary_model_id = model_id
         if provider == "xai":
             # Grok currently rejects image inputs. Summarize video frames with a vision-capable model.
-            preferred = os.environ.get("VIDEO_SUMMARY_MODEL_ID", "gpt-5.2")
+            preferred = os.environ.get("VIDEO_SUMMARY_MODEL_ID", "gpt-5.4")
             if preferred in models:
                 summary_model_id = preferred
             else:
-                summary_model_id = "gpt-5.2" if "gpt-5.2" in models else model_id
+                summary_model_id = "gpt-5.4" if "gpt-5.4" in models else model_id
         summary_provider = (models.get(summary_model_id) or {}).get("provider")
 
         if summary_provider == "xai":
@@ -3372,7 +3669,10 @@ def create_app():
                         except Exception:
                             pass
                         output_price_so_far += float(chunk_price)
-                        _prompt_job_queue_put_nowait(q, json.dumps({"w": words}) + "\n")
+                        _prompt_job_queue_put_nowait(
+                            q,
+                            json.dumps({"w": words, "assistantMessageId": assistant_message_id}) + "\n",
+                        )
                         t_last_chunk_yield = time.time()
 
                         # Best-effort incremental job progress persistence (throttled).
@@ -3606,7 +3906,11 @@ def create_app():
                 except Exception:
                     pass
 
-            complete_payload = {"complete": True}
+            complete_payload = {
+                "complete": True,
+                "assistantMessageId": assistant_message_id,
+                "assistantMessage": assistant_message,
+            }
             if limit_reached_midstream:
                 complete_payload["limitReached"] = True
             # Attach Gemini metadata on final line when present.
@@ -4202,9 +4506,9 @@ def create_app():
         user_id = json_data.get("user_id")
         chat_id = json_data.get("chat_id")
 
-        # If userId looks like a wallet address, hash it to match stored format
-        if user_id and user_id.startswith("0x") and len(user_id) == 42:
-            user_id = salt_wallet_address(user_id.lower())
+        normalized_user_id = _normalize_user_id(user_id)
+        if normalized_user_id:
+            user_id = normalized_user_id
 
         if (
             not isinstance(user_id, str)
@@ -4222,6 +4526,27 @@ def create_app():
         remove_from_chat_history(user_id, chat_id)
 
         return "", 204
+
+    def _delete_all_chats_for_user(json_data: dict):
+        user_id = json_data.get("user_id")
+        normalized_user_id = _normalize_user_id(user_id)
+        if normalized_user_id:
+            user_id = normalized_user_id
+
+        if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
+            return {"error": "Missing or invalid parameters."}, 400
+
+        _, auth_err = _require_user_auth(user_id, expected_action="chat_history_delete")
+        if auth_err is not None:
+            return auth_err
+
+        delete_chat_history(user_id)
+        return "", 204
+
+    @app.delete("/chats")
+    @proper_casings
+    def delete_all_chats_route(json_data: dict):
+        return _delete_all_chats_for_user(json_data)
 
     @app.get("/chat-history")
     def get_ch():
@@ -4354,21 +4679,7 @@ def create_app():
     @app.delete("/chat-history")
     @proper_casings
     def delete_ch(json_data: dict):
-        user_id = json_data.get("user_id")
-
-        # If userId looks like a wallet address, hash it to match stored format
-        if user_id and user_id.startswith("0x") and len(user_id) == 42:
-            user_id = salt_wallet_address(user_id.lower())
-
-        if not isinstance(user_id, str):
-            return {"error": "Missing or invalid parameters."}, 400
-
-        _, auth_err = _require_user_auth(user_id, expected_action="chat_history_delete")
-        if auth_err is not None:
-            return auth_err
-
-        delete_chat_history(user_id)
-        return "", 204
+        return _delete_all_chats_for_user(json_data)
 
     # =========================================================================
     # region Stripe
@@ -4424,20 +4735,77 @@ def create_app():
     @app.get("/subscription-status")
     def get_user_subscription_status():
         """Check if user has active subscription."""
-        user_id = request.args.get("userId")
+        raw_user_id = request.args.get("userId")
+        user_id = raw_user_id
+        wallet_address = request.args.get("walletAddress")
+        message = request.args.get("message")
+        signature = request.args.get("signature")
+        auth_diag = wallet_auth_diagnostics(
+            wallet_address=wallet_address,
+            message=message,
+            signature=signature,
+        )
+        _persist_account_diagnostic(
+            "subscription.status.start",
+            {
+                "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                "route": request.path,
+                "raw_uid_ref": compact_id(raw_user_id),
+                "uid_ref": compact_id(user_id),
+                "has_wallet_param": isinstance(wallet_address, str),
+                **auth_diag,
+            },
+        )
 
         if not user_id:
             dbg_stripe(f"❌ No userId provided")
+            runtime_log(
+                "subscription.status.reject",
+                {
+                    "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                    "reason": "MISSING_USER_ID",
+                },
+                level="WARNING",
+            )
             return {"error": "userId is required."}, 400
 
         normalized_user_id = _normalize_user_id(user_id)
         if normalized_user_id:
             user_id = normalized_user_id
             dbg_stripe(f"🔍 Converted wallet to user_id: {user_id[:16]}...")
+            _persist_account_diagnostic(
+                "subscription.status.normalize",
+                {
+                    "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                    "raw_uid_ref": compact_id(raw_user_id),
+                    "uid_ref": compact_id(user_id),
+                    "normalized_from_wallet": bool(raw_user_id and raw_user_id != user_id),
+                },
+            )
 
-        _, auth_err = _require_user_auth(user_id, expected_action="subscription_status")
+        authed_user_id, auth_err = _require_user_auth(user_id, expected_action="subscription_status")
         if auth_err is not None:
+            _persist_account_diagnostic(
+                "subscription.status.reject",
+                {
+                    "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                    "uid_ref": compact_id(user_id),
+                    "reason": auth_err[0].get("code") if isinstance(auth_err, tuple) and isinstance(auth_err[0], dict) and auth_err[0].get("code") else auth_err[0].get("error") if isinstance(auth_err, tuple) and isinstance(auth_err[0], dict) else "AUTH_ERROR",
+                    **auth_diag,
+                },
+                level="WARNING",
+            )
             return auth_err
+        if authed_user_id:
+            user_id = authed_user_id
+            _persist_account_diagnostic(
+                "subscription.status.authenticated",
+                {
+                    "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                    "uid_ref": compact_id(user_id),
+                    **auth_diag,
+                },
+            )
 
         dbg_stripe(f"🔍 Subscription status check for: {user_id}")
 
@@ -4456,11 +4824,49 @@ def create_app():
 
         try:
             status = check_user_has_active_subscription(user_id)
+            try:
+                from apple_iap import APPLE_IAP_ENABLED, get_subscription_status_for_user_context
+
+                if APPLE_IAP_ENABLED:
+                    status["appleIapContext"] = get_subscription_status_for_user_context(user_id)
+            except Exception as context_exc:
+                dbg_stripe(f"⚠️ Failed to build Apple IAP context: {context_exc}")
+                runtime_log(
+                    "subscription.status.apple_context.error",
+                    {
+                        "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                        "uid_ref": compact_id(user_id),
+                        "error": str(context_exc),
+                    },
+                    level="ERROR",
+                )
             dbg_stripe(f"✅ Status result: {status}")
             log_status_line(user_id, status)
+            _persist_account_diagnostic(
+                "subscription.status.ok",
+                {
+                    "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                    "uid_ref": compact_id(user_id),
+                    "provider": status.get("provider"),
+                    "has_subscription": status.get("has_subscription"),
+                    "status": status.get("status"),
+                    "tier": status.get("tier"),
+                    "ui_state": status.get("ui_state"),
+                    "sub_ref": compact_id(status.get("subscription_id"), 10, 4),
+                },
+            )
             return status, 200
         except Exception as e:
             dbg_stripe(f"❌ Status check error: {str(e)}")
+            _persist_account_diagnostic(
+                "subscription.status.error",
+                {
+                    "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                    "uid_ref": compact_id(user_id),
+                    "error": str(e),
+                },
+                level="ERROR",
+            )
             return {"error": str(e)}, 400
 
     @app.get("/subscription-details")
@@ -4498,312 +4904,430 @@ def create_app():
 
     @app.post("/apple-iap/verify")
     def verify_apple_iap():
-        """
-        Verify an Apple IAP transaction and store the subscription.
-        
-        Called by iOS client after StoreKit purchase or restore.
-        Returns the same shape as /subscription-status.
-        
-        Required fields:
-            - userId: Hashed user ID (for account lookup)
-            - signedTransaction: JWS from StoreKit
-            - productId: Apple product ID (e.g., pryv.pro)
-        
-        Optional fields:
-            - walletAddress: Raw ETH address for token minting (recommended)
-            - environment: "Sandbox" or "Production" (default: Production)
-            - appAccountToken: UUID for webhook resolution
-        
-        Notes:
-            - Google sign-in users can purchase if they don't have an active Stripe subscription
-            - If walletAddress is not provided, minting will be skipped (subscription still works)
-            - Users with active Stripe subscriptions cannot purchase via Apple IAP (prevents duplicates)
-        """
-        import os
         from apple_iap import (
             APPLE_IAP_ENABLED,
-            normalize_from_signed_transaction,
+            APPLE_ENV_DEFAULT,
             dbg_apple,
+            get_subscription_status_for_user_context,
+            normalize_from_signed_transaction,
+            replay_pending_apple_events,
+            subscription_update_from_entitlement,
         )
-        
+        from pinata import (
+            get_or_create_user_apple_app_account_token,
+            get_user_subscription,
+        )
+
         if not APPLE_IAP_ENABLED:
             dbg_apple("❌ Apple IAP is disabled")
             return {"error": "Apple IAP not enabled"}, 503
-        
+
         body = request.get_json(force=True) or {}
-        user_id = body.get("userId")
-        wallet_address = body.get("walletAddress")  # For minting
+        advisory_user_id = body.get("userId")
+        wallet_address = body.get("walletAddress")
         signed_tx = body.get("signedTransaction")
-        product_id = body.get("productId")
-        environment = body.get("environment") or "Production"
-        app_account_token = body.get("appAccountToken")
-        
-        dbg_apple(f"🍎 Verify request: user={user_id[:16] if user_id else None}..., "
-                  f"wallet={wallet_address}, product={product_id}, env={environment}")
-        
-        if not all([user_id, signed_tx, product_id]):
-            dbg_apple("❌ Missing required fields")
-            return {"error": "userId, signedTransaction, and productId are required"}, 400
-        
-        # Validate wallet address format if provided
+        product_id = body.get("productId") or ""
+        environment = body.get("environment") or APPLE_ENV_DEFAULT or "Production"
+        runtime_log(
+            "apple.verify.start",
+            {
+                "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                "advisory_uid_ref": compact_id(advisory_user_id),
+                "wallet_ref": compact_id(wallet_address, 8, 4),
+                "product": product_id,
+                "environment": environment,
+                "has_signed_tx": bool(signed_tx),
+            },
+        )
+
+        if not signed_tx:
+            runtime_log(
+                "apple.verify.reject",
+                {
+                    "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                    "reason": "MISSING_SIGNED_TRANSACTION",
+                },
+                level="WARNING",
+            )
+            return {"error": "signedTransaction is required"}, 400
+
+        normalized_advisory_user_id = _normalize_user_id(advisory_user_id) if advisory_user_id else None
+        authed_user_id, auth_err = _require_user_auth(
+            normalized_advisory_user_id,
+            expected_action="apple_iap_verify",
+        )
+        if auth_err is not None:
+            runtime_log(
+                "apple.verify.reject",
+                {
+                    "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                    "reason": auth_err[0].get("code") if isinstance(auth_err, tuple) and isinstance(auth_err[0], dict) and auth_err[0].get("code") else auth_err[0].get("error") if isinstance(auth_err, tuple) and isinstance(auth_err[0], dict) else "AUTH_ERROR",
+                    "advisory_uid_ref": compact_id(normalized_advisory_user_id),
+                },
+                level="WARNING",
+            )
+            return auth_err
+        user_id = authed_user_id
+
+        if normalized_advisory_user_id and normalized_advisory_user_id != user_id:
+            runtime_log(
+                "apple.verify.reject",
+                {
+                    "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                    "reason": "USER_MISMATCH",
+                    "advisory_uid_ref": compact_id(normalized_advisory_user_id),
+                    "uid_ref": compact_id(user_id),
+                },
+                level="WARNING",
+            )
+            return {"error": "Unauthorized"}, 403
+
         if wallet_address and not is_valid_eth_address(wallet_address):
             dbg_apple(f"❌ Invalid wallet address format: {wallet_address}")
+            runtime_log(
+                "apple.verify.reject",
+                {
+                    "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                    "reason": "INVALID_WALLET_ADDRESS",
+                    "wallet_ref": compact_id(wallet_address, 8, 4),
+                },
+                level="WARNING",
+            )
             return {"error": "Invalid walletAddress format. Must be 0x followed by 40 hex characters."}, 400
-        
-        # Check if user already has an active Stripe subscription
-        # If so, prevent Apple IAP purchase to avoid duplicate subscriptions
+
+        dbg_apple(
+            f"🍎 Verify request: user={user_id[:16] if user_id else None}..., "
+            f"product={product_id or '<verified>'}, env={environment}"
+        )
+
         try:
-            from pinata import get_user_subscription
             existing_subscription = get_user_subscription(user_id)
             if existing_subscription:
                 existing_provider = existing_subscription.get("provider") or "stripe"
                 existing_status = existing_subscription.get("status")
-                
-                # If user has active Stripe subscription, prevent Apple IAP purchase
                 if existing_provider == "stripe" and existing_status in ["active", "trialing"]:
-                    dbg_apple(f"⚠️ User already has active Stripe subscription (status: {existing_status})")
+                    dbg_apple(
+                        f"⚠️ User already has active Stripe subscription (status: {existing_status})"
+                    )
+                    runtime_log(
+                        "apple.verify.reject",
+                        {
+                            "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                            "reason": "ACTIVE_STRIPE_SUBSCRIPTION_EXISTS",
+                            "uid_ref": compact_id(user_id),
+                            "existing_provider": existing_provider,
+                            "existing_status": existing_status,
+                        },
+                        level="WARNING",
+                    )
                     return {
                         "error": "You already have an active subscription. Please cancel your existing Stripe subscription before purchasing through Apple.",
                         "existing_provider": "stripe",
                         "existing_status": existing_status,
-                    }, 409  # 409 Conflict
-                
-                # If user already has Apple subscription, allow update/restore
-                if existing_provider == "apple":
-                    dbg_apple(f"ℹ️ User already has Apple subscription, allowing update/restore")
-        except Exception as e:
-            dbg_apple(f"⚠️ Error checking existing subscription: {e}")
-            # Continue with verification if check fails (non-blocking)
-        
+                    }, 409
+        except Exception as exc:
+            dbg_apple(f"⚠️ Error checking existing subscription: {exc}")
+
         try:
-            # Normalize the signed transaction to an entitlement
+            stable_app_account_token = get_or_create_user_apple_app_account_token(user_id)
             entitlement = normalize_from_signed_transaction(
                 signed_tx,
                 product_id,
                 environment,
             )
-            
-            dbg_apple(f"✅ Entitlement: status={entitlement.status}, tier={entitlement.tier}, tx={entitlement.subscription_id}")
-            
-            # Save the subscription (include wallet_address for minting on renewals)
+            if entitlement.app_account_token and entitlement.app_account_token != stable_app_account_token:
+                runtime_log(
+                    "apple.verify.reject",
+                    {
+                        "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                        "reason": "APP_ACCOUNT_TOKEN_MISMATCH",
+                        "uid_ref": compact_id(user_id),
+                        "expected_token_ref": compact_id(stable_app_account_token, 10, 4),
+                        "received_token_ref": compact_id(entitlement.app_account_token, 10, 4),
+                    },
+                    level="WARNING",
+                )
+                return {
+                    "error": "Apple transaction appAccountToken mismatch. Refresh Apple IAP context and retry.",
+                    "expectedAppAccountToken": stable_app_account_token,
+                }, 409
+
             save_user_subscription(
                 user_id=user_id,
                 subscription_id=entitlement.subscription_id,
                 status=entitlement.status,
-                webhook_data={
-                    "current_period_start": entitlement.current_period_start_ms,
-                    "current_period_end": entitlement.current_period_end_ms,
-                    "environment": entitlement.environment,
-                    "recent_notification_type": "INITIAL_BUY",
-                    "last_signed_transaction": entitlement.raw_signed_transaction,
-                    "app_account_token": app_account_token,
-                    # "wallet_address": wallet_address,  # Rewards disabled
-                },
+                webhook_data=subscription_update_from_entitlement(
+                    entitlement,
+                    notification_type="CLIENT_CONFIRM",
+                ),
                 provider="apple",
                 original_transaction_id=entitlement.original_transaction_id,
                 tier=entitlement.tier,
                 plan_id=entitlement.product_id,
             )
-            
-            # Get the full subscription status
+            replayed_events = replay_pending_apple_events(
+                user_id=user_id,
+                original_transaction_id=entitlement.original_transaction_id,
+                app_account_token=stable_app_account_token,
+            )
+
             status = check_user_has_active_subscription(user_id)
-            
-            # Rewards disabled: minting block intentionally commented out.
-            # if entitlement.status == "active":
-            #     if wallet_address:
-            #         try:
-            #             tier = entitlement.tier
-            #             period_end_ms = entitlement.current_period_end_ms
-            #             dbg_apple(f"🎁 Triggering minting: tier={tier}, wallet={wallet_address}")
-            #             result = process_subscription_award(
-            #                 wallet_address=wallet_address,
-            #                 tier=tier,
-            #                 period_end=period_end_ms,
-            #                 subscription_id=entitlement.subscription_id,
-            #             )
-            #             dbg_apple(f"🎁 Minting result: {result}")
-            #         except Exception as e:
-            #             dbg_apple(f"⚠️ Minting failed (non-fatal): {e}")
-            #     else:
-            #         dbg_apple("⚠️ No walletAddress provided, skipping minting")
-            if entitlement.status == "active":
-                dbg_apple("ℹ️ Rewards disabled: skipping Apple minting flow")
-            
+            status["appleIapContext"] = get_subscription_status_for_user_context(user_id)
+            if replayed_events:
+                status["appleReplayCount"] = replayed_events
             dbg_apple(f"✅ Verification complete for {user_id[:16]}...")
+            runtime_log(
+                "apple.verify.ok",
+                {
+                    "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                    "uid_ref": compact_id(user_id),
+                    "provider": status.get("provider"),
+                    "status": status.get("status"),
+                    "tier": status.get("tier"),
+                    "sub_ref": compact_id(status.get("subscription_id"), 10, 4),
+                    "replayed_events": replayed_events,
+                },
+            )
             return status, 200
-            
-        except ValueError as e:
-            dbg_apple(f"❌ Verification failed: {e}")
-            return {"error": str(e)}, 400
-        except Exception as e:
-            dbg_apple(f"❌ Unexpected error: {e}")
-            return {"error": str(e)}, 500
+        except ValueError as exc:
+            dbg_apple(f"❌ Verification failed: {exc}")
+            runtime_log(
+                "apple.verify.error",
+                {
+                    "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                    "uid_ref": compact_id(user_id),
+                    "error": str(exc),
+                    "error_type": "ValueError",
+                },
+                level="ERROR",
+            )
+            return {"error": str(exc)}, 400
+        except Exception as exc:
+            dbg_apple(f"❌ Unexpected error: {exc}")
+            runtime_log(
+                "apple.verify.error",
+                {
+                    "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                    "uid_ref": compact_id(user_id),
+                    "error": str(exc),
+                    "error_type": exc.__class__.__name__,
+                },
+                level="ERROR",
+            )
+            return {"error": str(exc)}, 500
 
     @app.post("/apple-iap/notifications")
     def apple_iap_notifications():
-        """
-        Handle App Store Server Notifications v2 (ASSN).
-        
-        Apple sends notifications for subscription lifecycle events like
-        renewals, cancellations, billing retries, etc.
-        """
-        import os
         from apple_iap import (
             APPLE_IAP_ENABLED,
-            verify_notification_secret,
-            decode_notification_payload,
-            verify_jws_and_decode,
-            normalize_from_signed_transaction,
+            dbg_apple,
+            decode_signed_notification_components,
             fetch_latest_apple_entitlement,
             find_user_by_app_account_token,
             find_user_by_original_transaction_id,
-            is_renewal_notification,
-            dbg_apple,
+            notification_already_processed,
+            notification_to_entitlement,
+            subscription_update_from_entitlement,
         )
-        
+        from pinata import (
+            mark_apple_iap_event_processing_state,
+            save_apple_iap_event,
+        )
+
         if not APPLE_IAP_ENABLED:
             dbg_apple("❌ Apple IAP is disabled, ignoring notification")
-            return {"ok": True}, 200  # Return 200 so Apple doesn't retry
-        
-        # Verify the notification secret
-        provided_secret = request.headers.get("X-Apple-Notification-Secret", "")
-        if not verify_notification_secret(provided_secret):
-            dbg_apple("❌ Invalid notification secret")
-            return {"error": "Invalid notification secret"}, 401
-        
+            return {"ok": True}, 200
+
         body = request.get_json(force=True) or {}
         signed_payload = body.get("signedPayload")
-        
+        runtime_log(
+            "apple.notifications.start",
+            {
+                "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                "has_signed_payload": bool(signed_payload),
+            },
+        )
         if not signed_payload:
-            dbg_apple("❌ Missing signedPayload in notification")
             return {"error": "signedPayload is required"}, 400
-        
-        try:
-            # Decode the notification payload
-            notification = decode_notification_payload(signed_payload)
 
-            notification_type = notification.get("notificationType", "")
-            subtype = notification.get("subtype", "")
-            data = notification.get("data", {})
-            
-            dbg_apple(f"📬 Notification: type={notification_type}, subtype={subtype}")
-            
-            # Extract transaction info
-            signed_transaction_info = data.get("signedTransactionInfo")
-            app_account_token = data.get("appAccountToken")
-            
-            # Decode the transaction to get originalTransactionId
-            original_transaction_id = None
-            environment = data.get("environment", "Production")
-            
-            if signed_transaction_info:
-                try:
-                    tx_payload = verify_jws_and_decode(signed_transaction_info, allow_unsafe_fallback=False, environment=environment)
-                    original_transaction_id = tx_payload.get("originalTransactionId")
-                except Exception as e:
-                    dbg_apple(f"⚠️ Failed to decode transaction info: {e}")
-            
-            dbg_apple(f"📬 Transaction: original_id={original_transaction_id}, app_token={app_account_token}")
-            
-            # Resolve the user_id
+        try:
+            payload, transaction, renewal, detected_environment = decode_signed_notification_components(
+                signed_payload
+            )
+        except ValueError as exc:
+            dbg_apple(f"❌ Invalid Apple notification payload: {exc}")
+            runtime_log(
+                "apple.notifications.reject",
+                {
+                    "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                    "reason": "INVALID_PAYLOAD",
+                    "error": str(exc),
+                },
+                level="WARNING",
+            )
+            return {"error": str(exc)}, 400
+
+        data = getattr(payload, "data", None)
+        notification_uuid = str(getattr(payload, "notificationUUID", None) or "")
+        notification_type = str(
+            getattr(getattr(payload, "notificationType", None), "value", None)
+            or getattr(payload, "rawNotificationType", None)
+            or ""
+        )
+        subtype = str(
+            getattr(getattr(payload, "subtype", None), "value", None)
+            or getattr(payload, "rawSubtype", None)
+            or ""
+        )
+        signed_transaction_info = getattr(data, "signedTransactionInfo", None) if data else None
+        signed_renewal_info = getattr(data, "signedRenewalInfo", None) if data else None
+        original_transaction_id = (
+            getattr(transaction, "originalTransactionId", None)
+            or getattr(renewal, "originalTransactionId", None)
+            or ""
+        )
+        transaction_id = getattr(transaction, "transactionId", None) or ""
+        app_account_token = (
+            getattr(transaction, "appAccountToken", None)
+            or getattr(renewal, "appAccountToken", None)
+            or ""
+        )
+
+        if notification_uuid and notification_already_processed(notification_uuid):
+            runtime_log(
+                "apple.notifications.deduped",
+                {
+                    "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                    "notification_ref": compact_id(notification_uuid, 10, 4),
+                },
+            )
+            return {"ok": True, "deduped": True}, 200
+
+        event_record = save_apple_iap_event(
+            {
+                "notification_uuid": notification_uuid,
+                "notification_type": notification_type,
+                "subtype": subtype or None,
+                "event_source": "notification",
+                "processing_state": "received",
+                "environment": detected_environment,
+                "original_transaction_id": original_transaction_id or None,
+                "transaction_id": transaction_id or None,
+                "app_account_token": app_account_token or None,
+                "raw_jws": signed_payload,
+                "raw_signed_transaction_jws": signed_transaction_info,
+                "raw_signed_renewal_info_jws": signed_renewal_info,
+            }
+        )
+
+        try:
             user_id = None
-            
-            # Try app_account_token first
             if app_account_token:
                 user_id = find_user_by_app_account_token(app_account_token)
-                if user_id:
-                    dbg_apple(f"✅ Found user by app_account_token: {user_id[:16]}...")
-            
-            # Fallback to original_transaction_id
             if not user_id and original_transaction_id:
                 user_id = find_user_by_original_transaction_id(original_transaction_id)
-                if user_id:
-                    dbg_apple(f"✅ Found user by original_transaction_id: {user_id[:16]}...")
-            
+
             if not user_id:
-                dbg_apple(f"⚠️ Could not resolve user for notification: {notification_type}")
-                # Return 200 so Apple doesn't retry - we can't process without a user
-                return {"ok": True, "warning": "user not found"}, 200
-            
-            # Get wallet_address from stored subscription for minting
-            wallet_address = None
-            try:
-                stored_sub = get_user_subscription(user_id)
-                wallet_address = (stored_sub or {}).get("wallet_address")
-                dbg_apple(f"📋 Retrieved stored wallet_address: {wallet_address}")
-            except Exception as e:
-                dbg_apple(f"⚠️ Could not retrieve stored subscription: {e}")
-            
-            # Fetch the latest entitlement from Apple
-            entitlement = None
-            if original_transaction_id:
-                entitlement = fetch_latest_apple_entitlement(original_transaction_id, environment)
-            
-            if not entitlement and signed_transaction_info:
-                # Fall back to parsing the signed transaction from the notification
-                try:
-                    entitlement = normalize_from_signed_transaction(
-                        signed_transaction_info,
-                        product_id="",  # Will be extracted from payload
-                        environment=environment,
-                    )
-                except Exception as e:
-                    dbg_apple(f"⚠️ Failed to normalize transaction: {e}")
-            
-            if entitlement:
-                dbg_apple(f"📝 Saving updated entitlement: status={entitlement.status}, tier={entitlement.tier}")
-                
-                # Save the updated subscription (preserve wallet_address if we have it)
-                save_user_subscription(
-                    user_id=user_id,
-                    subscription_id=entitlement.subscription_id,
-                    status=entitlement.status,
-                    webhook_data={
-                        "current_period_start": entitlement.current_period_start_ms,
-                        "current_period_end": entitlement.current_period_end_ms,
-                        "environment": entitlement.environment,
-                        "recent_notification_type": notification_type,
-                        "last_signed_transaction": entitlement.raw_signed_transaction,
-                        "app_account_token": app_account_token,
-                        # "wallet_address": wallet_address,  # Rewards disabled
-                    },
-                    provider="apple",
-                    original_transaction_id=entitlement.original_transaction_id,
-                    tier=entitlement.tier,
-                    plan_id=entitlement.product_id,
+                mark_apple_iap_event_processing_state(
+                    event_record,
+                    processing_state="pending_user_resolution",
                 )
-                
-                # Rewards disabled: minting block intentionally commented out.
-                # if is_renewal_notification(notification_type) and entitlement.status == "active":
-                #     if wallet_address:
-                #         try:
-                #             dbg_apple(f"🎁 Triggering minting for {notification_type} to {wallet_address}")
-                #             result = process_subscription_award(
-                #                 wallet_address=wallet_address,
-                #                 tier=entitlement.tier,
-                #                 period_end=entitlement.current_period_end_ms,
-                #                 subscription_id=entitlement.subscription_id,
-                #             )
-                #             dbg_apple(f"🎁 Minting result: {result}")
-                #         except Exception as e:
-                #             dbg_apple(f"⚠️ Minting failed (non-fatal): {e}")
-                #     else:
-                #         dbg_apple("⚠️ No wallet_address stored for user, skipping minting")
-                if is_renewal_notification(notification_type) and entitlement.status == "active":
-                    dbg_apple("ℹ️ Rewards disabled: skipping Apple renewal minting flow")
-            else:
-                # Handle cancellation/expiration without entitlement
-                if notification_type in ["EXPIRED", "REVOKE", "REFUND"]:
-                    dbg_apple(f"🗑️ Handling {notification_type} - removing subscription")
-                    remove_user_subscription(user_id)
-            
-            dbg_apple(f"✅ Notification processed: {notification_type}")
+                runtime_log(
+                    "apple.notifications.pending_user_resolution",
+                    {
+                        "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                        "notification_type": notification_type,
+                        "notification_ref": compact_id(notification_uuid, 10, 4),
+                        "original_tx_ref": compact_id(original_transaction_id, 10, 4),
+                        "app_account_token_ref": compact_id(app_account_token, 10, 4),
+                    },
+                    level="WARNING",
+                )
+                return {"ok": True, "pending": True}, 200
+
+            entitlement = notification_to_entitlement(signed_payload)
+            if entitlement is None and original_transaction_id:
+                entitlement = fetch_latest_apple_entitlement(
+                    original_transaction_id,
+                    detected_environment,
+                )
+
+            if entitlement is None:
+                mark_apple_iap_event_processing_state(
+                    event_record,
+                    processing_state="pending_reconcile",
+                    user_id=user_id,
+                    error="Unable to derive subscription state from notification",
+                )
+                runtime_log(
+                    "apple.notifications.pending_reconcile",
+                    {
+                        "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                        "uid_ref": compact_id(user_id),
+                        "notification_type": notification_type,
+                        "notification_ref": compact_id(notification_uuid, 10, 4),
+                    },
+                    level="WARNING",
+                )
+                return {"ok": True, "pendingReconcile": True}, 200
+
+            save_user_subscription(
+                user_id=user_id,
+                subscription_id=entitlement.subscription_id,
+                status=entitlement.status,
+                webhook_data=subscription_update_from_entitlement(
+                    entitlement,
+                    notification_uuid=notification_uuid or None,
+                    notification_type=notification_type or None,
+                    raw_signed_notification=signed_payload,
+                ),
+                provider="apple",
+                original_transaction_id=entitlement.original_transaction_id,
+                tier=entitlement.tier,
+                plan_id=entitlement.product_id,
+            )
+            mark_apple_iap_event_processing_state(
+                event_record,
+                processing_state="processed",
+                user_id=user_id,
+            )
+            runtime_log(
+                "apple.notifications.ok",
+                {
+                    "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                    "uid_ref": compact_id(user_id),
+                    "notification_type": notification_type,
+                    "notification_ref": compact_id(notification_uuid, 10, 4),
+                    "sub_ref": compact_id(entitlement.subscription_id, 10, 4),
+                    "status": entitlement.status,
+                    "tier": entitlement.tier,
+                },
+            )
             return {"ok": True}, 200
-            
-        except Exception as e:
-            dbg_apple(f"❌ Notification processing failed: {e}")
-            # Return 200 anyway to prevent Apple from retrying
-            return {"ok": True, "error": str(e)}, 200
+        except Exception as exc:
+            dbg_apple(f"❌ Notification processing failed: {exc}")
+            runtime_log(
+                "apple.notifications.error",
+                {
+                    "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                    "notification_type": notification_type,
+                    "notification_ref": compact_id(notification_uuid, 10, 4),
+                    "original_tx_ref": compact_id(original_transaction_id, 10, 4),
+                    "app_account_token_ref": compact_id(app_account_token, 10, 4),
+                    "error": str(exc),
+                    "error_type": exc.__class__.__name__,
+                },
+                level="ERROR",
+            )
+            try:
+                mark_apple_iap_event_processing_state(
+                    event_record,
+                    processing_state="error",
+                    error=str(exc),
+                )
+            except Exception:
+                pass
+            return {"ok": True, "error": str(exc)}, 200
 
     @app.post("/stripe/create-checkout-session")
     def create_checkout_session():
@@ -5357,37 +5881,6 @@ def create_app():
                                     "wallet_stored": bool(wallet_address),
                                 },
                             )
-                            
-                            # Rewards disabled: minting block intentionally commented out.
-                            # if is_minting_configured():
-                            #     if wallet_address:
-                            #         try:
-                            #             tier = get_tier_from_subscription(subscription_details)
-                            #             period_end_seconds = subscription_details.get('current_period_end', 0)
-                            #             period_end_ms = period_end_seconds * 1000 if period_end_seconds else 0
-                            #             dbg_stripe(f"🎁 Minting to wallet: {wallet_address}")
-                            #             result = process_subscription_award(
-                            #                 wallet_address=wallet_address,
-                            #                 tier=tier,
-                            #                 period_end=period_end_ms,
-                            #                 subscription_id=subscription_id,
-                            #             )
-                            #             dbg_stripe("✅ Minting completed", result)
-                            #         except Exception as e:
-                            #             elog_on_pinata(
-                            #                 request.path,
-                            #                 {
-                            #                     'minting_error': str(e),
-                            #                     'user_id': user_id,
-                            #                     'wallet_address': wallet_address,
-                            #                     'subscription_id': subscription_id,
-                            #                 },
-                            #             )
-                            #             dbg_stripe("⚠️ Minting failed", str(e))
-                            #     else:
-                            #         dbg_stripe("⚠️ No wallet_address in metadata, skipping minting")
-                            # else:
-                            #     ...
                             dbg_stripe(
                                 "ℹ️ Rewards disabled: skipping Stripe minting flow",
                                 {
@@ -5671,34 +6164,6 @@ def create_app():
                                 "✅ Payment success updated in IPFS",
                                 {"user_id": user_id},
                             )
-                            
-                            # Rewards disabled: minting block intentionally commented out.
-                            # if is_minting_configured():
-                            #     if wallet_address:
-                            #         try:
-                            #             tier = get_tier_from_subscription(subscription_details)
-                            #             period_end_seconds = subscription_details.get('current_period_end', 0)
-                            #             period_end_ms = period_end_seconds * 1000 if period_end_seconds else 0
-                            #             dbg_stripe(f"🎁 Minting renewal to wallet: {wallet_address}")
-                            #             result = process_subscription_award(
-                            #                 wallet_address=wallet_address,
-                            #                 tier=tier,
-                            #                 period_end=period_end_ms,
-                            #                 subscription_id=subscription_id
-                            #             )
-                            #             dbg_stripe("✅ Minting completed", result)
-                            #         except Exception as e:
-                            #             elog_on_pinata(request.path, {
-                            #                 'minting_error': str(e),
-                            #                 'user_id': user_id,
-                            #                 'wallet_address': wallet_address,
-                            #                 'subscription_id': subscription_id
-                            #             })
-                            #             dbg_stripe("⚠️ Minting failed", str(e))
-                            #     else:
-                            #         dbg_stripe("⚠️ No wallet_address found for renewal, skipping minting")
-                            # else:
-                            #     ...
                             dbg_stripe(
                                 "ℹ️ Rewards disabled: skipping Stripe renewal minting flow",
                                 {

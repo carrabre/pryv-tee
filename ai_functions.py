@@ -1,4 +1,4 @@
-from typing import Iterable, Literal
+from typing import Iterable, Literal, Optional
 import json
 import os
 import time
@@ -22,11 +22,9 @@ from utils import (
 )
 
 TITLE_MODEL_ID: ModelId = "grok-4-1-fast-reasoning"  # Restricted set
-SUMMARY_MODEL_ID: ModelId = "gpt-5.2"  # Restricted set
+SUMMARY_MODEL_ID: ModelId = "gpt-5.4"  # Restricted set
 
-# Set up the engine, loads the NLP module (spaCy model by default)
-# and other PII recognizers
-analyzer = AnalyzerEngine()
+_analyzer: Optional[AnalyzerEngine] = None
 
 
 ai_httpx = SecureHTTPXClient(
@@ -34,6 +32,14 @@ ai_httpx = SecureHTTPXClient(
     verify=True,  # Always verify SSL certificates
     follow_redirects=False,  # Don't follow redirects automatically
 )
+
+
+def get_analyzer() -> AnalyzerEngine:
+    global _analyzer
+    if _analyzer is None:
+        # Defer Presidio initialization until a prompt actually needs PII analysis.
+        _analyzer = AnalyzerEngine()
+    return _analyzer
 
 
 def _grok_search_tools(tools: list[dict] | None) -> list[dict] | None:
@@ -228,7 +234,7 @@ def anonymize_prompt(prompt: str, entities: list[str] | None = None):
             # fmt: on
         ]
     
-    results = analyzer.analyze(
+    results = get_analyzer().analyze(
         text=prompt,
         entities=entities,
         language="en",
@@ -321,6 +327,137 @@ def get_gemini_metadata(request_id: str) -> dict | None:
         return item.get("data")
     except Exception:
         return None
+
+
+def _coerce_event_payload(event):
+    if event is None:
+        return None
+    if isinstance(event, dict):
+        return event
+    for attr in ("model_dump", "to_dict", "dict"):
+        method = getattr(event, attr, None)
+        if callable(method):
+            try:
+                payload = method()
+                if isinstance(payload, dict):
+                    return payload
+            except Exception:
+                pass
+    try:
+        payload = vars(event)
+        if isinstance(payload, dict):
+            return payload
+    except Exception:
+        pass
+    return None
+
+
+def _extract_event_text(event) -> str:
+    payload = _coerce_event_payload(event)
+    if not isinstance(payload, dict):
+        return ""
+
+    fragments: list[str] = []
+    text_keys = {"delta", "output_text", "text", "textDelta", "text_delta"}
+    ignored_scalar_keys = {
+        "type",
+        "id",
+        "role",
+        "name",
+        "status",
+        "model",
+        "object",
+        "finish_reason",
+        "stop_reason",
+    }
+
+    def visit(value, key=None):
+        if isinstance(value, str):
+            if key in text_keys:
+                fragments.append(value)
+            return
+        if isinstance(value, dict):
+            for child_key, child_value in value.items():
+                if isinstance(child_value, str) and child_key in ignored_scalar_keys:
+                    continue
+                visit(child_value, child_key)
+            return
+        if isinstance(value, list):
+            for item in value:
+                visit(item, key)
+
+    visit(payload)
+    return "".join(fragments)
+
+
+def _extract_responses_stream_final_text(stream) -> str:
+    for attr in ("get_final_text",):
+        method = getattr(stream, attr, None)
+        if callable(method):
+            try:
+                text = method()
+                if isinstance(text, str) and text.strip():
+                    return text
+            except Exception:
+                pass
+
+    for attr in ("get_final_response", "get_final_completion", "get_final_result"):
+        method = getattr(stream, attr, None)
+        if callable(method):
+            try:
+                response = method()
+                text = _extract_event_text(response)
+                if text.strip():
+                    return text
+            except Exception:
+                pass
+
+    response = getattr(stream, "final_response", None)
+    if response is not None:
+        text = _extract_event_text(response)
+        if text.strip():
+            return text
+
+    return ""
+
+
+def _extract_anthropic_final_text(stream) -> str:
+    for attr in ("get_final_text",):
+        method = getattr(stream, attr, None)
+        if callable(method):
+            try:
+                text = method()
+                if isinstance(text, str) and text.strip():
+                    return text
+            except Exception:
+                pass
+
+    final_message = None
+    method = getattr(stream, "get_final_message", None)
+    if callable(method):
+        try:
+            final_message = method()
+        except Exception:
+            final_message = None
+    if final_message is None:
+        final_message = getattr(stream, "final_message", None)
+
+    if isinstance(final_message, str) and final_message.strip():
+        return final_message
+
+    payload = _coerce_event_payload(final_message)
+    if not isinstance(payload, dict):
+        return ""
+
+    parts = payload.get("content") or []
+    if not isinstance(parts, list):
+        return ""
+
+    return "".join(
+        part.get("text", "")
+        for part in parts
+        if isinstance(part, dict) and isinstance(part.get("text"), str)
+    )
 
 
 def stream_ai_response(
@@ -618,11 +755,34 @@ def stream_ai_response(
             pass
 
         with ai.responses.stream(**stream_kwargs) as stream:
+            saw_text = False
+            fallback_text = ""
+            unhandled_event_types: set[str] = set()
             for event in stream:
                 # The Responses API emits semantic events. We accumulate text deltas.
                 evt_type = getattr(event, "type", None)
-                if evt_type in ("response.output_text.delta", "output_text.delta", "response.delta", "message.delta"):
-                    delta_text = getattr(event, "delta", "") or getattr(event, "output_text", "") or ""
+                if evt_type in ("response.error", "error"):
+                    # Bubble up errors gracefully by raising after loop ends
+                    raise RuntimeError(getattr(event, "error", "stream error"))
+
+                delta_text = ""
+                if evt_type in ("response.output_text.delta", "output_text.delta", "response.delta", "message.delta") or (
+                    isinstance(evt_type, str) and evt_type.endswith(".delta")
+                ):
+                    delta_text = (
+                        getattr(event, "delta", "")
+                        or getattr(event, "output_text", "")
+                        or _extract_event_text(event)
+                    )
+                else:
+                    candidate_text = _extract_event_text(event)
+                    if candidate_text and len(candidate_text) > len(fallback_text):
+                        fallback_text = candidate_text
+                    elif isinstance(evt_type, str):
+                        unhandled_event_types.add(evt_type)
+
+                if delta_text:
+                    saw_text = True
                     buffer += delta_text
 
                     if not ttft_logged and delta_text:
@@ -633,17 +793,38 @@ def stream_ai_response(
                     buffer, words = _maybe_flush_buffer(buffer)
                     if words:
                         yield words
-                elif evt_type in ("response.error", "error"):
-                    # Bubble up errors gracefully by raising after loop ends
-                    raise RuntimeError(getattr(event, "error", "stream error"))
-                elif evt_type in ("response.completed", "completed"):
-                    # Completion marker; we'll flush remaining buffer after loop
-                    pass
             # Ensure we read to completion for responses.stream
             try:
                 stream.until_done()
             except Exception:
                 pass
+
+            if not saw_text and not buffer:
+                final_text = _extract_responses_stream_final_text(stream)
+                if final_text and len(final_text) > len(fallback_text):
+                    fallback_text = final_text
+
+            if not saw_text and not buffer and fallback_text:
+                buffer += fallback_text
+                try:
+                    dbg(
+                        "responses_stream_final_text_fallback",
+                        {"provider": model["provider"], "model_id": model["id"], "chars": len(fallback_text)},
+                    )
+                except Exception:
+                    pass
+            elif not saw_text and unhandled_event_types:
+                try:
+                    dbg(
+                        "responses_stream_unhandled_events",
+                        {
+                            "provider": model["provider"],
+                            "model_id": model["id"],
+                            "event_types": sorted(unhandled_event_types),
+                        },
+                    )
+                except Exception:
+                    pass
     elif model["provider"] == "anthropic":
         # Build Anthropic content blocks
         content_blocks: list[dict] = []
@@ -720,8 +901,12 @@ def stream_ai_response(
             stream_kwargs["tools"] = tools_param
 
         with ai.messages.stream(**stream_kwargs) as stream:
+            saw_text = False
             # Stream textual deltas as they arrive
             for delta in stream.text_stream:
+                if not isinstance(delta, str) or not delta:
+                    continue
+                saw_text = True
                 buffer += delta
                 if not ttft_logged and delta:
                     ttft_ms = int((time.time() - stream_start_ts) * 1000)
@@ -730,6 +915,18 @@ def stream_ai_response(
                 buffer, words = _maybe_flush_buffer(buffer)
                 if words:
                     yield words
+
+            if not saw_text and not buffer:
+                fallback_text = _extract_anthropic_final_text(stream)
+                if fallback_text:
+                    buffer += fallback_text
+                    try:
+                        dbg(
+                            "anthropic_stream_final_text_fallback",
+                            {"model_id": model["id"], "chars": len(fallback_text)},
+                        )
+                    except Exception:
+                        pass
 
     elif model["provider"] == "google":
         # Google Gemini (REST) via SSE streaming with multimodal support
@@ -1270,10 +1467,32 @@ def stream_ai_response(
             pass
 
         with ai.responses.stream(**stream_kwargs) as stream:
+            saw_text = False
+            fallback_text = ""
+            unhandled_event_types: set[str] = set()
             for event in stream:
                 evt_type = getattr(event, "type", None)
-                if evt_type in ("response.output_text.delta", "output_text.delta", "response.delta", "message.delta"):
-                    delta_text = getattr(event, "delta", "") or getattr(event, "output_text", "") or ""
+                if evt_type in ("response.error", "error"):
+                    raise RuntimeError(getattr(event, "error", "xAI Responses stream error"))
+
+                delta_text = ""
+                if evt_type in ("response.output_text.delta", "output_text.delta", "response.delta", "message.delta") or (
+                    isinstance(evt_type, str) and evt_type.endswith(".delta")
+                ):
+                    delta_text = (
+                        getattr(event, "delta", "")
+                        or getattr(event, "output_text", "")
+                        or _extract_event_text(event)
+                    )
+                else:
+                    candidate_text = _extract_event_text(event)
+                    if candidate_text and len(candidate_text) > len(fallback_text):
+                        fallback_text = candidate_text
+                    elif isinstance(evt_type, str):
+                        unhandled_event_types.add(evt_type)
+
+                if delta_text:
+                    saw_text = True
                     buffer += delta_text
 
                     if not ttft_logged and delta_text:
@@ -1284,14 +1503,37 @@ def stream_ai_response(
                     buffer, words = _maybe_flush_buffer(buffer)
                     if words:
                         yield words
-                elif evt_type in ("response.error", "error"):
-                    raise RuntimeError(getattr(event, "error", "xAI Responses stream error"))
-                elif evt_type in ("response.completed", "completed"):
-                    pass
             try:
                 stream.until_done()
             except Exception:
                 pass
+
+            if not saw_text and not buffer:
+                final_text = _extract_responses_stream_final_text(stream)
+                if final_text and len(final_text) > len(fallback_text):
+                    fallback_text = final_text
+
+            if not saw_text and not buffer and fallback_text:
+                buffer += fallback_text
+                try:
+                    dbg(
+                        "responses_stream_final_text_fallback",
+                        {"provider": model["provider"], "model_id": model["id"], "chars": len(fallback_text)},
+                    )
+                except Exception:
+                    pass
+            elif not saw_text and unhandled_event_types:
+                try:
+                    dbg(
+                        "responses_stream_unhandled_events",
+                        {
+                            "provider": model["provider"],
+                            "model_id": model["id"],
+                            "event_types": sorted(unhandled_event_types),
+                        },
+                    )
+                except Exception:
+                    pass
 
     # Consume last of buffer
     buffer, words = _maybe_flush_buffer(buffer, force=True)

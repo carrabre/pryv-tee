@@ -1,0 +1,16 @@
+[Unit]
+Description=Pryv Nitro KMS vsock proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/pryv/nitro.env
+ExecStart=/bin/sh -lc '"${VSOCK_PROXY_BIN}" "${KMS_PROXY_PORT}" "kms.${AWS_REGION}.amazonaws.com" 443'
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -223,7 +223,7 @@ Your implementation also supports web search for:
 
 ### OpenAI
 - Uses Responses API tools parameter
-- Enabled for `gpt-5.2`
+- Enabled for `gpt-5.4` and `gpt-5.4-pro`
 
 ## Testing
 

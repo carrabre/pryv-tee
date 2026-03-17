@@ -48,12 +48,16 @@ ChatHistory = list[ChatHistoryItem]
 UserTier = Literal["free", "basic", "pro"]
 
 
-class User(TypedDict):
+class UserRequiredFields(TypedDict):
     tier: UserTier
     usd_spent_in_period: float
     period_begin_time: int
     spent_on_model: dict[ModelId, float]
     requests_by_model: dict[ModelId, int]
+
+
+class User(UserRequiredFields, total=False):
+    apple_app_account_token: str
 
 ###############################################################################
 # region Public API Key + Billing Structures
