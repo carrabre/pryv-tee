@@ -6,6 +6,7 @@ This is the curated docs index for the current codebase. Legacy Marlin, minting,
 
 - `docs/root/README.md`: backend overview, architecture, auth, billing, jobs, deployment, and security caveats.
 - `docs/NITRO_DEPLOYMENT.md`: direct AWS Nitro Enclaves deployment from scratch and repeat deploys.
+- `deployment/nitro/README.md`: operator-focused AWS Nitro deployment README tied to the actual deployment assets and scripts.
 - `docs/PRYV_TEE_API.md`: route-level API reference for the current server surface.
 - `docs/PUBLIC_API_README.md`: public API keys, prepaid credits, and OpenAI-compatible endpoints.
 
