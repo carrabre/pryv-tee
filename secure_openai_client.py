@@ -5,8 +5,74 @@ based on network-hardening-playbook.md recommendations
 
 from openai import OpenAI
 import httpx
+import os
 import time
 from typing import Iterable
+from urllib.parse import urlparse
+
+
+_PROXY_CONFIG_LOGGED: set[str] = set()
+
+
+def _sanitize_proxy_url(proxy_url: str) -> str:
+    try:
+        parsed = urlparse(proxy_url)
+        host = parsed.hostname or "unknown"
+        port = parsed.port
+        scheme = parsed.scheme or "http"
+        if port is not None:
+            return f"{scheme}://{host}:{port}"
+        return f"{scheme}://{host}"
+    except Exception:
+        return "[invalid-proxy-url]"
+
+
+def resolve_proxy_url_from_env() -> tuple[str | None, str | None]:
+    """
+    Resolve the outbound proxy URL from explicit env vars first.
+
+    In Nitro, blank proxy env vars are effectively a misconfiguration because
+    the enclave cannot reach the internet directly. Fall back to the parent
+    CONNECT proxy when Nitro mode is enabled.
+    """
+    candidates = (
+        ("HTTPS_PROXY", os.environ.get("HTTPS_PROXY")),
+        ("https_proxy", os.environ.get("https_proxy")),
+        ("HTTP_PROXY", os.environ.get("HTTP_PROXY")),
+        ("http_proxy", os.environ.get("http_proxy")),
+    )
+    for key, raw_value in candidates:
+        value = str(raw_value or "").strip()
+        if value:
+            return value, f"env:{key}"
+
+    if os.environ.get("NITRO_ENCLAVE_MODE") == "1":
+        port = str(os.environ.get("PARENT_EGRESS_PROXY_PORT", "3128")).strip() or "3128"
+        return f"http://127.0.0.1:{port}", "nitro-default"
+
+    return None, None
+
+
+def _maybe_log_proxy_resolution(proxy_url: str | None, source: str | None) -> None:
+    if os.environ.get("ENABLE_RUNTIME_DIAGNOSTIC_LOGS", "1") != "1":
+        return
+    log_key = f"{source}:{proxy_url}"
+    if log_key in _PROXY_CONFIG_LOGGED:
+        return
+    _PROXY_CONFIG_LOGGED.add(log_key)
+    if proxy_url:
+        print(
+            "[secure-httpx] outbound proxy configured",
+            {"source": source or "unknown", "proxy": _sanitize_proxy_url(proxy_url)},
+        )
+    elif os.environ.get("NITRO_ENCLAVE_MODE") == "1":
+        print(
+            "[secure-httpx] outbound proxy missing in Nitro mode",
+            {
+                "http_proxy_present": bool(str(os.environ.get("HTTP_PROXY") or "").strip()),
+                "https_proxy_present": bool(str(os.environ.get("HTTPS_PROXY") or "").strip()),
+            },
+        )
 
 
 class SecureHTTPXClient(httpx.Client):
@@ -34,8 +100,15 @@ class SecureHTTPXClient(httpx.Client):
 
         # Prefer HTTP/1.1 by default; many third-party APIs have flaky HTTP/2
         kwargs.setdefault("http2", False)
+        kwargs.setdefault("trust_env", True)
         # Sane connection pooling limits by default
         kwargs.setdefault("limits", httpx.Limits(max_connections=100, max_keepalive_connections=20))
+
+        if not kwargs.get("proxies"):
+            proxy_url, proxy_source = resolve_proxy_url_from_env()
+            if proxy_url:
+                kwargs["proxies"] = proxy_url
+            _maybe_log_proxy_resolution(proxy_url, proxy_source)
 
         # Retry configuration
         self._retries = max(0, int(retries))

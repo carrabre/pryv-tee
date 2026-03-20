@@ -92,6 +92,32 @@ class CreditLedgerEntry(TypedDict):
     request_id: str | None
     key_id: str | None
     model_id: ModelId | None
+    payment_method: str | None
+    payment_reference: str | None
+    payment_challenge_id: str | None
+    payment_payer_source: str | None
+
+
+DirectPaidUsageKind = Literal["chat", "preview"]
+
+
+class DirectPaidUsageEvent(TypedDict):
+    id: str
+    principal_id: str
+    kind: DirectPaidUsageKind
+    route: str
+    amount_microusd: int
+    timestamp_ms: int
+    request_id: str | None
+    model_id: ModelId | None
+    payment_method: str | None
+    payment_reference: str | None
+    payment_challenge_id: str | None
+    payment_payer_source: str | None
+    prompt_tokens: int | None
+    completion_tokens: int | None
+    total_tokens: int | None
+    metadata: dict
 
 
 class ApiKey(TypedDict):
@@ -103,6 +129,7 @@ class ApiKey(TypedDict):
     name: str
     created_at: int
     last_used_at: int | None
+    expires_at: int | None
     rate_limit_rpm: int
     rate_limit_tpm: int
     daily_spend_limit_usd: float | None

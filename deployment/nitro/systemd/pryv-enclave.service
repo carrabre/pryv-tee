@@ -8,6 +8,7 @@ Requires=docker.service nitro-enclaves-allocator.service pryv-kms-proxy.service
 Type=oneshot
 RemainAfterExit=yes
 EnvironmentFile=/etc/pryv/nitro.env
+EnvironmentFile=-/etc/pryv/local-dotenv.env
 ExecStart=/opt/pryv/current/scripts/nitro/run_enclave.sh
 ExecStop=/opt/pryv/current/scripts/nitro/terminate_enclave.sh
 TimeoutStartSec=1200

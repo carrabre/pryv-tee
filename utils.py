@@ -1253,11 +1253,20 @@ def build_presidio_analyzer():
     Initialize Presidio analyzer with spaCy NLP engine and custom recognizers.
     Returns a configured AnalyzerEngine instance with enhanced PII detection.
     """
-    from presidio_analyzer import AnalyzerEngine
+    from presidio_analyzer import AnalyzerEngine, RecognizerRegistry
     from presidio_analyzer.nlp_engine import SpacyNlpEngine
     
-    nlp_engine = SpacyNlpEngine(models={"en": detect_spacy_model_name()})
-    analyzer = AnalyzerEngine(nlp_engine=nlp_engine, supported_languages=["en"])
+    nlp_engine = SpacyNlpEngine(
+        models=[{"lang_code": "en", "model_name": detect_spacy_model_name()}]
+    )
+    nlp_engine.load()
+    registry = RecognizerRegistry()
+    registry.load_predefined_recognizers(languages=["en"], nlp_engine=nlp_engine)
+    analyzer = AnalyzerEngine(
+        registry=registry,
+        nlp_engine=nlp_engine,
+        supported_languages=["en"],
+    )
     
     # Add custom pattern recognizers for aggressive detection
     try:
@@ -1490,10 +1499,19 @@ def redact_pdf_base64(
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")
         # Use standard Presidio analyzer without aggressive custom recognizers for PDF
         # (Custom recognizers are too aggressive for PDF text extraction)
-        from presidio_analyzer import AnalyzerEngine
+        from presidio_analyzer import AnalyzerEngine, RecognizerRegistry
         from presidio_analyzer.nlp_engine import SpacyNlpEngine
-        nlp_engine = SpacyNlpEngine(models={"en": detect_spacy_model_name()})
-        analyzer = AnalyzerEngine(nlp_engine=nlp_engine, supported_languages=["en"])
+        nlp_engine = SpacyNlpEngine(
+            models=[{"lang_code": "en", "model_name": detect_spacy_model_name()}]
+        )
+        nlp_engine.load()
+        registry = RecognizerRegistry()
+        registry.load_predefined_recognizers(languages=["en"], nlp_engine=nlp_engine)
+        analyzer = AnalyzerEngine(
+            registry=registry,
+            nlp_engine=nlp_engine,
+            supported_languages=["en"],
+        )
         
         page_count = min(len(doc), max_pages)
         total_matches = 0

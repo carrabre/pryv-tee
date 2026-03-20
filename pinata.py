@@ -17,6 +17,7 @@ from data_structures import (
     Chat,
     ChatHistory,
     CreditLedgerEntry,
+    DirectPaidUsageEvent,
     User,
     validate_chat_id,
     validate_microusd,
@@ -94,6 +95,7 @@ _chat_history_cache = TTLCache(ttl_seconds=5, max_size=100)
 _api_account_cache = TTLCache(ttl_seconds=5, max_size=500)
 _api_ledger_cache = TTLCache(ttl_seconds=5, max_size=500)
 _api_keys_cache = TTLCache(ttl_seconds=10, max_size=500)
+_mpp_usage_cache = TTLCache(ttl_seconds=5, max_size=500)
 _prompt_job_cache = TTLCache(ttl_seconds=3, max_size=1000)
 _chat_file_cache = TTLCache(ttl_seconds=15, max_size=1000)
 _chat_payload_cache = TTLCache(ttl_seconds=30, max_size=1000)
@@ -102,6 +104,7 @@ _cid_json_cache = TTLCache(ttl_seconds=30, max_size=3000)
 _chat_inflight_events: dict[str, threading.Event] = {}
 _chat_inflight_lock = threading.Lock()
 _chat_history_write_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
+_mpp_usage_write_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
 
 MAX_PINNED_CHATS = 5
 
@@ -630,6 +633,136 @@ def save_api_ledger(entries: list[CreditLedgerEntry], user_id: str, year_month: 
     return result
 
 
+def get_direct_paid_usage_file(principal_id: str, year_month: str, bypass_cache: bool = False):
+    validate_user_id(principal_id)
+    principal_id = _normalize_user_hash(principal_id)
+
+    cache_key = f"mpp_usage:{principal_id}:{year_month}"
+    if not bypass_cache:
+        cached = _mpp_usage_cache.get(cache_key)
+        if cached is not None:
+            return cached if cached != "__NONE__" else None
+
+    if not current_app.config.get("PNT_API_BILLING_GROUP_ID"):
+        if not ensure_public_api_groups_initialized():
+            return None
+
+    res = pinata_httpx.get(
+        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+        params={
+            "group": current_app.config["PNT_API_BILLING_GROUP_ID"],
+            "keyvalues[principal_id]": principal_id,
+            "keyvalues[type]": "mpp_usage",
+            "keyvalues[ym]": year_month,
+            "order": "DESC",
+        },
+    )
+    files, error = safe_pinata_response(res, f"get_direct_paid_usage_file({principal_id},{year_month})")
+    if error:
+        return None
+
+    if len(files) == 0:
+        _mpp_usage_cache.set(cache_key, "__NONE__")
+        return None
+
+    file = files[0]
+    _mpp_usage_cache.set(cache_key, file)
+    return file
+
+
+def get_direct_paid_usage_events(principal_id: str, year_month: str) -> tuple[list[DirectPaidUsageEvent], str | None]:
+    validate_user_id(principal_id)
+    principal_id = _normalize_user_hash(principal_id)
+
+    f = get_direct_paid_usage_file(principal_id, year_month)
+    if f is None:
+        return ([], None)
+    entries = get_json_from_cid(f["cid"])
+    if not isinstance(entries, list):
+        entries = []
+    return (entries, f.get("id"))
+
+
+def save_direct_paid_usage_events(
+    entries: list[DirectPaidUsageEvent],
+    principal_id: str,
+    year_month: str,
+    old_file_id: str | None = None,
+):
+    validate_user_id(principal_id)
+    principal_id = _normalize_user_hash(principal_id)
+
+    if not current_app.config.get("PNT_API_BILLING_GROUP_ID"):
+        if not ensure_public_api_groups_initialized():
+            raise RuntimeError("Pinata public API groups not configured")
+
+    name = f"mpp-usage-{year_month}.json"
+    result = replace_json(
+        json_data=entries,
+        form_data={
+            "network": PNT_NETWORK,
+            "group_id": current_app.config["PNT_API_BILLING_GROUP_ID"],
+            "keyvalues": json.dumps({"principal_id": principal_id, "type": "mpp_usage", "ym": year_month}),
+            "name": name,
+        },
+        old_file_id=old_file_id,
+    )
+    _mpp_usage_cache.invalidate(f"mpp_usage:{principal_id}:{year_month}")
+    return result
+
+
+def append_direct_paid_usage_event(
+    *,
+    principal_id: str,
+    kind: str,
+    route: str,
+    amount_microusd: int,
+    request_id: str | None = None,
+    model_id: str | None = None,
+    payment_method: str | None = None,
+    payment_reference: str | None = None,
+    payment_challenge_id: str | None = None,
+    payment_payer_source: str | None = None,
+    prompt_tokens: int | None = None,
+    completion_tokens: int | None = None,
+    total_tokens: int | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> DirectPaidUsageEvent:
+    validate_user_id(principal_id)
+    if not isinstance(amount_microusd, int):
+        raise ValueError("amount_microusd must be int")
+
+    principal_id = _normalize_user_hash(principal_id)
+    ts = now()
+    ym = _utc_year_month(ts)
+
+    lock = _mpp_usage_write_locks[principal_id]
+    with lock:
+        entries, file_id = get_direct_paid_usage_events(principal_id, ym)
+        event: DirectPaidUsageEvent = {
+            "id": generate_uuid(),
+            "principal_id": principal_id,
+            "kind": kind,  # type: ignore[assignment]
+            "route": route,
+            "amount_microusd": int(amount_microusd),
+            "timestamp_ms": ts,
+            "request_id": request_id,
+            "model_id": model_id,
+            "payment_method": payment_method,
+            "payment_reference": payment_reference,
+            "payment_challenge_id": payment_challenge_id,
+            "payment_payer_source": payment_payer_source,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+            "metadata": metadata or {},
+        }
+        entries.append(event)
+        save_direct_paid_usage_events(entries, principal_id, ym, file_id)
+        _mpp_usage_cache.invalidate(f"mpp_usage:{principal_id}:{ym}")
+        return event
+
+
 def apply_api_balance_delta(
     *,
     user_id: str,
@@ -640,6 +773,10 @@ def apply_api_balance_delta(
     model_id: str | None = None,
     stripe_event_id: str | None = None,
     stripe_payment_intent: str | None = None,
+    payment_method: str | None = None,
+    payment_reference: str | None = None,
+    payment_challenge_id: str | None = None,
+    payment_payer_source: str | None = None,
 ) -> tuple[ApiAccount, CreditLedgerEntry]:
     """
     Apply a balance delta (credit/debit) and append a ledger entry.
@@ -689,6 +826,10 @@ def apply_api_balance_delta(
             "request_id": request_id,
             "key_id": key_id,
             "model_id": model_id,  # type: ignore[assignment]
+            "payment_method": payment_method,
+            "payment_reference": payment_reference,
+            "payment_challenge_id": payment_challenge_id,
+            "payment_payer_source": payment_payer_source,
         }
 
         entries.append(entry)

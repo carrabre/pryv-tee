@@ -5,7 +5,6 @@ import argparse
 import contextlib
 import logging
 import os
-import selectors
 import socket
 import threading
 from typing import Callable
@@ -125,10 +124,12 @@ def _proxy_connection(
     upstream_factory: Callable[[], socket.socket],
 ) -> None:
     with contextlib.closing(client_socket):
-        upstream_socket = upstream_factory()
+        try:
+            upstream_socket = upstream_factory()
+        except OSError as exc:
+            LOGGER.warning("Failed to connect upstream: %s", exc)
+            return
         with contextlib.closing(upstream_socket):
-            upstream_socket.setblocking(False)
-            client_socket.setblocking(False)
             _pump_bidirectional(client_socket, upstream_socket)
 
 
@@ -139,25 +140,30 @@ def _open_vsock(*, vsock_cid: int, vsock_port: int) -> socket.socket:
 
 
 def _pump_bidirectional(left: socket.socket, right: socket.socket) -> None:
-    selector = selectors.DefaultSelector()
-    selector.register(left, selectors.EVENT_READ, right)
-    selector.register(right, selectors.EVENT_READ, left)
+    stop_event = threading.Event()
+    threads = [
+        threading.Thread(target=_pipe_socket, args=(left, right, stop_event), daemon=True),
+        threading.Thread(target=_pipe_socket, args=(right, left, stop_event), daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
 
+
+def _pipe_socket(source: socket.socket, target: socket.socket, stop_event: threading.Event) -> None:
     try:
-        while True:
-            ready = selector.select(timeout=30)
-            if not ready:
-                continue
-
-            for key, _mask in ready:
-                source = key.fileobj
-                target = key.data
-                data = source.recv(65536)
-                if not data:
-                    return
-                target.sendall(data)
+        while not stop_event.is_set():
+            data = source.recv(65536)
+            if not data:
+                break
+            target.sendall(data)
+    except OSError as exc:
+        LOGGER.debug("Proxy pipe stopped: %s", exc)
     finally:
-        selector.close()
+        stop_event.set()
+        with contextlib.suppress(OSError):
+            target.shutdown(socket.SHUT_WR)
 
 
 if __name__ == "__main__":
