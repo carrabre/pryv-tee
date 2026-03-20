@@ -417,6 +417,9 @@ cd mpp-gateway
 MPP_SMOKE_URL="https://<domain>/mpp/v1/chat/completions" \
 MPP_TEMPO_RPC_URL="<rpc-url>" \
 MPP_SMOKE_PRIVATE_KEY="<payer-private-key>" \
+MPP_SMOKE_PII_ENTITIES="EMAIL_ADDRESS,US_SSN" \
+MPP_SMOKE_SKIP_PII_REDACTION='{"image":true}' \
+MPP_SMOKE_PII_CONFIG='{"pdf":{"maxPages":2}}' \
 node scripts/session-smoke.mjs
 ```
 
@@ -427,6 +430,7 @@ What the smoke script does:
 - prints message chunks
 - records receipts
 - closes the channel cleanly
+- accepts `MPP_SMOKE_PII_ENTITIES`, `MPP_SMOKE_SKIP_PII_REDACTION`, and `MPP_SMOKE_PII_CONFIG` so you can test granular MPP redaction without editing the script
 
 ### 5. Integrate chat in your own Node client
 
@@ -453,6 +457,9 @@ const stream = await session.sse('https://<domain>/mpp/v1/chat/completions', {
     model: 'gpt-5.4',
     messages: [{ role: 'user', content: 'Reply with OK.' }],
     stream: true,
+    piiEntities: ['EMAIL_ADDRESS', 'US_SSN'],
+    skipPiiRedaction: { image: true },
+    piiConfig: { pdf: { maxPages: 2 } },
   }),
 })
 
@@ -462,6 +469,14 @@ for await (const chunk of stream) {
 
 await session.close()
 ```
+
+MPP chat accepts the same redaction controls as the regular Pryv chat surface:
+
+- `piiEntities` / `pii_entities` selects exactly which entity types are redacted
+- `skipPiiRedaction` / `skip_pii_redaction` supports full or per-modality bypass
+- `piiConfig` / `pii_config` tunes PDF/image/preview behavior
+
+If you omit `piiEntities`, the server falls back to its default entity list.
 
 ### 6. Use one-shot paid routes
 
