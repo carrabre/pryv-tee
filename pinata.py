@@ -406,9 +406,17 @@ def setup_pinata():
                 create_res = pinata_httpx.post(
                     f"{PNT_BASE_URL}/groups/{PNT_NETWORK}", json={"name": group_name}
                 )
-                if create_res.status_code == 200:
+                if 200 <= create_res.status_code < 300:
                     dbg(f"Created a new group on IPFS: {group_name}")
                     group_id = create_res.json()["data"]["id"]
+                else:
+                    dbg(
+                        "Failed to create Pinata group",
+                        {
+                            "group_name": group_name,
+                            "status_code": create_res.status_code,
+                        },
+                    )
 
             # Save group IDs in global variables
             if group_id is None:
@@ -420,9 +428,23 @@ def setup_pinata():
         dbg("Server will continue with limited Pinata functionality.")
 
 
-def ensure_pinata_groups_initialized() -> bool:
+def _ensure_groups_initialized(required: list[str], label: str) -> bool:
     try:
-        required = [
+        missing = [k for k in required if not current_app.config.get(k)]
+        if not missing:
+            return True
+        dbg(f"{label} groups missing: {missing}; attempting setup")
+        setup_pinata()
+        missing_after = [k for k in required if not current_app.config.get(k)]
+        return len(missing_after) == 0
+    except Exception as e:
+        dbg(f"{label} group initialization failed", e)
+        return False
+
+
+def ensure_pinata_groups_initialized() -> bool:
+    return _ensure_groups_initialized(
+        [
             "PNT_CHATS_GROUP_ID",
             "PNT_CHAT_HISTORIES_GROUP_ID",
             "PNT_PROMPT_JOBS_GROUP_ID",
@@ -430,17 +452,9 @@ def ensure_pinata_groups_initialized() -> bool:
             "PNT_APPLE_IAP_EVENTS_GROUP_ID",
             "PNT_USERS",
             "PNT_ERROR_LOGS",
-        ]
-        missing = [k for k in required if not current_app.config.get(k)]
-        if not missing:
-            return True
-        dbg(f"Pinata groups missing: {missing}; attempting setup")
-        setup_pinata()
-        missing_after = [k for k in required if not current_app.config.get(k)]
-        return len(missing_after) == 0
-    except Exception as e:
-        dbg("ensure_pinata_groups_initialized failed", e)
-        return False
+        ],
+        "Pinata",
+    )
 
 
 def ensure_public_api_groups_initialized() -> bool:
@@ -449,22 +463,22 @@ def ensure_public_api_groups_initialized() -> bool:
     This is separate from ensure_pinata_groups_initialized() so the existing UI
     endpoints don't hard-fail if billing groups are not configured yet.
     """
-    try:
-        required = [
+    return _ensure_groups_initialized(
+        [
             "PNT_API_KEYS_GROUP_ID",
             "PNT_API_BILLING_GROUP_ID",
             "PNT_API_KEY_USAGE_GROUP_ID",
-        ]
-        missing = [k for k in required if not current_app.config.get(k)]
-        if not missing:
-            return True
-        dbg(f"Public API Pinata groups missing: {missing}; attempting setup")
-        setup_pinata()
-        missing_after = [k for k in required if not current_app.config.get(k)]
-        return len(missing_after) == 0
-    except Exception as e:
-        dbg("ensure_public_api_groups_initialized failed", e)
-        return False
+        ],
+        "Public API",
+    )
+
+
+def ensure_public_api_key_groups_initialized() -> bool:
+    return _ensure_groups_initialized(["PNT_API_KEYS_GROUP_ID"], "Public API key")
+
+
+def ensure_public_api_billing_groups_initialized() -> bool:
+    return _ensure_groups_initialized(["PNT_API_BILLING_GROUP_ID"], "Public API billing")
 
 
 # ============================================================================
@@ -492,7 +506,7 @@ def get_api_account_file(user_id: str, bypass_cache: bool = False):
             return cached if cached != "__NONE__" else None
 
     if not current_app.config.get("PNT_API_BILLING_GROUP_ID"):
-        if not ensure_public_api_groups_initialized():
+        if not ensure_public_api_billing_groups_initialized():
             return None
 
     res = pinata_httpx.get(
@@ -543,7 +557,7 @@ def save_api_account(account: ApiAccount, user_id: str, old_file_id: str | None 
     validate_microusd(account.get("balance_microusd", 0))  # type: ignore[arg-type]
 
     if not current_app.config.get("PNT_API_BILLING_GROUP_ID"):
-        if not ensure_public_api_groups_initialized():
+        if not ensure_public_api_billing_groups_initialized():
             raise RuntimeError("Pinata public API groups not configured")
 
     result = replace_json(
@@ -571,7 +585,7 @@ def get_api_ledger_file(user_id: str, year_month: str, bypass_cache: bool = Fals
             return cached if cached != "__NONE__" else None
 
     if not current_app.config.get("PNT_API_BILLING_GROUP_ID"):
-        if not ensure_public_api_groups_initialized():
+        if not ensure_public_api_billing_groups_initialized():
             return None
 
     res = pinata_httpx.get(
@@ -615,7 +629,7 @@ def save_api_ledger(entries: list[CreditLedgerEntry], user_id: str, year_month: 
     user_id = _normalize_user_hash(user_id)
 
     if not current_app.config.get("PNT_API_BILLING_GROUP_ID"):
-        if not ensure_public_api_groups_initialized():
+        if not ensure_public_api_billing_groups_initialized():
             raise RuntimeError("Pinata public API groups not configured")
 
     name = f"api-ledger-{year_month}.json"
@@ -644,7 +658,7 @@ def get_direct_paid_usage_file(principal_id: str, year_month: str, bypass_cache:
             return cached if cached != "__NONE__" else None
 
     if not current_app.config.get("PNT_API_BILLING_GROUP_ID"):
-        if not ensure_public_api_groups_initialized():
+        if not ensure_public_api_billing_groups_initialized():
             return None
 
     res = pinata_httpx.get(
@@ -693,7 +707,7 @@ def save_direct_paid_usage_events(
     principal_id = _normalize_user_hash(principal_id)
 
     if not current_app.config.get("PNT_API_BILLING_GROUP_ID"):
-        if not ensure_public_api_groups_initialized():
+        if not ensure_public_api_billing_groups_initialized():
             raise RuntimeError("Pinata public API groups not configured")
 
     name = f"mpp-usage-{year_month}.json"
@@ -858,7 +872,7 @@ def get_api_key_file_by_index_hash(key_index_hash: str, bypass_cache: bool = Fal
             return cached if cached != "__NONE__" else None
 
     if not current_app.config.get("PNT_API_KEYS_GROUP_ID"):
-        if not ensure_public_api_groups_initialized():
+        if not ensure_public_api_key_groups_initialized():
             return None
 
     res = pinata_httpx.get(
@@ -900,7 +914,7 @@ def save_api_key(api_key: ApiKey, old_file_id: str | None = None):
     user_id = _normalize_user_hash(user_id)
 
     if not current_app.config.get("PNT_API_KEYS_GROUP_ID"):
-        if not ensure_public_api_groups_initialized():
+        if not ensure_public_api_key_groups_initialized():
             raise RuntimeError("Pinata public API groups not configured")
 
     result = replace_json(
@@ -936,7 +950,7 @@ def get_api_keys_by_user(user_id: str) -> list[ApiKey]:
     user_id = _normalize_user_hash(user_id)
 
     if not current_app.config.get("PNT_API_KEYS_GROUP_ID"):
-        if not ensure_public_api_groups_initialized():
+        if not ensure_public_api_key_groups_initialized():
             return []
 
     res = pinata_httpx.get(
@@ -974,7 +988,7 @@ def get_api_key_file_by_key_id(user_id: str, key_id: str):
         raise ValueError("Invalid key_id")
 
     if not current_app.config.get("PNT_API_KEYS_GROUP_ID"):
-        if not ensure_public_api_groups_initialized():
+        if not ensure_public_api_key_groups_initialized():
             return None
 
     res = pinata_httpx.get(
