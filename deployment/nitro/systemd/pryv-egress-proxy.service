@@ -6,6 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=/etc/pryv/nitro.env
+EnvironmentFile=-/etc/pryv/local-dotenv.env
 ExecStart=/bin/sh -lc 'exec /usr/bin/python3 /opt/pryv/current/scripts/nitro/http_connect_proxy.py --listen-host 127.0.0.1 --listen-port "${PARENT_EGRESS_PROXY_PORT}"'
 Restart=always
 RestartSec=3

@@ -43,6 +43,12 @@ fi
 
 # shellcheck disable=SC1090
 source "$DEPLOY_ENV_PATH"
+if [[ -f "${STAGING_DIR}/local-dotenv.env" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "${STAGING_DIR}/local-dotenv.env"
+  set +a
+fi
 
 SRC_DIR="${STAGING_DIR}/src"
 SECRET_BLOB_PATH="${STAGING_DIR}/enclave-secrets.bin"
@@ -62,6 +68,9 @@ RUN_ENCLAVE_CONFIG_PATH="${CURRENT_LINK}/deployment/nitro/rendered/run-enclave.j
 EIF_PATH="${CURRENT_LINK}/artifacts/${EIF_OUTPUT_NAME}"
 ENCLAVE_ID_FILE="/run/pryv/enclave-id"
 NITRO_ENV_FILE="/etc/pryv/nitro.env"
+MPP_GATEWAY_ENV_FILE="/etc/pryv/mpp-gateway.env"
+LOCAL_DOTENV_REMOTE_PATH="${STAGING_DIR}/local-dotenv.env"
+LOCAL_DOTENV_ENV_FILE="/etc/pryv/local-dotenv.env"
 TMP_BUILD_ROOT=""
 PREVIOUS_CURRENT="$(readlink -f "$CURRENT_LINK" 2>/dev/null || true)"
 if [[ "$PREVIOUS_CURRENT" == "$CURRENT_LINK" ]]; then
@@ -82,6 +91,7 @@ cleanup() {
   rm -rf "$TMP_BUILD_ROOT"
   if [[ $exit_code -ne 0 && $ROLLED_FORWARD -eq 1 && -n "$PREVIOUS_CURRENT" ]]; then
     ln -sfn "$PREVIOUS_CURRENT" "$CURRENT_LINK"
+    systemctl stop pryv-mpp-gateway.service 2>/dev/null || true
     systemctl stop pryv-enclave.service 2>/dev/null || true
     systemctl stop pryv-parent-bridge.service 2>/dev/null || true
     systemctl stop pryv-egress-proxy.service 2>/dev/null || true
@@ -89,6 +99,7 @@ cleanup() {
     systemctl start pryv-egress-proxy.service 2>/dev/null || true
     systemctl start pryv-parent-bridge.service 2>/dev/null || true
     systemctl start pryv-enclave.service 2>/dev/null || true
+    systemctl start pryv-mpp-gateway.service 2>/dev/null || true
   fi
   exit "$exit_code"
 }
@@ -141,6 +152,7 @@ ALLOCATOR_MEMORY_MIB="${ENCLAVE_MEMORY_MIB}"
 APP_PORT="${APP_PORT}"
 APP_VSOCK_PORT="${APP_PORT}"
 PARENT_PROXY_PORT="${PARENT_PROXY_PORT}"
+MPP_GATEWAY_PORT="${MPP_GATEWAY_PORT:-3001}"
 PARENT_EGRESS_PROXY_PORT="${PARENT_EGRESS_PROXY_PORT}"
 PARENT_EGRESS_VSOCK_PORT="${PARENT_EGRESS_PROXY_PORT}"
 PARENT_CREDENTIALS_VSOCK_PORT="${PARENT_CREDENTIALS_VSOCK_PORT}"
@@ -155,6 +167,35 @@ ENCLAVE_ID_FILE="${ENCLAVE_ID_FILE}"
 PRYV_NITRO_ENV_FILE="${NITRO_ENV_FILE}"
 VSOCK_PROXY_BIN="${vsock_proxy_bin}"
 EOF
+}
+
+write_mpp_gateway_env_file() {
+  cat > "$MPP_GATEWAY_ENV_FILE" <<EOF
+MPP_GATEWAY_PORT="${MPP_GATEWAY_PORT:-3001}"
+MPP_REALM="${MPP_REALM:-${DOMAIN_NAME}}"
+MPP_SECRET_KEY="${MPP_SECRET_KEY:-}"
+MPP_INTERNAL_SHARED_SECRET="${MPP_INTERNAL_SHARED_SECRET:-}"
+MPP_SQLITE_PATH="${MPP_SQLITE_PATH:-/var/lib/pryv/mpp/mpp.db}"
+MPP_TEMPO_RECIPIENT="${MPP_TEMPO_RECIPIENT:-}"
+MPP_TEMPO_CURRENCY="${MPP_TEMPO_CURRENCY:-}"
+MPP_TEMPO_RPC_URL="${MPP_TEMPO_RPC_URL:-}"
+MPP_TEMPO_SETTLER_PRIVATE_KEY="${MPP_TEMPO_SETTLER_PRIVATE_KEY:-}"
+MPP_STRIPE_NETWORK_ID="${MPP_STRIPE_NETWORK_ID:-}"
+MPP_DEFAULT_RPM="${MPP_DEFAULT_RPM:-60}"
+MPP_DEFAULT_TPM="${MPP_DEFAULT_TPM:-100000}"
+MPP_DEBUG_LOGS="${MPP_DEBUG_LOGS:-0}"
+STRIPE_SECRET_KEY="${STRIPE_SECRET_KEY:-}"
+PARENT_PROXY_PORT="${PARENT_PROXY_PORT}"
+EOF
+  chmod 0600 "$MPP_GATEWAY_ENV_FILE"
+}
+
+install_local_dotenv_env_file() {
+  if [[ -f "$LOCAL_DOTENV_REMOTE_PATH" ]]; then
+    install -m 0600 "$LOCAL_DOTENV_REMOTE_PATH" "$LOCAL_DOTENV_ENV_FILE"
+  else
+    rm -f "$LOCAL_DOTENV_ENV_FILE"
+  fi
 }
 
 fetch_instance_profile_credentials_json() {
@@ -174,14 +215,6 @@ fetch_instance_profile_credentials_json() {
 }
 
 write_enclave_runtime_config() {
-  local credentials_json access_key_id secret_access_key session_token expiration role_name
-  credentials_json="$(fetch_instance_profile_credentials_json)"
-  access_key_id="$(printf '%s' "$credentials_json" | jq -r '.AccessKeyId')"
-  secret_access_key="$(printf '%s' "$credentials_json" | jq -r '.SecretAccessKey')"
-  session_token="$(printf '%s' "$credentials_json" | jq -r '.Token')"
-  expiration="$(printf '%s' "$credentials_json" | jq -r '.Expiration // empty')"
-  role_name="$(printf '%s' "$credentials_json" | jq -r '.RoleName // empty')"
-
   jq -n \
     --arg aws_region "$AWS_REGION" \
     --arg domain_name "$DOMAIN_NAME" \
@@ -191,11 +224,6 @@ write_enclave_runtime_config() {
     --arg parent_credentials_vsock_port "$PARENT_CREDENTIALS_VSOCK_PORT" \
     --arg kms_proxy_port "$KMS_PROXY_PORT" \
     --arg parent_vsock_cid "3" \
-    --arg aws_access_key_id "$access_key_id" \
-    --arg aws_secret_access_key "$secret_access_key" \
-    --arg aws_session_token "$session_token" \
-    --arg aws_credential_expiration "$expiration" \
-    --arg aws_role_name "$role_name" \
     '{
       env: {
         AWS_REGION: $aws_region,
@@ -205,12 +233,7 @@ write_enclave_runtime_config() {
         PARENT_EGRESS_PROXY_PORT: $parent_egress_proxy_port,
         PARENT_CREDENTIALS_VSOCK_PORT: $parent_credentials_vsock_port,
         KMS_PROXY_PORT: $kms_proxy_port,
-        PARENT_VSOCK_CID: $parent_vsock_cid,
-        AWS_ACCESS_KEY_ID: $aws_access_key_id,
-        AWS_SECRET_ACCESS_KEY: $aws_secret_access_key,
-        AWS_SESSION_TOKEN: $aws_session_token,
-        AWS_CREDENTIAL_EXPIRATION: $aws_credential_expiration,
-        AWS_ROLE_NAME: $aws_role_name
+        PARENT_VSOCK_CID: $parent_vsock_cid
       }
     }' > "${RELEASE_DIR}/deployment/nitro/release/enclave-runtime.json"
 }
@@ -241,8 +264,12 @@ ensure_nitro_ready() {
 }
 
 write_nitro_env_file
+write_mpp_gateway_env_file
+install_local_dotenv_env_file
 bash "${SRC_DIR}/scripts/nitro/bootstrap_parent.sh" "$NITRO_ENV_FILE"
 write_nitro_env_file
+write_mpp_gateway_env_file
+install_local_dotenv_env_file
 ensure_instance_profile
 ensure_nitro_ready
 choose_artifacts_storage_root
@@ -296,12 +323,16 @@ install_units() {
   install -m 0644 \
     "${RELEASE_DIR}/deployment/nitro/systemd/pryv-kms-proxy.service" \
     /etc/systemd/system/pryv-kms-proxy.service
+  install -m 0644 \
+    "${RELEASE_DIR}/deployment/nitro/systemd/pryv-mpp-gateway.service" \
+    /etc/systemd/system/pryv-mpp-gateway.service
   systemctl daemon-reload
   systemctl enable \
     pryv-enclave.service \
     pryv-egress-proxy.service \
     pryv-parent-bridge.service \
-    pryv-kms-proxy.service
+    pryv-kms-proxy.service \
+    pryv-mpp-gateway.service
 }
 
 verify_eif() {
@@ -373,6 +404,14 @@ build_release() {
   rm -f "$SIGNING_CERT_BUILD_PATH"
 }
 
+install_mpp_gateway_dependencies() {
+  if [[ ! -f "${RELEASE_DIR}/mpp-gateway/package.json" ]]; then
+    return
+  fi
+  cd "${RELEASE_DIR}/mpp-gateway"
+  npm install --omit=dev
+}
+
 configure_caddy_if_needed() {
   local caddyfile managed_dir managed_snippet_path snippet_rendered
   if ! command -v caddy >/dev/null 2>&1; then
@@ -388,18 +427,25 @@ configure_caddy_if_needed() {
     return
   fi
 
+  snippet_rendered="$(sed \
+    -e "s|__DOMAIN_NAME__|${DOMAIN_NAME}|g" \
+    -e "s|__PARENT_PROXY_PORT__|${PARENT_PROXY_PORT}|g" \
+    -e "s|__MPP_GATEWAY_PORT__|${MPP_GATEWAY_PORT:-3001}|g" \
+    "${RELEASE_DIR}/deployment/nitro/caddy/pryv-nitro-proxy.caddy.tmpl")"
+
   if grep -Fq "$DOMAIN_NAME" "$caddyfile"; then
-    if grep -Fq "127.0.0.1:${PARENT_PROXY_PORT}" "$caddyfile"; then
+    if grep -Fq "127.0.0.1:${PARENT_PROXY_PORT}" "$caddyfile" && grep -Fq "127.0.0.1:${MPP_GATEWAY_PORT:-3001}" "$caddyfile"; then
+      return
+    fi
+    if grep -Fq "reverse_proxy 127.0.0.1:${PARENT_PROXY_PORT}" "$caddyfile" && ! grep -Fq "import /etc/caddy/conf.d/*.caddy" "$caddyfile"; then
+      cp "$caddyfile" "${caddyfile}.pre-nitro-mpp.bak"
+      printf '%s\n' "$snippet_rendered" > "$caddyfile"
+      CADDY_RELOAD_NEEDED=1
       return
     fi
     echo "Existing Caddyfile already manages ${DOMAIN_NAME}; leaving it unchanged."
     return
   fi
-
-  snippet_rendered="$(sed \
-    -e "s|__DOMAIN_NAME__|${DOMAIN_NAME}|g" \
-    -e "s|__PARENT_PROXY_PORT__|${PARENT_PROXY_PORT}|g" \
-    "${RELEASE_DIR}/deployment/nitro/caddy/pryv-nitro-proxy.caddy.tmpl")"
 
   if [[ ! -f "$managed_snippet_path" ]] || [[ "$(cat "$managed_snippet_path")" != "$snippet_rendered" ]]; then
     printf '%s\n' "$snippet_rendered" > "$managed_snippet_path"
@@ -432,26 +478,42 @@ wait_for_local_health() {
   for attempt in $(seq 1 30); do
     status="$(curl -sS -o /tmp/pryv-health.json -w '%{http_code}' "http://127.0.0.1:${PARENT_PROXY_PORT}/health/presidio" || true)"
     if [[ "$status" == "200" ]]; then
-      return
+      break
     fi
     sleep 2
   done
-  echo "Local parent-side health check failed after deployment." >&2
+  if [[ "$status" != "200" ]]; then
+    echo "Local parent-side health check failed after deployment." >&2
+    exit 1
+  fi
+
+  for attempt in $(seq 1 20); do
+    status="$(curl -sS -o /tmp/pryv-mpp-health.json -w '%{http_code}' "http://127.0.0.1:${MPP_GATEWAY_PORT:-3001}/health" || true)"
+    if [[ "$status" == "200" ]]; then
+      return
+    fi
+    sleep 1
+  done
+  echo "Local MPP gateway health check failed after deployment." >&2
   exit 1
 }
 
 install_units
 build_release
+install_mpp_gateway_dependencies
 
 ln -sfn "$RELEASE_DIR" "$CURRENT_LINK"
 ROLLED_FORWARD=1
 
 systemctl stop pryv-enclave.service 2>/dev/null || true
+systemctl stop pryv-mpp-gateway.service 2>/dev/null || true
 systemctl stop pryv-parent-bridge.service 2>/dev/null || true
 systemctl stop pryv-egress-proxy.service 2>/dev/null || true
+systemctl restart nitro-enclaves-allocator.service
 systemctl restart pryv-kms-proxy.service
 systemctl restart pryv-egress-proxy.service
 systemctl restart pryv-parent-bridge.service
+systemctl restart pryv-mpp-gateway.service
 systemctl start pryv-enclave.service
 
 wait_for_local_health

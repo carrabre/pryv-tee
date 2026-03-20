@@ -12,5 +12,14 @@ __DOMAIN_NAME__ {
         X-Frame-Options "DENY"
         Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'"
     }
-    reverse_proxy 127.0.0.1:__PARENT_PROXY_PORT__
+    @internal path /internal/*
+    respond @internal 404
+
+    handle /mpp/* {
+        reverse_proxy 127.0.0.1:__MPP_GATEWAY_PORT__
+    }
+
+    handle {
+        reverse_proxy 127.0.0.1:__PARENT_PROXY_PORT__
+    }
 }

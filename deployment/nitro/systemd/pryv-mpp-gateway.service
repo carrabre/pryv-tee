@@ -1,0 +1,20 @@
+[Unit]
+Description=Pryv MPP gateway
+After=network-online.target pryv-parent-bridge.service
+Wants=network-online.target
+Requires=pryv-parent-bridge.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/pryv/nitro.env
+EnvironmentFile=-/etc/pryv/local-dotenv.env
+EnvironmentFile=-/etc/pryv/mpp-gateway.env
+WorkingDirectory=/opt/pryv/current/mpp-gateway
+ExecStart=/usr/bin/env node /opt/pryv/current/mpp-gateway/src/server.mjs
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

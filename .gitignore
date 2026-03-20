@@ -52,3 +52,13 @@ coverage.xml
 # Temporary files
 create_comparisons.py
 test_clueless_poster.py
+
+# Local installer / JS artifacts
+AWSCLIV2.pkg
+/package.json
+/package-lock.json
+node_modules/
+mpp-gateway/node_modules/
+mpp-gateway/*.db
+mpp-gateway/*.db-shm
+mpp-gateway/*.db-wal

@@ -121,6 +121,30 @@ It also supports repo-specific extensions:
 
 Images are extracted from OpenAI-style `messages[].content` parts of type `image_url`.
 
+### Capabilities discovery
+
+Use `GET /v1/chat/completions/capabilities` to fetch a machine-readable description of:
+
+- all supported request fields
+- camelCase and snake_case aliases
+- PII redaction controls
+- the default PII entity list
+- the extended optional PII entity list
+
+The MPP chat surface exposes the same payload shape at:
+
+- `GET /mpp/v1/chat/completions/capabilities`
+
+The MPP route is intended to match the regular `/v1/chat/completions` request body for:
+
+- `tools`
+- `urls`
+- `pdfs`
+- `piiEntities` / `pii_entities`
+- `skipPiiRedaction` / `skip_pii_redaction`
+- `noPiiRedaction` / `no_pii_redaction`
+- `piiConfig` / `pii_config`
+
 ### Streaming
 
 If `stream=true`, the endpoint returns `text/event-stream` with OpenAI-like chunk events followed by `data: [DONE]`.

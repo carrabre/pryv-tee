@@ -10,6 +10,8 @@ import socket
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import boto3
@@ -38,12 +40,23 @@ DEFAULT_APP_COMMAND = [
     "60",
     "--keep-alive",
     "75",
+    "--capture-output",
+    "--error-logfile",
+    "-",
     "-b",
     "127.0.0.1:5000",
     "wsgi:app",
 ]
 
 DEFAULT_RUNTIME_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+@dataclass
+class ForwarderSpec:
+    name: str
+    command: list[str]
+    ready_host: str | None = None
+    ready_port: int | None = None
 
 
 def main() -> int:
@@ -85,19 +98,13 @@ def main() -> int:
         env = materialize_secret_bundle(bundle, default_root=secret_root)
         os.environ.update(env)
         ensure_runtime_path()
-        os.environ.setdefault("HTTP_PROXY", "http://127.0.0.1:3128")
-        os.environ.setdefault("HTTPS_PROXY", "http://127.0.0.1:3128")
-        os.environ.setdefault("NO_PROXY", "127.0.0.1,localhost")
+        configure_outbound_proxy_env()
         os.environ.setdefault("APP_PORT", "5000")
 
         app_command = normalize_app_command(list(sys.argv[1:]) or list(DEFAULT_APP_COMMAND))
-
-        # Nitro keeps all inbound HTTP inside the enclave; the bridge owns the vsock endpoint.
-        os.execvpe(app_command[0], app_command, os.environ)
+        return run_supervised_app(app_command, children)
     finally:
-        for child in children:
-            if child.poll() is None:
-                child.kill()
+        stop_forwarders(children)
 
     return 0
 
@@ -106,14 +113,14 @@ def load_bootstrap_credentials() -> dict[str, str]:
     access_key_id = os.environ.get("AWS_ACCESS_KEY_ID", "").strip()
     secret_access_key = os.environ.get("AWS_SECRET_ACCESS_KEY", "").strip()
     session_token = os.environ.get("AWS_SESSION_TOKEN", "").strip()
+    expiration = os.environ.get("AWS_CREDENTIAL_EXPIRATION", "").strip()
 
-    if access_key_id and secret_access_key and session_token:
+    if access_key_id and secret_access_key and session_token and not _static_credentials_expired(expiration):
         credentials = {
             "AccessKeyId": access_key_id,
             "SecretAccessKey": secret_access_key,
             "Token": session_token,
         }
-        expiration = os.environ.get("AWS_CREDENTIAL_EXPIRATION", "").strip()
         if expiration:
             credentials["Expiration"] = expiration
         role_name = os.environ.get("AWS_ROLE_NAME", "").strip()
@@ -122,6 +129,24 @@ def load_bootstrap_credentials() -> dict[str, str]:
         return credentials
 
     return fetch_parent_credentials()
+
+
+def _static_credentials_expired(expiration: str) -> bool:
+    if not expiration:
+        return False
+
+    try:
+        normalized = expiration.strip()
+        if normalized.endswith("Z"):
+            normalized = normalized[:-1] + "+00:00"
+        expires_at = datetime.fromisoformat(normalized)
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return False
+
+    # Refresh a little early to avoid boot races around credential expiry.
+    return datetime.now(timezone.utc) >= (expires_at - timedelta(minutes=5))
 
 
 def ensure_loopback_ready() -> None:
@@ -182,6 +207,51 @@ def ensure_runtime_path() -> None:
         path_entries.append(entry)
         seen.add(entry)
     os.environ["PATH"] = ":".join(path_entries)
+
+
+def configure_outbound_proxy_env() -> str:
+    """
+    Ensure the enclave has a concrete outbound proxy URL.
+
+    Blank HTTP(S)_PROXY values are treated as unset so misconfigured secret
+    bundles or inherited environments do not disable the Nitro parent egress
+    proxy silently.
+    """
+    default_port = str(os.environ.get("PARENT_EGRESS_PROXY_PORT", "3128")).strip() or "3128"
+    default_proxy = f"http://127.0.0.1:{default_port}"
+
+    https_proxy = str(os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or "").strip()
+    http_proxy = str(os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy") or "").strip()
+    proxy_url = https_proxy or http_proxy or default_proxy
+
+    os.environ["HTTP_PROXY"] = proxy_url
+    os.environ["HTTPS_PROXY"] = proxy_url
+    os.environ["http_proxy"] = proxy_url
+    os.environ["https_proxy"] = proxy_url
+
+    current_no_proxy = str(
+        os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    ).strip()
+    no_proxy_values: list[str] = []
+    for candidate in (current_no_proxy, "127.0.0.1,localhost"):
+        for item in candidate.split(","):
+            normalized = item.strip()
+            if normalized and normalized not in no_proxy_values:
+                no_proxy_values.append(normalized)
+    no_proxy = ",".join(no_proxy_values)
+    os.environ["NO_PROXY"] = no_proxy
+    os.environ["no_proxy"] = no_proxy
+
+    try:
+        print(
+            "[nitro-bootstrap] outbound proxy configured",
+            {"proxy": proxy_url, "no_proxy": no_proxy},
+            file=sys.stderr,
+        )
+    except Exception:
+        pass
+
+    return proxy_url
 
 
 def load_static_runtime_env() -> None:
@@ -384,6 +454,14 @@ def try_boto3_kms_decrypt(
 
 
 def start_forwarders() -> list[subprocess.Popen[str]]:
+    specs = build_forwarder_specs()
+    children: list[subprocess.Popen[str]] = []
+    for spec in specs:
+        children.append(spawn_forwarder(spec))
+    return children
+
+
+def build_forwarder_specs() -> list[ForwarderSpec]:
     app_port = int(os.environ.get("APP_PORT", "5000"))
     parent_cid = int(os.environ.get("PARENT_VSOCK_CID", "3"))
     app_vsock_port = int(os.environ.get("APP_VSOCK_PORT", str(app_port)))
@@ -391,54 +469,147 @@ def start_forwarders() -> list[subprocess.Popen[str]]:
     kms_proxy_port = int(os.environ.get("KMS_PROXY_PORT", "8000"))
     forwarder = "/app/scripts/nitro/vsock_forwarder.py"
 
-    commands = [
-        [
-            sys.executable,
-            forwarder,
-            "listen-vsock",
-            "--vsock-port",
-            str(app_vsock_port),
-            "--tcp-host",
-            "127.0.0.1",
-            "--tcp-port",
-            str(app_port),
-        ],
-        [
-            sys.executable,
-            forwarder,
-            "listen-tcp",
-            "--tcp-host",
-            "127.0.0.1",
-            "--tcp-port",
-            str(egress_proxy_port),
-            "--vsock-cid",
-            str(parent_cid),
-            "--vsock-port",
-            str(egress_proxy_port),
-        ],
-        [
-            sys.executable,
-            forwarder,
-            "listen-tcp",
-            "--tcp-host",
-            "127.0.0.1",
-            "--tcp-port",
-            str(kms_proxy_port),
-            "--vsock-cid",
-            str(parent_cid),
-            "--vsock-port",
-            str(kms_proxy_port),
-        ],
+    return [
+        ForwarderSpec(
+            name=f"vsock-app-{app_vsock_port}",
+            command=[
+                sys.executable,
+                forwarder,
+                "listen-vsock",
+                "--vsock-port",
+                str(app_vsock_port),
+                "--tcp-host",
+                "127.0.0.1",
+                "--tcp-port",
+                str(app_port),
+            ],
+        ),
+        ForwarderSpec(
+            name=f"tcp-egress-{egress_proxy_port}",
+            command=[
+                sys.executable,
+                forwarder,
+                "listen-tcp",
+                "--tcp-host",
+                "127.0.0.1",
+                "--tcp-port",
+                str(egress_proxy_port),
+                "--vsock-cid",
+                str(parent_cid),
+                "--vsock-port",
+                str(egress_proxy_port),
+            ],
+            ready_host="127.0.0.1",
+            ready_port=egress_proxy_port,
+        ),
+        ForwarderSpec(
+            name=f"tcp-kms-{kms_proxy_port}",
+            command=[
+                sys.executable,
+                forwarder,
+                "listen-tcp",
+                "--tcp-host",
+                "127.0.0.1",
+                "--tcp-port",
+                str(kms_proxy_port),
+                "--vsock-cid",
+                str(parent_cid),
+                "--vsock-port",
+                str(kms_proxy_port),
+            ],
+            ready_host="127.0.0.1",
+            ready_port=kms_proxy_port,
+        ),
     ]
 
-    children: list[subprocess.Popen[str]] = []
-    for command in commands:
-        child = subprocess.Popen(command, text=True)
-        children.append(child)
-        time.sleep(0.2)
-        if child.poll() is not None:
-            raise RuntimeError(f"Forwarder exited immediately: {' '.join(command)}")
-    return children
+
+def _forwarder_log_dir() -> Path:
+    log_dir = Path(os.environ.get("NITRO_FORWARDER_LOG_DIR", "/tmp/nitro/runtime/forwarders"))
+    log_dir.mkdir(parents=True, exist_ok=True)
+    return log_dir
+
+
+def _forwarder_log_path(spec: ForwarderSpec) -> Path:
+    return _forwarder_log_dir() / f"{spec.name}.log"
+
+
+def spawn_forwarder(spec: ForwarderSpec) -> subprocess.Popen[str]:
+    log_path = _forwarder_log_path(spec)
+    with log_path.open("ab", buffering=0) as log_handle:
+        child = subprocess.Popen(
+            spec.command,
+            text=False,
+            stdin=subprocess.DEVNULL,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+    time.sleep(float(os.environ.get("NITRO_FORWARDER_STARTUP_DELAY_SEC", "0.2")))
+    if child.poll() is not None:
+        tail = ""
+        try:
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+        except Exception:
+            pass
+        raise RuntimeError(
+            f"Forwarder exited immediately: {' '.join(spec.command)}"
+            + (f" log_tail={tail}" if tail else "")
+        )
+
+    if spec.ready_host and spec.ready_port:
+        wait_for_local_tcp_listener(
+            host=spec.ready_host,
+            port=spec.ready_port,
+            timeout_seconds=float(os.environ.get("NITRO_FORWARDER_READY_TIMEOUT_SEC", "10")),
+        )
+    return child
+
+
+def stop_forwarders(children: list[subprocess.Popen[str]]) -> None:
+    for child in children:
+        if child.poll() is None:
+            child.kill()
+
+
+def ensure_forwarders_running(
+    specs: list[ForwarderSpec],
+    children: list[subprocess.Popen[str]],
+) -> list[subprocess.Popen[str]]:
+    refreshed: list[subprocess.Popen[str]] = list(children)
+    for idx, child in enumerate(children):
+        if child.poll() is None:
+            continue
+        spec = specs[idx]
+        print(
+            f"[nitro-bootstrap] forwarder exited; restarting {spec.name} rc={child.returncode}",
+            file=sys.stderr,
+        )
+        refreshed[idx] = spawn_forwarder(spec)
+    return refreshed
+
+
+def run_supervised_app(
+    app_command: list[str],
+    forwarders: list[subprocess.Popen[str]],
+) -> int:
+    specs = build_forwarder_specs()
+    app_process = subprocess.Popen(app_command, env=dict(os.environ))
+    try:
+        while True:
+            rc = app_process.poll()
+            if rc is not None:
+                return rc
+            forwarders[:] = ensure_forwarders_running(specs, forwarders)
+            time.sleep(float(os.environ.get("NITRO_FORWARDER_WATCHDOG_SEC", "1")))
+    finally:
+        if app_process.poll() is None:
+            app_process.terminate()
+            try:
+                app_process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                app_process.kill()
+                app_process.wait(timeout=5)
 
 
 def wait_for_local_tcp_listener(*, host: str, port: int, timeout_seconds: float) -> None:

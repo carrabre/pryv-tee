@@ -135,10 +135,6 @@ def create_name_context_recognizer() -> PatternRecognizer:
             r'(?:Bill\s+to|To|From|Name|Attention|Contact|Customer|Client)\s*:?\s*([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,3})',
             0.8
         ),
-        # Two capitalized words (likely a name)
-        Pattern("CAPITALIZED_NAME", r'\b[A-Z][a-z]+\s+[A-Z][a-z]+\b', 0.6),
-        # Three capitalized words (first, middle, last)
-        Pattern("FULL_NAME", r'\b[A-Z][a-z]+\s+[A-Z][a-z]+\s+[A-Z][a-z]+\b', 0.75),
     ]
     
     return PatternRecognizer(
@@ -193,6 +189,27 @@ def create_ein_recognizer() -> PatternRecognizer:
     )
 
 
+def create_ssn_recognizer() -> PatternRecognizer:
+    """
+    Recognizer for SSN-style values, including common dummy/test values.
+    Presidio's built-in US_SSN recognizer intentionally invalidates several
+    placeholder values such as 123-45-6789. For privacy protection, we still
+    want those obvious SSN-like strings redacted when they appear in prompts.
+    """
+    patterns = [
+        Pattern("SSN_DASHED", r"\b\d{3}[- ]\d{2}[- ]\d{4}\b", 0.9),
+        Pattern("SSN_DOTTED", r"\b\d{3}\.\d{2}\.\d{4}\b", 0.9),
+        Pattern("SSN_CONTIGUOUS", r"\b\d{9}\b", 0.5),
+    ]
+
+    return PatternRecognizer(
+        supported_entity="US_SSN",
+        name="fallback_ssn_recognizer",
+        patterns=patterns,
+        context=["ssn", "social", "security"],
+    )
+
+
 def get_custom_recognizers() -> List[PatternRecognizer]:
     """
     Returns all custom recognizers for aggressive PII detection.
@@ -206,6 +223,7 @@ def get_custom_recognizers() -> List[PatternRecognizer]:
         create_name_context_recognizer(),
         create_date_recognizer(),
         create_ein_recognizer(),
+        create_ssn_recognizer(),
     ]
 
 

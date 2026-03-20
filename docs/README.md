@@ -13,6 +13,7 @@ This is the curated docs index for the current codebase. Legacy Marlin, minting,
 ## Frontend and client integration
 
 - `docs/guides/FRONTEND_ACCOUNT_GUIDE.md`: canonical account, wallet-auth, chat, subscription, billing, and account-deletion flow for frontend clients.
+- `docs/guides/TEMPO_WALLET_SETUP.md`: Tempo wallet adapter pattern for Pryv's existing EVM wallet-auth flow.
 - `docs/guides/NEXTJS_SIGNIN_CONFIRMATION_FIX.md`: focused Next.js/TypeScript fix for frontend flows that treat successful `/user-hash` auth as an unconfirmed session.
 - `docs/api/FRONTEND_API_GUIDE.md`: canonical frontend integration for the main app routes.
 - `docs/api/RESPONSES_API_IMPLEMENTATION_GUIDE.md`: provider mapping and Responses API behavior.

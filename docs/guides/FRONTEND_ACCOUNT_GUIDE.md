@@ -588,6 +588,7 @@ Do not infer subscription state from local purchase state. Refresh `GET /subscri
 ## Related docs
 
 - `docs/PRYV_TEE_API.md`
+- `docs/guides/TEMPO_WALLET_SETUP.md`
 - `docs/api/FRONTEND_API_GUIDE.md`
 - `docs/guides/EXPO_MOBILE_AUTH_GUIDE.md`
 - `docs/guides/EXPO_REACT_NATIVE_SUBSCRIPTIONS.md`

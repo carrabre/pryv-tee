@@ -7,6 +7,7 @@ Requires=pryv-egress-proxy.service
 [Service]
 Type=simple
 EnvironmentFile=/etc/pryv/nitro.env
+EnvironmentFile=-/etc/pryv/local-dotenv.env
 ExecStart=/opt/pryv/current/scripts/nitro/run_parent_bridge.sh
 Restart=always
 RestartSec=3

@@ -23,11 +23,25 @@ LIVE_HEALTHCHECK_URL="${LIVE_HEALTHCHECK_URL:-}"
 ENCLAVE_CID="${ENCLAVE_CID:-16}"
 APP_PORT="${APP_PORT:-5000}"
 PARENT_PROXY_PORT="${PARENT_PROXY_PORT:-5000}"
+MPP_GATEWAY_PORT="${MPP_GATEWAY_PORT:-3001}"
 PARENT_EGRESS_PROXY_PORT="${PARENT_EGRESS_PROXY_PORT:-3128}"
 PARENT_CREDENTIALS_VSOCK_PORT="${PARENT_CREDENTIALS_VSOCK_PORT:-7000}"
 KMS_PROXY_PORT="${KMS_PROXY_PORT:-8000}"
 ENCLAVE_CPU_COUNT="${ENCLAVE_CPU_COUNT:-4}"
 ENCLAVE_MEMORY_MIB="${ENCLAVE_MEMORY_MIB:-4096}"
+MPP_REALM="${MPP_REALM:-${DOMAIN_NAME}}"
+MPP_SECRET_KEY="${MPP_SECRET_KEY:-}"
+MPP_INTERNAL_SHARED_SECRET="${MPP_INTERNAL_SHARED_SECRET:-}"
+MPP_SQLITE_PATH="${MPP_SQLITE_PATH:-/var/lib/pryv/mpp/mpp.db}"
+MPP_TEMPO_RECIPIENT="${MPP_TEMPO_RECIPIENT:-}"
+MPP_TEMPO_CURRENCY="${MPP_TEMPO_CURRENCY:-}"
+MPP_TEMPO_RPC_URL="${MPP_TEMPO_RPC_URL:-}"
+MPP_TEMPO_SETTLER_PRIVATE_KEY="${MPP_TEMPO_SETTLER_PRIVATE_KEY:-}"
+MPP_STRIPE_NETWORK_ID="${MPP_STRIPE_NETWORK_ID:-}"
+MPP_DEFAULT_RPM="${MPP_DEFAULT_RPM:-60}"
+MPP_DEFAULT_TPM="${MPP_DEFAULT_TPM:-100000}"
+MPP_DEBUG_LOGS="${MPP_DEBUG_LOGS:-0}"
+STRIPE_SECRET_KEY="${STRIPE_SECRET_KEY:-}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$SCRIPT_DIR"
@@ -73,6 +87,78 @@ require_file() {
 
 validate_aws_session() {
   aws sts get-caller-identity --output json >/dev/null 2>&1 || die "AWS CLI is not authenticated. Run aws sso login or export credentials before deploying."
+}
+
+overlay_env_from_local_dotenv() {
+  local secret_json_path=$1
+  local dotenv_path="${REPO_ROOT}/.env"
+
+  [[ -f "$dotenv_path" ]] || return 0
+
+  log "Overlaying managed secret-bundle env vars from local .env"
+  (
+    set -a
+    # shellcheck disable=SC1090
+    source "$dotenv_path"
+    set +a
+    PRYV_REPO_ROOT="$REPO_ROOT" PRYV_DOTENV_PATH="$dotenv_path" python3 - "$secret_json_path" <<'PY'
+import json
+import os
+import re
+import sys
+
+repo_root = os.environ["PRYV_REPO_ROOT"]
+bundle_path = sys.argv[1]
+dotenv_path = os.environ["PRYV_DOTENV_PATH"]
+sys.path.insert(0, repo_root)
+
+from scripts.nitro.secret_bundle import (
+    APPLE_REQUIRED_ENV_VARS,
+    MPP_ENCLAVE_ENV_VARS,
+    REQUIRED_ENV_VARS,
+)
+
+with open(bundle_path, "r", encoding="utf-8") as fh:
+    bundle = json.load(fh)
+
+env = bundle.setdefault("env", {})
+if not isinstance(env, dict):
+    raise SystemExit("Secret bundle 'env' must be a JSON object before dotenv overlay.")
+
+managed_keys = set(env.keys())
+managed_keys.update(REQUIRED_ENV_VARS)
+managed_keys.update(APPLE_REQUIRED_ENV_VARS)
+managed_keys.update(MPP_ENCLAVE_ENV_VARS)
+managed_keys.update(
+    {
+        "APPLE_IAP_ENABLED",
+        "APPLE_IAP_PRIVATE_KEY",
+        "APPLE_APP_ID",
+        "APPLE_ENV_DEFAULT",
+        "APPLE_NOTIFICATIONS_PRODUCTION_ENABLED",
+    }
+)
+
+dotenv_keys = []
+assignment_pattern = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=")
+with open(dotenv_path, "r", encoding="utf-8") as fh:
+    for line in fh:
+        match = assignment_pattern.match(line.strip())
+        if match:
+            dotenv_keys.append(match.group(1))
+
+for key in dotenv_keys:
+    if key not in managed_keys:
+        continue
+    value = os.environ.get(key)
+    if value is None:
+        continue
+    env[key] = value
+
+with open(bundle_path, "w", encoding="utf-8") as fh:
+    json.dump(bundle, fh)
+PY
+  )
 }
 
 resolve_ec2_host() {
@@ -150,6 +236,7 @@ fetch_and_encrypt_secret_bundle() {
     --output text > "$secret_json_path"
 
   [[ -s "$secret_json_path" ]] || die "Secrets Manager returned an empty SecretString for ${ENCLAVE_SECRET_ID}."
+  overlay_env_from_local_dotenv "$secret_json_path"
   python3 "$REPO_ROOT/scripts/nitro/validate_secret_bundle.py" "$secret_json_path" >/dev/null
 
   log "Encrypting runtime config with KMS for in-enclave decrypt"
@@ -169,6 +256,7 @@ create_source_snapshot() {
     --exclude='.git' \
     --exclude='venv' \
     --exclude='.venv' \
+    --exclude='node_modules' \
     --exclude='__pycache__' \
     --exclude='.pytest_cache' \
     --exclude='.mypy_cache' \
@@ -188,6 +276,17 @@ create_source_snapshot() {
 }
 
 write_deploy_env() {
+  local dotenv_path="${REPO_ROOT}/.env"
+
+  (
+  if [[ -f "$dotenv_path" ]]; then
+    log "Overlaying parent deploy env vars from local .env"
+    set -a
+    # shellcheck disable=SC1090
+    source "$dotenv_path"
+    set +a
+  fi
+
   cat > "${TMP_DIR}/deploy.env" <<EOF
 AWS_REGION="${AWS_REGION}"
 DOMAIN_NAME="${DOMAIN_NAME}"
@@ -200,6 +299,7 @@ EIF_OUTPUT_NAME="${EIF_OUTPUT_NAME}"
 ENCLAVE_CID="${ENCLAVE_CID}"
 APP_PORT="${APP_PORT}"
 PARENT_PROXY_PORT="${PARENT_PROXY_PORT}"
+MPP_GATEWAY_PORT="${MPP_GATEWAY_PORT}"
 PARENT_EGRESS_PROXY_PORT="${PARENT_EGRESS_PROXY_PORT}"
 PARENT_CREDENTIALS_VSOCK_PORT="${PARENT_CREDENTIALS_VSOCK_PORT}"
 KMS_PROXY_PORT="${KMS_PROXY_PORT}"
@@ -207,20 +307,42 @@ ENCLAVE_CPU_COUNT="${ENCLAVE_CPU_COUNT}"
 ENCLAVE_MEMORY_MIB="${ENCLAVE_MEMORY_MIB}"
 SIGNING_PRIVATE_KEY_PATH="${SIGNING_PRIVATE_KEY_PATH}"
 SIGNING_PRIVATE_KEY_KMS_ARN="${SIGNING_PRIVATE_KEY_KMS_ARN}"
+MPP_REALM="${MPP_REALM}"
+MPP_SECRET_KEY="${MPP_SECRET_KEY}"
+MPP_INTERNAL_SHARED_SECRET="${MPP_INTERNAL_SHARED_SECRET}"
+MPP_SQLITE_PATH="${MPP_SQLITE_PATH}"
+MPP_TEMPO_RECIPIENT="${MPP_TEMPO_RECIPIENT}"
+MPP_TEMPO_CURRENCY="${MPP_TEMPO_CURRENCY}"
+MPP_TEMPO_RPC_URL="${MPP_TEMPO_RPC_URL}"
+MPP_TEMPO_SETTLER_PRIVATE_KEY="${MPP_TEMPO_SETTLER_PRIVATE_KEY}"
+MPP_STRIPE_NETWORK_ID="${MPP_STRIPE_NETWORK_ID}"
+MPP_DEFAULT_RPM="${MPP_DEFAULT_RPM}"
+MPP_DEFAULT_TPM="${MPP_DEFAULT_TPM}"
+MPP_DEBUG_LOGS="${MPP_DEBUG_LOGS}"
+STRIPE_SECRET_KEY="${STRIPE_SECRET_KEY}"
 EOF
+  )
 }
 
 upload_release_bundle() {
+  local dotenv_path="${REPO_ROOT}/.env"
   log "Uploading source bundle and deployment materials to ${EC2_HOST}"
   ssh "${SSH_ARGS[@]}" "$SSH_TARGET" "mkdir -p '$REMOTE_STAGING_DIR' '$REMOTE_STAGING_DIR/src'"
+  local upload_args=(
+    "${TMP_DIR}/source.tgz"
+    "${TMP_DIR}/deploy.env"
+    "${TMP_DIR}/enclave-secrets.bin"
+    "$SIGNING_CERT_PATH"
+    "$SIGNING_PRIVATE_KEY_PATH"
+    "$KMSTOOL_ENCLAVE_CLI_PATH"
+  )
+  if [[ -f "$dotenv_path" ]]; then
+    cp "$dotenv_path" "${TMP_DIR}/local-dotenv.env"
+    upload_args+=("${TMP_DIR}/local-dotenv.env")
+  fi
   scp \
     "${SSH_ARGS[@]}" \
-    "${TMP_DIR}/source.tgz" \
-    "${TMP_DIR}/deploy.env" \
-    "${TMP_DIR}/enclave-secrets.bin" \
-    "$SIGNING_CERT_PATH" \
-    "$SIGNING_PRIVATE_KEY_PATH" \
-    "$KMSTOOL_ENCLAVE_CLI_PATH" \
+    "${upload_args[@]}" \
     "$SSH_TARGET:$REMOTE_STAGING_DIR/"
 
   local cert_base key_base kmstool_base

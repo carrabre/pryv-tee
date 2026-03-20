@@ -68,6 +68,10 @@ install_packages() {
   case "$DISTRO_FAMILY" in
     amzn2023)
       dnf install -y \
+        gcc-c++ \
+        make \
+        nodejs \
+        npm \
         docker \
         jq \
         python3 \
@@ -79,10 +83,13 @@ install_packages() {
       apt-get update
       DEBIAN_FRONTEND=noninteractive apt-get install -y \
         awscli \
+        build-essential \
         ca-certificates \
         curl \
         docker.io \
         jq \
+        nodejs \
+        npm \
         python3 \
         socat \
         tar \
@@ -210,7 +217,11 @@ cpu_count: ${ALLOCATOR_CPU_COUNT:-${ENCLAVE_CPU_COUNT:-4}}
 EOF
   systemctl enable nitro-enclaves-allocator.service >/dev/null 2>&1 || true
   if [[ -e /dev/nitro_enclaves ]]; then
-    systemctl restart nitro-enclaves-allocator.service
+    if systemctl is-active --quiet pryv-enclave.service; then
+      echo "Allocator config updated; nitro-enclaves-allocator restart deferred until the running enclave is stopped." >&2
+    else
+      systemctl restart nitro-enclaves-allocator.service
+    fi
   else
     echo "Nitro Enclaves device is not present yet; allocator config has been written and will apply after enclaves are enabled." >&2
   fi
@@ -224,8 +235,16 @@ ensure_group_membership() {
   fi
 }
 
+ensure_pryv_runtime_dirs() {
+  if ! id pryv >/dev/null 2>&1; then
+    useradd --system --home /opt/pryv --shell /usr/sbin/nologin pryv || true
+  fi
+  mkdir -p /var/lib/pryv/mpp /etc/pryv
+  chown -R pryv:pryv /var/lib/pryv
+}
+
 require_binaries() {
-  local binaries=(docker jq nitro-cli socat python3)
+  local binaries=(docker jq nitro-cli node npm socat python3)
   for binary in "${binaries[@]}"; do
     if ! command -v "$binary" >/dev/null 2>&1; then
       echo "Required binary is missing after bootstrap: ${binary}" >&2
@@ -244,4 +263,5 @@ install_packages
 configure_docker
 write_allocator_config
 ensure_group_membership
+ensure_pryv_runtime_dirs
 require_binaries

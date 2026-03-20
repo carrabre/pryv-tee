@@ -6,6 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=/etc/pryv/nitro.env
+EnvironmentFile=-/etc/pryv/local-dotenv.env
 ExecStart=/bin/sh -lc '"${VSOCK_PROXY_BIN}" "${KMS_PROXY_PORT}" "kms.${AWS_REGION}.amazonaws.com" 443'
 Restart=always
 RestartSec=3

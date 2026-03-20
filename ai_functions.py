@@ -8,9 +8,15 @@ from openai.types.chat import ChatCompletionMessageParam
 from presidio_analyzer import AnalyzerEngine
 
 from models import XAI_API_KEY, ModelId, models
-from secure_openai_client import SecureHTTPXClient, create_secure_openai_client
+from secure_openai_client import SecureHTTPXClient, create_secure_openai_client, resolve_proxy_url_from_env
 from secure_anthropic_client import create_secure_anthropic_client
-from utils import data_url_to_base64, fetch_image_to_base64, decode_base64_to_bytes, pdf_bytes_to_page_images_jpeg_b64
+from utils import (
+    build_presidio_analyzer,
+    data_url_to_base64,
+    fetch_image_to_base64,
+    decode_base64_to_bytes,
+    pdf_bytes_to_page_images_jpeg_b64,
+)
 from utils import (
     SUMMARY_SYSTEM_PROMPT,
     SYSTEM_PROMPT,
@@ -37,8 +43,10 @@ ai_httpx = SecureHTTPXClient(
 def get_analyzer() -> AnalyzerEngine:
     global _analyzer
     if _analyzer is None:
-        # Defer Presidio initialization until a prompt actually needs PII analysis.
-        _analyzer = AnalyzerEngine()
+        # Use the repo-owned Presidio builder so Nitro workers load the
+        # installed spaCy model directly instead of falling back to Presidio's
+        # default analyzer initialization path.
+        _analyzer = build_presidio_analyzer()
     return _analyzer
 
 
@@ -196,41 +204,36 @@ def anonymize_prompt(prompt: str, entities: list[str] | None = None):
     except Exception:
         pass
     
-    # Use provided entities or fall back to comprehensive default list
+    # Use provided entities or fall back to a conservative default list of
+    # high-confidence identifiers. Broader entity types such as PERSON/URL can
+    # still be requested explicitly via piiEntities, but they are too noisy to
+    # enable by default on free-form prompts.
     if entities is None:
         entities = [
             # fmt: off
-            # Comprehensive entity list - ALL ENABLED by default
-            # Frontend can override by passing custom entity list
-            # ================================================================
+            # High-confidence entity list enabled by default
             # Global
             "CREDIT_CARD",                   # Credit card numbers
             "CRYPTO",                        # Crypto wallet (Bitcoin)
-            "DATE_TIME",                     # Dates and times ✅ ENABLED
             "EMAIL_ADDRESS",                 # Email addresses
             "IBAN_CODE",                     # International bank accounts
             "IP_ADDRESS",                    # IP addresses
-            "NRP",                           # Nationality, religious, political
-            "LOCATION",                      # Cities, countries, regions
-            "PERSON",                        # Personal names ✅ ENABLED
             "PHONE_NUMBER",                  # Phone numbers
             "MEDICAL_LICENSE",               # Medical license numbers
-            "URL",                           # Website URLs ✅ ENABLED
             # USA
             "US_BANK_NUMBER",                # US bank accounts
             "US_DRIVER_LICENSE",             # US driver licenses
             "US_ITIN",                       # US Taxpayer ID
             "US_PASSPORT",                   # US passports
             "US_SSN",                        # US Social Security
-            "US_EIN",                        # US Employer ID ✅ ADDED
+            "US_EIN",                        # US Employer ID
             # UK
             "UK_NHS",                        # UK health numbers
             "UK_NINO",                       # UK insurance numbers
             # Custom (from pii_recognizers.py)
-            "ADDRESS",                       # Street addresses ✅ ADDED
-            "CREDIT_CARD_LAST4",             # Card last 4 digits ✅ ADDED
-            "RECEIPT_NUMBER",                # Invoice numbers ✅ ADDED
-            "DATE",                          # Date patterns ✅ ADDED
+            "ADDRESS",                       # Street addresses
+            "CREDIT_CARD_LAST4",             # Card last 4 digits
+            "RECEIPT_NUMBER",                # Invoice numbers
             # fmt: on
         ]
     
@@ -479,18 +482,18 @@ def stream_ai_response(
     )
 
     buffer = ""
-    # Smaller buffer to flush words more frequently and avoid idle periods.
+    # Use short phrase-sized chunks by default. Word-at-a-time flushing creates
+    # excessive SSE and payment-control overhead, especially on MPP streams.
     try:
-        # Default to minimal buffering for fastest perceived streaming.
-        min_buffer_length_for_manip = max(1, int(os.environ.get("STREAM_MIN_BUFFER_CHARS", "1")))
+        min_buffer_length_for_manip = max(8, int(os.environ.get("STREAM_MIN_BUFFER_CHARS", "24")))
     except Exception:
-        min_buffer_length_for_manip = 1
+        min_buffer_length_for_manip = 24
     try:
-        stream_flush_ms = max(0, int(os.environ.get("STREAM_FLUSH_MS", "0")))
-        if stream_flush_ms > 100:
-            stream_flush_ms = 100
+        stream_flush_ms = max(0, int(os.environ.get("STREAM_FLUSH_MS", "40")))
+        if stream_flush_ms > 250:
+            stream_flush_ms = 250
     except Exception:
-        stream_flush_ms = 0
+        stream_flush_ms = 40
     try:
         eager_first_chunk = os.environ.get("STREAM_EAGER_FIRST_CHUNK", "1") == "1"
     except Exception:
@@ -754,77 +757,95 @@ def stream_ai_response(
         except Exception:
             pass
 
-        with ai.responses.stream(**stream_kwargs) as stream:
-            saw_text = False
-            fallback_text = ""
-            unhandled_event_types: set[str] = set()
-            for event in stream:
-                # The Responses API emits semantic events. We accumulate text deltas.
-                evt_type = getattr(event, "type", None)
-                if evt_type in ("response.error", "error"):
-                    # Bubble up errors gracefully by raising after loop ends
-                    raise RuntimeError(getattr(event, "error", "stream error"))
+        try:
+            with ai.responses.stream(**stream_kwargs) as stream:
+                saw_text = False
+                fallback_text = ""
+                unhandled_event_types: set[str] = set()
+                for event in stream:
+                    # The Responses API emits semantic events. We accumulate text deltas.
+                    evt_type = getattr(event, "type", None)
+                    if evt_type in ("response.error", "error"):
+                        # Bubble up errors gracefully by raising after loop ends
+                        raise RuntimeError(getattr(event, "error", "stream error"))
 
-                delta_text = ""
-                if evt_type in ("response.output_text.delta", "output_text.delta", "response.delta", "message.delta") or (
-                    isinstance(evt_type, str) and evt_type.endswith(".delta")
-                ):
-                    delta_text = (
-                        getattr(event, "delta", "")
-                        or getattr(event, "output_text", "")
-                        or _extract_event_text(event)
-                    )
-                else:
-                    candidate_text = _extract_event_text(event)
-                    if candidate_text and len(candidate_text) > len(fallback_text):
-                        fallback_text = candidate_text
-                    elif isinstance(evt_type, str):
-                        unhandled_event_types.add(evt_type)
+                    delta_text = ""
+                    if evt_type in ("response.output_text.delta", "output_text.delta", "response.delta", "message.delta") or (
+                        isinstance(evt_type, str) and evt_type.endswith(".delta")
+                    ):
+                        delta_text = (
+                            getattr(event, "delta", "")
+                            or getattr(event, "output_text", "")
+                            or _extract_event_text(event)
+                        )
+                    else:
+                        candidate_text = _extract_event_text(event)
+                        if candidate_text and len(candidate_text) > len(fallback_text):
+                            fallback_text = candidate_text
+                        elif isinstance(evt_type, str):
+                            unhandled_event_types.add(evt_type)
 
-                if delta_text:
-                    saw_text = True
-                    buffer += delta_text
+                    if delta_text:
+                        saw_text = True
+                        buffer += delta_text
 
-                    if not ttft_logged and delta_text:
-                        ttft_ms = int((time.time() - stream_start_ts) * 1000)
-                        dbg("TTFT (Responses)", f"{ttft_ms}ms")
-                        ttft_logged = True
+                        if not ttft_logged and delta_text:
+                            ttft_ms = int((time.time() - stream_start_ts) * 1000)
+                            dbg("TTFT (Responses)", f"{ttft_ms}ms")
+                            ttft_logged = True
 
-                    buffer, words = _maybe_flush_buffer(buffer)
-                    if words:
-                        yield words
-            # Ensure we read to completion for responses.stream
-            try:
-                stream.until_done()
-            except Exception:
-                pass
-
-            if not saw_text and not buffer:
-                final_text = _extract_responses_stream_final_text(stream)
-                if final_text and len(final_text) > len(fallback_text):
-                    fallback_text = final_text
-
-            if not saw_text and not buffer and fallback_text:
-                buffer += fallback_text
+                        buffer, words = _maybe_flush_buffer(buffer)
+                        if words:
+                            yield words
+                # Ensure we read to completion for responses.stream
                 try:
-                    dbg(
-                        "responses_stream_final_text_fallback",
-                        {"provider": model["provider"], "model_id": model["id"], "chars": len(fallback_text)},
-                    )
+                    stream.until_done()
                 except Exception:
                     pass
-            elif not saw_text and unhandled_event_types:
-                try:
-                    dbg(
-                        "responses_stream_unhandled_events",
-                        {
-                            "provider": model["provider"],
-                            "model_id": model["id"],
-                            "event_types": sorted(unhandled_event_types),
-                        },
-                    )
-                except Exception:
-                    pass
+
+                if not saw_text and not buffer:
+                    final_text = _extract_responses_stream_final_text(stream)
+                    if final_text and len(final_text) > len(fallback_text):
+                        fallback_text = final_text
+
+                if not saw_text and not buffer and fallback_text:
+                    buffer += fallback_text
+                    try:
+                        dbg(
+                            "responses_stream_final_text_fallback",
+                            {"provider": model["provider"], "model_id": model["id"], "chars": len(fallback_text)},
+                        )
+                    except Exception:
+                        pass
+                elif not saw_text and unhandled_event_types:
+                    try:
+                        dbg(
+                            "responses_stream_unhandled_events",
+                            {
+                                "provider": model["provider"],
+                                "model_id": model["id"],
+                                "event_types": sorted(unhandled_event_types),
+                            },
+                        )
+                    except Exception:
+                        pass
+        except Exception as e:
+            proxy_url, proxy_source = resolve_proxy_url_from_env()
+            if os.environ.get("ENABLE_RUNTIME_DIAGNOSTIC_LOGS", "1") == "1":
+                print(
+                    "[ai-stream] provider stream failed",
+                    {
+                        "provider": model["provider"],
+                        "model_id": model["id"],
+                        "request_id": request_id,
+                        "error_type": type(e).__name__,
+                        "error": str(e),
+                        "proxy_source": proxy_source,
+                        "proxy_configured": bool(proxy_url),
+                        "nitro_mode": os.environ.get("NITRO_ENCLAVE_MODE") == "1",
+                    },
+                )
+            raise
     elif model["provider"] == "anthropic":
         # Build Anthropic content blocks
         content_blocks: list[dict] = []

@@ -10,7 +10,7 @@ import queue
 import hashlib
 import hmac
 import secrets
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from functools import wraps
 import shutil
 import logging
@@ -37,6 +37,7 @@ from datetime import datetime
 from ai_functions import (
     anonymize_prompt,
     calculate_price_for_text,
+    count_tokens,
     get_ai_response,
     generate_summary,
     stream_ai_response,
@@ -58,6 +59,7 @@ from pinata import (
     ChatHistoryNotFoundError,
     MaxPinnedChatsReachedError,
     apply_api_balance_delta,
+    append_direct_paid_usage_event,
     check_user_has_active_subscription,
     delete_chat,
     delete_chat_history,
@@ -529,6 +531,11 @@ def _prompt_job_mark_cancel_requested(
 # work off the streaming response critical path.
 FAST_STREAM_CLOSE = os.environ.get("FAST_STREAM_CLOSE", "1") == "1"
 FAST_STREAM_CLOSE_SSE = os.environ.get("FAST_STREAM_CLOSE_SSE", "1") == "1"
+PII_TEXT_REDACTION_TIMEOUT_MS = int(os.environ.get("PII_TEXT_REDACTION_TIMEOUT_MS", "8000"))
+_MPP_NONCE_LOCK = threading.Lock()
+_MPP_NONCE_CACHE: dict[str, int] = {}
+_MPP_NONCE_TTL_MS = int(os.environ.get("MPP_INTERNAL_NONCE_TTL_MS", "300000"))
+_MPP_MAX_SKEW_MS = int(os.environ.get("MPP_INTERNAL_MAX_SKEW_MS", "300000"))
 
 
 def _finalize_user_spend_best_effort(
@@ -629,6 +636,143 @@ def _finalize_api_balance_delta_best_effort(
             dbg("async_api_debit_failed", {"user_id": (user_id[:16] if isinstance(user_id, str) else None), "delta_microusd": int(delta_microusd), "request_id": request_id, "error": str(e)})
         except Exception:
             pass
+
+
+def _append_direct_paid_usage_event_best_effort(**kwargs) -> None:
+    try:
+        append_direct_paid_usage_event(**kwargs)
+        try:
+            dbg(
+                "async_mpp_usage_persist_ok",
+                {
+                    "principal_id": compact_id(kwargs.get("principal_id"), 12, 4),
+                    "kind": kwargs.get("kind"),
+                    "request_id": kwargs.get("request_id"),
+                },
+            )
+        except Exception:
+            pass
+    except Exception as e:
+        try:
+            dbg(
+                "async_mpp_usage_persist_failed",
+                {
+                    "principal_id": compact_id(kwargs.get("principal_id"), 12, 4),
+                    "kind": kwargs.get("kind"),
+                    "request_id": kwargs.get("request_id"),
+                    "error": str(e),
+                },
+            )
+        except Exception:
+            pass
+
+
+def _submit_direct_paid_usage_event_async(app_ref, **kwargs) -> None:
+    if getattr(app_ref, "testing", False):
+        _append_direct_paid_usage_event_best_effort(**kwargs)
+        return
+    _ensure_prompt_executors()
+    if PROMPT_POST_EXECUTOR is None:
+        _append_direct_paid_usage_event_best_effort(**kwargs)
+        return
+    PROMPT_POST_EXECUTOR.submit(
+        _run_with_app_context,
+        app_ref,
+        _append_direct_paid_usage_event_best_effort,
+        **kwargs,
+    )
+
+
+def _mpp_runtime_log(event: str, payload: dict | None = None, *, level: str = "INFO") -> None:
+    try:
+        body = dict(payload or {})
+        try:
+            route = request.path
+        except Exception:
+            route = None
+        if isinstance(route, str) and route and "route" not in body:
+            body["route"] = route
+        try:
+            request_id = request.headers.get("X-Request-Id")
+        except Exception:
+            request_id = None
+        if isinstance(request_id, str) and request_id and "request_id" not in body:
+            body["request_id"] = request_id
+        runtime_log(event, body, level=level)
+    except Exception:
+        pass
+
+
+def _anonymize_prompt_with_timeout(prompt: str, entities: list[str] | None = None):
+    started_at = time.monotonic()
+    _mpp_runtime_log(
+        "pii.redaction.text.start",
+        {
+            "prompt_len": len(prompt) if isinstance(prompt, str) else None,
+            "entities_count": len(entities or []),
+            "timeout_ms": int(PII_TEXT_REDACTION_TIMEOUT_MS),
+        },
+    )
+    _ensure_prompt_executors()
+    if PROMPT_FETCH_EXECUTOR is None:
+        result = anonymize_prompt(prompt, entities=entities)
+        _mpp_runtime_log(
+            "pii.redaction.text.finish",
+            {
+                "elapsed_ms": int((time.monotonic() - started_at) * 1000),
+                "entities_count": len(entities or []),
+                "pii_parameter_count": len((result or {}).get("pii_parameters") or {}),
+                "clean_prompt_len": len((result or {}).get("clean_prompt", prompt) or ""),
+                "executor": "inline",
+            },
+        )
+        return result
+
+    future = PROMPT_FETCH_EXECUTOR.submit(anonymize_prompt, prompt, entities)
+    timeout_s = max(0.1, PII_TEXT_REDACTION_TIMEOUT_MS / 1000.0)
+    try:
+        result = future.result(timeout=timeout_s)
+        elapsed_ms = int((time.monotonic() - started_at) * 1000)
+        _mpp_runtime_log(
+            "pii.redaction.text.finish",
+            {
+                "elapsed_ms": elapsed_ms,
+                "entities_count": len(entities or []),
+                "pii_parameter_count": len((result or {}).get("pii_parameters") or {}),
+                "clean_prompt_len": len((result or {}).get("clean_prompt", prompt) or ""),
+                "executor": "thread_pool",
+            },
+            level="WARNING" if elapsed_ms >= max(1500, int(PII_TEXT_REDACTION_TIMEOUT_MS * 0.5)) else "INFO",
+        )
+        return result
+    except FutureTimeoutError as exc:
+        future.cancel()
+        _mpp_runtime_log(
+            "pii.redaction.text.timeout",
+            {
+                "elapsed_ms": int((time.monotonic() - started_at) * 1000),
+                "entities_count": len(entities or []),
+                "timeout_ms": int(PII_TEXT_REDACTION_TIMEOUT_MS),
+            },
+            level="WARNING",
+        )
+        raise _PromptBuildError(
+            "PII text redaction timed out",
+            code="PII_REDACTION_TIMEOUT",
+            status=503,
+            extra={"timeoutMs": int(PII_TEXT_REDACTION_TIMEOUT_MS)},
+        ) from exc
+    except Exception as exc:
+        _mpp_runtime_log(
+            "pii.redaction.text.error",
+            {
+                "elapsed_ms": int((time.monotonic() - started_at) * 1000),
+                "entities_count": len(entities or []),
+                "error": str(exc),
+            },
+            level="WARNING",
+        )
+        raise
 
 # In-memory overlay so GET /chat can reflect completed turns immediately after the
 # stream finishes (even if Pinata persistence is still in flight).
@@ -1328,6 +1472,8 @@ def _require_user_auth(expected_user_id: str | None, *, expected_action: str | N
 
 
 def create_app():
+    os.environ.setdefault("TLDEXTRACT_CACHE", "/tmp/tldextract-cache")
+    os.environ.setdefault("TLDEXTRACT_CACHE_TIMEOUT", "1")
     # Verify Tesseract is available before starting app
     check_tesseract()
     app = Flask(__name__)
@@ -1417,12 +1563,23 @@ def create_app():
         with app.app_context():
             setup_pinata()
 
+    def _warm_pii_text_redactor() -> None:
+        try:
+            anonymize_prompt("warmup@example.com")
+        except Exception as e:
+            try:
+                dbg("pii_redaction_warmup_failed", str(e))
+            except Exception:
+                pass
+
     # Nitro enclaves should come up even if parent-proxied egress is slow.
     # Pinata group initialization remains best-effort and can complete after boot.
     if os.environ.get("NITRO_ENCLAVE_MODE") == "1":
         threading.Thread(target=_run_pinata_setup, name="pinata-setup", daemon=True).start()
+        _warm_pii_text_redactor()
     else:
         _run_pinata_setup()
+        threading.Thread(target=_warm_pii_text_redactor, name="pii-redaction-warmup", daemon=True).start()
 
     public_rate_limiter = build_rate_limiter()
     # Presidio dependency checks (spaCy model and Tesseract OCR)
@@ -1954,6 +2111,7 @@ def create_app():
         Builds the exact send-ready `content_for_model` and returns merged `pii_parameters`.
         Raises _PromptBuildError for client-visible validation errors.
         """
+        started_at = time.monotonic()
         model_info = models.get(model_id) or {}
         provider = model_info.get("provider")
 
@@ -2112,10 +2270,12 @@ def create_app():
                         used_json_presidio = False
 
             if not used_json_presidio and not no_pii_redaction and not skip_pii_text:
-                analysis = anonymize_prompt(user_message_content, entities=pii_entities)
+                analysis = _anonymize_prompt_with_timeout(user_message_content, entities=pii_entities)
                 clean_prompt = analysis.get("clean_prompt", user_message_content)
                 new_pii_parameters = analysis.get("pii_parameters", {}) or {}
         except Exception as e:
+            if isinstance(e, _PromptBuildError):
+                raise
             dbg("anonymize_prompt failed", e)
             clean_prompt = user_message_content
             new_pii_parameters = {}
@@ -2410,6 +2570,28 @@ def create_app():
                         pdf_part["file_name"] = file_name
                     content_for_model.append(pdf_part)
 
+        elapsed_ms = int((time.monotonic() - started_at) * 1000)
+        _mpp_runtime_log(
+            "pii.request.build.finish",
+            {
+                "model_id": model_id,
+                "provider": provider,
+                "elapsed_ms": elapsed_ms,
+                "skip_pii_text": bool(skip_pii_text),
+                "skip_pii_pdf": bool(skip_pii_pdf),
+                "skip_pii_image": bool(skip_pii_image),
+                "no_pii_redaction": bool(no_pii_redaction),
+                "used_json_presidio": bool(used_json_presidio),
+                "pii_parameter_count": len(pii_parameters),
+                "prompt_changed": clean_prompt != user_message_content,
+                "content_kind": "list" if isinstance(content_for_model, list) else "text",
+                "image_count": len(images) if isinstance(images, list) else 0,
+                "pdf_count": len(pdfs) if isinstance(pdfs, list) else 0,
+                "url_count": len(urls) if isinstance(urls, list) else 0,
+                "tool_count": len(normalized_tools) if isinstance(normalized_tools, list) else 0,
+            },
+            level="WARNING" if elapsed_ms >= 3000 else "INFO",
+        )
         return {
             "provider": provider,
             "clean_prompt": clean_prompt,
@@ -6528,6 +6710,482 @@ def create_app():
         user_id = salt_wallet_address(wallet_address.lower())
         return user_id, None
 
+    def _get_any(d: dict, *keys):
+        for k in keys:
+            if k in d:
+                return d.get(k)
+        return None
+
+    def _parse_api_key_options(body: dict) -> tuple[dict | None, tuple[dict, int] | None]:
+        name = (body or {}).get("name") or "API Key"
+        if not isinstance(name, str) or not name.strip():
+            return None, ({"error": "name is required"}, 400)
+
+        rate_limit_rpm = body.get("rate_limit_rpm") or body.get("rateLimitRpm") or 60
+        rate_limit_tpm = body.get("rate_limit_tpm") or body.get("rateLimitTpm") or 100_000
+        daily_spend_limit_usd = body.get("daily_spend_limit_usd") or body.get("dailySpendLimitUsd")
+        expires_at = body.get("expires_at") or body.get("expiresAt")
+        expires_in_days = body.get("expires_in_days") or body.get("expiresInDays")
+        try:
+            rate_limit_rpm = int(rate_limit_rpm)
+            rate_limit_tpm = int(rate_limit_tpm)
+        except Exception:
+            return None, ({"error": "Invalid rate limits"}, 400)
+        if expires_in_days is not None and expires_at is None:
+            try:
+                expires_at = now() + int(expires_in_days) * 24 * 60 * 60 * 1000
+            except Exception:
+                return None, ({"error": "Invalid expiresInDays"}, 400)
+        if expires_at is not None:
+            try:
+                expires_at = int(expires_at)
+            except Exception:
+                return None, ({"error": "Invalid expiresAt"}, 400)
+
+        daily_limit = None
+        if daily_spend_limit_usd is not None:
+            try:
+                daily_limit = float(daily_spend_limit_usd)
+            except Exception:
+                return None, ({"error": "Invalid dailySpendLimitUsd"}, 400)
+
+        return (
+            {
+                "name": name.strip(),
+                "rate_limit_rpm": rate_limit_rpm,
+                "rate_limit_tpm": rate_limit_tpm,
+                "daily_spend_limit_usd": daily_limit,
+                "expires_at": expires_at,
+            },
+            None,
+        )
+
+    def _build_api_key_record(*, account_user_id: str, options: dict, metadata: dict | None = None) -> tuple[str, dict]:
+        plain_key, key_index_hash, key_bcrypt_hash = generate_api_key()
+        key_id = generate_uuid()
+        ts = now()
+        record = {
+            "key_id": key_id,
+            "key_index_hash": key_index_hash,
+            "key_bcrypt_hash": key_bcrypt_hash,
+            "account_user_id": account_user_id,
+            "name": options["name"],
+            "created_at": ts,
+            "last_used_at": None,
+            "expires_at": options.get("expires_at"),
+            "rate_limit_rpm": int(options["rate_limit_rpm"]),
+            "rate_limit_tpm": int(options["rate_limit_tpm"]),
+            "daily_spend_limit_usd": options.get("daily_spend_limit_usd"),
+            "is_active": True,
+            "metadata": metadata or {},
+        }
+        return plain_key, record
+
+    _DEFAULT_PII_ENTITY_TYPES = [
+        "CREDIT_CARD",
+        "CRYPTO",
+        "EMAIL_ADDRESS",
+        "IBAN_CODE",
+        "IP_ADDRESS",
+        "PHONE_NUMBER",
+        "MEDICAL_LICENSE",
+        "US_BANK_NUMBER",
+        "US_DRIVER_LICENSE",
+        "US_ITIN",
+        "US_PASSPORT",
+        "US_SSN",
+        "US_EIN",
+        "UK_NHS",
+        "UK_NINO",
+        "ADDRESS",
+        "CREDIT_CARD_LAST4",
+        "RECEIPT_NUMBER",
+    ]
+    _ADDITIONAL_PII_ENTITY_TYPES = [
+        "DATE",
+        "DATE_TIME",
+        "LOCATION",
+        "NRP",
+        "PERSON",
+        "URL",
+        "ES_NIF",
+        "ES_NIE",
+        "IT_FISCAL_CODE",
+        "IT_DRIVER_LICENSE",
+        "IT_VAT_CODE",
+        "IT_PASSPORT",
+        "IT_IDENTITY_CARD",
+        "PL_PESEL",
+        "SG_NRIC_FIN",
+        "SG_UEN",
+        "AU_ABN",
+        "AU_ACN",
+        "AU_TFN",
+        "AU_MEDICARE",
+        "IN_PAN",
+        "IN_AADHAAR",
+        "IN_VEHICLE_REGISTRATION",
+        "IN_VOTER",
+        "IN_PASSPORT",
+        "FI_PERSONAL_IDENTITY_CODE",
+    ]
+    _CHAT_COMPLETION_OPTION_FIELDS = [
+        {
+            "name": "model",
+            "required": True,
+            "type": "string",
+            "description": "Model identifier.",
+        },
+        {
+            "name": "messages",
+            "required": True,
+            "type": "array",
+            "description": "OpenAI-style chat message array. The last message must include text content.",
+        },
+        {
+            "name": "stream",
+            "required": False,
+            "type": "boolean",
+            "description": "When true, stream SSE chunks. Required for the MPP chat route.",
+        },
+        {
+            "name": "max_tokens",
+            "required": False,
+            "type": "integer",
+            "description": "Optional token budget hint used for estimation and billing/rate-limit checks.",
+        },
+        {
+            "name": "tools",
+            "required": False,
+            "type": "array",
+            "description": "Tool list. Supports strings like 'web_search' or objects like { type: 'web_search' }.",
+        },
+        {
+            "name": "urls",
+            "required": False,
+            "type": "array",
+            "description": "Optional URL grounding list used by Gemini-capable flows.",
+        },
+        {
+            "name": "pdfs",
+            "required": False,
+            "type": "array",
+            "description": "Optional PDF attachment list passed through the shared redaction/build pipeline.",
+        },
+        {
+            "name": "skipPiiRedaction",
+            "required": False,
+            "type": "boolean|object",
+            "aliases": ["skip_pii_redaction"],
+            "description": "PII redaction toggle. Use true/false for all media or { text?: boolean, pdf?: boolean, image?: boolean } for granular control.",
+        },
+        {
+            "name": "noPiiRedaction",
+            "required": False,
+            "type": "boolean",
+            "aliases": ["no_pii_redaction"],
+            "description": "Legacy PII bypass flag. Accepted by current code paths for parity with /v1/chat/completions.",
+        },
+        {
+            "name": "piiEntities",
+            "required": False,
+            "type": "array",
+            "aliases": ["pii_entities"],
+            "description": "Explicit PII entity types to detect and redact.",
+        },
+        {
+            "name": "piiConfig",
+            "required": False,
+            "type": "object",
+            "aliases": ["pii_config"],
+            "description": "Optional redaction tuning object. Supports jsonMode, image, pdf, and preview sub-configs.",
+        },
+    ]
+
+    def _chat_completion_capabilities_payload(route_path: str) -> dict:
+        all_entities = list(dict.fromkeys(_DEFAULT_PII_ENTITY_TYPES + _ADDITIONAL_PII_ENTITY_TYPES))
+        tool_capable_models = sorted([model_id for model_id, model in models.items() if model.get("supports_web_search")])
+        return {
+            "route": route_path,
+            "compatibleWith": "/v1/chat/completions",
+            "requestFields": _CHAT_COMPLETION_OPTION_FIELDS,
+            "requestFieldNames": [field["name"] for field in _CHAT_COMPLETION_OPTION_FIELDS],
+            "aliases": {
+                "skipPiiRedaction": "skip_pii_redaction",
+                "noPiiRedaction": "no_pii_redaction",
+                "piiEntities": "pii_entities",
+                "piiConfig": "pii_config",
+            },
+            "media": {
+                "images": {
+                    "source": "messages[].content[]",
+                    "partTypes": ["text", "image_url"],
+                    "description": "Images are extracted from OpenAI-style message content parts of type image_url.",
+                },
+                "pdfs": {
+                    "source": "top-level pdfs[]",
+                    "description": "PDF attachments are supported on the same request body as /v1/chat/completions.",
+                },
+                "urls": {
+                    "source": "top-level urls[]",
+                    "description": "Optional URL grounding list for Gemini-capable requests.",
+                },
+            },
+            "tools": {
+                "supported": ["web_search"],
+                "toolCapableModels": tool_capable_models,
+            },
+            "pii": {
+                "defaultEntityTypes": _DEFAULT_PII_ENTITY_TYPES,
+                "additionalSupportedEntityTypes": _ADDITIONAL_PII_ENTITY_TYPES,
+                "allSupportedEntityTypes": all_entities,
+                "defaultEntityCount": len(_DEFAULT_PII_ENTITY_TYPES),
+                "totalSupportedEntityCount": len(all_entities),
+                "controls": {
+                    "skipPiiRedaction": {
+                        "type": "boolean|object",
+                        "fields": ["text", "pdf", "image"],
+                    },
+                    "noPiiRedaction": {
+                        "type": "boolean",
+                        "legacy": True,
+                    },
+                    "piiConfig": {
+                        "type": "object",
+                        "sections": ["jsonMode", "image", "pdf", "preview"],
+                    },
+                },
+            },
+        }
+
+    def _normalize_chat_completion_request(json_data: dict) -> tuple[dict | None, Response | None]:
+        if not isinstance(json_data, dict):
+            return None, _openai_error("Invalid JSON body", "invalid_params", 400)
+
+        model_id = json_data.get("model")
+        messages = json_data.get("messages")
+        stream = bool(json_data.get("stream", False))
+        max_tokens = json_data.get("max_tokens")
+
+        if not isinstance(model_id, str) or model_id not in models:
+            return None, _openai_error("Invalid model", "invalid_model", 400)
+        if not isinstance(messages, list) or not messages:
+            return None, _openai_error("messages is required", "invalid_params", 400)
+
+        norm_msgs: list[dict] = [m for m in messages if isinstance(m, dict)]
+        last = norm_msgs[-1] if norm_msgs else {}
+        user_text = _coerce_text_content(last.get("content"))
+        if not user_text:
+            return None, _openai_error("Last message must include text content", "invalid_params", 400)
+        if len(user_text) > MAX_USER_PROMPT_LENGTH:
+            return None, _openai_error("Last message too long", "invalid_params", 400, {"max": MAX_USER_PROMPT_LENGTH})
+
+        ctx_parts = []
+        for m in norm_msgs[:-1]:
+            role = m.get("role")
+            content = _coerce_text_content(m.get("content"))
+            if isinstance(role, str) and content:
+                ctx_parts.append(f"{role}: {content}")
+        context = "\n".join(ctx_parts) if ctx_parts else None
+        if isinstance(context, str) and len(context) > MAX_CONTEXT_LENGTH:
+            return None, _openai_error("Context too long", "invalid_params", 400, {"max": MAX_CONTEXT_LENGTH})
+
+        skip_pii_redaction = _get_any(json_data, "skip_pii_redaction", "skipPiiRedaction", "no_pii_redaction", "noPiiRedaction")
+        pii_entities = _get_any(json_data, "pii_entities", "piiEntities")
+        tools_in = _get_any(json_data, "tools")
+        urls_in = _get_any(json_data, "urls")
+        pdfs_in = _get_any(json_data, "pdfs")
+        pii_config_in = _get_any(json_data, "pii_config", "piiConfig")
+
+        skip_pii_text = False
+        skip_pii_pdf = False
+        skip_pii_image = False
+        no_pii_redaction = False
+        if isinstance(skip_pii_redaction, bool):
+            skip_pii_text = skip_pii_pdf = skip_pii_image = bool(skip_pii_redaction)
+        elif isinstance(skip_pii_redaction, dict):
+            skip_pii_text = bool(skip_pii_redaction.get("text"))
+            skip_pii_pdf = bool(skip_pii_redaction.get("pdf"))
+            skip_pii_image = bool(skip_pii_redaction.get("image"))
+        elif isinstance(skip_pii_redaction, str) and skip_pii_redaction.lower() == "true":
+            skip_pii_text = skip_pii_pdf = skip_pii_image = True
+
+        no_pii_any = _get_any(json_data, "no_pii_redaction", "noPiiRedaction")
+        if isinstance(no_pii_any, bool):
+            no_pii_redaction = bool(no_pii_any)
+
+        pii_entities_list = None
+        if isinstance(pii_entities, list):
+            pii_entities_list = [str(x) for x in pii_entities if isinstance(x, str)]
+
+        images = _extract_images_from_messages(norm_msgs)
+        internal_payload = {
+            "model_id": model_id,
+            "tools": tools_in,
+            "urls": urls_in,
+            "images": images,
+            "pdfs": pdfs_in,
+            "pii_entities": pii_entities_list,
+            "pii_config": pii_config_in if isinstance(pii_config_in, dict) else None,
+        }
+
+        try:
+            mt = int(max_tokens) if max_tokens is not None else 0
+        except Exception:
+            mt = 0
+        tokens_est = int(len(user_text) / 4) + (int(len(context) / 4) if context else 0) + max(0, mt)
+
+        return (
+            {
+                "model_id": model_id,
+                "norm_msgs": norm_msgs,
+                "stream": stream,
+                "user_text": user_text,
+                "context": context,
+                "skip_pii_text": skip_pii_text,
+                "skip_pii_pdf": skip_pii_pdf,
+                "skip_pii_image": skip_pii_image,
+                "no_pii_redaction": no_pii_redaction,
+                "pii_entities_list": pii_entities_list,
+                "internal_payload": internal_payload,
+                "tokens_est": tokens_est,
+            },
+            None,
+        )
+
+    def _extract_purchase_amount_microusd(body: dict) -> tuple[int | None, tuple[dict, int] | None]:
+        usd_amount = body.get("usdAmount") or body.get("amountUsd") or body.get("amount_usd")
+        if usd_amount is None:
+            return None, ({"error": "usdAmount is required"}, 400)
+        try:
+            usd_f = float(usd_amount)
+        except Exception:
+            return None, ({"error": "usdAmount must be a number"}, 400)
+        min_usd = float(os.environ.get("API_CREDIT_MIN_USD", "1.00"))
+        max_usd = float(os.environ.get("API_CREDIT_MAX_USD", "1000000.00"))
+        if usd_f < min_usd or usd_f > max_usd:
+            return None, ({"error": "usdAmount out of range", "minUsd": min_usd, "maxUsd": max_usd}, 400)
+        microusd = int(round(usd_f * 1_000_000))
+        if microusd <= 0:
+            return None, ({"error": "usdAmount too small"}, 400)
+        return microusd, None
+
+    def _mpp_principal_id_from_source(payer_source: str) -> str:
+        return salt_wallet_address(f"mpp:{payer_source.lower()}")
+
+    def _mpp_usage_rate_limit_check(*, principal_id: str, tokens_estimate: int = 0) -> tuple[dict, Response | None]:
+        try:
+            rpm_limit = int(os.environ.get("MPP_DEFAULT_RPM", "60"))
+            tpm_limit = int(os.environ.get("MPP_DEFAULT_TPM", "100000"))
+            allowed, info = public_rate_limiter.check_rate_limit(
+                key_id=f"mpp:{principal_id}",
+                rpm_limit=rpm_limit,
+                tpm_limit=tpm_limit,
+                tokens=int(tokens_estimate or 0),
+            )
+            if allowed:
+                return info, None
+            retry_after = info.get("retry_after_s") or 1
+            resp = jsonify(
+                {
+                    "error": {
+                        "message": "Rate limit exceeded",
+                        "type": "rate_limit_error",
+                        "code": info.get("code") or "rate_limit_exceeded",
+                    }
+                }
+            )
+            resp.status_code = 429
+            resp.headers["Retry-After"] = str(int(retry_after))
+            return info, _attach_rate_headers(resp, info)
+        except Exception:
+            resp = jsonify(
+                {
+                    "error": {
+                        "message": "Rate limit exceeded",
+                        "type": "rate_limit_error",
+                        "code": "rate_limit_exceeded",
+                    }
+                }
+            )
+            resp.status_code = 429
+            resp.headers["Retry-After"] = "1"
+            return {}, resp
+
+    def _consume_mpp_nonce(nonce: str, ts_ms: int) -> bool:
+        now_ms = now()
+        with _MPP_NONCE_LOCK:
+            expired = [k for k, v in _MPP_NONCE_CACHE.items() if (now_ms - int(v)) > _MPP_NONCE_TTL_MS]
+            for k in expired:
+                _MPP_NONCE_CACHE.pop(k, None)
+            if nonce in _MPP_NONCE_CACHE:
+                return False
+            _MPP_NONCE_CACHE[nonce] = int(ts_ms)
+            return True
+
+    def _verify_internal_mpp_request() -> tuple[dict | None, tuple[dict, int] | None]:
+        shared_secret = os.environ.get("MPP_INTERNAL_SHARED_SECRET")
+        if not isinstance(shared_secret, str) or not shared_secret:
+            return None, ({"error": "MPP internal auth not configured"}, 500)
+
+        ts_raw = request.headers.get("X-Pryv-Mpp-Ts")
+        nonce = request.headers.get("X-Pryv-Mpp-Nonce")
+        body_sha256 = request.headers.get("X-Pryv-Mpp-Body-Sha256")
+        payer_source = request.headers.get("X-Pryv-Mpp-Payer-Source")
+        payment_method = request.headers.get("X-Pryv-Mpp-Payment-Method")
+        challenge_id = request.headers.get("X-Pryv-Mpp-Challenge-Id")
+        payment_reference = request.headers.get("X-Pryv-Mpp-Payment-Reference")
+        signature = request.headers.get("X-Pryv-Mpp-Signature")
+        required = [ts_raw, nonce, body_sha256, payer_source, payment_method, challenge_id, signature]
+        if not all(isinstance(v, str) and v for v in required):
+            return None, ({"error": "Missing MPP auth headers"}, 401)
+
+        try:
+            ts_ms = int(ts_raw)
+        except Exception:
+            return None, ({"error": "Invalid MPP timestamp"}, 401)
+        if abs(now() - ts_ms) > _MPP_MAX_SKEW_MS:
+            return None, ({"error": "Stale MPP timestamp"}, 401)
+
+        raw_body = request.get_data(cache=True) or b""
+        expected_body_sha256 = hashlib.sha256(raw_body).hexdigest()
+        if not hmac.compare_digest(expected_body_sha256, str(body_sha256)):
+            return None, ({"error": "MPP body digest mismatch"}, 401)
+
+        canonical = "\n".join(
+            [
+                request.method.upper(),
+                request.path,
+                str(ts_ms),
+                str(nonce),
+                str(body_sha256),
+                str(payer_source),
+                str(payment_method),
+                str(challenge_id),
+            ]
+        )
+        expected_sig = hmac.new(
+            shared_secret.encode("utf-8"),
+            canonical.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        if not hmac.compare_digest(expected_sig, str(signature)):
+            return None, ({"error": "Invalid MPP signature"}, 401)
+        if not _consume_mpp_nonce(str(nonce), ts_ms):
+            return None, ({"error": "Replayed MPP nonce"}, 401)
+
+        return (
+            {
+                "payer_source": str(payer_source),
+                "payment_method": str(payment_method),
+                "challenge_id": str(challenge_id),
+                "payment_reference": str(payment_reference) if isinstance(payment_reference, str) and payment_reference else None,
+                "body_sha256": str(body_sha256),
+                "principal_id": _mpp_principal_id_from_source(str(payer_source)),
+            },
+            None,
+        )
+
     def _load_credit_packs() -> list[dict]:
         """
         Credit packs config. Prefer env var:
@@ -6731,53 +7389,12 @@ def create_app():
             return err
 
         body = request.get_json(silent=True) or {}
-        name = (body or {}).get("name") or "API Key"
-        if not isinstance(name, str) or not name.strip():
-            return {"error": "name is required"}, 400
-
-        rate_limit_rpm = body.get("rate_limit_rpm") or body.get("rateLimitRpm") or 60
-        rate_limit_tpm = body.get("rate_limit_tpm") or body.get("rateLimitTpm") or 100_000
-        daily_spend_limit_usd = body.get("daily_spend_limit_usd") or body.get("dailySpendLimitUsd")
-        expires_at = body.get("expires_at") or body.get("expiresAt")
-        expires_in_days = body.get("expires_in_days") or body.get("expiresInDays")
-        try:
-            rate_limit_rpm = int(rate_limit_rpm)
-            rate_limit_tpm = int(rate_limit_tpm)
-        except Exception:
-            return {"error": "Invalid rate limits"}, 400
-        if expires_in_days is not None and expires_at is None:
-            try:
-                expires_at = now() + int(expires_in_days) * 24 * 60 * 60 * 1000
-            except Exception:
-                return {"error": "Invalid expiresInDays"}, 400
-        if expires_at is not None:
-            try:
-                expires_at = int(expires_at)
-            except Exception:
-                return {"error": "Invalid expiresAt"}, 400
-
-        plain_key, key_index_hash, key_bcrypt_hash = generate_api_key()
-        key_id = generate_uuid()
-        ts = now()
-
-        record = {
-            "key_id": key_id,
-            "key_index_hash": key_index_hash,
-            "key_bcrypt_hash": key_bcrypt_hash,
-            "account_user_id": user_id,
-            "name": name.strip(),
-            "created_at": ts,
-            "last_used_at": None,
-            "expires_at": expires_at,
-            "rate_limit_rpm": rate_limit_rpm,
-            "rate_limit_tpm": rate_limit_tpm,
-            "daily_spend_limit_usd": float(daily_spend_limit_usd) if daily_spend_limit_usd is not None else None,
-            "is_active": True,
-            "metadata": {},
-        }
-
+        options, parse_err = _parse_api_key_options(body)
+        if parse_err is not None:
+            return parse_err
+        plain_key, record = _build_api_key_record(account_user_id=user_id, options=options or {}, metadata={})
         save_api_key(record, old_file_id=None)
-        return {"api_key": plain_key, "key_id": key_id, "created_at": ts}, 200
+        return {"api_key": plain_key, "key_id": record["key_id"], "created_at": record["created_at"]}, 200
 
     @app.get("/api/v1/keys")
     def api_v1_keys_list():
@@ -6849,27 +7466,19 @@ def create_app():
         except Exception:
             return {"error": "Invalid rate limits"}, 400
 
-        plain_key, key_index_hash, key_bcrypt_hash = generate_api_key()
-        key_id = generate_uuid()
-        ts = now()
-
-        record = {
-            "key_id": key_id,
-            "key_index_hash": key_index_hash,
-            "key_bcrypt_hash": key_bcrypt_hash,
-            "account_user_id": user_id,
-            "name": name.strip(),
-            "created_at": ts,
-            "last_used_at": None,
-            "rate_limit_rpm": rpm,
-            "rate_limit_tpm": tpm,
-            "daily_spend_limit_usd": None,
-            "is_active": True,
-            "metadata": {"dev_seeded": True},
-        }
-
+        plain_key, record = _build_api_key_record(
+            account_user_id=user_id,
+            options={
+                "name": name.strip(),
+                "rate_limit_rpm": rpm,
+                "rate_limit_tpm": tpm,
+                "daily_spend_limit_usd": None,
+                "expires_at": None,
+            },
+            metadata={"dev_seeded": True},
+        )
         save_api_key(record, old_file_id=None)
-        return {"api_key": plain_key, "key_id": key_id, "created_at": ts}, 200
+        return {"api_key": plain_key, "key_id": record["key_id"], "created_at": record["created_at"]}, 200
 
     @app.post("/api/v1/dev/credit")
     def api_v1_dev_credit():
@@ -7021,6 +7630,10 @@ def create_app():
         )
         return _attach_rate_headers(resp, info)
 
+    @app.get("/v1/chat/completions/capabilities")
+    def v1_chat_completions_capabilities():
+        return jsonify(_chat_completion_capabilities_payload("/v1/chat/completions"))
+
     def _coerce_text_content(msg_content) -> str:
         # OpenAI schema allows either string or array of parts; we support text parts.
         if isinstance(msg_content, str):
@@ -7057,107 +7670,29 @@ def create_app():
     @require_api_key
     def v1_chat_completions():
         json_data = request.get_json(silent=True) or {}
-        if not isinstance(json_data, dict):
-            return _openai_error("Invalid JSON body", "invalid_params", 400)
-
-        model_id = json_data.get("model")
-        messages = json_data.get("messages")
-        stream = bool(json_data.get("stream", False))
-        max_tokens = json_data.get("max_tokens")
-
-        if not isinstance(model_id, str) or model_id not in models:
-            return _openai_error("Invalid model", "invalid_model", 400)
-        if not isinstance(messages, list) or not messages:
-            return _openai_error("messages is required", "invalid_params", 400)
-
-        # Build context + last user message text
-        norm_msgs: list[dict] = [m for m in messages if isinstance(m, dict)]
-        last = norm_msgs[-1] if norm_msgs else {}
-        user_text = _coerce_text_content(last.get("content"))
-        if not user_text:
-            return _openai_error("Last message must include text content", "invalid_params", 400)
-        if len(user_text) > MAX_USER_PROMPT_LENGTH:
-            return _openai_error("Last message too long", "invalid_params", 400, {"max": MAX_USER_PROMPT_LENGTH})
-
-        # Simple context: join prior messages
-        ctx_parts = []
-        for m in norm_msgs[:-1]:
-            role = m.get("role")
-            content = _coerce_text_content(m.get("content"))
-            if isinstance(role, str) and content:
-                ctx_parts.append(f"{role}: {content}")
-        context = "\n".join(ctx_parts) if ctx_parts else None
-        if isinstance(context, str) and len(context) > MAX_CONTEXT_LENGTH:
-            return _openai_error("Context too long", "invalid_params", 400, {"max": MAX_CONTEXT_LENGTH})
-
-        # Extensions supported (snake_case or camelCase)
-        def _get_any(d: dict, *keys):
-            for k in keys:
-                if k in d:
-                    return d.get(k)
-            return None
-
-        skip_pii_redaction = _get_any(json_data, "skip_pii_redaction", "skipPiiRedaction", "no_pii_redaction", "noPiiRedaction")
-        pii_entities = _get_any(json_data, "pii_entities", "piiEntities")
-        tools_in = _get_any(json_data, "tools")
-        urls_in = _get_any(json_data, "urls")
-        pdfs_in = _get_any(json_data, "pdfs")
-        pii_config_in = _get_any(json_data, "pii_config", "piiConfig")
-
-        # Normalize skip flags
-        skip_pii_text = False
-        skip_pii_pdf = False
-        skip_pii_image = False
-        no_pii_redaction = False
-        if isinstance(skip_pii_redaction, bool):
-            skip_pii_text = skip_pii_pdf = skip_pii_image = bool(skip_pii_redaction)
-        elif isinstance(skip_pii_redaction, dict):
-            skip_pii_text = bool(skip_pii_redaction.get("text"))
-            skip_pii_pdf = bool(skip_pii_redaction.get("pdf"))
-            skip_pii_image = bool(skip_pii_redaction.get("image"))
-        elif isinstance(skip_pii_redaction, str) and skip_pii_redaction.lower() == "true":
-            skip_pii_text = skip_pii_pdf = skip_pii_image = True
-
-        if isinstance(_get_any(json_data, "no_pii_redaction", "noPiiRedaction"), bool):
-            no_pii_redaction = bool(_get_any(json_data, "no_pii_redaction", "noPiiRedaction"))
-
-        pii_entities_list = None
-        if isinstance(pii_entities, list):
-            pii_entities_list = [str(x) for x in pii_entities if isinstance(x, str)]
-
-        # Build internal-like payload for shared builder
-        images = _extract_images_from_messages(norm_msgs)
-        internal_payload = {
-            "model_id": model_id,
-            "tools": tools_in,
-            "urls": urls_in,
-            "images": images,
-            "pdfs": pdfs_in,
-            "pii_entities": pii_entities_list,
-            "pii_config": pii_config_in if isinstance(pii_config_in, dict) else None,
-        }
-
-        # Estimate tokens for TPM accounting (rough)
-        try:
-            mt = int(max_tokens) if max_tokens is not None else 0
-        except Exception:
-            mt = 0
-        tokens_est = int(len(user_text) / 4) + (int(len(context) / 4) if context else 0) + max(0, mt)
+        normalized, err = _normalize_chat_completion_request(json_data)
+        if err is not None:
+            return err
+        model_id = normalized["model_id"]
+        stream = bool(normalized["stream"])
+        user_text = normalized["user_text"]
+        context = normalized["context"]
+        tokens_est = int(normalized["tokens_est"])
         info, rl = _rate_limit_check(tokens_est)
         if rl is not None:
             return rl
 
         try:
             built = _build_redacted_payload_and_content_for_model(
-                json_data=internal_payload,
+                json_data=normalized["internal_payload"],
                 user_message_content=user_text,
                 model_id=model_id,
                 chat_pii_parameters={},
-                skip_pii_text=skip_pii_text,
-                skip_pii_pdf=skip_pii_pdf,
-                skip_pii_image=skip_pii_image,
-                pii_entities=pii_entities_list,
-                no_pii_redaction=no_pii_redaction,
+                skip_pii_text=bool(normalized["skip_pii_text"]),
+                skip_pii_pdf=bool(normalized["skip_pii_pdf"]),
+                skip_pii_image=bool(normalized["skip_pii_image"]),
+                pii_entities=normalized["pii_entities_list"],
+                no_pii_redaction=bool(normalized["no_pii_redaction"]),
             )
         except _PromptBuildError as e:
             return _openai_error(e.message, e.code, e.status, e.extra)
@@ -7436,81 +7971,28 @@ def create_app():
     @require_api_key
     def v1_pii_preview():
         json_data = request.get_json(silent=True) or {}
-        if not isinstance(json_data, dict):
-            return _openai_error("Invalid JSON body", "invalid_params", 400)
-
-        model_id = json_data.get("model")
-        messages = json_data.get("messages")
-        if not isinstance(model_id, str) or model_id not in models:
-            return _openai_error("Invalid model", "invalid_model", 400)
-        if not isinstance(messages, list) or not messages:
-            return _openai_error("messages is required", "invalid_params", 400)
-
-        norm_msgs: list[dict] = [m for m in messages if isinstance(m, dict)]
-        last = norm_msgs[-1] if norm_msgs else {}
-        user_text = _coerce_text_content(last.get("content"))
-        if not user_text:
-            return _openai_error("Last message must include text content", "invalid_params", 400)
+        normalized, err = _normalize_chat_completion_request(json_data)
+        if err is not None:
+            return err
+        model_id = normalized["model_id"]
+        user_text = normalized["user_text"]
 
         # Rate limit (preview is charged anyway, but throttle first)
-        info, rl = _rate_limit_check(int(len(user_text) / 4) + 64)
+        info, rl = _rate_limit_check(int(normalized["tokens_est"]) + 64)
         if rl is not None:
             return rl
 
-        # Reuse builder for preview output (do not call provider)
-        def _get_any(d: dict, *keys):
-            for k in keys:
-                if k in d:
-                    return d.get(k)
-            return None
-
-        skip_pii_redaction = _get_any(json_data, "skip_pii_redaction", "skipPiiRedaction", "no_pii_redaction", "noPiiRedaction")
-        pii_entities = _get_any(json_data, "pii_entities", "piiEntities")
-        tools_in = _get_any(json_data, "tools")
-        urls_in = _get_any(json_data, "urls")
-        pdfs_in = _get_any(json_data, "pdfs")
-        pii_config_in = _get_any(json_data, "pii_config", "piiConfig")
-
-        skip_pii_text = False
-        skip_pii_pdf = False
-        skip_pii_image = False
-        no_pii_redaction = False
-        if isinstance(skip_pii_redaction, bool):
-            skip_pii_text = skip_pii_pdf = skip_pii_image = bool(skip_pii_redaction)
-        elif isinstance(skip_pii_redaction, dict):
-            skip_pii_text = bool(skip_pii_redaction.get("text"))
-            skip_pii_pdf = bool(skip_pii_redaction.get("pdf"))
-            skip_pii_image = bool(skip_pii_redaction.get("image"))
-
-        if isinstance(_get_any(json_data, "no_pii_redaction", "noPiiRedaction"), bool):
-            no_pii_redaction = bool(_get_any(json_data, "no_pii_redaction", "noPiiRedaction"))
-
-        pii_entities_list = None
-        if isinstance(pii_entities, list):
-            pii_entities_list = [str(x) for x in pii_entities if isinstance(x, str)]
-
-        images = _extract_images_from_messages(norm_msgs)
-        internal_payload = {
-            "model_id": model_id,
-            "tools": tools_in,
-            "urls": urls_in,
-            "images": images,
-            "pdfs": pdfs_in,
-            "pii_entities": pii_entities_list,
-            "pii_config": pii_config_in if isinstance(pii_config_in, dict) else None,
-        }
-
         try:
             built = _build_redacted_payload_and_content_for_model(
-                json_data=internal_payload,
+                json_data=normalized["internal_payload"],
                 user_message_content=user_text,
                 model_id=model_id,
                 chat_pii_parameters={},
-                skip_pii_text=skip_pii_text,
-                skip_pii_pdf=skip_pii_pdf,
-                skip_pii_image=skip_pii_image,
-                pii_entities=pii_entities_list,
-                no_pii_redaction=no_pii_redaction,
+                skip_pii_text=bool(normalized["skip_pii_text"]),
+                skip_pii_pdf=bool(normalized["skip_pii_pdf"]),
+                skip_pii_image=bool(normalized["skip_pii_image"]),
+                pii_entities=normalized["pii_entities_list"],
+                no_pii_redaction=bool(normalized["no_pii_redaction"]),
                 collect_debug_meta=True,
             )
         except _PromptBuildError as e:
@@ -7553,6 +8035,408 @@ def create_app():
             "normalizedTools": built.get("normalized_tools"),
         }
         resp = jsonify({"preview": preview, "piiParameters": built.get("pii_parameters") or {}})
+        return _attach_rate_headers(resp, info)
+
+    @app.get("/internal/mpp/models")
+    def internal_mpp_models():
+        auth_meta, auth_err = _verify_internal_mpp_request()
+        if auth_err is not None:
+            return auth_err
+        return _openai_models_list(), 200
+
+    @app.get("/internal/mpp/chat/capabilities")
+    def internal_mpp_chat_capabilities():
+        auth_meta, auth_err = _verify_internal_mpp_request()
+        if auth_err is not None:
+            return auth_err
+        return jsonify(_chat_completion_capabilities_payload("/mpp/v1/chat/completions"))
+
+    @app.post("/internal/mpp/preview")
+    def internal_mpp_preview():
+        auth_meta, auth_err = _verify_internal_mpp_request()
+        if auth_err is not None:
+            return auth_err
+
+        json_data = request.get_json(silent=True) or {}
+        normalized, err = _normalize_chat_completion_request(json_data)
+        if err is not None:
+            return err
+
+        info, rl = _mpp_usage_rate_limit_check(
+            principal_id=auth_meta["principal_id"],
+            tokens_estimate=int(normalized["tokens_est"]) + 64,
+        )
+        if rl is not None:
+            return rl
+
+        model_id = normalized["model_id"]
+        user_text = normalized["user_text"]
+        build_started_at = time.monotonic()
+        try:
+            built = _build_redacted_payload_and_content_for_model(
+                json_data=normalized["internal_payload"],
+                user_message_content=user_text,
+                model_id=model_id,
+                chat_pii_parameters={},
+                skip_pii_text=bool(normalized["skip_pii_text"]),
+                skip_pii_pdf=bool(normalized["skip_pii_pdf"]),
+                skip_pii_image=bool(normalized["skip_pii_image"]),
+                pii_entities=normalized["pii_entities_list"],
+                no_pii_redaction=bool(normalized["no_pii_redaction"]),
+                collect_debug_meta=True,
+            )
+        except _PromptBuildError as e:
+            _mpp_runtime_log(
+                "mpp.preview.build_error",
+                {
+                    "principal_ref": compact_id(auth_meta["principal_id"], 12, 4),
+                    "model_id": model_id,
+                    "error_code": e.code,
+                    "status": e.status,
+                    "build_elapsed_ms": int((time.monotonic() - build_started_at) * 1000),
+                    "skip_pii_text": bool(normalized["skip_pii_text"]),
+                    "skip_pii_pdf": bool(normalized["skip_pii_pdf"]),
+                    "skip_pii_image": bool(normalized["skip_pii_image"]),
+                    "no_pii_redaction": bool(normalized["no_pii_redaction"]),
+                },
+                level="WARNING",
+            )
+            return _openai_error(e.message, e.code, e.status, e.extra)
+        _mpp_runtime_log(
+            "mpp.preview.ready",
+            {
+                "principal_ref": compact_id(auth_meta["principal_id"], 12, 4),
+                "model_id": model_id,
+                "build_elapsed_ms": int((time.monotonic() - build_started_at) * 1000),
+                "skip_pii_text": bool(normalized["skip_pii_text"]),
+                "skip_pii_pdf": bool(normalized["skip_pii_pdf"]),
+                "skip_pii_image": bool(normalized["skip_pii_image"]),
+                "no_pii_redaction": bool(normalized["no_pii_redaction"]),
+                "pii_parameter_count": len(built.get("pii_parameters") or {}),
+            },
+            level="INFO",
+        )
+
+        request_id = request.headers.get("X-Request-Id") or generate_uuid()
+        preview_usage_kwargs = {
+            "principal_id": auth_meta["principal_id"],
+            "kind": "preview",
+            "route": "/mpp/v1/pii/preview",
+            "amount_microusd": 50_000,
+            "request_id": request_id,
+            "model_id": model_id,
+            "payment_method": auth_meta["payment_method"],
+            "payment_reference": auth_meta.get("payment_reference"),
+            "payment_challenge_id": auth_meta["challenge_id"],
+            "payment_payer_source": auth_meta["payer_source"],
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "total_tokens": None,
+            "metadata": {"preview_only": True},
+        }
+        app_ref = current_app._get_current_object()
+        _submit_direct_paid_usage_event_async(app_ref, **preview_usage_kwargs)
+
+        preview = {
+            "provider": built.get("provider"),
+            "modelId": model_id,
+            "cleanPrompt": built.get("clean_prompt", user_text),
+            "contentForModel": built.get("content_for_model", user_text),
+            "normalizedTools": built.get("normalized_tools"),
+        }
+        resp = jsonify({"preview": preview, "piiParameters": built.get("pii_parameters") or {}})
+        return _attach_rate_headers(resp, info)
+
+    @app.post("/internal/mpp/issue-key")
+    def internal_mpp_issue_key():
+        auth_meta, auth_err = _verify_internal_mpp_request()
+        if auth_err is not None:
+            return auth_err
+
+        body = request.get_json(silent=True) or {}
+        if not isinstance(body, dict):
+            return {"error": "Invalid JSON body"}, 400
+
+        amount_microusd, amount_err = _extract_purchase_amount_microusd(body)
+        if amount_err is not None:
+            return amount_err
+        options, parse_err = _parse_api_key_options(body)
+        if parse_err is not None:
+            return parse_err
+
+        account_user_id = auth_meta["principal_id"]
+        account, _ = apply_api_balance_delta(
+            user_id=account_user_id,
+            delta_microusd=int(amount_microusd or 0),
+            reason="purchase",
+            request_id=request.headers.get("X-Request-Id") or generate_uuid(),
+            payment_method=auth_meta["payment_method"],
+            payment_reference=auth_meta.get("payment_reference"),
+            payment_challenge_id=auth_meta["challenge_id"],
+            payment_payer_source=auth_meta["payer_source"],
+        )
+
+        plain_key, record = _build_api_key_record(
+            account_user_id=account_user_id,
+            options=options or {},
+            metadata={
+                "mpp": {
+                    "payer_source": auth_meta["payer_source"],
+                    "payment_method": auth_meta["payment_method"],
+                    "payment_challenge_id": auth_meta["challenge_id"],
+                    "payment_reference": auth_meta.get("payment_reference"),
+                }
+            },
+        )
+        save_api_key(record, old_file_id=None)
+        return {
+            "api_key": plain_key,
+            "key_id": record["key_id"],
+            "created_at": record["created_at"],
+            "balanceMicrousd": int(account.get("balance_microusd") or 0),
+        }, 200
+
+    @app.post("/internal/mpp/chat")
+    def internal_mpp_chat():
+        auth_meta, auth_err = _verify_internal_mpp_request()
+        if auth_err is not None:
+            return auth_err
+
+        json_data = request.get_json(silent=True) or {}
+        normalized, err = _normalize_chat_completion_request(json_data)
+        if err is not None:
+            return err
+        if not bool(normalized["stream"]):
+            return _openai_error("stream=true is required", "invalid_params", 400)
+
+        info, rl = _mpp_usage_rate_limit_check(
+            principal_id=auth_meta["principal_id"],
+            tokens_estimate=int(normalized["tokens_est"]),
+        )
+        if rl is not None:
+            return rl
+
+        model_id = normalized["model_id"]
+        user_text = normalized["user_text"]
+        context2 = normalized["context"]
+        build_started_at = time.monotonic()
+        try:
+            built = _build_redacted_payload_and_content_for_model(
+                json_data=normalized["internal_payload"],
+                user_message_content=user_text,
+                model_id=model_id,
+                chat_pii_parameters={},
+                skip_pii_text=bool(normalized["skip_pii_text"]),
+                skip_pii_pdf=bool(normalized["skip_pii_pdf"]),
+                skip_pii_image=bool(normalized["skip_pii_image"]),
+                pii_entities=normalized["pii_entities_list"],
+                no_pii_redaction=bool(normalized["no_pii_redaction"]),
+            )
+        except _PromptBuildError as e:
+            _mpp_runtime_log(
+                "mpp.chat.build_error",
+                {
+                    "principal_ref": compact_id(auth_meta["principal_id"], 12, 4),
+                    "model_id": model_id,
+                    "error_code": e.code,
+                    "status": e.status,
+                    "build_elapsed_ms": int((time.monotonic() - build_started_at) * 1000),
+                    "skip_pii_text": bool(normalized["skip_pii_text"]),
+                    "skip_pii_pdf": bool(normalized["skip_pii_pdf"]),
+                    "skip_pii_image": bool(normalized["skip_pii_image"]),
+                    "no_pii_redaction": bool(normalized["no_pii_redaction"]),
+                },
+                level="WARNING",
+            )
+            return _openai_error(e.message, e.code, e.status, e.extra)
+
+        content_for_model = built.get("content_for_model", user_text)
+        normalized_tools = built.get("normalized_tools")
+        attachment_ids = built.get("attachment_ids")
+        urls = built.get("urls")
+        context2 = built.get("context") or context2
+        clean_prompt = built.get("clean_prompt", user_text)
+        request_id = request.headers.get("X-Request-Id") or generate_uuid()
+        _mpp_runtime_log(
+            "mpp.chat.ready",
+            {
+                "principal_ref": compact_id(auth_meta["principal_id"], 12, 4),
+                "model_id": model_id,
+                "build_elapsed_ms": int((time.monotonic() - build_started_at) * 1000),
+                "skip_pii_text": bool(normalized["skip_pii_text"]),
+                "skip_pii_pdf": bool(normalized["skip_pii_pdf"]),
+                "skip_pii_image": bool(normalized["skip_pii_image"]),
+                "no_pii_redaction": bool(normalized["no_pii_redaction"]),
+                "pii_parameter_count": len(built.get("pii_parameters") or {}),
+                "content_kind": "list" if isinstance(content_for_model, list) else "text",
+                "tool_count": len(normalized_tools) if isinstance(normalized_tools, list) else 0,
+                "url_count": len(urls) if isinstance(urls, list) else 0,
+            },
+        )
+
+        try:
+            prompt_tokens = int(count_tokens(clean_prompt, model_id))
+        except Exception:
+            prompt_tokens = max(1, int(len(clean_prompt) / 4))
+        try:
+            input_microusd = _microusd_from_usd(
+                float(calculate_price_for_text(clean_prompt, "input", model_id)),
+                margin_multiplier=1.0,
+            )
+        except Exception:
+            input_microusd = 0
+
+        def _stream_internal_ndjson():
+            completion_tokens = 0
+            total_output_microusd = 0
+            stream_started_at = time.monotonic()
+            delta_count = 0
+            first_delta_logged = False
+            _mpp_runtime_log(
+                "mpp.chat.stream.start",
+                {
+                    "principal_ref": compact_id(auth_meta["principal_id"], 12, 4),
+                    "model_id": model_id,
+                    "prompt_tokens": int(prompt_tokens),
+                    "input_microusd": int(input_microusd),
+                },
+            )
+            try:
+                yield json.dumps(
+                    {
+                        "type": "input_charge",
+                        "request_id": request_id,
+                        "model_id": model_id,
+                        "prompt_tokens": prompt_tokens,
+                        "input_microusd": input_microusd,
+                    }
+                ) + "\n"
+                _mpp_runtime_log(
+                    "mpp.chat.stream.input_charge",
+                    {
+                        "principal_ref": compact_id(auth_meta["principal_id"], 12, 4),
+                        "model_id": model_id,
+                        "prompt_tokens": int(prompt_tokens),
+                        "input_microusd": int(input_microusd),
+                    },
+                )
+
+                for words in stream_ai_response(
+                    content_for_model,
+                    model_id,
+                    context2,
+                    normalized_tools,
+                    attachment_ids if isinstance(attachment_ids, list) else None,
+                    urls,
+                    request_id,
+                ):
+                    chunk_text = " ".join(words).strip()
+                    if not chunk_text:
+                        continue
+                    try:
+                        chunk_tokens = int(count_tokens(chunk_text, model_id))
+                    except Exception:
+                        chunk_tokens = max(1, int(len(chunk_text) / 4))
+                    try:
+                        output_microusd = _microusd_from_usd(
+                            float(calculate_price_for_text(chunk_text, "output", model_id)),
+                            margin_multiplier=1.0,
+                        )
+                    except Exception:
+                        output_microusd = 0
+                    completion_tokens += int(chunk_tokens)
+                    total_output_microusd += int(output_microusd)
+                    delta_count += 1
+                    if not first_delta_logged:
+                        first_delta_logged = True
+                        _mpp_runtime_log(
+                            "mpp.chat.stream.first_delta",
+                            {
+                                "principal_ref": compact_id(auth_meta["principal_id"], 12, 4),
+                                "model_id": model_id,
+                                "delta_chars": len(chunk_text),
+                                "delta_tokens": int(chunk_tokens),
+                                "delta_microusd": int(output_microusd),
+                                "elapsed_ms": int((time.monotonic() - stream_started_at) * 1000),
+                            },
+                            level="WARNING" if (time.monotonic() - stream_started_at) * 1000 >= 5000 else "INFO",
+                        )
+                    yield json.dumps(
+                        {
+                            "type": "delta",
+                            "request_id": request_id,
+                            "text": chunk_text + " ",
+                            "output_tokens": int(chunk_tokens),
+                            "output_microusd": int(output_microusd),
+                        }
+                    ) + "\n"
+
+                usage_event_kwargs = {
+                    "principal_id": auth_meta["principal_id"],
+                    "kind": "chat",
+                    "route": "/mpp/v1/chat/completions",
+                    "amount_microusd": int(input_microusd) + int(total_output_microusd),
+                    "request_id": request_id,
+                    "model_id": model_id,
+                    "payment_method": auth_meta["payment_method"],
+                    "payment_reference": auth_meta.get("payment_reference"),
+                    "payment_challenge_id": auth_meta["challenge_id"],
+                    "payment_payer_source": auth_meta["payer_source"],
+                    "prompt_tokens": int(prompt_tokens),
+                    "completion_tokens": int(completion_tokens),
+                    "total_tokens": int(prompt_tokens) + int(completion_tokens),
+                    "metadata": {"stream": True},
+                }
+                app_ref = current_app._get_current_object()
+                _submit_direct_paid_usage_event_async(app_ref, **usage_event_kwargs)
+                _mpp_runtime_log(
+                    "mpp.chat.stream.done",
+                    {
+                        "principal_ref": compact_id(auth_meta["principal_id"], 12, 4),
+                        "model_id": model_id,
+                        "delta_count": int(delta_count),
+                        "prompt_tokens": int(prompt_tokens),
+                        "completion_tokens": int(completion_tokens),
+                        "total_output_microusd": int(total_output_microusd),
+                        "elapsed_ms": int((time.monotonic() - stream_started_at) * 1000),
+                    },
+                    level="WARNING" if delta_count == 0 else "INFO",
+                )
+                yield json.dumps(
+                    {
+                        "type": "done",
+                        "request_id": request_id,
+                        "finish_reason": "stop",
+                        "total_output_tokens": int(completion_tokens),
+                        "total_output_microusd": int(total_output_microusd),
+                    }
+                ) + "\n"
+            except Exception as e:
+                _mpp_runtime_log(
+                    "mpp.chat.stream.error",
+                    {
+                        "principal_ref": compact_id(auth_meta["principal_id"], 12, 4),
+                        "model_id": model_id,
+                        "delta_count": int(delta_count),
+                        "completion_tokens": int(completion_tokens),
+                        "total_output_microusd": int(total_output_microusd),
+                        "elapsed_ms": int((time.monotonic() - stream_started_at) * 1000),
+                        "error": str(e),
+                    },
+                    level="WARNING",
+                )
+                yield json.dumps(
+                    {
+                        "type": "error",
+                        "request_id": request_id,
+                        "message": str(e),
+                        "code": "internal_error",
+                    }
+                ) + "\n"
+
+        resp = Response(stream_with_context(_stream_internal_ndjson()), mimetype="application/x-ndjson")
+        resp.headers["Cache-Control"] = "no-cache"
+        resp.headers["X-Accel-Buffering"] = "no"
         return _attach_rate_headers(resp, info)
 
     @app.route("/temp")
