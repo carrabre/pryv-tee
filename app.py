@@ -18,7 +18,7 @@ import subprocess
 import sys
 import resource
 import traceback
-from urllib.parse import urlparse
+from urllib.parse import quote_plus, urlparse
 
 from flask import (
     Flask,
@@ -1166,6 +1166,17 @@ def validate_redirect_url(url: str | None) -> bool:
         )
     except Exception:
         return False
+
+
+def get_public_web_app_url() -> str:
+    candidate = (
+        os.environ.get("PUBLIC_WEB_APP_URL")
+        or os.environ.get("PRYV_WEB_APP_URL")
+        or "https://www.pryv.ai"
+    )
+    if not isinstance(candidate, str) or not candidate.strip():
+        return "https://www.pryv.ai"
+    return candidate.rstrip("/")
 
 
 def is_valid_eth_address(address: str | None) -> bool:
@@ -5577,7 +5588,7 @@ def create_app():
             
             # Use custom URLs if provided, otherwise use defaults
             success_url = custom_success_url or f"{request.host_url}success?session_id={{CHECKOUT_SESSION_ID}}"
-            cancel_url = custom_cancel_url or "https://pryv.xyz/chat?payment=cancelled"
+            cancel_url = custom_cancel_url or f"{get_public_web_app_url()}/account?payment=cancelled"
             
             # Create checkout session with Stripe
             session_data = {
@@ -5872,6 +5883,9 @@ def create_app():
     def checkout_success():
         """Enhanced checkout success page that auto-stores subscription"""
         session_id = request.args.get("session_id")
+        continue_url = f"{get_public_web_app_url()}/chat?payment=success"
+        if session_id:
+            continue_url = f"{continue_url}&session_id={quote_plus(session_id)}"
 
         # Force debug logging regardless of DEBUG setting
         dbg_stripe(f"🎉 SUCCESS PAGE HIT - Session ID: {session_id}")
@@ -5887,6 +5901,7 @@ def create_app():
 
         return render_template(
             "success.html",
+            continue_url=continue_url,
             session_id=session_id,
             store_result=store_result,
         )
@@ -5929,15 +5944,16 @@ def create_app():
 
     @app.get("/cancel")
     def checkout_cancel():
-        """Checkout cancel page with redirect to pryv.xyz"""
+        """Checkout cancel page with redirect back to the public web app."""
+        cancel_url = f"{get_public_web_app_url()}/account?payment=cancelled"
         return """
             <html>
                 <head>
                     <title>Payment Cancelled</title>
                     <script>
-                        // Auto redirect to pryv.xyz after 3 seconds
+                        // Auto redirect back to the web app after 3 seconds
                         setTimeout(function() {
-                            window.location.href = 'https://pryv.xyz/chat?payment=cancelled';
+                            window.location.href = '""" + cancel_url + """';
                         }, 3000);
                     </script>
                 </head>
@@ -5945,7 +5961,7 @@ def create_app():
                     <h1>❌ Payment Cancelled</h1>
                     <p>Your subscription was not activated.</p>
                     <p>Redirecting to chat in 3 seconds...</p>
-                    <a href="https://pryv.xyz/chat?payment=cancelled">← Back to Chat</a>
+                    <a href=\"""" + cancel_url + """\">← Back to Billing</a>
                 </body>
             </html>
         """

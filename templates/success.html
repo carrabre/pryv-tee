@@ -20,8 +20,7 @@
     <script>
         // sessionId is injected via the server when rendering
         setTimeout(function() {
-            var sid = document.getElementById('sessionId').textContent;
-            var url = 'https://pryv.xyz/chat?payment=success' + (sid ? ('&session_id=' + encodeURIComponent(sid)) : '');
+            var url = document.getElementById('continueLink').href;
             window.location.href = url;
         }, 3000);
     </script>
@@ -38,9 +37,8 @@
     </div>
     <script>
         (function(){
-            var sid = document.getElementById('sessionId').textContent;
             var link = document.getElementById('continueLink');
-            link.href = 'https://pryv.xyz/chat?payment=success' + (sid ? ('&session_id=' + encodeURIComponent(sid)) : '');
+            link.href = {{ continue_url|tojson }};
         })();
     </script>
 </body>
