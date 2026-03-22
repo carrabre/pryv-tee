@@ -3642,7 +3642,10 @@ def create_app():
         # Async accept: `Prefer: respond-async` tells the server to return quickly (202)
         # and continue generation/persistence in the background.
         prefer = request.headers.get("Prefer", "")
-        wants_async = isinstance(prefer, str) and ("respond-async" in prefer.lower())
+        force_async_default = os.environ.get("PROMPT_FORCE_ASYNC_DEFAULT", "0") == "1"
+        wants_async = force_async_default or (
+            isinstance(prefer, str) and ("respond-async" in prefer.lower())
+        )
 
         # Correlation ID: accept from header or generate.
         request_id = request.headers.get("X-Request-Id") or generate_uuid()
@@ -4627,6 +4630,57 @@ def create_app():
         except Exception as e:
             try:
                 dbg("get_job_by_request_id_failed", {"request_id": request_id, "error": str(e)})
+            except Exception:
+                pass
+            return {"error": "Internal error"}, 500
+
+    @app.get("/prompt/jobs/<job_id>")
+    def get_prompt_job_status_alias(job_id: str):
+        """
+        Compatibility alias for older mobile clients that still query /prompt/jobs/<job_id>.
+        """
+        return get_job_status(job_id)
+
+    @app.get("/prompt/requests/<request_id>")
+    def get_prompt_job_by_request_id_alias(request_id: str):
+        """
+        Compatibility alias for older mobile clients that still query /prompt/requests/<request_id>.
+        """
+        caller_user_id = request.args.get("userId")
+        if not isinstance(caller_user_id, str) or not caller_user_id:
+            return {"error": "userId is required"}, 400
+        try:
+            if caller_user_id.startswith("0x") and len(caller_user_id) == 42:
+                caller_user_id = salt_wallet_address(caller_user_id.lower())
+        except Exception:
+            pass
+        try:
+            (job, _fid) = get_prompt_job_by_request_id(request_id)
+            if isinstance(job, dict):
+                job_id = job.get("jobId") or job.get("job_id")
+                if isinstance(job_id, str) and job_id:
+                    juid = job.get("userId")
+                    try:
+                        if isinstance(juid, str) and juid.startswith("0x") and len(juid) == 42:
+                            juid = salt_wallet_address(juid.lower())
+                    except Exception:
+                        pass
+                    if isinstance(juid, str) and juid and caller_user_id != juid:
+                        return {"error": "Not found"}, 404
+                    return get_job_status(job_id)
+
+            try:
+                with _PROMPT_JOBS_LOCK:
+                    jid = _PROMPT_JOBS_BY_REQUEST_ID.get(request_id)
+            except Exception:
+                jid = None
+            if isinstance(jid, str) and jid:
+                return get_job_status(jid)
+
+            return {"error": "Not found", "requestId": request_id, "jobId": None}, 404
+        except Exception as e:
+            try:
+                dbg("get_prompt_job_by_request_id_alias_failed", {"request_id": request_id, "error": str(e)})
             except Exception:
                 pass
             return {"error": "Internal error"}, 500
