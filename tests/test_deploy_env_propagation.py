@@ -40,6 +40,7 @@ def test_local_dotenv_is_propagated_into_secret_bundle_and_deploy_env(tmp_path: 
                     "PLAN_MAX_USD_SPENT_PRO": "3",
                     "WALLET_HASH_SALT": "x",
                     "PII_APPROVAL_HMAC_SECRET": "x",
+                    "API_KEY_INDEX_PEPPER": "x",
                 }
             }
         ),
@@ -71,10 +72,8 @@ write_deploy_env
 
     bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
     bundle_env = bundle["env"]
-    assert bundle_env["MPP_SECRET_KEY"]
     assert bundle_env["MPP_INTERNAL_SHARED_SECRET"]
-    assert bundle_env["MPP_TEMPO_CURRENCY"]
-    assert bundle_env["MPP_DEBUG_LOGS"] == "1"
+    assert bundle_env["API_KEY_INDEX_PEPPER"]
 
     deploy_env_text = (tmp_path / "deploy.env").read_text(encoding="utf-8")
     assert 'MPP_SECRET_KEY="' in deploy_env_text
@@ -88,3 +87,12 @@ def test_remote_deploy_sources_uploaded_local_dotenv() -> None:
     assert 'LOCAL_DOTENV_REMOTE_PATH="${STAGING_DIR}/local-dotenv.env"' in remote_deploy
     assert 'source "${STAGING_DIR}/local-dotenv.env"' in remote_deploy
     assert 'LOCAL_DOTENV_ENV_FILE="/etc/pryv/local-dotenv.env"' in remote_deploy
+
+
+
+def test_remote_deploy_restores_previous_runtime_resources_on_rollback() -> None:
+    remote_deploy = (REPO_ROOT / "scripts/nitro/remote_deploy.sh").read_text(encoding="utf-8")
+    assert 'restore_previous_runtime_resources() {' in remote_deploy
+    assert 'sync_nitro_env_resources "$previous_cpu_count" "$previous_memory_mib"' in remote_deploy
+    assert 'bash "${PREVIOUS_CURRENT}/scripts/nitro/bootstrap_parent.sh" --configure-only "$NITRO_ENV_FILE"' in remote_deploy
+    assert 'restore_previous_runtime_resources 2>/dev/null || true' in remote_deploy

@@ -6,6 +6,7 @@ AWS_REGION="${AWS_REGION:-us-east-1}"
 EC2_INSTANCE_ID="${EC2_INSTANCE_ID:-}"
 EC2_HOST="${EC2_HOST:-}"
 SSH_USER="${SSH_USER:-ec2-user}"
+SSH_PORT="${SSH_PORT:-}"
 SSH_IDENTITY_FILE="${SSH_IDENTITY_FILE:-}"
 DOMAIN_NAME="${DOMAIN_NAME:-api.pryv.ai}"
 ENCLAVE_NAME="${ENCLAVE_NAME:-pryv-tee-prod}"
@@ -218,6 +219,9 @@ validate_inputs() {
 
 prepare_ssh_args() {
   SSH_ARGS=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new)
+  if [[ -n "$SSH_PORT" ]]; then
+    SSH_ARGS+=(-o Port="$SSH_PORT")
+  fi
   if [[ -n "$SSH_IDENTITY_FILE" ]]; then
     SSH_ARGS+=(-i "$SSH_IDENTITY_FILE")
   fi

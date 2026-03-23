@@ -4932,6 +4932,69 @@ def create_app():
     # region Stripe
     # =========================================================================
 
+    _STRIPE_ZERO_DECIMAL_CURRENCIES = {
+        "bif",
+        "clp",
+        "djf",
+        "gnf",
+        "jpy",
+        "kmf",
+        "krw",
+        "mga",
+        "pyg",
+        "rwf",
+        "ugx",
+        "vnd",
+        "vuv",
+        "xaf",
+        "xof",
+        "xpf",
+    }
+    _STRIPE_THREE_DECIMAL_CURRENCIES = {"bhd", "jod", "kwd", "omr", "tnd"}
+
+    def _stripe_currency_exponent(currency: str | None) -> int:
+        code = (currency or "").lower()
+        if code in _STRIPE_ZERO_DECIMAL_CURRENCIES:
+            return 0
+        if code in _STRIPE_THREE_DECIMAL_CURRENCIES:
+            return 3
+        return 2
+
+    def _stripe_amount_fields(
+        unit_amount: int | str | None, currency: str | None
+    ) -> tuple[float | None, str | None, str | None]:
+        if unit_amount is None:
+            return None, None, None
+        try:
+            minor_units = int(unit_amount)
+        except (TypeError, ValueError):
+            return None, None, None
+
+        exponent = _stripe_currency_exponent(currency)
+        major_units = minor_units / (10**exponent)
+        decimal_amount = f"{major_units:.{exponent}f}"
+        currency_code = (currency or "usd").upper()
+        if currency_code == "USD":
+            display_amount = f"${decimal_amount}"
+        else:
+            display_amount = f"{decimal_amount} {currency_code}"
+        return float(decimal_amount), decimal_amount, display_amount
+
+    def _stripe_display_price(
+        display_amount: str | None, recurring: dict | None
+    ) -> str | None:
+        if not display_amount:
+            return None
+        recurring = recurring or {}
+        interval = recurring.get("interval")
+        interval_count = recurring.get("interval_count")
+        if not interval:
+            return display_amount
+        if interval_count in (None, 1):
+            return f"{display_amount}/{interval}"
+        suffix = interval if str(interval).endswith("s") else f"{interval}s"
+        return f"{display_amount}/{interval_count} {suffix}"
+
     @app.get("/stripe/prices")
     def get_price_ids():
         """Get available subscription price IDs."""
@@ -4961,18 +5024,28 @@ def create_app():
                     }, 400
 
                 data = resp.json()
+                recurring = data.get("recurring") or {}
+                unit_amount_major, unit_amount_decimal, display_amount = (
+                    _stripe_amount_fields(
+                        data.get("unit_amount"),
+                        data.get("currency"),
+                    )
+                )
                 details[tier] = {
                     "id": data.get("id"),
                     "unit_amount": data.get("unit_amount"),  # minor units
+                    "unit_amount_major": unit_amount_major,
+                    "unit_amount_decimal": unit_amount_decimal,
+                    "display_amount": display_amount,
+                    "display_price": _stripe_display_price(display_amount, recurring),
                     "currency": data.get("currency"),
                     "recurring": {
-                        "interval": (data.get("recurring") or {}).get("interval"),
-                        "interval_count": (data.get("recurring") or {}).get(
-                            "interval_count"
-                        ),
+                        "interval": recurring.get("interval"),
+                        "interval_count": recurring.get("interval_count"),
                     },
                     "nickname": data.get("nickname"),
                     "product": data.get("product"),
+                    "plan_max_usd_spent": (plans.get(tier) or {}).get("max_usd_spent"),
                 }
 
             return {"prices": details}, 200

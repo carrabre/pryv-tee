@@ -733,6 +733,8 @@
   name | type | required | description | constraints
   ---|---|---|---|---
   prices | object | required | Map of tier to price details | Not specified in input
+- Notes:
+  - Each tier keeps Stripe's raw `unit_amount` in minor units and also includes `unit_amount_major`, `unit_amount_decimal`, `display_amount`, `display_price`, and `plan_max_usd_spent` for UI rendering.
 - Example JSON:
 ```json
 {
@@ -740,10 +742,15 @@
     "basic": {
       "id": "price_basic",
       "unit_amount": 999,
+      "unit_amount_major": 9.99,
+      "unit_amount_decimal": "9.99",
+      "display_amount": "$9.99",
+      "display_price": "$9.99/month",
       "currency": "usd",
       "recurring": {"interval": "month", "interval_count": 1},
       "nickname": "Basic",
-      "product": "prod_123"
+      "product": "prod_123",
+      "plan_max_usd_spent": 6
     }
   }
 }
@@ -2415,10 +2422,15 @@ curl -i https://<host>/stripe/prices
     "basic": {
       "id": "price_basic",
       "unit_amount": 999,
+      "unit_amount_major": 9.99,
+      "unit_amount_decimal": "9.99",
+      "display_amount": "$9.99",
+      "display_price": "$9.99/month",
       "currency": "usd",
       "recurring": {"interval": "month", "interval_count": 1},
       "nickname": "Basic",
-      "product": "prod_123"
+      "product": "prod_123",
+      "plan_max_usd_spent": 6
     }
   }
 }

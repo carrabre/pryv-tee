@@ -24,6 +24,7 @@ class NitroSecretBundleTests(unittest.TestCase):
                 "PLAN_MAX_USD_SPENT_PRO": "100",
                 "WALLET_HASH_SALT": "wallet-salt",
                 "PII_APPROVAL_HMAC_SECRET": "pii-secret",
+                "API_KEY_INDEX_PEPPER": "pepper",
                 "MPP_INTERNAL_SHARED_SECRET": "mpp-shared-secret",
                 "MPP_DEFAULT_RPM": "120",
                 "MPP_DEFAULT_TPM": "250000",
@@ -39,6 +40,7 @@ class NitroSecretBundleTests(unittest.TestCase):
         )
         self.assertEqual(normalized["env"]["MPP_DEFAULT_RPM"], "120")
         self.assertEqual(normalized["env"]["MPP_DEFAULT_TPM"], "250000")
+        self.assertEqual(normalized["env"]["API_KEY_INDEX_PEPPER"], "pepper")
 
     def test_materialize_preserves_optional_mpp_enclave_env(self) -> None:
         bundle = {
@@ -58,6 +60,7 @@ class NitroSecretBundleTests(unittest.TestCase):
                 "PLAN_MAX_USD_SPENT_PRO": "100",
                 "WALLET_HASH_SALT": "wallet-salt",
                 "PII_APPROVAL_HMAC_SECRET": "pii-secret",
+                "API_KEY_INDEX_PEPPER": "pepper",
                 "MPP_INTERNAL_SHARED_SECRET": "mpp-shared-secret",
             },
             "files": {},
@@ -67,6 +70,7 @@ class NitroSecretBundleTests(unittest.TestCase):
             env = materialize_secret_bundle(bundle, default_root=Path(tmpdir))
 
         self.assertEqual(env["MPP_INTERNAL_SHARED_SECRET"], "mpp-shared-secret")
+        self.assertEqual(env["API_KEY_INDEX_PEPPER"], "pepper")
 
 
 if __name__ == "__main__":
