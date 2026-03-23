@@ -21,7 +21,7 @@ Those Next routes proxy to the raw TEE billing routes on this server:
 | Raw backend route | Purpose |
 | --- | --- |
 | `GET /stripe/prices` | Return `{ prices: { basic, pro } }` from env-configured plans. |
-| `GET /stripe/price-details` | Return Stripe price metadata for configured plans. |
+| `GET /stripe/price-details` | Return Stripe price metadata plus UI-safe display fields and the configured plan usage cap. |
 | `POST /stripe/create-checkout-session` | Create Stripe Checkout session. |
 | `POST /stripe/create-portal-session` | Create Stripe Billing Portal session. |
 | `GET /subscription-status` | Return normalized entitlement state. |
@@ -69,7 +69,7 @@ This server exposes billing plans only when these env vars are present:
 - `STRIPE_PRODUCT_ID_BASIC`
 - `STRIPE_PRODUCT_ID_PRO`
 
-The price list served by `/stripe/prices` is built from the env-configured plans in `plans.py`. Restart the backend process after changing Stripe env vars so the running app reloads them.
+The price list served by `/stripe/prices` is built from the env-configured plans in `plans.py`. `GET /stripe/price-details` keeps Stripe's raw `unit_amount` in minor units and also returns `unit_amount_major`, `unit_amount_decimal`, `display_amount`, `display_price`, and `plan_max_usd_spent` so UIs do not have to guess how to format or compare pricing. Restart the backend process after changing Stripe env vars so the running app reloads them.
 
 ## Required frontend configuration
 

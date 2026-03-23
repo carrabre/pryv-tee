@@ -364,7 +364,7 @@ if STRIPE_SECRET_KEY:
 
 def setup_pinata():
     groups_to_ensure = {
-        "PNT_CHATS_GROUP_ID": "chats",
+        "PNT_CHATS_GROUP_ID": ["chat_msgs", "chats"],
         "PNT_CHAT_HISTORIES_GROUP_ID": "chat_histories",
         "PNT_PROMPT_JOBS_GROUP_ID": "prompt_jobs",
         "PNT_USER_SUBSCRIPTIONS_GROUP_ID": "user_subscriptions",
@@ -395,34 +395,47 @@ def setup_pinata():
         data = res.json()["data"]
         groups = data["groups"]
 
-        for var, group_name in groups_to_ensure.items():
+        for var, group_name_spec in groups_to_ensure.items():
+            group_names = (
+                [group_name_spec]
+                if isinstance(group_name_spec, str)
+                else [name for name in group_name_spec if isinstance(name, str) and name]
+            )
+            if not group_names:
+                continue
+            create_group_name = group_names[0]
             group_id = None
+            matched_group_name = None
             for group in groups:
-                if group["name"] == group_name:
+                if group["name"] in group_names:
                     group_id = group["id"]
+                    matched_group_name = group["name"]
+                    break
 
             # Create the necessary group
             if group_id is None:
                 create_res = pinata_httpx.post(
-                    f"{PNT_BASE_URL}/groups/{PNT_NETWORK}", json={"name": group_name}
+                    f"{PNT_BASE_URL}/groups/{PNT_NETWORK}", json={"name": create_group_name}
                 )
                 if 200 <= create_res.status_code < 300:
-                    dbg(f"Created a new group on IPFS: {group_name}")
+                    dbg(f"Created a new group on IPFS: {create_group_name}")
                     group_id = create_res.json()["data"]["id"]
+                    matched_group_name = create_group_name
                 else:
                     dbg(
                         "Failed to create Pinata group",
                         {
-                            "group_name": group_name,
+                            "group_name": create_group_name,
                             "status_code": create_res.status_code,
                         },
                     )
 
             # Save group IDs in global variables
             if group_id is None:
-                dbg(f"FAILED TO FIND OR CREATE GROUP {group_name} ON IPFS")
+                dbg(f"FAILED TO FIND OR CREATE GROUP {create_group_name} ON IPFS")
             else:
                 current_app.config[var] = group_id
+                current_app.config[f"{var}_NAME"] = matched_group_name or create_group_name
     except Exception as e:
         dbg(f"Error setting up Pinata groups: {e}")
         dbg("Server will continue with limited Pinata functionality.")
@@ -479,6 +492,14 @@ def ensure_public_api_key_groups_initialized() -> bool:
 
 def ensure_public_api_billing_groups_initialized() -> bool:
     return _ensure_groups_initialized(["PNT_API_BILLING_GROUP_ID"], "Public API billing")
+
+
+def ensure_chat_groups_initialized() -> bool:
+    return _ensure_groups_initialized(["PNT_CHATS_GROUP_ID"], "Chat persistence")
+
+
+def ensure_chat_history_groups_initialized() -> bool:
+    return _ensure_groups_initialized(["PNT_CHAT_HISTORIES_GROUP_ID"], "Chat history")
 
 
 # ============================================================================
@@ -1064,7 +1085,7 @@ def save_chat(chat: Chat, user_id: str, chat_id: str, old_file_id: str = None):
             raise ValueError("Invalid chat structure.")
 
     if not current_app.config.get("PNT_CHATS_GROUP_ID"):
-        if not ensure_pinata_groups_initialized():
+        if not ensure_chat_groups_initialized():
             dbg("Pinata not configured; skipping save_chat")
             return old_file_id
 
@@ -1112,6 +1133,11 @@ def get_chat_file(user_id: str, chat_id: str, bypass_cache: bool = False):
         if cached is not None:
             return cached if cached != "__NONE__" else None
 
+    if not current_app.config.get("PNT_CHATS_GROUP_ID"):
+        if not ensure_chat_groups_initialized():
+            dbg("Pinata not configured; returning no chat file from get_chat_file")
+            return None
+
     res = pinata_httpx.get(
         f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
         params={
@@ -1156,7 +1182,7 @@ def get_chat(user_id: str, chat_id: str) -> tuple[Chat, str | None]:
 
     # Ensure Pinata group configuration is present before making the request
     if not current_app.config.get("PNT_CHATS_GROUP_ID"):
-        if not ensure_pinata_groups_initialized():
+        if not ensure_chat_groups_initialized():
             dbg("Pinata not configured; returning empty chat from get_chat")
             return ({"messages": [], "pii_parameters": {}}, None)
 
@@ -1415,7 +1441,7 @@ def update_chat_history(
         raise ValueError("Invalid parameters.")
 
     if not current_app.config.get("PNT_CHAT_HISTORIES_GROUP_ID"):
-        if not ensure_pinata_groups_initialized():
+        if not ensure_chat_history_groups_initialized():
             dbg("Pinata not configured; skipping update_chat_history")
             return
 
@@ -1507,7 +1533,7 @@ def set_chat_history_pin_state(user_id: str, chat_id: str, *, is_pinned: bool):
         raise ValueError("is_pinned must be a boolean.")
 
     if not current_app.config.get("PNT_CHAT_HISTORIES_GROUP_ID"):
-        if not ensure_pinata_groups_initialized():
+        if not ensure_chat_history_groups_initialized():
             dbg("Pinata not configured; skipping set_chat_history_pin_state")
             raise ChatHistoryNotFoundError("Chat history not found.")
 
@@ -1594,6 +1620,11 @@ def get_chat_history_file(user_id: str, bypass_cache: bool = False):
             return cached if cached != "__NONE__" else None
     
     dbg(f"📁 get_chat_history_file: Querying IPFS for user_id={user_id}")
+
+    if not current_app.config.get("PNT_CHAT_HISTORIES_GROUP_ID"):
+        if not ensure_chat_history_groups_initialized():
+            dbg("Pinata not configured; returning no chat history file from get_chat_history_file")
+            return None
 
     try:
         res = pinata_httpx.get(

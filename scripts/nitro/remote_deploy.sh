@@ -95,6 +95,7 @@ cleanup() {
     systemctl stop pryv-enclave.service 2>/dev/null || true
     systemctl stop pryv-parent-bridge.service 2>/dev/null || true
     systemctl stop pryv-egress-proxy.service 2>/dev/null || true
+    restore_previous_runtime_resources 2>/dev/null || true
     systemctl start pryv-kms-proxy.service 2>/dev/null || true
     systemctl start pryv-egress-proxy.service 2>/dev/null || true
     systemctl start pryv-parent-bridge.service 2>/dev/null || true
@@ -167,6 +168,71 @@ ENCLAVE_ID_FILE="${ENCLAVE_ID_FILE}"
 PRYV_NITRO_ENV_FILE="${NITRO_ENV_FILE}"
 VSOCK_PROXY_BIN="${vsock_proxy_bin}"
 EOF
+}
+
+sync_nitro_env_resources() {
+  local cpu_count="$1"
+  local memory_mib="$2"
+  python3 - "$NITRO_ENV_FILE" "$cpu_count" "$memory_mib" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+cpu_count = sys.argv[2]
+memory_mib = sys.argv[3]
+replacements = {
+    "ENCLAVE_CPU_COUNT": cpu_count,
+    "ALLOCATOR_CPU_COUNT": cpu_count,
+    "ENCLAVE_MEMORY_MIB": memory_mib,
+    "ALLOCATOR_MEMORY_MIB": memory_mib,
+}
+lines = []
+seen = set()
+if path.exists():
+    for line in path.read_text(encoding="utf-8").splitlines():
+        key = line.split("=", 1)[0] if "=" in line else None
+        if key in replacements:
+            lines.append(f'{key}="{replacements[key]}"')
+            seen.add(key)
+        else:
+            lines.append(line)
+for key, value in replacements.items():
+    if key not in seen:
+        lines.append(f'{key}="{value}"')
+path.parent.mkdir(parents=True, exist_ok=True)
+path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
+}
+
+restore_previous_runtime_resources() {
+  local previous_run_config previous_cpu_count previous_memory_mib
+  if [[ -z "$PREVIOUS_CURRENT" ]]; then
+    return 0
+  fi
+
+  previous_run_config="${PREVIOUS_CURRENT}/deployment/nitro/rendered/run-enclave.json"
+  if [[ ! -f "$previous_run_config" ]]; then
+    return 0
+  fi
+
+  read -r previous_cpu_count previous_memory_mib < <(
+    python3 - "$previous_run_config" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+config = json.loads(path.read_text(encoding="utf-8"))
+print(f"{config['cpu_count']} {config['memory_mib']}")
+PY
+  )
+
+  if [[ -z "$previous_cpu_count" || -z "$previous_memory_mib" ]]; then
+    return 0
+  fi
+
+  sync_nitro_env_resources "$previous_cpu_count" "$previous_memory_mib"
+  PRYV_SKIP_PACKAGE_INSTALL=1 bash "${PREVIOUS_CURRENT}/scripts/nitro/bootstrap_parent.sh" --configure-only "$NITRO_ENV_FILE"
 }
 
 write_mpp_gateway_env_file() {
