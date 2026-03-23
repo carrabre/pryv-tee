@@ -5227,14 +5227,19 @@ def create_app():
         from apple_iap import (
             APPLE_IAP_ENABLED,
             APPLE_ENV_DEFAULT,
+            APPLE_IAP_ALLOW_RETRYABLE_SANDBOX_FALLBACK,
+            APPLE_IAP_ENABLE_ONLINE_CHECKS,
+            AppleVerificationError,
             dbg_apple,
             get_subscription_status_for_user_context,
-            normalize_from_signed_transaction,
+            normalize_from_signed_transaction_with_diagnostics,
             replay_pending_apple_events,
             subscription_update_from_entitlement,
         )
         from pinata import (
+            get_user_apple_app_account_token,
             get_or_create_user_apple_app_account_token,
+            set_user_apple_app_account_token,
             get_user_subscription,
         )
 
@@ -5248,6 +5253,7 @@ def create_app():
         signed_tx = body.get("signedTransaction")
         product_id = body.get("productId") or ""
         environment = body.get("environment") or APPLE_ENV_DEFAULT or "Production"
+        requested_app_account_token = body.get("appAccountToken")
         runtime_log(
             "apple.verify.start",
             {
@@ -5257,6 +5263,8 @@ def create_app():
                 "product": product_id,
                 "environment": environment,
                 "has_signed_tx": bool(signed_tx),
+                "online_checks_enabled": APPLE_IAP_ENABLE_ONLINE_CHECKS,
+                "retryable_sandbox_fallback_enabled": APPLE_IAP_ALLOW_RETRYABLE_SANDBOX_FALLBACK,
             },
         )
 
@@ -5349,12 +5357,48 @@ def create_app():
             dbg_apple(f"⚠️ Error checking existing subscription: {exc}")
 
         try:
-            stable_app_account_token = get_or_create_user_apple_app_account_token(user_id)
-            entitlement = normalize_from_signed_transaction(
+            stable_app_account_token = get_user_apple_app_account_token(user_id)
+            entitlement, verification_diagnostics = normalize_from_signed_transaction_with_diagnostics(
                 signed_tx,
                 product_id,
                 environment,
             )
+            requested_app_account_token = (
+                requested_app_account_token.strip()
+                if isinstance(requested_app_account_token, str)
+                else ""
+            )
+            if (
+                not stable_app_account_token
+                and requested_app_account_token
+                and entitlement.app_account_token
+                and requested_app_account_token != entitlement.app_account_token
+            ):
+                runtime_log(
+                    "apple.verify.reject",
+                    {
+                        "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                        "reason": "REQUEST_APP_ACCOUNT_TOKEN_MISMATCH",
+                        "uid_ref": compact_id(user_id),
+                        "request_token_ref": compact_id(requested_app_account_token, 10, 4),
+                        "transaction_token_ref": compact_id(entitlement.app_account_token, 10, 4),
+                    },
+                    level="WARNING",
+                )
+                return {
+                    "error": "Apple transaction appAccountToken mismatch. Refresh Apple IAP context and retry.",
+                }, 409
+
+            if not stable_app_account_token:
+                token_to_bind = entitlement.app_account_token or requested_app_account_token
+                if token_to_bind:
+                    stable_app_account_token = set_user_apple_app_account_token(
+                        user_id,
+                        token_to_bind,
+                    )
+                else:
+                    stable_app_account_token = get_or_create_user_apple_app_account_token(user_id)
+
             if entitlement.app_account_token and entitlement.app_account_token != stable_app_account_token:
                 runtime_log(
                     "apple.verify.reject",
@@ -5379,7 +5423,10 @@ def create_app():
                 webhook_data=subscription_update_from_entitlement(
                     entitlement,
                     notification_type="CLIENT_CONFIRM",
-                ),
+                )
+                | {
+                    "app_account_token": stable_app_account_token,
+                },
                 provider="apple",
                 original_transaction_id=entitlement.original_transaction_id,
                 tier=entitlement.tier,
@@ -5406,9 +5453,24 @@ def create_app():
                     "tier": status.get("tier"),
                     "sub_ref": compact_id(status.get("subscription_id"), 10, 4),
                     "replayed_events": replayed_events,
+                    **verification_diagnostics.to_log_payload(),
                 },
             )
             return status, 200
+        except AppleVerificationError as exc:
+            dbg_apple(f"❌ Verification failed: {exc}")
+            runtime_log(
+                "apple.verify.error",
+                {
+                    "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                    "uid_ref": compact_id(user_id),
+                    "error": str(exc),
+                    "error_type": exc.code,
+                    **(exc.diagnostics.to_log_payload() if exc.diagnostics else {}),
+                },
+                level="ERROR",
+            )
+            return exc.to_response(), 503 if exc.retryable else 400
         except ValueError as exc:
             dbg_apple(f"❌ Verification failed: {exc}")
             runtime_log(
@@ -5417,11 +5479,17 @@ def create_app():
                     "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
                     "uid_ref": compact_id(user_id),
                     "error": str(exc),
-                    "error_type": "ValueError",
+                    "error_type": "APPLE_VERIFICATION_INVALID",
+                    "environment": environment,
                 },
                 level="ERROR",
             )
-            return {"error": str(exc)}, 400
+            return {
+                "error": str(exc),
+                "code": "APPLE_VERIFICATION_INVALID",
+                "retryable": False,
+                "environment": environment,
+            }, 400
         except Exception as exc:
             dbg_apple(f"❌ Unexpected error: {exc}")
             runtime_log(

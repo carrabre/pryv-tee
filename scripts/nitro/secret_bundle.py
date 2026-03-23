@@ -191,6 +191,9 @@ def materialize_secret_bundle(
         and APPLE_PRIVATE_KEY_FILE_ID not in validated["files"]
     ):
         env["APPLE_IAP_PRIVATE_KEY_PATH"] = DEFAULT_APPLE_PRIVATE_KEY_PATH
+    if _is_truthy(env.get("APPLE_IAP_ENABLED")):
+        env.setdefault("APPLE_IAP_ENABLE_ONLINE_CHECKS", "true")
+        env.setdefault("APPLE_IAP_ALLOW_RETRYABLE_SANDBOX_FALLBACK", "false")
 
     return env
 

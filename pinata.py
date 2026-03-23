@@ -3447,6 +3447,33 @@ def get_or_create_user_apple_app_account_token(user_id: str) -> str:
     return new_token
 
 
+def get_user_apple_app_account_token(user_id: str) -> str | None:
+    validate_user_id(user_id)
+    user_id = _normalize_user_hash(user_id)
+    user, _old_user_file_id = get_user(user_id)
+    existing = user.get("apple_app_account_token")
+    if isinstance(existing, str) and len(existing) >= MIN_UUID_LENGTH:
+        return existing
+    return None
+
+
+def set_user_apple_app_account_token(user_id: str, token: str) -> str:
+    validate_user_id(user_id)
+    user_id = _normalize_user_hash(user_id)
+    normalized_token = token.strip() if isinstance(token, str) else ""
+    if len(normalized_token) < MIN_UUID_LENGTH:
+        raise ValueError("Invalid app_account_token")
+
+    user, old_user_file_id = get_user(user_id)
+    existing = user.get("apple_app_account_token")
+    if isinstance(existing, str) and existing == normalized_token:
+        return existing
+
+    user["apple_app_account_token"] = normalized_token
+    save_user(user, user_id, old_user_file_id)
+    return normalized_token
+
+
 def delete_user(user_id: str):
     validate_user_id(user_id)
 

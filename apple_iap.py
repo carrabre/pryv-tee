@@ -34,7 +34,11 @@ try:
         Order,
         TransactionHistoryRequest,
     )
-    from appstoreserverlibrary.signed_data_verifier import SignedDataVerifier
+    from appstoreserverlibrary.signed_data_verifier import (
+        SignedDataVerifier,
+        VerificationException,
+        VerificationStatus,
+    )
 
     _OFFICIAL_APPLE_LIBRARY_AVAILABLE = True
 except Exception:  # pragma: no cover - exercised via configuration validation
@@ -48,6 +52,8 @@ except Exception:  # pragma: no cover - exercised via configuration validation
     Status = None
     Subtype = None
     TransactionHistoryRequest = None
+    VerificationException = None
+    VerificationStatus = None
     _OFFICIAL_APPLE_LIBRARY_AVAILABLE = False
 
 
@@ -118,6 +124,14 @@ APPLE_ALLOW_SANDBOX_UNSAFE = _env_bool(
     "APPLE_ALLOW_SANDBOX_UNSAFE",
     default=False,
 )
+APPLE_IAP_ENABLE_ONLINE_CHECKS = _env_bool(
+    "APPLE_IAP_ENABLE_ONLINE_CHECKS",
+    default=True,
+)
+APPLE_IAP_ALLOW_RETRYABLE_SANDBOX_FALLBACK = _env_bool(
+    "APPLE_IAP_ALLOW_RETRYABLE_SANDBOX_FALLBACK",
+    default=False,
+)
 
 # Deprecated compatibility only. The notification route no longer relies on a
 # custom shared secret.
@@ -162,6 +176,62 @@ class AppleEntitlement:
     raw_signed_notification: str
 
 
+@dataclass
+class AppleVerificationDiagnostics:
+    environment: str
+    verifier_mode: str
+    online_checks_enabled: bool
+    used_fallback: bool
+    bundle_id_configured: bool
+    bundle_id_present: bool | None = None
+    bundle_id_matched: bool | None = None
+    verification_status: str | None = None
+    retryable: bool = False
+
+    def to_log_payload(self) -> dict[str, Any]:
+        return {
+            "environment": self.environment,
+            "verifier_mode": self.verifier_mode,
+            "online_checks_enabled": self.online_checks_enabled,
+            "used_fallback": self.used_fallback,
+            "bundle_id_configured": self.bundle_id_configured,
+            "bundle_id_present": self.bundle_id_present,
+            "bundle_id_matched": self.bundle_id_matched,
+            "verification_status": self.verification_status,
+            "retryable": self.retryable,
+        }
+
+
+class AppleVerificationError(Exception):
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str,
+        retryable: bool,
+        environment: str,
+        verification_status: str | None = None,
+        diagnostics: AppleVerificationDiagnostics | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.retryable = retryable
+        self.environment = environment
+        self.verification_status = verification_status
+        self.diagnostics = diagnostics
+
+    def to_response(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "error": str(self),
+            "code": self.code,
+            "retryable": self.retryable,
+            "environment": self.environment,
+        }
+        if self.verification_status:
+            payload["verificationStatus"] = self.verification_status
+        return payload
+
+
 def _normalize_environment_name(environment: Any) -> str:
     if Environment is not None and isinstance(environment, Environment):
         return str(environment.value)
@@ -196,11 +266,22 @@ def _environment_supports_official_verification(environment: str) -> bool:
 
 
 def _unsafe_local_verification_allowed(environment: str, allow_unsafe_fallback: bool) -> bool:
-    if environment not in {"Sandbox", "Xcode", "LocalTesting"}:
+    if environment not in {"Xcode", "LocalTesting"}:
         return False
     if not DEBUG:
         return False
     return bool(allow_unsafe_fallback or APPLE_ALLOW_SANDBOX_UNSAFE)
+
+
+def _retryable_sandbox_fallback_allowed(
+    environment: str,
+    verification_error: AppleVerificationError,
+) -> bool:
+    return (
+        environment == "Sandbox"
+        and verification_error.retryable
+        and APPLE_IAP_ALLOW_RETRYABLE_SANDBOX_FALLBACK
+    )
 
 
 def get_allowed_product_ids() -> list[str]:
@@ -311,7 +392,7 @@ def _get_verifier(environment: Any) -> SignedDataVerifier:
         app_apple_id = APPLE_APP_ID if environment_name == "Production" else None
         verifier = SignedDataVerifier(
             root_certificates=load_root_certificates(),
-            enable_online_checks=True,
+            enable_online_checks=APPLE_IAP_ENABLE_ONLINE_CHECKS,
             environment=env_enum,
             bundle_id=APPLE_BUNDLE_ID,
             app_apple_id=app_apple_id,
@@ -450,6 +531,88 @@ def _decode_official_renewal_info(
 ):
     verifier = _get_verifier(environment)
     return verifier.verify_and_decode_renewal_info(signed_renewal_info)
+
+
+def _verification_status_name(value: Any) -> str | None:
+    if value is None:
+        return None
+    if VerificationStatus is not None and isinstance(value, VerificationStatus):
+        return value.name.lower()
+    name = getattr(value, "name", None)
+    if isinstance(name, str) and name:
+        return name.lower()
+    if isinstance(value, str) and value:
+        return value.strip().lower()
+    return None
+
+
+def _make_verification_diagnostics(environment: str) -> AppleVerificationDiagnostics:
+    return AppleVerificationDiagnostics(
+        environment=environment,
+        verifier_mode=(
+            "official" if _environment_supports_official_verification(environment) else "unsafe_local"
+        ),
+        online_checks_enabled=APPLE_IAP_ENABLE_ONLINE_CHECKS,
+        used_fallback=False,
+        bundle_id_configured=bool(APPLE_BUNDLE_ID),
+    )
+
+
+def _record_bundle_id_validation(
+    diagnostics: AppleVerificationDiagnostics,
+    payload_bundle_id: Any,
+) -> None:
+    bundle_id = str(payload_bundle_id).strip() if payload_bundle_id is not None else ""
+    diagnostics.bundle_id_present = bool(bundle_id)
+    if not APPLE_BUNDLE_ID:
+        diagnostics.bundle_id_matched = None
+        return
+    diagnostics.bundle_id_matched = bundle_id == APPLE_BUNDLE_ID
+    if not bundle_id or bundle_id != APPLE_BUNDLE_ID:
+        raise ValueError("Bundle ID mismatch")
+
+
+def _classify_verification_exception(
+    exc: Exception,
+    *,
+    environment: str,
+    diagnostics: AppleVerificationDiagnostics,
+) -> AppleVerificationError | None:
+    if VerificationException is not None and isinstance(exc, VerificationException):
+        status_name = _verification_status_name(getattr(exc, "status", None))
+        diagnostics.verification_status = status_name
+        diagnostics.retryable = status_name == "retryable_verification_failure"
+        if diagnostics.retryable:
+            return AppleVerificationError(
+                "Apple server verification is temporarily unavailable. Please try again shortly.",
+                code="APPLE_VERIFICATION_RETRYABLE",
+                retryable=True,
+                environment=environment,
+                verification_status=status_name,
+                diagnostics=diagnostics,
+            )
+        return AppleVerificationError(
+            str(exc),
+            code="APPLE_VERIFICATION_INVALID",
+            retryable=False,
+            environment=environment,
+            verification_status=status_name,
+            diagnostics=diagnostics,
+        )
+    if isinstance(exc, ValueError):
+        return AppleVerificationError(
+            str(exc),
+            code="APPLE_VERIFICATION_INVALID",
+            retryable=False,
+            environment=environment,
+            verification_status=diagnostics.verification_status,
+            diagnostics=diagnostics,
+        )
+    return None
+
+
+def _unsafe_transaction_from_payload(payload: dict[str, Any]):
+    return type("UnsafeAppleTransaction", (), payload)()
 
 
 def verify_jws_and_decode(
@@ -654,23 +817,59 @@ def normalize_from_signed_transaction(
     product_id: str,
     environment: str = "Production",
 ) -> AppleEntitlement:
+    entitlement, _diagnostics = normalize_from_signed_transaction_with_diagnostics(
+        signed_transaction,
+        product_id,
+        environment,
+    )
+    return entitlement
+
+
+def normalize_from_signed_transaction_with_diagnostics(
+    signed_transaction: str,
+    product_id: str,
+    environment: str = "Production",
+) -> tuple[AppleEntitlement, AppleVerificationDiagnostics]:
     if not signed_transaction:
         raise ValueError("signedTransaction is required")
     environment_name = _normalize_environment_name(environment)
+    diagnostics = _make_verification_diagnostics(environment_name)
     if _environment_supports_official_verification(environment_name):
         try:
             transaction = _decode_official_signed_transaction(
                 signed_transaction,
                 environment=environment_name,
             )
-            if APPLE_BUNDLE_ID and getattr(transaction, "bundleId", None) != APPLE_BUNDLE_ID:
-                raise ValueError("Bundle ID mismatch")
-            return build_entitlement_from_decoded(
-                transaction=transaction,
-                fallback_product_id=product_id,
-                raw_signed_transaction=signed_transaction,
+            _record_bundle_id_validation(diagnostics, getattr(transaction, "bundleId", None))
+            return (
+                build_entitlement_from_decoded(
+                    transaction=transaction,
+                    fallback_product_id=product_id,
+                    raw_signed_transaction=signed_transaction,
+                ),
+                diagnostics,
             )
-        except Exception:
+        except Exception as exc:
+            classified = _classify_verification_exception(
+                exc,
+                environment=environment_name,
+                diagnostics=diagnostics,
+            )
+            if classified is not None and _retryable_sandbox_fallback_allowed(environment_name, classified):
+                payload = decode_jws_payload_unsafe(signed_transaction)
+                diagnostics.verifier_mode = "sandbox_retryable_fallback"
+                diagnostics.used_fallback = True
+                _record_bundle_id_validation(diagnostics, payload.get("bundleId"))
+                return (
+                    build_entitlement_from_decoded(
+                        transaction=_unsafe_transaction_from_payload(payload),
+                        fallback_product_id=product_id,
+                        raw_signed_transaction=signed_transaction,
+                    ),
+                    diagnostics,
+                )
+            if classified is not None:
+                raise classified from exc
             if not _unsafe_local_verification_allowed(environment_name, allow_unsafe_fallback=True):
                 raise
     if _unsafe_local_verification_allowed(environment_name, allow_unsafe_fallback=True):
@@ -679,14 +878,16 @@ def normalize_from_signed_transaction(
             allow_unsafe_fallback=True,
             environment=environment_name,
         )
-        payload_bundle_id = payload.get("bundleId")
-        if APPLE_BUNDLE_ID and payload_bundle_id and payload_bundle_id != APPLE_BUNDLE_ID:
-            raise ValueError("Bundle ID mismatch")
-        tx = type("UnsafeAppleTransaction", (), payload)()
-        return build_entitlement_from_decoded(
-            transaction=tx,
-            fallback_product_id=product_id,
-            raw_signed_transaction=signed_transaction,
+        diagnostics.verifier_mode = "unsafe_local"
+        diagnostics.used_fallback = True
+        _record_bundle_id_validation(diagnostics, payload.get("bundleId"))
+        return (
+            build_entitlement_from_decoded(
+                transaction=_unsafe_transaction_from_payload(payload),
+                fallback_product_id=product_id,
+                raw_signed_transaction=signed_transaction,
+            ),
+            diagnostics,
         )
     raise ValueError(
         "Xcode/local Apple transactions can only be decoded in FLASK_DEBUG=1 with APPLE_ALLOW_SANDBOX_UNSAFE=true."
