@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 import app as app_module
@@ -61,9 +63,7 @@ def client(monkeypatch):
     return flask_app.test_client()
 
 
-def test_prompt_force_async_default_returns_202_and_persists_user_message(client, monkeypatch):
-    monkeypatch.setenv("PROMPT_FORCE_ASYNC_DEFAULT", "1")
-
+def test_prompt_respond_async_header_returns_202_and_persists_user_message(client, monkeypatch):
     saved_chat_snapshots = []
     chat_record = {"messages": []}
     user_record = {
@@ -120,7 +120,10 @@ def test_prompt_force_async_default_returns_202_and_persists_user_message(client
                 "createdAt": app_module.now(),
             },
         },
-        headers={"X-Request-Id": "req-force-async"},
+        headers={
+            "Prefer": "respond-async",
+            "X-Request-Id": "req-force-async",
+        },
     )
 
     assert response.status_code == 202
@@ -134,6 +137,111 @@ def test_prompt_force_async_default_returns_202_and_persists_user_message(client
     assert saved_chat_snapshots
     assert saved_chat_snapshots[0]["chat"]["messages"][0]["id"] == "msg-1234567890"
     assert saved_chat_snapshots[0]["chat"]["messages"][0]["content"] == "hello from test"
+
+
+def test_prompt_stream_failure_returns_structured_job_error_without_chat_fallback(
+    client, monkeypatch
+):
+    saved_jobs = {}
+    chat_record = {"messages": []}
+    user_record = {
+        "tier": "basic",
+        "period_begin_time": app_module.now(),
+        "usd_spent_in_period": 0.0,
+    }
+
+    monkeypatch.setattr(
+        app_module,
+        "_require_user_auth",
+        lambda expected_user_id, expected_action=None: (expected_user_id, None),
+    )
+    monkeypatch.setattr(app_module, "get_user", lambda user_id: (user_record, "user-file"))
+    monkeypatch.setattr(app_module, "get_chat", lambda user_id, chat_id: (chat_record, "chat-file"))
+
+    def _save_chat(chat, user_id, chat_id, old_chat_file_id):
+        chat_record["messages"] = list(chat.get("messages", []))
+        return "chat-file"
+
+    monkeypatch.setattr(app_module, "save_chat", _save_chat)
+    monkeypatch.setattr(
+        app_module,
+        "check_user_has_active_subscription",
+        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+    )
+    monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
+
+    def _save_prompt_job(job, *, job_id, user_id, chat_id, request_id=None, old_file_id=None):
+        saved_jobs[job_id] = json.loads(json.dumps(job))
+        return "job-file"
+
+    monkeypatch.setattr(app_module, "save_prompt_job", _save_prompt_job)
+    monkeypatch.setattr(
+        app_module,
+        "get_prompt_job",
+        lambda job_id: (saved_jobs.get(job_id), "job-file"),
+    )
+    monkeypatch.setattr(app_module, "_ensure_prompt_executors", lambda: None)
+    monkeypatch.setattr(app_module, "PROMPT_FETCH_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "PROMPT_JOB_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "PROMPT_POST_EXECUTOR", _NoopExecutor())
+    monkeypatch.setattr(app_module, "_PROMPT_JOBS", {})
+    monkeypatch.setattr(app_module, "_PROMPT_JOBS_BY_REQUEST_ID", {})
+
+    def _stream_ai_response(*_args, **_kwargs):
+        raise RuntimeError("upstream provider exploded")
+
+    monkeypatch.setattr(app_module, "stream_ai_response", _stream_ai_response)
+
+    model_id = next(iter(app_module.models.keys()))
+    response = client.post(
+        "/prompt",
+        json={
+            "userId": "user-1234567890",
+            "chatId": "chat-1234567890",
+            "modelId": model_id,
+            "message": {
+                "id": "msg-1234567890",
+                "content": "hello from test",
+                "role": "user",
+                "createdAt": app_module.now(),
+            },
+        },
+        headers={"X-Request-Id": "req-stream-failed"},
+    )
+
+    assert response.status_code == 200
+    assert response.mimetype == "application/x-ndjson"
+
+    frames = [
+        json.loads(line)
+        for line in response.get_data(as_text=True).splitlines()
+        if line.strip()
+    ]
+    assert len(frames) == 2
+    assert frames[0]["requestId"] == "req-stream-failed"
+    job_id = frames[0]["jobId"]
+    assert frames[1] == {
+        "error": {
+            "code": "UPSTREAM_GENERATION_FAILED",
+            "message": "upstream provider exploded",
+            "requestId": "req-stream-failed",
+            "jobId": job_id,
+        }
+    }
+
+    job_status = client.get(
+        f"/jobs/{job_id}",
+        query_string={"userId": "user-1234567890"},
+    )
+    assert job_status.status_code == 200
+    assert job_status.get_json()["status"] == "failed"
+    assert job_status.get_json()["error"] == {
+        "code": "UPSTREAM_GENERATION_FAILED",
+        "message": "upstream provider exploded",
+    }
+    assert job_status.get_json()["persistence"]["chatMessage"] == "skipped"
+
+    assert [message["content"] for message in chat_record["messages"]] == ["hello from test"]
 
 
 def test_prompt_job_aliases_match_canonical_jobs_routes(client, monkeypatch):

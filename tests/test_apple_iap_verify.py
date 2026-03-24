@@ -213,6 +213,26 @@ def test_non_retryable_verification_failure_is_invalid(monkeypatch):
     assert exc_info.value.verification_status == "invalid_app_identifier"
 
 
+def test_local_testing_verification_is_rejected_with_structured_error(monkeypatch):
+    monkeypatch.setattr(apple_iap_module, "DEBUG", False)
+    monkeypatch.setattr(apple_iap_module, "APPLE_ALLOW_SANDBOX_UNSAFE", False)
+
+    with pytest.raises(apple_iap_module.AppleVerificationError) as exc_info:
+        apple_iap_module.normalize_from_signed_transaction_with_diagnostics(
+            "a.b.c",
+            "pryv.pro",
+            "LocalTesting",
+        )
+
+    assert exc_info.value.code == "APPLE_LOCAL_TESTING_UNSUPPORTED"
+    assert exc_info.value.retryable is False
+    assert exc_info.value.environment == "LocalTesting"
+    assert str(exc_info.value) == (
+        "Xcode/local StoreKit transactions are not supported by this backend. "
+        "Use a real Apple Sandbox or TestFlight purchase instead."
+    )
+
+
 def test_apple_verify_route_returns_structured_retryable_failure(client, monkeypatch):
     monkeypatch.setattr(apple_iap_module, "APPLE_IAP_ENABLED", True)
     monkeypatch.setattr(
@@ -266,6 +286,58 @@ def test_apple_verify_route_returns_structured_retryable_failure(client, monkeyp
         "retryable": True,
         "environment": "Sandbox",
         "verificationStatus": "retryable_verification_failure",
+    }
+
+
+def test_apple_verify_route_returns_structured_local_testing_error(client, monkeypatch):
+    monkeypatch.setattr(apple_iap_module, "APPLE_IAP_ENABLED", True)
+    monkeypatch.setattr(
+        app_module,
+        "_require_user_auth",
+        lambda expected_user_id, expected_action=None: (expected_user_id or "user_hash", None),
+    )
+    monkeypatch.setattr(pinata, "get_user_subscription", lambda _user_id: None)
+
+    diagnostics = apple_iap_module.AppleVerificationDiagnostics(
+        environment="LocalTesting",
+        verifier_mode="unsupported_local_testing",
+        online_checks_enabled=False,
+        used_fallback=False,
+        bundle_id_configured=True,
+    )
+
+    def fake_normalize(*_args, **_kwargs):
+        raise apple_iap_module.AppleVerificationError(
+            "Xcode/local StoreKit transactions are not supported by this backend. Use a real Apple Sandbox or TestFlight purchase instead.",
+            code="APPLE_LOCAL_TESTING_UNSUPPORTED",
+            retryable=False,
+            environment="LocalTesting",
+            diagnostics=diagnostics,
+        )
+
+    monkeypatch.setattr(
+        apple_iap_module,
+        "normalize_from_signed_transaction_with_diagnostics",
+        fake_normalize,
+    )
+
+    response = client.post(
+        "/apple-iap/verify",
+        json={
+            "userId": "hashed-user",
+            "walletAddress": "0x1111111111111111111111111111111111111111",
+            "signedTransaction": "a.b.c",
+            "productId": "pryv.pro",
+            "environment": "LocalTesting",
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.get_json() == {
+        "error": "Xcode/local StoreKit transactions are not supported by this backend. Use a real Apple Sandbox or TestFlight purchase instead.",
+        "code": "APPLE_LOCAL_TESTING_UNSUPPORTED",
+        "retryable": False,
+        "environment": "LocalTesting",
     }
 
 

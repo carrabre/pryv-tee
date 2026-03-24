@@ -139,6 +139,10 @@ APPLE_IAP_NOTIFICATION_SECRET = _env_str("APPLE_IAP_NOTIFICATION_SECRET", defaul
 
 APPLE_ACTIVE_STATUSES = {"active", "grace_period", "billing_retry"}
 APPLE_TERMINAL_STATUSES = {"expired", "revoked", "refunded"}
+APPLE_LOCAL_TESTING_UNSUPPORTED_MESSAGE = (
+    "Xcode/local StoreKit transactions are not supported by this backend. "
+    "Use a real Apple Sandbox or TestFlight purchase instead."
+)
 
 _APPLE_RUNTIME_LOCK = threading.RLock()
 _APPLE_ROOT_CERTS_CACHE: list[bytes] | None = None
@@ -889,8 +893,12 @@ def normalize_from_signed_transaction_with_diagnostics(
             ),
             diagnostics,
         )
-    raise ValueError(
-        "Xcode/local Apple transactions can only be decoded in FLASK_DEBUG=1 with APPLE_ALLOW_SANDBOX_UNSAFE=true."
+    raise AppleVerificationError(
+        APPLE_LOCAL_TESTING_UNSUPPORTED_MESSAGE,
+        code="APPLE_LOCAL_TESTING_UNSUPPORTED",
+        retryable=False,
+        environment=environment_name,
+        diagnostics=diagnostics,
     )
 
 
