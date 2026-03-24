@@ -3639,13 +3639,9 @@ def create_app():
                 "daysUntilReset": days_until_reset,
             }, 200
 
-        # Async accept: `Prefer: respond-async` tells the server to return quickly (202)
-        # and continue generation/persistence in the background.
+        # Async accept is opt-in: only honor explicit `Prefer: respond-async`.
         prefer = request.headers.get("Prefer", "")
-        force_async_default = os.environ.get("PROMPT_FORCE_ASYNC_DEFAULT", "0") == "1"
-        wants_async = force_async_default or (
-            isinstance(prefer, str) and ("respond-async" in prefer.lower())
-        )
+        wants_async = isinstance(prefer, str) and ("respond-async" in prefer.lower())
 
         # Correlation ID: accept from header or generate.
         request_id = request.headers.get("X-Request-Id") or generate_uuid()
@@ -3955,27 +3951,46 @@ def create_app():
                 done_evt.set()
                 return
 
+            def _prompt_error_payload(exc: Exception) -> dict:
+                msg = str(exc).strip() if exc is not None else ""
+                if not msg:
+                    msg = "Upstream generation failed"
+                low = msg.lower()
+                code = "UPSTREAM_GENERATION_FAILED"
+                if "rate limit" in low or "429" in low:
+                    code = "UPSTREAM_RATE_LIMIT"
+                elif "timeout" in low or "timed out" in low:
+                    code = "UPSTREAM_TIMEOUT"
+                elif "job_max_runtime_exceeded" in low:
+                    code = "JOB_TIMEOUT"
+                return {
+                    "code": code,
+                    "message": msg,
+                    "requestId": request_id,
+                    "jobId": job_id,
+                }
+
             # If upstream failed, emit an error frame (for streaming callers) and stop.
             if stream_error is not None:
-                # Best-effort: persist a fallback assistant message to chat so clients don't poll forever.
-                # Privacy: do NOT persist partial output on failures by default.
+                error_payload = _prompt_error_payload(stream_error)
+                # Privacy: do NOT persist synthetic failure messages. Only persist partial
+                # output when explicitly enabled, so clients can rely on job status rather
+                # than a fake assistant turn.
                 try:
                     persist_partial_on_error = os.environ.get("PROMPT_JOB_PERSIST_PARTIAL_ON_ERROR", "0") == "1"
                     partial_text = " ".join([w for w in assistant_message_parts if isinstance(w, str)]).strip() if persist_partial_on_error else ""
                 except Exception:
                     partial_text = ""
                 try:
-                    # If we have any partial output, persist it; otherwise persist a short failure message.
-                    fail_content = partial_text if partial_text else "Generation failed."
-                    assistant_message = {
-                        "id": assistant_message_id,
-                        "content": fail_content,
-                        "summary": (fail_content[:200] if isinstance(fail_content, str) else ""),
-                        "model_id": model_id,
-                        "role": "assistant",
-                        "created_at": now(),
-                    }
-                    if not no_save:
+                    if partial_text and not no_save:
+                        assistant_message = {
+                            "id": assistant_message_id,
+                            "content": partial_text,
+                            "summary": partial_text[:200],
+                            "model_id": model_id,
+                            "role": "assistant",
+                            "created_at": now(),
+                        }
                         # Ensure GET /chat can surface the fallback even if persistence stalls.
                         try:
                             _chat_overlay_add(user_id, chat_id, assistant_message)
@@ -4016,16 +4031,7 @@ def create_app():
                     pass
 
                 try:
-                    err_code = "OPENAI_STREAM_ERROR"
-                    msg = str(stream_error)
-                    low = msg.lower()
-                    if "rate limit" in low or "429" in low:
-                        err_code = "OPENAI_RATE_LIMIT"
-                    elif "timeout" in low or "timed out" in low:
-                        err_code = "UPSTREAM_TIMEOUT"
-                    elif "job_max_runtime_exceeded" in low:
-                        err_code = "JOB_TIMEOUT"
-                    _prompt_job_queue_put_nowait(q, json.dumps({"error": {"code": err_code, "message": msg}}) + "\n")
+                    _prompt_job_queue_put_nowait(q, json.dumps({"error": error_payload}) + "\n")
                 except Exception:
                     pass
 
@@ -4033,7 +4039,7 @@ def create_app():
                     with _PROMPT_JOBS_LOCK:
                         rec = _PROMPT_JOBS.get(job_id) or {}
                         rec["status"] = "failed"
-                        rec["error"] = str(stream_error)
+                        rec["error"] = error_payload
                         rec["finished_at"] = now()
                         _PROMPT_JOBS[job_id] = rec
                 except Exception:
@@ -4042,8 +4048,7 @@ def create_app():
                 # Durable job record update (best-effort)
                 try:
                     job_record["status"] = "failed"
-                    job_record["error"] = str(stream_error)
-                    # Carry any fallback persist failure into the job record (helps frontend prove where it broke).
+                    job_record["error"] = error_payload
                     job_record["finishedAt"] = now()
                     job_record["updatedAt"] = now()
                     job_record["outputBytes"] = int(output_bytes_so_far)
@@ -4514,7 +4519,7 @@ def create_app():
                             if isinstance(m, dict) and m.get("id") == assistant_message_id:
                                 found = True
                                 break
-                    chat_message_persistence = "stored" if found else "pending"
+                    chat_message_persistence = "stored" if found else ("skipped" if status == "failed" else "pending")
                 except Exception as e:
                     chat_check_err = str(e)
                     chat_message_persistence = "failed"
@@ -4522,7 +4527,14 @@ def create_app():
             # Error envelope
             err_val = (job or {}).get("error") or (mem or {}).get("error")
             err_obj = {"code": None, "message": None}
-            if isinstance(err_val, str) and err_val:
+            if isinstance(err_val, dict):
+                code = err_val.get("code")
+                message = err_val.get("message")
+                if isinstance(code, str) and code:
+                    err_obj["code"] = code
+                if isinstance(message, str) and message:
+                    err_obj["message"] = message
+            elif isinstance(err_val, str) and err_val:
                 err_obj["message"] = err_val
                 # best-effort classification
                 low = err_val.lower()
@@ -5466,6 +5478,8 @@ def create_app():
                     "uid_ref": compact_id(user_id),
                     "error": str(exc),
                     "error_type": exc.code,
+                    "unsupported_local_testing": exc.code == "APPLE_LOCAL_TESTING_UNSUPPORTED",
+                    "verification_environment": exc.environment,
                     **(exc.diagnostics.to_log_payload() if exc.diagnostics else {}),
                 },
                 level="ERROR",
