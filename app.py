@@ -703,6 +703,29 @@ def _mpp_runtime_log(event: str, payload: dict | None = None, *, level: str = "I
         pass
 
 
+def _preview_runtime_log(
+    event: str,
+    correlation_id: str | None,
+    payload: dict | None = None,
+    *,
+    level: str = "INFO",
+) -> None:
+    try:
+        body = dict(payload or {})
+        if isinstance(correlation_id, str) and correlation_id and "corr" not in body:
+            body["corr"] = correlation_id
+            body["req"] = compact_id(correlation_id, 12, 6)
+        try:
+            route = request.path
+        except Exception:
+            route = None
+        if isinstance(route, str) and route and "route" not in body:
+            body["route"] = route
+        runtime_log(event, body, level=level)
+    except Exception:
+        pass
+
+
 def _anonymize_prompt_with_timeout(prompt: str, entities: list[str] | None = None):
     started_at = time.monotonic()
     _mpp_runtime_log(
@@ -2116,6 +2139,7 @@ def create_app():
         pii_entities: list[str] | None,
         no_pii_redaction: bool,
         collect_debug_meta: bool = False,
+        correlation_id: str | None = None,
     ) -> dict:
         """Shared core for /prompt and /pii/preview.
 
@@ -2125,6 +2149,28 @@ def create_app():
         started_at = time.monotonic()
         model_info = models.get(model_id) or {}
         provider = model_info.get("provider")
+        build_stage_summary: dict[str, object] = {
+            "text_redaction_ms": None,
+            "images": [],
+            "payload_build_ms": None,
+        }
+
+        def _builder_log(
+            event: str,
+            payload: dict | None = None,
+            *,
+            level: str = "INFO",
+        ) -> None:
+            body = dict(payload or {})
+            body.setdefault("model_id", model_id)
+            body.setdefault("provider", provider)
+            if correlation_id:
+                _preview_runtime_log(event, correlation_id, body, level=level)
+            else:
+                _mpp_runtime_log(event, body, level=level)
+
+        def _phase_level(elapsed_ms: int, warning_ms: int = 1500) -> str:
+            return "WARNING" if elapsed_ms >= warning_ms else "INFO"
 
         # Optional advanced config (snake_case already)
         pii_config = json_data.get("pii_config") if isinstance(json_data, dict) else None
@@ -2252,6 +2298,7 @@ def create_app():
         except Exception:
             pass
 
+        text_redaction_started = time.monotonic()
         try:
             if not no_pii_redaction and not skip_pii_text and json_mode_enabled:
                 try:
@@ -2297,12 +2344,25 @@ def create_app():
             (ph_type, nr) = split_pii_placeholder(placeholder)
             existing_placeholder_types[ph_type] = max(existing_placeholder_types.get(ph_type, 0), nr)
 
-        for new_pii_placeholder, pii in new_pii_parameters.items():
-            (ph_type, _) = split_pii_placeholder(new_pii_placeholder)
-            is_new = ph_type not in existing_placeholder_types
-            if is_new:
-                pii_parameters[new_pii_placeholder] = pii
-            else:
+        def _merge_placeholder_mapping(
+            target_text: str,
+            incoming_parameters: dict[str, str] | None,
+        ) -> str:
+            if not incoming_parameters:
+                return target_text
+
+            next_text = target_text
+            for new_pii_placeholder, pii in incoming_parameters.items():
+                (ph_type, _) = split_pii_placeholder(new_pii_placeholder)
+                is_new = ph_type not in existing_placeholder_types
+                if is_new:
+                    pii_parameters[new_pii_placeholder] = pii
+                    existing_placeholder_types[ph_type] = max(
+                        existing_placeholder_types.get(ph_type, 0),
+                        split_pii_placeholder(new_pii_placeholder)[1],
+                    )
+                    continue
+
                 new_label_text = ""
                 for existing_ph, existing_pii in pii_parameters.items():
                     if pii.lower() == existing_pii.lower():
@@ -2313,10 +2373,27 @@ def create_app():
                     existing_placeholder_types[ph_type] = new_nr
                     new_label_text = make_pii_placeholder(ph_type, new_nr)
                 pii_parameters[new_label_text] = pii
-                clean_prompt = multireplace(clean_prompt, {new_pii_placeholder: new_label_text})
+                next_text = multireplace(next_text, {new_pii_placeholder: new_label_text})
+            return next_text
+
+        clean_prompt = _merge_placeholder_mapping(clean_prompt, new_pii_parameters)
 
         if no_pii_redaction or skip_pii_text:
             clean_prompt = user_message_content
+        text_redaction_elapsed_ms = int((time.monotonic() - text_redaction_started) * 1000)
+        build_stage_summary["text_redaction_ms"] = text_redaction_elapsed_ms
+        _builder_log(
+            "pii.preview.text.finish",
+            {
+                "elapsed_ms": text_redaction_elapsed_ms,
+                "skip_pii_text": bool(skip_pii_text),
+                "no_pii_redaction": bool(no_pii_redaction),
+                "used_json_presidio": bool(used_json_presidio),
+                "pii_parameter_count": len(pii_parameters),
+                "prompt_changed": clean_prompt != user_message_content,
+            },
+            level=_phase_level(text_redaction_elapsed_ms),
+        )
 
         # Parse tools/images/pdfs AFTER we have clean_prompt
         tools = json_data.get("tools")
@@ -2409,16 +2486,23 @@ def create_app():
         if image_redaction_enabled and not skip_pii_image and isinstance(images, list) and images:
             from utils import data_url_to_base64, parts_to_data_url, redact_image_with_style, fetch_image_to_base64
             redacted_images = []
-            for img in images:
+            image_stage_summaries = build_stage_summary["images"]
+            for image_index, img in enumerate(images):
+                image_started_at = time.monotonic()
+                image_source = "unknown"
+                image_transport_ms = 0
+                image_stage_meta: dict[str, object] = {}
                 if not isinstance(img, dict):
                     redacted_images.append(img)
                     continue
                 url = resolve_image_url(img)
                 if isinstance(url, str):
                     if url.startswith("data:"):
+                        image_source = "data"
+                        image_transport_started_at = time.monotonic()
                         b64, media_type = data_url_to_base64(url)
+                        image_transport_ms = int((time.monotonic() - image_transport_started_at) * 1000)
                         if b64 and media_type and media_type in ("image/png", "image/jpeg", "image/jpg", "image/webp"):
-                            dbg_meta = {} if collect_debug_meta else None
                             try:
                                 rb64 = redact_image_with_style(
                                     b64,
@@ -2427,7 +2511,7 @@ def create_app():
                                     score_threshold=image_score_threshold,
                                     faces_cfg=faces_cfg,
                                     debug=collect_debug_meta,
-                                    debug_meta=dbg_meta,
+                                    debug_meta=image_stage_meta,
                                 )
                             except Exception as e:
                                 raise _PromptBuildError(
@@ -2441,7 +2525,7 @@ def create_app():
                                     },
                                 )
                             if image_debug is not None:
-                                image_debug.append({"kind": "data", "meta": dbg_meta or {}})
+                                image_debug.append({"kind": "data", "meta": image_stage_meta or {}})
                             if provider == "xai":
                                 try:
                                     from ai_functions import validate_and_compress_image_for_xai
@@ -2451,9 +2535,11 @@ def create_app():
                                     pass
                             img = {**img, "url": parts_to_data_url(media_type, rb64)}
                     elif url.startswith("https://"):
+                        image_source = "https"
+                        image_transport_started_at = time.monotonic()
                         b64, media_type = fetch_image_to_base64(url)
+                        image_transport_ms = int((time.monotonic() - image_transport_started_at) * 1000)
                         if b64 and media_type and media_type in ("image/png", "image/jpeg", "image/jpg", "image/webp"):
-                            dbg_meta = {} if collect_debug_meta else None
                             try:
                                 rb64 = redact_image_with_style(
                                     b64,
@@ -2462,7 +2548,7 @@ def create_app():
                                     score_threshold=image_score_threshold,
                                     faces_cfg=faces_cfg,
                                     debug=collect_debug_meta,
-                                    debug_meta=dbg_meta,
+                                    debug_meta=image_stage_meta,
                                 )
                             except Exception as e:
                                 raise _PromptBuildError(
@@ -2476,7 +2562,7 @@ def create_app():
                                     },
                                 )
                             if image_debug is not None:
-                                image_debug.append({"kind": "https", "meta": dbg_meta or {}})
+                                image_debug.append({"kind": "https", "meta": image_stage_meta or {}})
                             if provider == "xai":
                                 try:
                                     from ai_functions import validate_and_compress_image_for_xai
@@ -2486,6 +2572,36 @@ def create_app():
                                     pass
                             img = {**img, "url": parts_to_data_url(media_type, rb64)}
                 redacted_images.append(img)
+                image_elapsed_ms = int((time.monotonic() - image_started_at) * 1000)
+                timings_ms = image_stage_meta.get("timings_ms")
+                engine_cache = image_stage_meta.get("engine_cache")
+                image_timing_summary = {
+                    "image_index": image_index,
+                    "source": image_source,
+                    "fetch_or_extract_ms": image_transport_ms,
+                    "decode_load_ms": timings_ms.get("decode_load_ms")
+                    if isinstance(timings_ms, dict)
+                    else None,
+                    "analyzer_setup_ms": timings_ms.get("engine_setup_ms")
+                    if isinstance(timings_ms, dict)
+                    else None,
+                    "ocr_redaction_ms": timings_ms.get("ocr_redaction_ms")
+                    if isinstance(timings_ms, dict)
+                    else None,
+                    "face_blur_ms": timings_ms.get("face_blur_ms")
+                    if isinstance(timings_ms, dict)
+                    else None,
+                    "encode_ms": timings_ms.get("encode_ms") if isinstance(timings_ms, dict) else None,
+                    "engine_cache": engine_cache if isinstance(engine_cache, dict) else None,
+                    "total_ms": image_elapsed_ms,
+                }
+                if isinstance(image_stage_summaries, list):
+                    image_stage_summaries.append(image_timing_summary)
+                _builder_log(
+                    "pii.preview.image.finish",
+                    {**image_timing_summary, "elapsed_ms": image_elapsed_ms, "redacted": True},
+                    level=_phase_level(image_elapsed_ms),
+                )
             images = redacted_images
 
         # Build multimodal parts if images provided
@@ -2582,6 +2698,7 @@ def create_app():
                     content_for_model.append(pdf_part)
 
         elapsed_ms = int((time.monotonic() - started_at) * 1000)
+        build_stage_summary["payload_build_ms"] = elapsed_ms
         _mpp_runtime_log(
             "pii.request.build.finish",
             {
@@ -2614,6 +2731,7 @@ def create_app():
             "pii_parameters": pii_parameters,
             "used_json_presidio": used_json_presidio,
             "debug_meta": {"images": image_debug} if collect_debug_meta and image_debug is not None else None,
+            "stage_summary": build_stage_summary,
         }
 
     def _summarize_video_file(
@@ -2903,10 +3021,44 @@ def create_app():
     @app.post("/pii/preview")
     @proper_casings
     def pii_preview(json_data: dict | None = None):
+        route_started_at = time.monotonic()
+        correlation_id = (
+            request.headers.get("X-Request-Id")
+            or getattr(request, "_runtime_request_id", None)
+            or generate_uuid()
+        )
+        request_parse_completed_at = None
+        auth_completed_at = None
+        chat_fetch_completed_at = None
+        payload_build_completed_at = None
+        draft_stored_at = None
+
+        def _preview_elapsed_ms() -> int:
+            return int((time.monotonic() - route_started_at) * 1000)
+
+        def _preview_log(event: str, payload: dict | None = None, *, level: str = "INFO"):
+            body = dict(payload or {})
+            body.setdefault("elapsed_ms", _preview_elapsed_ms())
+            _preview_runtime_log(event, correlation_id, body, level=level)
+
+        def _stage_duration_ms(started_at: float | None, finished_at: float | None) -> int | None:
+            if started_at is None or finished_at is None:
+                return None
+            return int(max(0.0, finished_at - started_at) * 1000)
+
         def _err(message: str, code: str, status: int = 400, details: dict | None = None):
             payload = {"error": message, "code": code}
             if isinstance(details, dict) and details:
                 payload["details"] = details
+            _preview_log(
+                "pii.preview.error_returned",
+                {
+                    "code": code,
+                    "status": status,
+                    "detail_keys": sorted(list((details or {}).keys())) if isinstance(details, dict) else None,
+                },
+                level="ERROR" if status >= 500 else "WARNING",
+            )
             return payload, status
 
         if not isinstance(json_data, dict):
@@ -2935,6 +3087,18 @@ def create_app():
         user_message_role = user_message.get("role")
         user_message_created_at = user_message.get("created_at")
 
+        def _request_summary() -> dict:
+            images = json_data.get("images") if isinstance(json_data, dict) else None
+            pdfs = json_data.get("pdfs") if isinstance(json_data, dict) else None
+            urls = json_data.get("urls") if isinstance(json_data, dict) else None
+            return {
+                "model_id": model_id,
+                "message_len": len(user_message_content) if isinstance(user_message_content, str) else None,
+                "images_count": len(images) if isinstance(images, list) else 0,
+                "pdfs_count": len(pdfs) if isinstance(pdfs, list) else 0,
+                "urls_count": len(urls) if isinstance(urls, list) else 0,
+            }
+
         # Normalize user_id (eth address)
         if isinstance(user_id, str) and user_id.startswith("0x") and len(user_id) == 42:
             user_id = salt_wallet_address(user_id)
@@ -2958,9 +3122,29 @@ def create_app():
         ):
             return _err("Invalid parameters.", "INVALID_PARAMETERS", 400, {"modelId": model_id})
 
+        request_parse_completed_at = time.monotonic()
+        _preview_log(
+            "pii.preview.request_start",
+            {
+                **_request_summary(),
+                "uid_ref": compact_id(user_id),
+                "chat_ref": compact_id(chat_id),
+            },
+        )
+
+        auth_started_at = time.monotonic()
         _, auth_err = _require_user_auth(user_id, expected_action="pii_preview")
         if auth_err is not None:
             return auth_err
+        auth_completed_at = time.monotonic()
+        _preview_log(
+            "pii.preview.auth_accepted",
+            {
+                "uid_ref": compact_id(user_id),
+                "chat_ref": compact_id(chat_id),
+                "auth_ms": _stage_duration_ms(auth_started_at, auth_completed_at),
+            },
+        )
 
         # Parse skipPiiRedaction + piiEntities (same as /prompt)
         skip_pii_param = json_data.get("skip_pii_redaction")
@@ -2984,11 +3168,35 @@ def create_app():
             pii_entities = None
 
         # For preview we do NOT persist anything; but we need chat pii_parameters for stable placeholders.
+        chat_fetch_started_at = time.monotonic()
+        _preview_log("pii.preview.chat_fetch.start", {"chat_ref": compact_id(chat_id)})
         try:
             (chat, _old_chat_file_id) = get_chat(user_id, chat_id)
+            chat_fetch_completed_at = time.monotonic()
+            _preview_log(
+                "pii.preview.chat_fetch.finish",
+                {
+                    "chat_ref": compact_id(chat_id),
+                    "message_count": len((chat or {}).get("messages") or []),
+                    "pii_parameter_count": len((chat or {}).get("pii_parameters") or {}),
+                    "chat_fetch_ms": _stage_duration_ms(chat_fetch_started_at, chat_fetch_completed_at),
+                },
+            )
         except Exception:
             # Fall back to empty chat state if Pinata is unavailable
             chat = {"messages": [], "pii_parameters": {}}
+            chat_fetch_completed_at = time.monotonic()
+            _preview_log(
+                "pii.preview.chat_fetch.finish",
+                {
+                    "chat_ref": compact_id(chat_id),
+                    "message_count": 0,
+                    "pii_parameter_count": 0,
+                    "fallback": True,
+                    "chat_fetch_ms": _stage_duration_ms(chat_fetch_started_at, chat_fetch_completed_at),
+                },
+                level="WARNING",
+            )
 
         chat_pii_parameters: dict[str, str] = (chat or {}).get("pii_parameters") or {}
         no_pii_redaction = bool(json_data.get("no_pii_redaction")) if isinstance(json_data.get("no_pii_redaction"), bool) else False
@@ -2996,6 +3204,17 @@ def create_app():
         # DEV-only preview debug metadata (never enabled in production)
         collect_debug_meta = bool(current_app.debug)
 
+        _preview_log(
+            "pii.preview.payload_build.start",
+            {
+                **_request_summary(),
+                "skip_pii_text": bool(skip_pii_text),
+                "skip_pii_pdf": bool(skip_pii_pdf),
+                "skip_pii_image": bool(skip_pii_image),
+                "no_pii_redaction": bool(no_pii_redaction),
+            },
+        )
+        payload_build_started_at = time.monotonic()
         try:
             built = _build_redacted_payload_and_content_for_model(
                 json_data=json_data,
@@ -3008,9 +3227,21 @@ def create_app():
                 pii_entities=pii_entities,
                 no_pii_redaction=no_pii_redaction,
                 collect_debug_meta=collect_debug_meta,
+                correlation_id=correlation_id,
             )
         except _PromptBuildError as e:
             return _err(e.message, e.code, e.status, e.extra)
+        payload_build_completed_at = time.monotonic()
+        _preview_log(
+            "pii.preview.payload_build.finish",
+            {
+                "content_kind_send": "list" if isinstance(built.get("content_for_model"), list) else "text",
+                "content_kind_preview": "list" if isinstance(built.get("content_for_model"), list) else "text",
+                "pii_parameter_count": len(built.get("pii_parameters") or {}),
+                "payload_build_ms": _stage_duration_ms(payload_build_started_at, payload_build_completed_at),
+            },
+            level="WARNING" if _preview_elapsed_ms() >= 3000 else "INFO",
+        )
 
         draft_id = generate_uuid()
         now_ms = now()
@@ -3028,6 +3259,7 @@ def create_app():
         draft_digest = _pii_draft_digest(send_ready)
         input_sha = hashlib.sha256(user_message_content.encode("utf-8")).hexdigest()
 
+        draft_store_started_at = time.monotonic()
         with _PII_DRAFTS_LOCK:
             _PII_DRAFTS[draft_id] = {
                 "created_at": now_ms,
@@ -3048,6 +3280,16 @@ def create_app():
                 "context": built.get("context"),
                 "pii_parameters": built.get("pii_parameters") or {},
             }
+        draft_stored_at = time.monotonic()
+        _preview_log(
+            "pii.preview.draft_stored",
+            {
+                "draft_ref": compact_id(draft_id),
+                "draft_digest_ref": compact_id(draft_digest, 10, 4),
+                "expires_in_ms": int(expires_at - now_ms),
+                "draft_store_ms": _stage_duration_ms(draft_store_started_at, draft_stored_at),
+            },
+        )
 
         # Preview output control (avoid huge payloads by default)
         include_redacted_media = False
@@ -3078,7 +3320,8 @@ def create_app():
                     redacted_parts.append(p)
             content_preview = redacted_parts
 
-        return {
+        response_emit_started_at = time.monotonic()
+        response_payload = {
             "draft_id": draft_id,
             "expires_at": expires_at,
             "draft_digest": draft_digest,
@@ -3091,7 +3334,38 @@ def create_app():
                 **({"debug": built.get("debug_meta")} if collect_debug_meta and built.get("debug_meta") else {}),
             },
             "pii_parameters": built.get("pii_parameters") or {},
-        }, 200
+        }
+        response_emit_completed_at = time.monotonic()
+        route_stage_summary = {
+            "request_parse_ms": _stage_duration_ms(route_started_at, request_parse_completed_at),
+            "auth_ms": _stage_duration_ms(auth_started_at, auth_completed_at),
+            "chat_fetch_ms": _stage_duration_ms(chat_fetch_started_at, chat_fetch_completed_at),
+            "payload_build_ms": _stage_duration_ms(payload_build_started_at, payload_build_completed_at),
+            "draft_store_ms": _stage_duration_ms(draft_store_started_at, draft_stored_at),
+            "response_emit_ms": _stage_duration_ms(response_emit_started_at, response_emit_completed_at),
+            "total_ms": _preview_elapsed_ms(),
+        }
+        _preview_log(
+            "pii.preview.response_emitted",
+            {
+                "draft_ref": compact_id(draft_id),
+                "include_redacted_media": bool(include_redacted_media),
+                "content_kind_preview": "list" if isinstance(content_preview, list) else "text",
+                "pii_parameter_count": len(built.get("pii_parameters") or {}),
+                "route_stages_ms": route_stage_summary,
+                "build_stage_summary": built.get("stage_summary"),
+            },
+            level="WARNING" if _preview_elapsed_ms() >= 3000 else "INFO",
+        )
+        _preview_log(
+            "pii.preview.summary",
+            {
+                "route_stages_ms": route_stage_summary,
+                "build_stage_summary": built.get("stage_summary"),
+            },
+            level="WARNING" if _preview_elapsed_ms() >= 3000 else "INFO",
+        )
+        return response_payload, 200
 
     @app.post("/pii/approve")
     @proper_casings
