@@ -94,6 +94,14 @@ def test_remote_deploy_sources_uploaded_local_dotenv() -> None:
     assert 'PARENT_ENCLAVE_LOG_PATH="${PARENT_ENCLAVE_LOG_PATH:-${SHARED_LOG_DIR}/enclave-runtime.log}"' in remote_deploy
 
 
+def test_remote_deploy_injects_log_bridge_ports_into_enclave_runtime() -> None:
+    remote_deploy = (REPO_ROOT / "scripts/nitro/remote_deploy.sh").read_text(encoding="utf-8")
+    assert '--arg enclave_log_port "$ENCLAVE_LOG_PORT"' in remote_deploy
+    assert '--arg parent_enclave_log_vsock_port "$PARENT_ENCLAVE_LOG_VSOCK_PORT"' in remote_deploy
+    assert 'ENCLAVE_LOG_PORT: $enclave_log_port' in remote_deploy
+    assert 'PARENT_ENCLAVE_LOG_VSOCK_PORT: $parent_enclave_log_vsock_port' in remote_deploy
+
+
 
 def test_remote_deploy_restores_previous_runtime_resources_on_rollback() -> None:
     remote_deploy = (REPO_ROOT / "scripts/nitro/remote_deploy.sh").read_text(encoding="utf-8")

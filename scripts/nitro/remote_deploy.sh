@@ -296,6 +296,8 @@ write_enclave_runtime_config() {
     --arg domain_name "$DOMAIN_NAME" \
     --arg app_port "$APP_PORT" \
     --arg app_vsock_port "$APP_PORT" \
+    --arg enclave_log_port "$ENCLAVE_LOG_PORT" \
+    --arg parent_enclave_log_vsock_port "$PARENT_ENCLAVE_LOG_VSOCK_PORT" \
     --arg parent_egress_proxy_port "$PARENT_EGRESS_PROXY_PORT" \
     --arg parent_credentials_vsock_port "$PARENT_CREDENTIALS_VSOCK_PORT" \
     --arg kms_proxy_port "$KMS_PROXY_PORT" \
@@ -306,6 +308,8 @@ write_enclave_runtime_config() {
         DOMAIN_NAME: $domain_name,
         APP_PORT: $app_port,
         APP_VSOCK_PORT: $app_vsock_port,
+        ENCLAVE_LOG_PORT: $enclave_log_port,
+        PARENT_ENCLAVE_LOG_VSOCK_PORT: $parent_enclave_log_vsock_port,
         PARENT_EGRESS_PROXY_PORT: $parent_egress_proxy_port,
         PARENT_CREDENTIALS_VSOCK_PORT: $parent_credentials_vsock_port,
         KMS_PROXY_PORT: $kms_proxy_port,
