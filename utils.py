@@ -237,9 +237,8 @@ def _build_image_redaction_runtime() -> dict[str, Any]:
     started_at = time.monotonic()
 
     from presidio_image_redactor import ImageRedactorEngine, ImageAnalyzerEngine, TesseractOCR
-    from presidio_analyzer import AnalyzerEngine
 
-    analyzer = AnalyzerEngine()
+    analyzer = build_presidio_analyzer()
     custom_recognizer_count = 0
 
     try:
