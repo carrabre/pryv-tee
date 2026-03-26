@@ -67,3 +67,44 @@ def test_image_redaction_runtime_is_cached(monkeypatch):
     assert build_calls == ["built"]
 
     utils_module._reset_image_redaction_runtime_cache_for_tests()
+
+
+def test_build_image_redaction_runtime_uses_explicit_presidio_analyzer(monkeypatch):
+    class FakeAnalyzer:
+        def __init__(self):
+            self.registry = type("Registry", (), {"add_recognizer": lambda self, recognizer: None})()
+
+    created = {}
+
+    class FakeTesseractOCR:
+        pass
+
+    class FakeImageAnalyzerEngine:
+        def __init__(self, *, analyzer_engine, ocr):
+            created["analyzer_engine"] = analyzer_engine
+            created["ocr"] = ocr
+
+    class FakeImageRedactorEngine:
+        def __init__(self, *, image_analyzer_engine):
+            created["image_analyzer_engine"] = image_analyzer_engine
+
+    monkeypatch.setattr(utils_module, "build_presidio_analyzer", lambda: FakeAnalyzer())
+    monkeypatch.delitem(__import__("sys").modules, "presidio_image_redactor", raising=False)
+
+    fake_module = type(
+        "FakePresidioImageRedactorModule",
+        (),
+        {
+            "ImageRedactorEngine": FakeImageRedactorEngine,
+            "ImageAnalyzerEngine": FakeImageAnalyzerEngine,
+            "TesseractOCR": FakeTesseractOCR,
+        },
+    )()
+    monkeypatch.setitem(__import__("sys").modules, "presidio_image_redactor", fake_module)
+
+    runtime = utils_module._build_image_redaction_runtime()
+
+    assert isinstance(created["analyzer_engine"], FakeAnalyzer)
+    assert isinstance(created["ocr"], FakeTesseractOCR)
+    assert created["image_analyzer_engine"] is not None
+    assert runtime["redactor"] is not None
