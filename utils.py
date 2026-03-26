@@ -5,6 +5,7 @@ import re
 import pydash
 import uuid
 import time
+import threading
 import urllib.parse
 from urllib.parse import urlparse
 import httpx
@@ -185,10 +186,103 @@ dbg = _debug_logger if DEBUG_LOGS_ENABLED else _noop_logger
 stripe_logs_enabled = DEBUG_LOGS_ENABLED and not DISABLE_STRIPE_LOGS
 dbg_stripe = _debug_logger if stripe_logs_enabled else _noop_logger
 
+_IMAGE_REDACTION_RUNTIME_LOCK = threading.Lock()
+_IMAGE_REDACTION_RUNTIME: dict[str, Any] | None = None
+
 
 def now():
     """Returns a millisecond-timestamp of current time."""
     return int(time.time() * 1000)
+
+
+def _default_image_redaction_entities() -> list[str]:
+    ents_env = os.environ.get("PII_ENTITIES")
+    if isinstance(ents_env, str) and ents_env.strip():
+        return [e.strip() for e in ents_env.split(",")]
+
+    try:
+        from pii_recognizers import get_aggressive_entities
+
+        return get_aggressive_entities()
+    except ImportError:
+        return [
+            "EMAIL_ADDRESS",
+            "PHONE_NUMBER",
+            "CREDIT_CARD",
+            "US_SSN",
+            "IBAN_CODE",
+            "IP_ADDRESS",
+            "MEDICAL_LICENSE",
+            "US_BANK_NUMBER",
+            "US_DRIVER_LICENSE",
+            "US_ITIN",
+            "US_PASSPORT",
+            "UK_NHS",
+            "UK_NINO",
+            "NRP",
+            "PERSON",
+            "URL",
+            "CRYPTO",
+            "DATE_TIME",
+            "ADDRESS",
+            "CREDIT_CARD_LAST4",
+            "US_EIN",
+            "LOCATION",
+            "RECEIPT_NUMBER",
+            "DATE",
+        ]
+
+
+def _build_image_redaction_runtime() -> dict[str, Any]:
+    started_at = time.monotonic()
+
+    from presidio_image_redactor import ImageRedactorEngine, ImageAnalyzerEngine, TesseractOCR
+    from presidio_analyzer import AnalyzerEngine
+
+    analyzer = AnalyzerEngine()
+    custom_recognizer_count = 0
+
+    try:
+        from pii_recognizers import get_custom_recognizers
+
+        custom_recognizers = get_custom_recognizers()
+        custom_recognizer_count = len(custom_recognizers)
+        for recognizer in custom_recognizers:
+            analyzer.registry.add_recognizer(recognizer)
+        dbg("custom_recognizers_loaded", f"Added {custom_recognizer_count} custom PII recognizers")
+    except ImportError as e:
+        dbg("custom_recognizers_missing", f"Custom recognizers not loaded: {e}")
+    except Exception as e:
+        dbg("custom_recognizers_error", f"Failed to add custom recognizers: {e}")
+
+    image_analyzer_engine = ImageAnalyzerEngine(analyzer_engine=analyzer, ocr=TesseractOCR())
+    redactor = ImageRedactorEngine(image_analyzer_engine=image_analyzer_engine)
+
+    return {
+        "redactor": redactor,
+        "custom_recognizer_count": custom_recognizer_count,
+        "init_elapsed_ms": int((time.monotonic() - started_at) * 1000),
+    }
+
+
+def _get_image_redaction_runtime() -> tuple[dict[str, Any], bool]:
+    global _IMAGE_REDACTION_RUNTIME
+
+    if _IMAGE_REDACTION_RUNTIME is not None:
+        return _IMAGE_REDACTION_RUNTIME, True
+
+    with _IMAGE_REDACTION_RUNTIME_LOCK:
+        if _IMAGE_REDACTION_RUNTIME is None:
+            _IMAGE_REDACTION_RUNTIME = _build_image_redaction_runtime()
+            return _IMAGE_REDACTION_RUNTIME, False
+
+    return _IMAGE_REDACTION_RUNTIME, True
+
+
+def _reset_image_redaction_runtime_cache_for_tests() -> None:
+    global _IMAGE_REDACTION_RUNTIME
+    with _IMAGE_REDACTION_RUNTIME_LOCK:
+        _IMAGE_REDACTION_RUNTIME = None
 
 
 def generate_uuid():
@@ -951,53 +1045,39 @@ def redact_base64_image(
     
     Raises RuntimeError if core dependencies missing (strict privacy enforcement).
     """
-    t0 = time.time()
-    
+    started_at = time.monotonic()
+
+    timings_ms: dict[str, int | None] = {
+        "decode_load_ms": None,
+        "engine_setup_ms": None,
+        "ocr_redaction_ms": None,
+        "face_blur_ms": None,
+        "encode_ms": None,
+        "total_ms": None,
+    }
+    engine_cache = {
+        "cache_hit": None,
+        "init_elapsed_ms": None,
+        "custom_recognizer_count": None,
+    }
+
     # Import core dependencies (raise on failure)
     try:
         from io import BytesIO
         from PIL import Image
-        from presidio_image_redactor import ImageRedactorEngine, ImageAnalyzerEngine, TesseractOCR
-        from presidio_analyzer import AnalyzerEngine
-        import numpy as np
     except ImportError as e:
         raise RuntimeError(f"Core PII redaction dependencies missing: {e}")
-    
+
     # Face-related deps are optional; face pipeline picks what it can use.
-    
-    # Read config from environment or use provided entities
-    import os as _os
-    
+
     # Use provided entities parameter, or fall back to environment/defaults
     if entities is None:
-        ents_env = _os.environ.get("PII_ENTITIES")
-        
-        # Use comprehensive entity list by default (same as text/PDF)
-        if isinstance(ents_env, str) and ents_env.strip():
-            entities = [e.strip() for e in ents_env.split(",")]
-        else:
-            # Unified comprehensive list matching text/PDF redaction
-            try:
-                from pii_recognizers import get_aggressive_entities
-                entities = get_aggressive_entities()
-            except ImportError:
-                # Fallback to comprehensive built-in list (matches get_aggressive_entities)
-                entities = [
-                    # Standard Presidio entities
-                    "EMAIL_ADDRESS", "PHONE_NUMBER", "CREDIT_CARD", "US_SSN",
-                    "IBAN_CODE", "IP_ADDRESS", "MEDICAL_LICENSE",
-                    "US_BANK_NUMBER", "US_DRIVER_LICENSE", "US_ITIN", "US_PASSPORT",
-                    "UK_NHS", "UK_NINO", "NRP", "PERSON", "URL",
-                    "CRYPTO", "DATE_TIME",
-                    # Custom entities (from pii_recognizers.py)
-                    "ADDRESS", "CREDIT_CARD_LAST4", "US_EIN",
-                    "LOCATION", "RECEIPT_NUMBER", "DATE"
-                ]
-    
+        entities = _default_image_redaction_entities()
+
     # Allow per-call override, else env, else default
     if score_threshold is None:
         try:
-            st_env = _os.environ.get("PII_SCORE_THRESHOLD")
+            st_env = os.environ.get("PII_SCORE_THRESHOLD")
             # Aggressive threshold: 0.35 for comprehensive PII detection
             score_threshold = float(st_env) if st_env is not None else 0.35
         except Exception:
@@ -1009,31 +1089,27 @@ def redact_base64_image(
             score_threshold = 0.35
     
     # Decode and load image
+    decode_started_at = time.monotonic()
     try:
         img_bytes = base64.b64decode(b64_img)
         image = Image.open(BytesIO(img_bytes)).convert("RGB")
     except Exception as e:
         raise RuntimeError(f"Failed to decode image: {e}")
-    
-    # Build Presidio engines with custom recognizers
-    analyzer = AnalyzerEngine()
-    
-    # Add custom pattern recognizers for better detection
+    timings_ms["decode_load_ms"] = int((time.monotonic() - decode_started_at) * 1000)
+
+    engine_setup_started_at = time.monotonic()
     try:
-        from pii_recognizers import get_custom_recognizers
-        custom_recognizers = get_custom_recognizers()
-        for recognizer in custom_recognizers:
-            analyzer.registry.add_recognizer(recognizer)
-        dbg("custom_recognizers_loaded", f"Added {len(custom_recognizers)} custom PII recognizers")
+        runtime, cache_hit = _get_image_redaction_runtime()
     except ImportError as e:
-        dbg("custom_recognizers_missing", f"Custom recognizers not loaded: {e}")
-    except Exception as e:
-        dbg("custom_recognizers_error", f"Failed to add custom recognizers: {e}")
-    
-    ia_engine = ImageAnalyzerEngine(analyzer_engine=analyzer, ocr=TesseractOCR())
-    redactor = ImageRedactorEngine(image_analyzer_engine=ia_engine)
-    
+        raise RuntimeError(f"Core PII redaction dependencies missing: {e}")
+    timings_ms["engine_setup_ms"] = int((time.monotonic() - engine_setup_started_at) * 1000)
+    engine_cache["cache_hit"] = bool(cache_hit)
+    engine_cache["init_elapsed_ms"] = runtime.get("init_elapsed_ms")
+    engine_cache["custom_recognizer_count"] = runtime.get("custom_recognizer_count")
+    redactor = runtime["redactor"]
+
     # Redact text PII with OCR (improved settings for better detection)
+    ocr_redaction_started_at = time.monotonic()
     try:
         redacted = redactor.redact(
             image,
@@ -1048,13 +1124,15 @@ def redact_base64_image(
             },
             language="en"
         )
-        
+
         dbg("image_redaction_pass1", f"Presidio redaction complete with {len(entities)} entity types")
-        
+
     except Exception as e:
         raise RuntimeError(f"OCR-based PII redaction failed: {e}")
-    
+    timings_ms["ocr_redaction_ms"] = int((time.monotonic() - ocr_redaction_started_at) * 1000)
+
     # Face detection + blur (optional, controlled by faces_cfg)
+    face_blur_started_at = time.monotonic()
     try:
         if debug and isinstance(debug_meta, dict):
             debug_meta.setdefault("faces_cfg", faces_cfg if isinstance(faces_cfg, dict) else None)
@@ -1067,22 +1145,31 @@ def redact_base64_image(
         if debug and isinstance(debug_meta, dict):
             debug_meta.setdefault("faces", {})
             debug_meta["faces"]["fallback_reason"] = f"face_blur_error:{e}"
-    
+    timings_ms["face_blur_ms"] = int((time.monotonic() - face_blur_started_at) * 1000)
+
     # Re-encode as PNG (lossless)
+    encode_started_at = time.monotonic()
     buf = BytesIO()
     redacted.save(buf, format="PNG")
     output_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-    
+    timings_ms["encode_ms"] = int((time.monotonic() - encode_started_at) * 1000)
+    timings_ms["total_ms"] = int((time.monotonic() - started_at) * 1000)
+
+    if isinstance(debug_meta, dict):
+        debug_meta["timings_ms"] = timings_ms
+        debug_meta["engine_cache"] = engine_cache
+
     try:
         payload = {
             "step": "redact_base64_image_complete",
-            "elapsed_ms": int((time.time() - t0) * 1000),
+            "elapsed_ms": timings_ms["total_ms"],
             "entities_checked": len(entities),
+            "cache_hit": engine_cache["cache_hit"],
         }
         dbg("privacy_step", payload)
     except Exception:
         pass
-    
+
     return output_b64
 
 

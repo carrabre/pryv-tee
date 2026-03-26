@@ -2,6 +2,7 @@ import uuid
 
 from ai_functions import anonymize_prompt
 from utils import build_presidio_analyzer
+import utils as utils_module
 
 
 def _configure_tld_cache(monkeypatch, tmp_path) -> None:
@@ -41,3 +42,28 @@ def test_anonymize_prompt_defaults_focus_on_high_confidence_identifiers(monkeypa
         "<PHONE_NUMBER_1>": "415-555-1234",
         "<US_SSN_1>": "123-45-6789",
     }
+
+
+def test_image_redaction_runtime_is_cached(monkeypatch):
+    build_calls = []
+
+    def fake_build_runtime():
+        build_calls.append("built")
+        return {
+            "redactor": object(),
+            "custom_recognizer_count": 3,
+            "init_elapsed_ms": 17,
+        }
+
+    utils_module._reset_image_redaction_runtime_cache_for_tests()
+    monkeypatch.setattr(utils_module, "_build_image_redaction_runtime", fake_build_runtime)
+
+    runtime_first, cache_hit_first = utils_module._get_image_redaction_runtime()
+    runtime_second, cache_hit_second = utils_module._get_image_redaction_runtime()
+
+    assert runtime_first is runtime_second
+    assert cache_hit_first is False
+    assert cache_hit_second is True
+    assert build_calls == ["built"]
+
+    utils_module._reset_image_redaction_runtime_cache_for_tests()
