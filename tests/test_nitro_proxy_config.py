@@ -1,5 +1,8 @@
 import importlib
+import io
+import socket
 import sys
+import threading
 import types
 
 
@@ -77,6 +80,75 @@ def test_build_forwarder_specs_includes_persistent_egress_and_kms(monkeypatch):
     assert specs[1].ready_port == 3128
     assert specs[2].ready_host == "127.0.0.1"
     assert specs[2].ready_port == 8000
+
+
+def test_build_forwarder_specs_adds_log_bridge_when_configured(monkeypatch):
+    monkeypatch.setenv("APP_PORT", "5000")
+    monkeypatch.setenv("PARENT_VSOCK_CID", "3")
+    monkeypatch.setenv("PARENT_EGRESS_PROXY_PORT", "3128")
+    monkeypatch.setenv("KMS_PROXY_PORT", "8000")
+    monkeypatch.setenv("ENCLAVE_LOG_PORT", "5501")
+    monkeypatch.setenv("PARENT_ENCLAVE_LOG_VSOCK_PORT", "5501")
+    monkeypatch.setitem(sys.modules, "boto3", types.SimpleNamespace(client=None))
+    monkeypatch.setitem(
+        sys.modules,
+        "botocore.config",
+        types.SimpleNamespace(Config=lambda **kwargs: kwargs),
+    )
+
+    bootstrap_mod = importlib.import_module("scripts.nitro.enclave_bootstrap")
+    specs = bootstrap_mod.build_forwarder_specs()
+
+    assert [spec.name for spec in specs] == [
+        "vsock-app-5000",
+        "tcp-egress-3128",
+        "tcp-kms-8000",
+        "tcp-log-5501",
+    ]
+    assert specs[3].ready_host == "127.0.0.1"
+    assert specs[3].ready_port == 5501
+
+
+def test_relay_app_output_writes_to_file_and_socket(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "boto3", types.SimpleNamespace(client=None))
+    monkeypatch.setitem(
+        sys.modules,
+        "botocore.config",
+        types.SimpleNamespace(Config=lambda **kwargs: kwargs),
+    )
+    bootstrap_mod = importlib.import_module("scripts.nitro.enclave_bootstrap")
+    received: list[bytes] = []
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+
+    def _accept() -> None:
+        conn, _addr = listener.accept()
+        with conn:
+            while True:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                received.append(chunk)
+
+    thread = threading.Thread(target=_accept, daemon=True)
+    thread.start()
+
+    log_path = tmp_path / "gunicorn.log"
+    try:
+        bootstrap_mod.relay_app_output(
+            io.BytesIO(b"first line\nsecond line\n"),
+            log_path=log_path,
+            tcp_host="127.0.0.1",
+            tcp_port=listener.getsockname()[1],
+        )
+    finally:
+        listener.close()
+        thread.join(timeout=2)
+
+    assert log_path.read_text(encoding="utf-8") == "first line\nsecond line\n"
+    assert b"".join(received) == b"first line\nsecond line\n"
 
 
 def test_ensure_forwarders_running_restarts_dead_forwarder(monkeypatch):

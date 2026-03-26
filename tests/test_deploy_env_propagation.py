@@ -87,6 +87,11 @@ def test_remote_deploy_sources_uploaded_local_dotenv() -> None:
     assert 'LOCAL_DOTENV_REMOTE_PATH="${STAGING_DIR}/local-dotenv.env"' in remote_deploy
     assert 'source "${STAGING_DIR}/local-dotenv.env"' in remote_deploy
     assert 'LOCAL_DOTENV_ENV_FILE="/etc/pryv/local-dotenv.env"' in remote_deploy
+    assert 'SHARED_LOG_DIR="${SHARED_DIR}/logs"' in remote_deploy
+    assert 'PARENT_ENCLAVE_LOG_PORT="${PARENT_ENCLAVE_LOG_PORT:-5502}"' in remote_deploy
+    assert 'PARENT_ENCLAVE_LOG_VSOCK_PORT="${PARENT_ENCLAVE_LOG_VSOCK_PORT:-5501}"' in remote_deploy
+    assert 'ENCLAVE_LOG_PORT="${ENCLAVE_LOG_PORT:-5501}"' in remote_deploy
+    assert 'PARENT_ENCLAVE_LOG_PATH="${PARENT_ENCLAVE_LOG_PATH:-${SHARED_LOG_DIR}/enclave-runtime.log}"' in remote_deploy
 
 
 

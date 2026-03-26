@@ -9,6 +9,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -467,9 +468,13 @@ def build_forwarder_specs() -> list[ForwarderSpec]:
     app_vsock_port = int(os.environ.get("APP_VSOCK_PORT", str(app_port)))
     egress_proxy_port = int(os.environ.get("PARENT_EGRESS_PROXY_PORT", "3128"))
     kms_proxy_port = int(os.environ.get("KMS_PROXY_PORT", "8000"))
+    app_log_port = int(os.environ.get("ENCLAVE_LOG_PORT", "0") or "0")
+    parent_log_vsock_port = int(
+        os.environ.get("PARENT_ENCLAVE_LOG_VSOCK_PORT", str(app_log_port)) or "0"
+    )
     forwarder = "/app/scripts/nitro/vsock_forwarder.py"
 
-    return [
+    specs = [
         ForwarderSpec(
             name=f"vsock-app-{app_vsock_port}",
             command=[
@@ -521,6 +526,30 @@ def build_forwarder_specs() -> list[ForwarderSpec]:
             ready_port=kms_proxy_port,
         ),
     ]
+
+    if app_log_port > 0 and parent_log_vsock_port > 0:
+        specs.append(
+            ForwarderSpec(
+                name=f"tcp-log-{app_log_port}",
+                command=[
+                    sys.executable,
+                    forwarder,
+                    "listen-tcp",
+                    "--tcp-host",
+                    "127.0.0.1",
+                    "--tcp-port",
+                    str(app_log_port),
+                    "--vsock-cid",
+                    str(parent_cid),
+                    "--vsock-port",
+                    str(parent_log_vsock_port),
+                ],
+                ready_host="127.0.0.1",
+                ready_port=app_log_port,
+            )
+        )
+
+    return specs
 
 
 def _forwarder_log_dir() -> Path:
@@ -594,7 +623,28 @@ def run_supervised_app(
     forwarders: list[subprocess.Popen[str]],
 ) -> int:
     specs = build_forwarder_specs()
-    app_process = subprocess.Popen(app_command, env=dict(os.environ))
+    app_process = subprocess.Popen(
+        app_command,
+        env=dict(os.environ),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        bufsize=0,
+    )
+    log_thread: threading.Thread | None = None
+    if app_process.stdout is not None:
+        log_thread = threading.Thread(
+            target=relay_app_output,
+            args=(app_process.stdout,),
+            kwargs={
+                "log_path": _app_log_path(),
+                "tcp_host": "127.0.0.1",
+                "tcp_port": _resolve_optional_port(os.environ.get("ENCLAVE_LOG_PORT")),
+            },
+            daemon=True,
+            name="nitro-app-log-relay",
+        )
+        log_thread.start()
     try:
         while True:
             rc = app_process.poll()
@@ -610,6 +660,100 @@ def run_supervised_app(
             except subprocess.TimeoutExpired:
                 app_process.kill()
                 app_process.wait(timeout=5)
+        if app_process.stdout is not None:
+            try:
+                app_process.stdout.close()
+            except Exception:
+                pass
+        if log_thread is not None:
+            log_thread.join(timeout=5)
+
+
+def _app_log_dir() -> Path:
+    log_dir = Path(os.environ.get("NITRO_APP_LOG_DIR", "/tmp/nitro/runtime/app"))
+    log_dir.mkdir(parents=True, exist_ok=True)
+    return log_dir
+
+
+def _app_log_path() -> Path:
+    configured = str(os.environ.get("NITRO_APP_LOG_PATH", "")).strip()
+    if configured:
+        path = Path(configured)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path
+    return _app_log_dir() / "gunicorn.log"
+
+
+def _resolve_optional_port(value: str | None) -> int | None:
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip()
+    if not normalized:
+        return None
+    try:
+        port = int(normalized)
+    except ValueError:
+        return None
+    return port if port > 0 else None
+
+
+def _connect_app_log_socket(*, tcp_host: str, tcp_port: int) -> socket.socket | None:
+    timeout_seconds = float(os.environ.get("NITRO_APP_LOG_CONNECT_TIMEOUT_SEC", "1"))
+    try:
+        return socket.create_connection((tcp_host, tcp_port), timeout=timeout_seconds)
+    except OSError:
+        return None
+
+
+def relay_app_output(
+    stream,
+    *,
+    log_path: Path,
+    tcp_host: str | None = None,
+    tcp_port: int | None = None,
+) -> None:
+    reconnect_delay_seconds = float(os.environ.get("NITRO_APP_LOG_RECONNECT_DELAY_SEC", "1"))
+    next_connect_attempt_at = 0.0
+    tcp_socket: socket.socket | None = None
+
+    with log_path.open("ab", buffering=0) as log_handle:
+        while True:
+            chunk = stream.readline()
+            if not chunk:
+                break
+
+            try:
+                log_handle.write(chunk)
+            except Exception:
+                pass
+
+            if not tcp_host or not tcp_port:
+                continue
+
+            now_monotonic = time.monotonic()
+            if tcp_socket is None and now_monotonic >= next_connect_attempt_at:
+                tcp_socket = _connect_app_log_socket(tcp_host=tcp_host, tcp_port=tcp_port)
+                if tcp_socket is None:
+                    next_connect_attempt_at = now_monotonic + reconnect_delay_seconds
+
+            if tcp_socket is None:
+                continue
+
+            try:
+                tcp_socket.sendall(chunk)
+            except OSError:
+                try:
+                    tcp_socket.close()
+                except Exception:
+                    pass
+                tcp_socket = None
+                next_connect_attempt_at = now_monotonic + reconnect_delay_seconds
+
+    if tcp_socket is not None:
+        try:
+            tcp_socket.close()
+        except Exception:
+            pass
 
 
 def wait_for_local_tcp_listener(*, host: str, port: int, timeout_seconds: float) -> None:

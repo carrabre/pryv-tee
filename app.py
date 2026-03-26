@@ -715,6 +715,8 @@ def _preview_runtime_log(
         if isinstance(correlation_id, str) and correlation_id and "corr" not in body:
             body["corr"] = correlation_id
             body["req"] = compact_id(correlation_id, 12, 6)
+        if isinstance(correlation_id, str) and correlation_id and "request_id" not in body:
+            body["request_id"] = correlation_id
         try:
             route = request.path
         except Exception:
