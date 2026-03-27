@@ -1,4 +1,6 @@
 import base64
+import csv
+import io
 import json
 import math
 import os
@@ -2138,6 +2140,7 @@ def create_app():
         skip_pii_text: bool,
         skip_pii_pdf: bool,
         skip_pii_image: bool,
+        skip_pii_csv: bool = False,
         pii_entities: list[str] | None,
         no_pii_redaction: bool,
         collect_debug_meta: bool = False,
@@ -2174,6 +2177,9 @@ def create_app():
         def _phase_level(elapsed_ms: int, warning_ms: int = 1500) -> str:
             return "WARNING" if elapsed_ms >= warning_ms else "INFO"
 
+        def _provider_supports_native_csv(current_provider: str | None) -> bool:
+            return current_provider in ("google", "xai")
+
         # Optional advanced config (snake_case already)
         pii_config = json_data.get("pii_config") if isinstance(json_data, dict) else None
         if not isinstance(pii_config, dict):
@@ -2197,6 +2203,10 @@ def create_app():
 
         image_cfg = pii_config.get("image") if isinstance(pii_config.get("image"), dict) else {}
         image_score_threshold = _safe_float(image_cfg.get("score_threshold")) if "score_threshold" in image_cfg else None
+        csv_cfg = pii_config.get("csv") if isinstance(pii_config.get("csv"), dict) else {}
+        csv_score_threshold = _safe_float(csv_cfg.get("score_threshold")) if "score_threshold" in csv_cfg else None
+        csv_max_rows_preview = _safe_int(csv_cfg.get("max_rows_preview")) if "max_rows_preview" in csv_cfg else None
+        csv_max_columns_preview = _safe_int(csv_cfg.get("max_columns_preview")) if "max_columns_preview" in csv_cfg else None
 
         # ---- Image face controls (request-level) ----
         # Parsed from: piiConfig.image.faces.* (camelCase) → pii_config.image.faces.* (snake_case)
@@ -2401,6 +2411,7 @@ def create_app():
         tools = json_data.get("tools")
         images = json_data.get("images")
         pdfs = json_data.get("pdfs")
+        csvs = json_data.get("csvs")
         attachment_ids = json_data.get("attachment_ids")
         urls = json_data.get("urls")
         context = json_data.get("context")
@@ -2684,10 +2695,8 @@ def create_app():
                     redacted_list.append(item)
                 pdfs = redacted_list
 
-        # Append PDF parts
-        if isinstance(pdfs, list) and pdfs and provider in ("anthropic", "xai", "openai", "google"):
-            if not isinstance(content_for_model, list):
-                content_for_model = [{"type": "input_text", "text": clean_prompt}]
+        pdf_preview_parts = []
+        if isinstance(pdfs, list) and pdfs:
             for item in pdfs:
                 b64 = (item or {}).get("base64") if isinstance(item, dict) else None
                 if not b64 and isinstance(item, dict):
@@ -2697,7 +2706,103 @@ def create_app():
                     file_name = item.get("file_name") if isinstance(item, dict) else None
                     if file_name:
                         pdf_part["file_name"] = file_name
-                    content_for_model.append(pdf_part)
+                    pdf_preview_parts.append(pdf_part)
+
+        provider_supports_native_pdf = provider in ("anthropic", "xai", "openai", "google")
+
+        # Append PDF parts for model providers that can consume native PDFs directly.
+        if pdf_preview_parts and provider_supports_native_pdf:
+            if not isinstance(content_for_model, list):
+                content_for_model = [{"type": "input_text", "text": clean_prompt}]
+            content_for_model.extend(pdf_preview_parts)
+
+        preview_content_for_model = (
+            list(content_for_model) if isinstance(content_for_model, list) else content_for_model
+        )
+
+        # Preview cards should always receive the redacted PDF artifact, even when the
+        # downstream provider takes a non-native PDF path.
+        if pdf_preview_parts and not provider_supports_native_pdf:
+            if not isinstance(preview_content_for_model, list):
+                preview_content_for_model = [{"type": "input_text", "text": clean_prompt}]
+            preview_content_for_model.extend(pdf_preview_parts)
+
+        if csvs is not None:
+            if not isinstance(csvs, list):
+                raise _PromptBuildError("csvs must be an array", code="CSVS_NOT_ARRAY", status=400)
+            if len(csvs) > 5:
+                raise _PromptBuildError("too many csvs", code="TOO_MANY_CSVS", status=400, extra={"max": 5})
+
+            csv_preview_parts = []
+            for csv_index, item in enumerate(csvs):
+                if not isinstance(item, dict):
+                    raise _PromptBuildError("invalid csv item", code="INVALID_CSV_ITEM", status=400)
+                text_value = item.get("text")
+                if not isinstance(text_value, str):
+                    raise _PromptBuildError("invalid csv item", code="INVALID_CSV_ITEM", status=400)
+                try:
+                    parsed_rows = list(csv.reader(io.StringIO(text_value)))
+                except Exception as e:
+                    raise _PromptBuildError(
+                        f"CSV preview failed: {str(e)}",
+                        code="CSV_PREVIEW_FAILED",
+                        status=400,
+                        extra={"csvIndex": csv_index},
+                    )
+
+                row_count = item.get("row_count") if isinstance(item.get("row_count"), int) else len(parsed_rows)
+                column_count = item.get("column_count") if isinstance(item.get("column_count"), int) else max((len(row) for row in parsed_rows), default=0)
+                preview_rows = parsed_rows
+                if isinstance(csv_max_rows_preview, int) and csv_max_rows_preview > 0:
+                    preview_rows = preview_rows[:csv_max_rows_preview]
+                if isinstance(csv_max_columns_preview, int) and csv_max_columns_preview > 0:
+                    preview_rows = [row[:csv_max_columns_preview] for row in preview_rows]
+
+                if no_pii_redaction or skip_pii_csv:
+                    redacted_rows = preview_rows
+                else:
+                    redacted_rows = []
+                    for row in preview_rows:
+                        redacted_row = []
+                        for cell in row:
+                            cell_text = cell if isinstance(cell, str) else str(cell or "")
+                            if not cell_text:
+                                redacted_row.append(cell_text)
+                                continue
+                            cell_analysis = _anonymize_prompt_with_timeout(
+                                cell_text,
+                                entities=pii_entities,
+                            )
+                            redacted_cell = cell_analysis.get("clean_prompt", cell_text)
+                            redacted_cell = _merge_placeholder_mapping(
+                                redacted_cell,
+                                cell_analysis.get("pii_parameters", {}) or {},
+                            )
+                            redacted_row.append(redacted_cell)
+                        redacted_rows.append(redacted_row)
+
+                out = io.StringIO()
+                writer = csv.writer(out, lineterminator="\n")
+                writer.writerows(redacted_rows)
+                csv_preview_parts.append(
+                    {
+                        "type": "input_csv",
+                        "text": out.getvalue().rstrip("\n"),
+                        "file_name": item.get("file_name") or item.get("fileName"),
+                        "row_count": row_count,
+                        "column_count": column_count,
+                    }
+                )
+
+            if csv_preview_parts:
+                if not isinstance(preview_content_for_model, list):
+                    preview_content_for_model = [{"type": "input_text", "text": clean_prompt}]
+                preview_content_for_model.extend(csv_preview_parts)
+
+                if _provider_supports_native_csv(provider):
+                    if not isinstance(content_for_model, list):
+                        content_for_model = [{"type": "input_text", "text": clean_prompt}]
+                    content_for_model.extend(csv_preview_parts)
 
         elapsed_ms = int((time.monotonic() - started_at) * 1000)
         build_stage_summary["payload_build_ms"] = elapsed_ms
@@ -2726,6 +2831,7 @@ def create_app():
             "provider": provider,
             "clean_prompt": clean_prompt,
             "content_for_model": content_for_model,
+            "preview_content_for_model": preview_content_for_model,
             "normalized_tools": normalized_tools,
             "attachment_ids": attachment_ids if isinstance(attachment_ids, list) else None,
             "urls": urls if isinstance(urls, list) else None,
@@ -3153,15 +3259,18 @@ def create_app():
         skip_pii_text = False
         skip_pii_pdf = False
         skip_pii_image = False
+        skip_pii_csv = False
         if skip_pii_param is not None:
             if isinstance(skip_pii_param, bool):
                 skip_pii_text = skip_pii_param
                 skip_pii_pdf = skip_pii_param
                 skip_pii_image = skip_pii_param
+                skip_pii_csv = skip_pii_param
             elif isinstance(skip_pii_param, dict):
                 skip_pii_text = bool(skip_pii_param.get("text", False))
                 skip_pii_pdf = bool(skip_pii_param.get("pdf", False))
                 skip_pii_image = bool(skip_pii_param.get("image", False))
+                skip_pii_csv = bool(skip_pii_param.get("csv", False))
 
         pii_entities = json_data.get("pii_entities")
         if isinstance(pii_entities, list) and pii_entities:
@@ -3213,6 +3322,7 @@ def create_app():
                 "skip_pii_text": bool(skip_pii_text),
                 "skip_pii_pdf": bool(skip_pii_pdf),
                 "skip_pii_image": bool(skip_pii_image),
+                "skip_pii_csv": bool(skip_pii_csv),
                 "no_pii_redaction": bool(no_pii_redaction),
             },
         )
@@ -3226,6 +3336,7 @@ def create_app():
                 skip_pii_text=skip_pii_text,
                 skip_pii_pdf=skip_pii_pdf,
                 skip_pii_image=skip_pii_image,
+                skip_pii_csv=skip_pii_csv,
                 pii_entities=pii_entities,
                 no_pii_redaction=no_pii_redaction,
                 collect_debug_meta=collect_debug_meta,
@@ -3238,7 +3349,7 @@ def create_app():
             "pii.preview.payload_build.finish",
             {
                 "content_kind_send": "list" if isinstance(built.get("content_for_model"), list) else "text",
-                "content_kind_preview": "list" if isinstance(built.get("content_for_model"), list) else "text",
+                "content_kind_preview": "list" if isinstance(built.get("preview_content_for_model"), list) else "text",
                 "pii_parameter_count": len(built.get("pii_parameters") or {}),
                 "payload_build_ms": _stage_duration_ms(payload_build_started_at, payload_build_completed_at),
             },
@@ -3302,7 +3413,7 @@ def create_app():
         except Exception:
             include_redacted_media = False
 
-        content_preview = built.get("content_for_model")
+        content_preview = built.get("preview_content_for_model", built.get("content_for_model"))
         if not include_redacted_media and isinstance(content_preview, list):
             redacted_parts = []
             for p in content_preview:
@@ -3318,6 +3429,12 @@ def create_app():
                         redacted_parts.append({**p, "base64": {"omitted": True, "length": len(b64)}})
                     else:
                         redacted_parts.append({**p, "base64": {"omitted": True}})
+                elif isinstance(p, dict) and p.get("type") == "input_csv":
+                    text = p.get("text")
+                    if isinstance(text, str):
+                        redacted_parts.append({**p, "text": {"omitted": True, "length": len(text)}})
+                    else:
+                        redacted_parts.append({**p, "text": {"omitted": True}})
                 else:
                     redacted_parts.append(p)
             content_preview = redacted_parts
