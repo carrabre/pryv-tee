@@ -294,6 +294,31 @@ def _recent_event_seen(user_id: str, event_key: str, now_ms: int) -> bool:
     return False
 
 
+def _coerce_optional_bool(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"1", "true", "yes", "on"}:
+            return True
+        if normalized in {"0", "false", "no", "off"}:
+            return False
+    return None
+
+
+def _apply_apple_subscription_flags(record: dict) -> None:
+    auto_renew_status = _coerce_optional_bool(record.get("auto_renew_status"))
+    if auto_renew_status is not None:
+        record["auto_renew_status"] = auto_renew_status
+        record["will_auto_renew"] = auto_renew_status
+        record["cancel_at_period_end"] = not auto_renew_status
+
+    if record.get("cancel_at_period_end") and not record.get("cancel_at"):
+        record["cancel_at"] = record.get("expires_at") or record.get("current_period_end")
+
+
 PNT_BASE_URL = "https://api.pinata.cloud/v3"
 PNT_UPLOADS_BASE_URL = "https://uploads.pinata.cloud/v3"
 PNT_GATEWAY_HOST = os.environ.get("PNT_GATEWAY_HOST")
@@ -2320,6 +2345,8 @@ def save_user_subscription(
                 if apple_metadata:
                     subscription_record["apple"] = apple_metadata
 
+                _apply_apple_subscription_flags(subscription_record)
+
             # Update user tier
             effective_tier = current_tier
             if current_plan:
@@ -2702,7 +2729,7 @@ def get_subscription_from_stripe(subscription_id: str):
         response.raise_for_status()
 
 
-def check_user_has_active_subscription(user_id: str):
+def check_user_has_active_subscription(user_id: str, *, allow_live_refresh: bool = True):
     """Check if user has an active subscription.
     
     Supports both Stripe and Apple subscriptions. Returns provider-specific
@@ -2717,6 +2744,7 @@ def check_user_has_active_subscription(user_id: str):
         {
             "uid_ref": compact_id(user_id),
             "raw_uid_ref": compact_id(raw_user_id),
+            "allow_live_refresh": allow_live_refresh,
         },
     )
 
@@ -2753,191 +2781,209 @@ def check_user_has_active_subscription(user_id: str):
             "plan": user_subscription.get("plan_id"),
             "sub_ref": compact_id(user_subscription.get("subscription_id"), 10, 4),
             "updated_at": user_subscription.get("updated_at"),
+            "cancel_at_period_end": user_subscription.get("cancel_at_period_end"),
+            "cancel_at": user_subscription.get("cancel_at"),
+            "current_period_end": user_subscription.get("current_period_end"),
+            "expires_at": user_subscription.get("expires_at"),
+            "will_auto_renew": user_subscription.get("will_auto_renew"),
+            "auto_renew_status": user_subscription.get("auto_renew_status"),
+            "allow_live_refresh": allow_live_refresh,
         },
     )
 
-    # Backfill/refresh period fields based on provider
-    try:
-        need_periods = not user_subscription.get("current_period_end") or not user_subscription.get("current_period_start")
-        subscription_id = user_subscription.get("subscription_id")
-        
-        # Attempt to recover a missing/invalid Apple original_transaction_id from stored JWS
-        if provider == "apple":
-            original_transaction_id = user_subscription.get("original_transaction_id")
-            if (not original_transaction_id) or original_transaction_id == "0" or len(str(original_transaction_id)) < 10:
-                try:
-                    stored_apple = user_subscription.get("apple") or {}
-                    last_signed_tx = stored_apple.get("last_signed_transaction")
+    # Backfill/refresh period fields based on provider.
+    # UI read paths can opt out so they return cached entitlement state quickly.
+    if allow_live_refresh:
+        try:
+            need_periods = not user_subscription.get("current_period_end") or not user_subscription.get("current_period_start")
+            subscription_id = user_subscription.get("subscription_id")
+
+            # Attempt to recover a missing/invalid Apple original_transaction_id from stored JWS
+            if provider == "apple":
+                original_transaction_id = user_subscription.get("original_transaction_id")
+                if (not original_transaction_id) or original_transaction_id == "0" or len(str(original_transaction_id)) < 10:
+                    try:
+                        stored_apple = user_subscription.get("apple") or {}
+                        last_signed_tx = stored_apple.get("last_signed_transaction")
+                        if last_signed_tx:
+                            from apple_iap import extract_transaction_id_from_jws, normalize_from_signed_transaction
+                            recovered = extract_transaction_id_from_jws(last_signed_tx)
+                            if recovered:
+                                dbg_stripe(f"🔧 Recovered original_transaction_id from stored JWS: {recovered}")
+                                environment = stored_apple.get("environment", "Production")
+                                normalized = normalize_from_signed_transaction(last_signed_tx, product_id=user_subscription.get("plan_id") or "", environment=environment)
+                                from apple_iap import subscription_update_from_entitlement
+                                # Persist recovered identifiers and normalized tier/plan
+                                save_user_subscription(
+                                    user_id=user_id,
+                                    subscription_id=normalized.subscription_id or subscription_id or "apple",
+                                    status=normalized.status,
+                                    webhook_data=subscription_update_from_entitlement(
+                                        normalized,
+                                        notification_type="RECOVERED",
+                                    )
+                                    | {
+                                        "app_account_token": stored_apple.get("app_account_token")
+                                        or normalized.app_account_token,
+                                        "wallet_address": user_subscription.get("wallet_address"),
+                                    },
+                                    provider="apple",
+                                    original_transaction_id=recovered,
+                                    tier=normalized.tier,
+                                    plan_id=normalized.product_id,
+                                )
+                                # Reload to use the repaired record
+                                user_subscription = get_user_subscription(user_id) or user_subscription
+                                subscription_id = user_subscription.get("subscription_id")
+                    except Exception as e:
+                        dbg_stripe(f"⚠️ Failed to recover Apple transaction id from stored JWS: {e}")
+
+            # Check if Apple subscription data is stale (>6 hours old)
+            is_stale = False
+            if provider == "apple":
+                current_period_end = user_subscription.get("current_period_end")
+                updated_at = user_subscription.get("updated_at")
+                now_ms = now()
+                six_hours_ms = 6 * 60 * 60 * 1000
+                if updated_at and (now_ms - updated_at) > six_hours_ms:
+                    is_stale = True
+                    dbg_stripe(f"🔄 Apple subscription data is stale (>6h old)")
+
+            if provider == "stripe" and need_periods and subscription_id and STRIPE_SECRET_KEY:
+                runtime_log(
+                    "subscription.check.refresh",
+                    {
+                        "uid_ref": compact_id(user_id),
+                        "provider": provider,
+                        "reason": "missing_period_bounds",
+                        "sub_ref": compact_id(subscription_id, 10, 4),
+                    },
+                )
+                fresh = get_subscription_from_stripe(subscription_id)
+                # Persist enriched data (conversion to ms handled inside save_user_subscription)
+                save_user_subscription(
+                    user_id=user_id,
+                    subscription_id=subscription_id,
+                    status=fresh.get("status"),
+                    webhook_data=fresh,
+                    provider="stripe",
+                )
+                # Reload to reflect updated fields
+                user_subscription = get_user_subscription(user_id) or user_subscription
+            elif provider == "apple" and (need_periods or is_stale):
+                runtime_log(
+                    "subscription.check.refresh",
+                    {
+                        "uid_ref": compact_id(user_id),
+                        "provider": provider,
+                        "reason": "missing_period_bounds" if need_periods else "stale_record",
+                        "sub_ref": compact_id(subscription_id, 10, 4),
+                        "original_tx_ref": compact_id(user_subscription.get("original_transaction_id"), 10, 4),
+                    },
+                )
+                # Refresh Apple subscription from App Store Server API
+                original_transaction_id = user_subscription.get("original_transaction_id")
+                apple_metadata = user_subscription.get("apple") or {}
+                environment = apple_metadata.get("environment", "Production")
+
+                # If stored transaction ID is invalid (e.g., "0"), try to extract from stored JWS
+                if not original_transaction_id or original_transaction_id == "0":
+                    last_signed_tx = apple_metadata.get("last_signed_transaction")
                     if last_signed_tx:
-                        from apple_iap import extract_transaction_id_from_jws, normalize_from_signed_transaction
-                        recovered = extract_transaction_id_from_jws(last_signed_tx)
-                        if recovered:
-                            dbg_stripe(f"🔧 Recovered original_transaction_id from stored JWS: {recovered}")
-                            environment = stored_apple.get("environment", "Production")
-                            normalized = normalize_from_signed_transaction(last_signed_tx, product_id=user_subscription.get("plan_id") or "", environment=environment)
-                            from apple_iap import subscription_update_from_entitlement
-                            # Persist recovered identifiers and normalized tier/plan
+                        try:
+                            from apple_iap import extract_transaction_id_from_jws
+                            extracted_id = extract_transaction_id_from_jws(last_signed_tx)
+                            if extracted_id and extracted_id != "0":
+                                dbg_stripe(f"🔧 Extracted valid transaction ID from stored JWS: {extracted_id}")
+                                original_transaction_id = extracted_id
+                            else:
+                                dbg_stripe(f"⚠️ Cannot refresh: stored transaction ID is invalid and couldn't extract from JWS")
+                        except Exception as e:
+                            dbg_stripe(f"⚠️ Failed to extract transaction ID from stored JWS: {e}")
+
+                # Only attempt refresh if we have a valid transaction ID
+                if original_transaction_id and original_transaction_id != "0" and len(original_transaction_id) >= 10:
+                    try:
+                        from apple_iap import fetch_latest_apple_entitlement, subscription_update_from_entitlement
+
+                        dbg_stripe("🍎 Refreshing Apple subscription")
+                        entitlement = fetch_latest_apple_entitlement(original_transaction_id, environment)
+
+                        if entitlement:
+                            dbg_stripe(f"🍎 Got fresh entitlement: status={entitlement.status}, tier={entitlement.tier}")
+
+                            # Preserve important fields from existing subscription
+                            existing_apple_metadata = user_subscription.get("apple") or {}
+                            existing_wallet_address = user_subscription.get("wallet_address")
+                            existing_app_account_token = existing_apple_metadata.get("app_account_token")
+
                             save_user_subscription(
                                 user_id=user_id,
-                                subscription_id=normalized.subscription_id or subscription_id or "apple",
-                                status=normalized.status,
+                                subscription_id=entitlement.subscription_id,
+                                status=entitlement.status,
                                 webhook_data=subscription_update_from_entitlement(
-                                    normalized,
-                                    notification_type="RECOVERED",
+                                    entitlement,
+                                    notification_type="REFRESH",
+                                    last_reconciled_at_ms=now(),
                                 )
                                 | {
-                                    "app_account_token": stored_apple.get("app_account_token")
-                                    or normalized.app_account_token,
-                                    "wallet_address": user_subscription.get("wallet_address"),
+                                    "app_account_token": existing_app_account_token
+                                    or entitlement.app_account_token,
+                                    "wallet_address": existing_wallet_address,
                                 },
                                 provider="apple",
-                                original_transaction_id=recovered,
-                                tier=normalized.tier,
-                                plan_id=normalized.product_id,
+                                original_transaction_id=entitlement.original_transaction_id,
+                                tier=entitlement.tier,
+                                plan_id=entitlement.product_id,
                             )
-                            # Reload to use the repaired record
+                            dbg_stripe(f"✅ Subscription refreshed and saved with preserved wallet_address: {existing_wallet_address is not None}")
+                            runtime_log(
+                                "subscription.check.refresh.ok",
+                                {
+                                    "uid_ref": compact_id(user_id),
+                                    "provider": provider,
+                                    "status": entitlement.status,
+                                    "tier": entitlement.tier,
+                                    "sub_ref": compact_id(entitlement.subscription_id, 10, 4),
+                                    "original_tx_ref": compact_id(entitlement.original_transaction_id, 10, 4),
+                                },
+                            )
+                            # Reload to reflect updated fields
                             user_subscription = get_user_subscription(user_id) or user_subscription
-                            subscription_id = user_subscription.get("subscription_id")
-                except Exception as e:
-                    dbg_stripe(f"⚠️ Failed to recover Apple transaction id from stored JWS: {e}")
-
-        # Check if Apple subscription data is stale (>6 hours old)
-        is_stale = False
-        if provider == "apple":
-            current_period_end = user_subscription.get("current_period_end")
-            updated_at = user_subscription.get("updated_at")
-            now_ms = now()
-            six_hours_ms = 6 * 60 * 60 * 1000
-            if updated_at and (now_ms - updated_at) > six_hours_ms:
-                is_stale = True
-                dbg_stripe(f"🔄 Apple subscription data is stale (>6h old)")
-        
-        if provider == "stripe" and need_periods and subscription_id and STRIPE_SECRET_KEY:
-            runtime_log(
-                "subscription.check.refresh",
-                {
-                    "uid_ref": compact_id(user_id),
-                    "provider": provider,
-                    "reason": "missing_period_bounds",
-                    "sub_ref": compact_id(subscription_id, 10, 4),
-                },
-            )
-            fresh = get_subscription_from_stripe(subscription_id)
-            # Persist enriched data (conversion to ms handled inside save_user_subscription)
-            save_user_subscription(
-                user_id=user_id,
-                subscription_id=subscription_id,
-                status=fresh.get("status"),
-                webhook_data=fresh,
-                provider="stripe",
-            )
-            # Reload to reflect updated fields
-            user_subscription = get_user_subscription(user_id) or user_subscription
-        elif provider == "apple" and (need_periods or is_stale):
-            runtime_log(
-                "subscription.check.refresh",
-                {
-                    "uid_ref": compact_id(user_id),
-                    "provider": provider,
-                    "reason": "missing_period_bounds" if need_periods else "stale_record",
-                    "sub_ref": compact_id(subscription_id, 10, 4),
-                    "original_tx_ref": compact_id(user_subscription.get("original_transaction_id"), 10, 4),
-                },
-            )
-            # Refresh Apple subscription from App Store Server API
-            original_transaction_id = user_subscription.get("original_transaction_id")
-            apple_metadata = user_subscription.get("apple") or {}
-            environment = apple_metadata.get("environment", "Production")
-            
-            # If stored transaction ID is invalid (e.g., "0"), try to extract from stored JWS
-            if not original_transaction_id or original_transaction_id == "0":
-                last_signed_tx = apple_metadata.get("last_signed_transaction")
-                if last_signed_tx:
-                    try:
-                        from apple_iap import extract_transaction_id_from_jws
-                        extracted_id = extract_transaction_id_from_jws(last_signed_tx)
-                        if extracted_id and extracted_id != "0":
-                            dbg_stripe(f"🔧 Extracted valid transaction ID from stored JWS: {extracted_id}")
-                            original_transaction_id = extracted_id
-                        else:
-                            dbg_stripe(f"⚠️ Cannot refresh: stored transaction ID is invalid and couldn't extract from JWS")
+                    except ImportError:
+                        dbg_stripe("⚠️ apple_iap module not available for refresh")
                     except Exception as e:
-                        dbg_stripe(f"⚠️ Failed to extract transaction ID from stored JWS: {e}")
-            
-            # Only attempt refresh if we have a valid transaction ID
-            if original_transaction_id and original_transaction_id != "0" and len(original_transaction_id) >= 10:
-                try:
-                    from apple_iap import fetch_latest_apple_entitlement, subscription_update_from_entitlement
-                    
-                    dbg_stripe("🍎 Refreshing Apple subscription")
-                    entitlement = fetch_latest_apple_entitlement(original_transaction_id, environment)
-                    
-                    if entitlement:
-                        dbg_stripe(f"🍎 Got fresh entitlement: status={entitlement.status}, tier={entitlement.tier}")
-                        
-                        # Preserve important fields from existing subscription
-                        existing_apple_metadata = user_subscription.get("apple") or {}
-                        existing_wallet_address = user_subscription.get("wallet_address")
-                        existing_app_account_token = existing_apple_metadata.get("app_account_token")
-                        
-                        save_user_subscription(
-                            user_id=user_id,
-                            subscription_id=entitlement.subscription_id,
-                            status=entitlement.status,
-                            webhook_data=subscription_update_from_entitlement(
-                                entitlement,
-                                notification_type="REFRESH",
-                                last_reconciled_at_ms=now(),
-                            )
-                            | {
-                                "app_account_token": existing_app_account_token
-                                or entitlement.app_account_token,
-                                "wallet_address": existing_wallet_address,
-                            },
-                            provider="apple",
-                            original_transaction_id=entitlement.original_transaction_id,
-                            tier=entitlement.tier,
-                            plan_id=entitlement.product_id,
-                        )
-                        dbg_stripe(f"✅ Subscription refreshed and saved with preserved wallet_address: {existing_wallet_address is not None}")
+                        dbg_stripe(f"⚠️ Apple subscription refresh failed: {e}")
                         runtime_log(
-                            "subscription.check.refresh.ok",
+                            "subscription.check.refresh.error",
                             {
                                 "uid_ref": compact_id(user_id),
                                 "provider": provider,
-                                "status": entitlement.status,
-                                "tier": entitlement.tier,
-                                "sub_ref": compact_id(entitlement.subscription_id, 10, 4),
-                                "original_tx_ref": compact_id(entitlement.original_transaction_id, 10, 4),
+                                "sub_ref": compact_id(subscription_id, 10, 4),
+                                "original_tx_ref": compact_id(original_transaction_id, 10, 4),
+                                "error": str(e),
                             },
+                            level="ERROR",
                         )
-                        # Reload to reflect updated fields
-                        user_subscription = get_user_subscription(user_id) or user_subscription
-                except ImportError:
-                    dbg_stripe("⚠️ apple_iap module not available for refresh")
-                except Exception as e:
-                    dbg_stripe(f"⚠️ Apple subscription refresh failed: {e}")
-                    runtime_log(
-                        "subscription.check.refresh.error",
-                        {
-                            "uid_ref": compact_id(user_id),
-                            "provider": provider,
-                            "sub_ref": compact_id(subscription_id, 10, 4),
-                            "original_tx_ref": compact_id(original_transaction_id, 10, 4),
-                            "error": str(e),
-                        },
-                        level="ERROR",
-                    )
-    except Exception as e:
-        dbg_stripe(f"⚠️ Backfill of period fields failed: {e}")
+        except Exception as e:
+            dbg_stripe(f"⚠️ Backfill of period fields failed: {e}")
+            runtime_log(
+                "subscription.check.backfill.error",
+                {
+                    "uid_ref": compact_id(user_id),
+                    "provider": provider,
+                    "error": str(e),
+                },
+                level="ERROR",
+            )
+    else:
         runtime_log(
-            "subscription.check.backfill.error",
+            "subscription.check.refresh_skipped",
             {
                 "uid_ref": compact_id(user_id),
                 "provider": provider,
-                "error": str(e),
+                "allow_live_refresh": allow_live_refresh,
             },
-            level="ERROR",
         )
 
     # Check if status indicates active subscription
@@ -2955,6 +3001,19 @@ def check_user_has_active_subscription(user_id: str):
     cancel_at_period_end = bool(user_subscription.get("cancel_at_period_end"))
     current_period_end = user_subscription.get("current_period_end")
     cancel_at_val = user_subscription.get("cancel_at")
+    auto_renew_status = _coerce_optional_bool(user_subscription.get("auto_renew_status"))
+    will_auto_renew = _coerce_optional_bool(
+        user_subscription.get("will_auto_renew")
+    )
+
+    if provider == "apple" and auto_renew_status is not None:
+        will_auto_renew = auto_renew_status
+        cancel_at_period_end = not auto_renew_status
+
+    if cancel_at_period_end and not cancel_at_val:
+        cancel_at_val = (
+            user_subscription.get("expires_at") or current_period_end
+        )
 
     # Compute expires_at: prefer cancel_at when cancellation at period end is scheduled
     expires_at = None
@@ -3003,6 +3062,8 @@ def check_user_has_active_subscription(user_id: str):
         "current_period_start": user_subscription.get("current_period_start"),
         "provider": provider,
         "updated_at": user_subscription.get("updated_at"),  # Timestamp when subscription was last updated
+        "will_auto_renew": will_auto_renew,
+        "auto_renew_status": auto_renew_status,
     }
     
     # Include Apple-specific metadata if present
@@ -3034,6 +3095,13 @@ def check_user_has_active_subscription(user_id: str):
             "ui_state": result.get("ui_state"),
             "plan": result.get("plan_id"),
             "sub_ref": compact_id(result.get("subscription_id"), 10, 4),
+            "cancel_at_period_end": result.get("cancel_at_period_end"),
+            "cancel_at": result.get("cancel_at"),
+            "current_period_end": result.get("current_period_end"),
+            "expires_at": result.get("expires_at"),
+            "will_auto_renew": result.get("will_auto_renew"),
+            "auto_renew_status": result.get("auto_renew_status"),
+            "allow_live_refresh": allow_live_refresh,
         },
     )
 

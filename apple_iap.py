@@ -187,6 +187,12 @@ class AppleVerificationDiagnostics:
     online_checks_enabled: bool
     used_fallback: bool
     bundle_id_configured: bool
+    requested_environment: str | None = None
+    detected_environment: str | None = None
+    attempted_environments: tuple[str, ...] = ()
+    retried_environment: str | None = None
+    used_alternate_environment: bool = False
+    retry_reason: str | None = None
     bundle_id_present: bool | None = None
     bundle_id_matched: bool | None = None
     verification_status: str | None = None
@@ -198,6 +204,12 @@ class AppleVerificationDiagnostics:
             "verifier_mode": self.verifier_mode,
             "online_checks_enabled": self.online_checks_enabled,
             "used_fallback": self.used_fallback,
+            "requested_environment": self.requested_environment,
+            "detected_environment": self.detected_environment,
+            "attempted_environments": list(self.attempted_environments),
+            "retried_environment": self.retried_environment,
+            "used_alternate_environment": self.used_alternate_environment,
+            "retry_reason": self.retry_reason,
             "bundle_id_configured": self.bundle_id_configured,
             "bundle_id_present": self.bundle_id_present,
             "bundle_id_matched": self.bundle_id_matched,
@@ -233,6 +245,17 @@ class AppleVerificationError(Exception):
         }
         if self.verification_status:
             payload["verificationStatus"] = self.verification_status
+        if self.diagnostics:
+            if self.diagnostics.requested_environment:
+                payload["requestedEnvironment"] = self.diagnostics.requested_environment
+            if self.diagnostics.detected_environment:
+                payload["detectedEnvironment"] = self.diagnostics.detected_environment
+            if self.diagnostics.attempted_environments:
+                payload["attemptedEnvironments"] = list(
+                    self.diagnostics.attempted_environments
+                )
+            if self.diagnostics.retried_environment:
+                payload["retriedEnvironment"] = self.diagnostics.retried_environment
         return payload
 
 
@@ -559,7 +582,88 @@ def _make_verification_diagnostics(environment: str) -> AppleVerificationDiagnos
         online_checks_enabled=APPLE_IAP_ENABLE_ONLINE_CHECKS,
         used_fallback=False,
         bundle_id_configured=bool(APPLE_BUNDLE_ID),
+        requested_environment=environment,
+        attempted_environments=(environment,),
     )
+
+
+def _update_attempted_environments(
+    diagnostics: AppleVerificationDiagnostics,
+    *environments: str | None,
+) -> None:
+    attempts: list[str] = []
+    for environment in environments:
+        normalized = _normalize_environment_name(environment)
+        if not environment or not normalized:
+            continue
+        if normalized not in attempts:
+            attempts.append(normalized)
+    diagnostics.attempted_environments = tuple(attempts)
+
+
+def _extract_environment_hint_from_signed_transaction(
+    signed_transaction: str,
+) -> str | None:
+    try:
+        payload = decode_jws_payload_unsafe(signed_transaction)
+    except Exception:
+        return None
+    raw_environment = payload.get("environment")
+    if not isinstance(raw_environment, str) or not raw_environment.strip():
+        return None
+    normalized = raw_environment.strip().lower()
+    if normalized == "sandbox":
+        return "Sandbox"
+    if normalized == "production":
+        return "Production"
+    return None
+
+
+def _alternate_official_environment(environment: str) -> str | None:
+    normalized = _normalize_environment_name(environment)
+    if normalized == "Sandbox":
+        return "Production"
+    if normalized == "Production":
+        return "Sandbox"
+    return None
+
+
+_ENVIRONMENT_SENSITIVE_VERIFICATION_STATUSES = {
+    "invalid_certificate",
+    "invalid_chain",
+    "invalid_chain_length",
+    "invalid_environment",
+    "verification_failure",
+}
+
+
+def _get_environment_retry_target(
+    signed_transaction: str,
+    *,
+    requested_environment: str,
+    verification_error: AppleVerificationError,
+    diagnostics: AppleVerificationDiagnostics,
+) -> str | None:
+    if verification_error.retryable:
+        return None
+    normalized_requested_environment = _normalize_environment_name(requested_environment)
+    if not _environment_supports_official_verification(normalized_requested_environment):
+        return None
+    if (
+        verification_error.verification_status
+        not in _ENVIRONMENT_SENSITIVE_VERIFICATION_STATUSES
+    ):
+        return None
+
+    hinted_environment = _extract_environment_hint_from_signed_transaction(
+        signed_transaction
+    )
+    if hinted_environment:
+        diagnostics.detected_environment = hinted_environment
+        if hinted_environment != normalized_requested_environment:
+            return hinted_environment
+        return None
+    return _alternate_official_environment(normalized_requested_environment)
 
 
 def _record_bundle_id_validation(
@@ -844,6 +948,11 @@ def normalize_from_signed_transaction_with_diagnostics(
                 signed_transaction,
                 environment=environment_name,
             )
+            diagnostics.environment = environment_name
+            detected_environment = _extract_environment_hint_from_signed_transaction(
+                signed_transaction
+            )
+            diagnostics.detected_environment = detected_environment or environment_name
             _record_bundle_id_validation(diagnostics, getattr(transaction, "bundleId", None))
             return (
                 build_entitlement_from_decoded(
@@ -863,6 +972,10 @@ def normalize_from_signed_transaction_with_diagnostics(
                 payload = decode_jws_payload_unsafe(signed_transaction)
                 diagnostics.verifier_mode = "sandbox_retryable_fallback"
                 diagnostics.used_fallback = True
+                detected_environment = _extract_environment_hint_from_signed_transaction(
+                    signed_transaction
+                )
+                diagnostics.detected_environment = detected_environment or environment_name
                 _record_bundle_id_validation(diagnostics, payload.get("bundleId"))
                 return (
                     build_entitlement_from_decoded(
@@ -873,6 +986,58 @@ def normalize_from_signed_transaction_with_diagnostics(
                     diagnostics,
                 )
             if classified is not None:
+                retry_environment = _get_environment_retry_target(
+                    signed_transaction,
+                    requested_environment=environment_name,
+                    verification_error=classified,
+                    diagnostics=diagnostics,
+                )
+                if retry_environment and retry_environment != environment_name:
+                    diagnostics.used_alternate_environment = True
+                    diagnostics.retried_environment = retry_environment
+                    diagnostics.retry_reason = (
+                        classified.verification_status or classified.code
+                    )
+                    _update_attempted_environments(
+                        diagnostics, environment_name, retry_environment
+                    )
+                    try:
+                        transaction = _decode_official_signed_transaction(
+                            signed_transaction,
+                            environment=retry_environment,
+                        )
+                        diagnostics.environment = retry_environment
+                        diagnostics.verifier_mode = "official_environment_retry"
+                        diagnostics.verification_status = None
+                        diagnostics.retryable = False
+                        detected_environment = _extract_environment_hint_from_signed_transaction(
+                            signed_transaction
+                        )
+                        diagnostics.detected_environment = (
+                            detected_environment or retry_environment
+                        )
+                        _record_bundle_id_validation(
+                            diagnostics, getattr(transaction, "bundleId", None)
+                        )
+                        return (
+                            build_entitlement_from_decoded(
+                                transaction=transaction,
+                                fallback_product_id=product_id,
+                                raw_signed_transaction=signed_transaction,
+                            ),
+                            diagnostics,
+                        )
+                    except Exception as retry_exc:
+                        diagnostics.environment = retry_environment
+                        diagnostics.verifier_mode = "official_environment_retry_failed"
+                        retry_classified = _classify_verification_exception(
+                            retry_exc,
+                            environment=retry_environment,
+                            diagnostics=diagnostics,
+                        )
+                        if retry_classified is not None:
+                            raise retry_classified from retry_exc
+                        raise
                 raise classified from exc
             if not _unsafe_local_verification_allowed(environment_name, allow_unsafe_fallback=True):
                 raise
