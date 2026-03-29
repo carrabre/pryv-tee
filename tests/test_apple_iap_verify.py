@@ -18,6 +18,7 @@ class _FakeRateLimiter:
 class _FakeVerificationStatus(enum.Enum):
     RETRYABLE_VERIFICATION_FAILURE = "RETRYABLE_VERIFICATION_FAILURE"
     INVALID_APP_IDENTIFIER = "INVALID_APP_IDENTIFIER"
+    INVALID_CERTIFICATE = "INVALID_CERTIFICATE"
 
 
 class _FakeVerificationException(Exception):
@@ -213,6 +214,55 @@ def test_non_retryable_verification_failure_is_invalid(monkeypatch):
     assert exc_info.value.verification_status == "invalid_app_identifier"
 
 
+def test_environment_sensitive_verification_failure_retries_with_detected_environment(
+    monkeypatch,
+):
+    monkeypatch.setattr(apple_iap_module, "VerificationStatus", _FakeVerificationStatus)
+    monkeypatch.setattr(apple_iap_module, "VerificationException", _FakeVerificationException)
+    monkeypatch.setattr(apple_iap_module, "APPLE_BUNDLE_ID", "com.pryv.xyz")
+
+    decode_calls: list[str] = []
+
+    def fake_decode(_signed_transaction: str, *, environment: str):
+        decode_calls.append(environment)
+        if environment == "Production":
+            raise _FakeVerificationException(
+                _FakeVerificationStatus.INVALID_CERTIFICATE,
+                "Verification failed with status INVALID_CERTIFICATE",
+            )
+        return type("Tx", (), _fake_signed_transaction_payload(environment="Sandbox"))()
+
+    monkeypatch.setattr(
+        apple_iap_module,
+        "_decode_official_signed_transaction",
+        fake_decode,
+    )
+    monkeypatch.setattr(
+        apple_iap_module,
+        "decode_jws_payload_unsafe",
+        lambda _signed: _fake_signed_transaction_payload(environment="Sandbox"),
+    )
+
+    entitlement, diagnostics = (
+        apple_iap_module.normalize_from_signed_transaction_with_diagnostics(
+            "a.b.c",
+            "pryv.pro",
+            "Production",
+        )
+    )
+
+    assert entitlement.environment == "Sandbox"
+    assert diagnostics.environment == "Sandbox"
+    assert diagnostics.requested_environment == "Production"
+    assert diagnostics.detected_environment == "Sandbox"
+    assert diagnostics.retried_environment == "Sandbox"
+    assert diagnostics.used_alternate_environment is True
+    assert diagnostics.retry_reason == "invalid_certificate"
+    assert diagnostics.attempted_environments == ("Production", "Sandbox")
+    assert diagnostics.verification_status is None
+    assert decode_calls == ["Production", "Sandbox"]
+
+
 def test_local_testing_verification_is_rejected_with_structured_error(monkeypatch):
     monkeypatch.setattr(apple_iap_module, "DEBUG", False)
     monkeypatch.setattr(apple_iap_module, "APPLE_ALLOW_SANDBOX_UNSAFE", False)
@@ -338,6 +388,69 @@ def test_apple_verify_route_returns_structured_local_testing_error(client, monke
         "code": "APPLE_LOCAL_TESTING_UNSUPPORTED",
         "retryable": False,
         "environment": "LocalTesting",
+    }
+
+
+def test_apple_verify_route_returns_environment_mismatch_metadata(client, monkeypatch):
+    monkeypatch.setattr(apple_iap_module, "APPLE_IAP_ENABLED", True)
+    monkeypatch.setattr(
+        app_module,
+        "_require_user_auth",
+        lambda expected_user_id, expected_action=None: (expected_user_id or "user_hash", None),
+    )
+    monkeypatch.setattr(pinata, "get_user_subscription", lambda _user_id: None)
+
+    diagnostics = apple_iap_module.AppleVerificationDiagnostics(
+        environment="Sandbox",
+        verifier_mode="official",
+        online_checks_enabled=False,
+        used_fallback=False,
+        bundle_id_configured=True,
+        verification_status="invalid_certificate",
+        requested_environment="Production",
+        detected_environment="Sandbox",
+        attempted_environments=("Production", "Sandbox"),
+        retried_environment="Sandbox",
+    )
+
+    def fake_normalize(*_args, **_kwargs):
+        raise apple_iap_module.AppleVerificationError(
+            "Verification failed with status INVALID_CERTIFICATE",
+            code="APPLE_VERIFICATION_INVALID",
+            retryable=False,
+            environment="Sandbox",
+            verification_status="invalid_certificate",
+            diagnostics=diagnostics,
+        )
+
+    monkeypatch.setattr(
+        apple_iap_module,
+        "normalize_from_signed_transaction_with_diagnostics",
+        fake_normalize,
+    )
+
+    response = client.post(
+        "/apple-iap/verify",
+        json={
+            "userId": "hashed-user",
+            "walletAddress": "0x1111111111111111111111111111111111111111",
+            "signedTransaction": "a.b.c",
+            "productId": "pryv.pro",
+            "environment": "Production",
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.get_json() == {
+        "error": "Verification failed with status INVALID_CERTIFICATE",
+        "code": "APPLE_VERIFICATION_INVALID",
+        "retryable": False,
+        "environment": "Sandbox",
+        "verificationStatus": "invalid_certificate",
+        "requestedEnvironment": "Production",
+        "detectedEnvironment": "Sandbox",
+        "attemptedEnvironments": ["Production", "Sandbox"],
+        "retriedEnvironment": "Sandbox",
     }
 
 
@@ -471,6 +584,117 @@ def test_apple_verify_route_saves_subscription_after_fallback(client, monkeypatc
     assert response.get_json()["appleIapContext"] == {
         "appAccountToken": "token-123",
         "productIds": ["pryv.basic", "pryv.pro"],
+    }
+
+
+def test_apple_verify_route_returns_retryable_error_when_post_save_entitlement_is_unresolved(
+    client, monkeypatch
+):
+    monkeypatch.setattr(apple_iap_module, "APPLE_IAP_ENABLED", True)
+    monkeypatch.setattr(
+        app_module,
+        "_require_user_auth",
+        lambda expected_user_id, expected_action=None: (expected_user_id or "hashed-user", None),
+    )
+    monkeypatch.setattr(pinata, "get_user_subscription", lambda _user_id: None)
+    monkeypatch.setattr(
+        pinata,
+        "get_user_apple_app_account_token",
+        lambda _user_id: "token-123",
+    )
+
+    saved_subscriptions = []
+    monkeypatch.setattr(
+        app_module,
+        "save_user_subscription",
+        lambda **kwargs: saved_subscriptions.append(kwargs),
+    )
+    monkeypatch.setattr(
+        apple_iap_module,
+        "replay_pending_apple_events",
+        lambda **_kwargs: 0,
+    )
+    monkeypatch.setattr(
+        app_module,
+        "check_user_has_active_subscription",
+        lambda _user_id: {
+            "has_subscription": False,
+            "provider": None,
+            "status": None,
+            "tier": "free",
+            "ui_state": "free",
+            "subscription_id": None,
+        },
+    )
+    monkeypatch.setattr(
+        apple_iap_module,
+        "get_subscription_status_for_user_context",
+        lambda _user_id: {
+            "appAccountToken": "token-123",
+            "productIds": ["pryv.basic", "pryv.pro"],
+        },
+    )
+
+    entitlement = apple_iap_module.AppleEntitlement(
+        provider="apple",
+        subscription_id="tx_123",
+        latest_transaction_id="tx_123",
+        original_transaction_id="orig_123",
+        product_id="pryv.pro",
+        tier="pro",
+        status="active",
+        normalized_status="active",
+        current_period_start_ms=1760000000000,
+        current_period_end_ms=1762600000000,
+        expires_at_ms=1762600000000,
+        grace_period_expires_at_ms=None,
+        auto_renew_status=True,
+        environment="Sandbox",
+        subscription_group_identifier=None,
+        app_account_token="token-123",
+        apple_status="ACTIVE",
+        last_seen_at_ms=1760000005000,
+        raw_signed_transaction="a.b.c",
+        raw_signed_renewal_info="",
+        raw_signed_notification="",
+    )
+    diagnostics = apple_iap_module.AppleVerificationDiagnostics(
+        environment="Sandbox",
+        verifier_mode="sandbox_retryable_fallback",
+        online_checks_enabled=False,
+        used_fallback=True,
+        bundle_id_configured=True,
+        bundle_id_present=True,
+        bundle_id_matched=True,
+        verification_status="retryable_verification_failure",
+        retryable=True,
+    )
+    monkeypatch.setattr(
+        apple_iap_module,
+        "normalize_from_signed_transaction_with_diagnostics",
+        lambda *_args, **_kwargs: (entitlement, diagnostics),
+    )
+
+    response = client.post(
+        "/apple-iap/verify",
+        json={
+            "userId": "hashed-user",
+            "walletAddress": "0x1111111111111111111111111111111111111111",
+            "signedTransaction": "a.b.c",
+            "productId": "pryv.pro",
+            "environment": "Sandbox",
+        },
+    )
+
+    assert response.status_code == 503
+    assert saved_subscriptions[0]["provider"] == "apple"
+    assert saved_subscriptions[0]["tier"] == "pro"
+    assert response.get_json() == {
+        "error": "Apple purchase verification completed, but the paid entitlement is not available yet. Please refresh in a moment.",
+        "code": "APPLE_VERIFICATION_RETRYABLE",
+        "retryable": True,
+        "environment": "Sandbox",
+        "verificationStatus": "post_verify_entitlement_unresolved",
     }
 
 

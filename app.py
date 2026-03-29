@@ -5460,6 +5460,7 @@ def create_app():
     @app.get("/subscription-status")
     def get_user_subscription_status():
         """Check if user has active subscription."""
+        request_started = time.perf_counter()
         raw_user_id = request.args.get("userId")
         user_id = raw_user_id
         wallet_address = request.args.get("walletAddress")
@@ -5533,6 +5534,8 @@ def create_app():
             )
 
         dbg_stripe(f"🔍 Subscription status check for: {user_id}")
+        refresh_mode = str(request.args.get("refresh") or "").strip().lower()
+        allow_live_refresh = refresh_mode == "live"
 
         def log_status_line(uid: str, status_obj: dict):
             try:
@@ -5548,12 +5551,20 @@ def create_app():
                 dbg_stripe(f"⚠️ Failed to write status log: {e}")
 
         try:
-            status = check_user_has_active_subscription(user_id)
+            status_lookup_started = time.perf_counter()
+            status = check_user_has_active_subscription(
+                user_id,
+                allow_live_refresh=allow_live_refresh,
+            )
+            status_lookup_ms = int((time.perf_counter() - status_lookup_started) * 1000)
             try:
                 from apple_iap import APPLE_IAP_ENABLED, get_subscription_status_for_user_context
 
+                apple_context_ms = None
                 if APPLE_IAP_ENABLED:
+                    apple_context_started = time.perf_counter()
                     status["appleIapContext"] = get_subscription_status_for_user_context(user_id)
+                    apple_context_ms = int((time.perf_counter() - apple_context_started) * 1000)
             except Exception as context_exc:
                 dbg_stripe(f"⚠️ Failed to build Apple IAP context: {context_exc}")
                 runtime_log(
@@ -5565,6 +5576,8 @@ def create_app():
                     },
                     level="ERROR",
                 )
+                apple_context_ms = None
+            elapsed_ms = int((time.perf_counter() - request_started) * 1000)
             dbg_stripe(f"✅ Status result: {status}")
             log_status_line(user_id, status)
             _persist_account_diagnostic(
@@ -5578,8 +5591,42 @@ def create_app():
                     "tier": status.get("tier"),
                     "ui_state": status.get("ui_state"),
                     "sub_ref": compact_id(status.get("subscription_id"), 10, 4),
+                    "refresh_mode": "live" if allow_live_refresh else "cached",
+                    "cancel_at_period_end": status.get("cancel_at_period_end"),
+                    "cancel_at": status.get("cancel_at"),
+                    "current_period_end": status.get("current_period_end"),
+                    "expires_at": status.get("expires_at"),
+                    "will_auto_renew": status.get("will_auto_renew"),
+                    "auto_renew_status": status.get("auto_renew_status"),
+                    "elapsed_ms": elapsed_ms,
+                    "status_lookup_ms": status_lookup_ms,
+                    "apple_context_ms": apple_context_ms,
+                    "used_cached_status": not allow_live_refresh,
                 },
             )
+            if elapsed_ms >= 3000:
+                _persist_account_diagnostic(
+                    "subscription.status.slow",
+                    {
+                        "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                        "uid_ref": compact_id(user_id),
+                        "provider": status.get("provider"),
+                        "status": status.get("status"),
+                        "tier": status.get("tier"),
+                        "refresh_mode": "live" if allow_live_refresh else "cached",
+                        "cancel_at_period_end": status.get("cancel_at_period_end"),
+                        "cancel_at": status.get("cancel_at"),
+                        "current_period_end": status.get("current_period_end"),
+                        "expires_at": status.get("expires_at"),
+                        "will_auto_renew": status.get("will_auto_renew"),
+                        "auto_renew_status": status.get("auto_renew_status"),
+                        "elapsed_ms": elapsed_ms,
+                        "status_lookup_ms": status_lookup_ms,
+                        "apple_context_ms": apple_context_ms,
+                        "used_cached_status": not allow_live_refresh,
+                    },
+                    level="WARNING",
+                )
             return status, 200
         except Exception as e:
             dbg_stripe(f"❌ Status check error: {str(e)}")
@@ -5589,6 +5636,8 @@ def create_app():
                     "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
                     "uid_ref": compact_id(user_id),
                     "error": str(e),
+                    "refresh_mode": "live" if allow_live_refresh else "cached",
+                    "elapsed_ms": int((time.perf_counter() - request_started) * 1000),
                 },
                 level="ERROR",
             )
@@ -5847,6 +5896,38 @@ def create_app():
             status["appleIapContext"] = get_subscription_status_for_user_context(user_id)
             if replayed_events:
                 status["appleReplayCount"] = replayed_events
+
+            entitlement_confirmed = (
+                bool(status.get("has_subscription"))
+                and status.get("provider") == "apple"
+                and status.get("tier") in {"basic", "pro"}
+            )
+            if not entitlement_confirmed:
+                runtime_log(
+                    "apple.verify.contract_violation",
+                    {
+                        "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                        "uid_ref": compact_id(user_id),
+                        "projected_provider": status.get("provider"),
+                        "projected_status": status.get("status"),
+                        "projected_tier": status.get("tier"),
+                        "projected_ui_state": status.get("ui_state"),
+                        "sub_ref": compact_id(status.get("subscription_id"), 10, 4),
+                        "original_tx_ref": compact_id(entitlement.original_transaction_id, 10, 4),
+                        **verification_diagnostics.to_log_payload(),
+                    },
+                    level="ERROR",
+                )
+                unresolved_error = AppleVerificationError(
+                    "Apple purchase verification completed, but the paid entitlement is not available yet. Please refresh in a moment.",
+                    code="APPLE_VERIFICATION_RETRYABLE",
+                    retryable=True,
+                    environment=verification_diagnostics.environment or environment,
+                    verification_status="post_verify_entitlement_unresolved",
+                    diagnostics=verification_diagnostics,
+                )
+                return unresolved_error.to_response(), 503
+
             dbg_apple(f"✅ Verification complete for {user_id[:16]}...")
             runtime_log(
                 "apple.verify.ok",
