@@ -14,10 +14,6 @@ from typing import List, Tuple, Any
 from spacy_runtime import detect_spacy_model_name
 
 DEBUG = os.environ.get("FLASK_DEBUG", "0") == "1"
-DISABLE_DEBUG_LOGS = os.environ.get("DISABLE_DEBUG_LOGS", "0") == "1"
-DISABLE_STRIPE_LOGS = os.environ.get("DISABLE_STRIPE_LOGS", "0") == "1"
-ENABLE_RUNTIME_DIAGNOSTIC_LOGS = os.environ.get("ENABLE_RUNTIME_DIAGNOSTIC_LOGS", "1") == "1"
-DEBUG_LOGS_ENABLED = DEBUG and not DISABLE_DEBUG_LOGS
 
 MONTH_MILLISECONDS = 2_592_000_000
 MAX_USER_PROMPT_LENGTH = 4000  # OpenAI API allows up to 4096 (may vary per model)
@@ -129,11 +125,6 @@ def sanitize_for_logging(value: Any, parent_key: str | None = None, depth: int =
     return value
 
 
-def _debug_logger(*args, **kwargs):
-    sanitized = tuple(sanitize_for_logging(arg) for arg in args)
-    print("[DEBUG]", *sanitized, **kwargs)
-
-
 def _noop_logger(*args, **kwargs):
     return None
 
@@ -153,38 +144,11 @@ def compact_id(value: Any, prefix: int = 12, suffix: int = 4) -> str | None:
 
 
 def runtime_log(event: str, payload: Any = None, *, level: str = "INFO"):
-    if not ENABLE_RUNTIME_DIAGNOSTIC_LOGS:
-        return
-    try:
-        record = {
-            "ts_ms": now(),
-            "level": str(level or "INFO").upper(),
-            "event": str(event or "runtime"),
-            "payload": sanitize_for_logging(payload or {}),
-        }
-        print("[RUNTIME]", json.dumps(record, sort_keys=True, separators=(",", ":")), flush=True)
-    except Exception:
-        try:
-            print("[RUNTIME]", str(event), flush=True)
-        except Exception:
-            pass
+    return None
 
 
-if DEBUG_LOGS_ENABLED:
-    print(
-        f"Using SYSTEM_PROMPT: {SYSTEM_PROMPT[:50]}[.....]{SYSTEM_PROMPT[-50:]}",
-    )
-    print(
-        f"Using TITLE_SYSTEM_PROMPT: {TITLE_SYSTEM_PROMPT[:50]}[.....]{TITLE_SYSTEM_PROMPT[-50:]}",
-    )
-    print(
-        f"Using SUMMARY_SYSTEM_PROMPT: {SUMMARY_SYSTEM_PROMPT[:50]}[.....]{SUMMARY_SYSTEM_PROMPT[-50:]}",
-    )
-
-
-dbg = _debug_logger if DEBUG_LOGS_ENABLED else _noop_logger
-stripe_logs_enabled = DEBUG_LOGS_ENABLED and not DISABLE_STRIPE_LOGS
-dbg_stripe = _debug_logger if stripe_logs_enabled else _noop_logger
+dbg = _noop_logger
+dbg_stripe = _noop_logger
 
 _IMAGE_REDACTION_RUNTIME_LOCK = threading.Lock()
 _IMAGE_REDACTION_RUNTIME: dict[str, Any] | None = None

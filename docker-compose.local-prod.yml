@@ -8,8 +8,6 @@ services:
     env_file: ./.env
     environment:
       - FLASK_DEBUG=0
-      - DISABLE_DEBUG_LOGS=0
-      - SUBSCRIPTION_STATUS_LOG_PATH=/tmp/subscription_status.log
       - MPLCONFIGDIR=/tmp/matplotlib
       - APPLE_IAP_PRIVATE_KEY_PATH=/run/secrets/apple/apple_iap_key.p8
       - APPLE_ROOT_CERT_DIR=/run/secrets/apple/root_certs
@@ -23,6 +21,6 @@ services:
       - ./apple-secrets:/run/secrets/apple:ro
     security_opt:
       - no-new-privileges:true
-    command: ["gunicorn", "-w", "1", "--worker-class", "gthread", "--threads", "4", "--timeout", "300", "--graceful-timeout", "60", "--keep-alive", "75", "--max-requests", "1000", "--max-requests-jitter", "100", "--log-level", "debug", "--access-logfile", "-", "--error-logfile", "-", "-b", "0.0.0.0:5001", "wsgi:app"]
+    command: ["gunicorn", "-w", "1", "--worker-class", "gthread", "--threads", "4", "--timeout", "300", "--graceful-timeout", "60", "--keep-alive", "75", "--max-requests", "1000", "--max-requests-jitter", "100", "--log-level", "critical", "--access-logfile", "/dev/null", "--error-logfile", "/dev/null", "-b", "0.0.0.0:5001", "wsgi:app"]
     ports:
       - "${PRYV_LOCAL_HOST_PORT:-5001}:5001"

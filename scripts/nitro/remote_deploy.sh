@@ -60,7 +60,6 @@ REMOTE_BASE_DIR="${REMOTE_BASE_DIR:-/opt/pryv}"
 REMOTE_RELEASES_DIR="${REMOTE_BASE_DIR}/releases"
 CURRENT_LINK="${REMOTE_BASE_DIR}/current"
 SHARED_DIR="${REMOTE_BASE_DIR}/shared"
-SHARED_LOG_DIR="${SHARED_DIR}/logs"
 REMOTE_RELEASE_NAME="${REMOTE_RELEASE_NAME:?REMOTE_RELEASE_NAME is required}"
 RELEASE_DIR="${REMOTE_RELEASES_DIR}/${REMOTE_RELEASE_NAME}"
 ARTIFACTS_STORAGE_ROOT="${ARTIFACTS_STORAGE_ROOT:-}"
@@ -73,10 +72,6 @@ NITRO_ENV_FILE="/etc/pryv/nitro.env"
 MPP_GATEWAY_ENV_FILE="/etc/pryv/mpp-gateway.env"
 LOCAL_DOTENV_REMOTE_PATH="${STAGING_DIR}/local-dotenv.env"
 LOCAL_DOTENV_ENV_FILE="/etc/pryv/local-dotenv.env"
-PARENT_ENCLAVE_LOG_PORT="${PARENT_ENCLAVE_LOG_PORT:-5502}"
-PARENT_ENCLAVE_LOG_VSOCK_PORT="${PARENT_ENCLAVE_LOG_VSOCK_PORT:-5501}"
-ENCLAVE_LOG_PORT="${ENCLAVE_LOG_PORT:-5501}"
-PARENT_ENCLAVE_LOG_PATH="${PARENT_ENCLAVE_LOG_PATH:-${SHARED_LOG_DIR}/enclave-runtime.log}"
 TMP_BUILD_ROOT=""
 PREVIOUS_CURRENT="$(readlink -f "$CURRENT_LINK" 2>/dev/null || true)"
 if [[ "$PREVIOUS_CURRENT" == "$CURRENT_LINK" ]]; then
@@ -112,7 +107,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$REMOTE_RELEASES_DIR" /etc/pryv /run/pryv "$SHARED_LOG_DIR"
+mkdir -p "$REMOTE_RELEASES_DIR" /etc/pryv /run/pryv
 
 choose_artifacts_storage_root() {
   if [[ -n "$ARTIFACTS_STORAGE_ROOT" ]]; then
@@ -164,10 +159,6 @@ PARENT_EGRESS_PROXY_PORT="${PARENT_EGRESS_PROXY_PORT}"
 PARENT_EGRESS_VSOCK_PORT="${PARENT_EGRESS_PROXY_PORT}"
 PARENT_CREDENTIALS_VSOCK_PORT="${PARENT_CREDENTIALS_VSOCK_PORT}"
 KMS_PROXY_PORT="${KMS_PROXY_PORT}"
-ENCLAVE_LOG_PORT="${ENCLAVE_LOG_PORT}"
-PARENT_ENCLAVE_LOG_PORT="${PARENT_ENCLAVE_LOG_PORT}"
-PARENT_ENCLAVE_LOG_VSOCK_PORT="${PARENT_ENCLAVE_LOG_VSOCK_PORT}"
-PARENT_ENCLAVE_LOG_PATH="${PARENT_ENCLAVE_LOG_PATH}"
 PARENT_VSOCK_CID="3"
 PRYV_DEPLOY_USER="${PRYV_DEPLOY_USER}"
 DOCKER_IMAGE_NAME="${DOCKER_IMAGE_NAME}"
@@ -259,7 +250,6 @@ MPP_TEMPO_SETTLER_PRIVATE_KEY="${MPP_TEMPO_SETTLER_PRIVATE_KEY:-}"
 MPP_STRIPE_NETWORK_ID="${MPP_STRIPE_NETWORK_ID:-}"
 MPP_DEFAULT_RPM="${MPP_DEFAULT_RPM:-60}"
 MPP_DEFAULT_TPM="${MPP_DEFAULT_TPM:-100000}"
-MPP_DEBUG_LOGS="${MPP_DEBUG_LOGS:-0}"
 STRIPE_SECRET_KEY="${STRIPE_SECRET_KEY:-}"
 PARENT_PROXY_PORT="${PARENT_PROXY_PORT}"
 EOF
@@ -296,8 +286,6 @@ write_enclave_runtime_config() {
     --arg domain_name "$DOMAIN_NAME" \
     --arg app_port "$APP_PORT" \
     --arg app_vsock_port "$APP_PORT" \
-    --arg enclave_log_port "$ENCLAVE_LOG_PORT" \
-    --arg parent_enclave_log_vsock_port "$PARENT_ENCLAVE_LOG_VSOCK_PORT" \
     --arg parent_egress_proxy_port "$PARENT_EGRESS_PROXY_PORT" \
     --arg parent_credentials_vsock_port "$PARENT_CREDENTIALS_VSOCK_PORT" \
     --arg kms_proxy_port "$KMS_PROXY_PORT" \
@@ -308,8 +296,6 @@ write_enclave_runtime_config() {
         DOMAIN_NAME: $domain_name,
         APP_PORT: $app_port,
         APP_VSOCK_PORT: $app_vsock_port,
-        ENCLAVE_LOG_PORT: $enclave_log_port,
-        PARENT_ENCLAVE_LOG_VSOCK_PORT: $parent_enclave_log_vsock_port,
         PARENT_EGRESS_PROXY_PORT: $parent_egress_proxy_port,
         PARENT_CREDENTIALS_VSOCK_PORT: $parent_credentials_vsock_port,
         KMS_PROXY_PORT: $kms_proxy_port,
