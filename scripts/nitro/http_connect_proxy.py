@@ -3,15 +3,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import logging
-import os
 import socket
 import threading
-
-
-LOG_LEVEL = logging.getLevelName(os.environ.get("PRYV_EGRESS_PROXY_LOG_LEVEL", "INFO").upper())
-logging.basicConfig(level=LOG_LEVEL, format="[%(levelname)s] %(message)s")
-LOGGER = logging.getLogger("pryv-egress-proxy")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -38,7 +31,6 @@ def main() -> int:
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server.bind((args.listen_host, args.listen_port))
         server.listen()
-        LOGGER.info("Listening on %s:%s", args.listen_host, args.listen_port)
 
         while True:
             client, address = server.accept()
@@ -74,10 +66,8 @@ def handle_client(
                 send_error(client, 403, f"Port {port} is not allowed")
                 return
 
-            LOGGER.info("CONNECT %s:%s from %s", host, port, address[0])
             upstream = socket.create_connection((host, port), timeout=10)
-        except (OSError, ValueError) as exc:
-            LOGGER.warning("Proxy setup failed for %s: %s", address[0], exc)
+        except (OSError, ValueError):
             send_error(client, 502, "Bad gateway")
             return
 

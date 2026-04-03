@@ -79,7 +79,7 @@ write_deploy_env
     assert 'MPP_SECRET_KEY="' in deploy_env_text
     assert 'MPP_INTERNAL_SHARED_SECRET="' in deploy_env_text
     assert 'MPP_TEMPO_CURRENCY="' in deploy_env_text
-    assert 'MPP_DEBUG_LOGS="' in deploy_env_text
+    assert 'MPP_DEBUG_LOGS="' not in deploy_env_text
 
 
 def test_remote_deploy_sources_uploaded_local_dotenv() -> None:
@@ -87,19 +87,19 @@ def test_remote_deploy_sources_uploaded_local_dotenv() -> None:
     assert 'LOCAL_DOTENV_REMOTE_PATH="${STAGING_DIR}/local-dotenv.env"' in remote_deploy
     assert 'source "${STAGING_DIR}/local-dotenv.env"' in remote_deploy
     assert 'LOCAL_DOTENV_ENV_FILE="/etc/pryv/local-dotenv.env"' in remote_deploy
-    assert 'SHARED_LOG_DIR="${SHARED_DIR}/logs"' in remote_deploy
-    assert 'PARENT_ENCLAVE_LOG_PORT="${PARENT_ENCLAVE_LOG_PORT:-5502}"' in remote_deploy
-    assert 'PARENT_ENCLAVE_LOG_VSOCK_PORT="${PARENT_ENCLAVE_LOG_VSOCK_PORT:-5501}"' in remote_deploy
-    assert 'ENCLAVE_LOG_PORT="${ENCLAVE_LOG_PORT:-5501}"' in remote_deploy
-    assert 'PARENT_ENCLAVE_LOG_PATH="${PARENT_ENCLAVE_LOG_PATH:-${SHARED_LOG_DIR}/enclave-runtime.log}"' in remote_deploy
+    assert 'SHARED_LOG_DIR="${SHARED_DIR}/logs"' not in remote_deploy
+    assert 'PARENT_ENCLAVE_LOG_PORT="${PARENT_ENCLAVE_LOG_PORT:-5502}"' not in remote_deploy
+    assert 'PARENT_ENCLAVE_LOG_VSOCK_PORT="${PARENT_ENCLAVE_LOG_VSOCK_PORT:-5501}"' not in remote_deploy
+    assert 'ENCLAVE_LOG_PORT="${ENCLAVE_LOG_PORT:-5501}"' not in remote_deploy
+    assert 'PARENT_ENCLAVE_LOG_PATH="${PARENT_ENCLAVE_LOG_PATH:-${SHARED_LOG_DIR}/enclave-runtime.log}"' not in remote_deploy
 
 
-def test_remote_deploy_injects_log_bridge_ports_into_enclave_runtime() -> None:
+def test_remote_deploy_omits_log_bridge_ports_from_enclave_runtime() -> None:
     remote_deploy = (REPO_ROOT / "scripts/nitro/remote_deploy.sh").read_text(encoding="utf-8")
-    assert '--arg enclave_log_port "$ENCLAVE_LOG_PORT"' in remote_deploy
-    assert '--arg parent_enclave_log_vsock_port "$PARENT_ENCLAVE_LOG_VSOCK_PORT"' in remote_deploy
-    assert 'ENCLAVE_LOG_PORT: $enclave_log_port' in remote_deploy
-    assert 'PARENT_ENCLAVE_LOG_VSOCK_PORT: $parent_enclave_log_vsock_port' in remote_deploy
+    assert '--arg enclave_log_port "$ENCLAVE_LOG_PORT"' not in remote_deploy
+    assert '--arg parent_enclave_log_vsock_port "$PARENT_ENCLAVE_LOG_VSOCK_PORT"' not in remote_deploy
+    assert 'ENCLAVE_LOG_PORT: $enclave_log_port' not in remote_deploy
+    assert 'PARENT_ENCLAVE_LOG_VSOCK_PORT: $parent_enclave_log_vsock_port' not in remote_deploy
 
 
 

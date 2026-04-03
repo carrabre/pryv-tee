@@ -3,19 +3,9 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import logging
-import os
 import socket
 import threading
 from typing import Callable
-
-
-LOG_LEVEL = os.environ.get("NITRO_VSOCK_FORWARDER_LOG_LEVEL", "INFO").upper()
-logging.basicConfig(
-    level=getattr(logging, LOG_LEVEL, logging.INFO),
-    format="[%(levelname)s] %(message)s",
-)
-LOGGER = logging.getLogger("vsock-forwarder")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -68,12 +58,6 @@ def main() -> int:
 
 
 def run_vsock_listener(*, vsock_port: int, tcp_host: str, tcp_port: int) -> None:
-    LOGGER.info(
-        "Listening on VSOCK port %s and forwarding to %s:%s",
-        vsock_port,
-        tcp_host,
-        tcp_port,
-    )
     listen_addr = (getattr(socket, "VMADDR_CID_ANY", -1), vsock_port)
 
     with socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM) as server:
@@ -82,25 +66,16 @@ def run_vsock_listener(*, vsock_port: int, tcp_host: str, tcp_port: int) -> None
         server.listen()
         while True:
             client, address = server.accept()
-            LOGGER.info("Accepted VSOCK client from %s", address)
             _spawn_proxy(client, lambda: socket.create_connection((tcp_host, tcp_port)))
 
 
 def run_tcp_listener(*, tcp_host: str, tcp_port: int, vsock_cid: int, vsock_port: int) -> None:
-    LOGGER.info(
-        "Listening on %s:%s and forwarding to VSOCK %s:%s",
-        tcp_host,
-        tcp_port,
-        vsock_cid,
-        vsock_port,
-    )
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server.bind((tcp_host, tcp_port))
         server.listen()
         while True:
             client, address = server.accept()
-            LOGGER.info("Accepted TCP client from %s", address)
             _spawn_proxy(
                 client,
                 lambda: _open_vsock(vsock_cid=vsock_cid, vsock_port=vsock_port),
@@ -126,8 +101,7 @@ def _proxy_connection(
     with contextlib.closing(client_socket):
         try:
             upstream_socket = upstream_factory()
-        except OSError as exc:
-            LOGGER.warning("Failed to connect upstream: %s", exc)
+        except OSError:
             return
         with contextlib.closing(upstream_socket):
             _pump_bidirectional(client_socket, upstream_socket)
@@ -158,8 +132,8 @@ def _pipe_socket(source: socket.socket, target: socket.socket, stop_event: threa
             if not data:
                 break
             target.sendall(data)
-    except OSError as exc:
-        LOGGER.debug("Proxy pipe stopped: %s", exc)
+    except OSError:
+        pass
     finally:
         stop_event.set()
         with contextlib.suppress(OSError):

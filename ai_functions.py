@@ -830,21 +830,6 @@ def stream_ai_response(
                     except Exception:
                         pass
         except Exception as e:
-            proxy_url, proxy_source = resolve_proxy_url_from_env()
-            if os.environ.get("ENABLE_RUNTIME_DIAGNOSTIC_LOGS", "1") == "1":
-                print(
-                    "[ai-stream] provider stream failed",
-                    {
-                        "provider": model["provider"],
-                        "model_id": model["id"],
-                        "request_id": request_id,
-                        "error_type": type(e).__name__,
-                        "error": str(e),
-                        "proxy_source": proxy_source,
-                        "proxy_configured": bool(proxy_url),
-                        "nitro_mode": os.environ.get("NITRO_ENCLAVE_MODE") == "1",
-                    },
-                )
             raise
     elif model["provider"] == "anthropic":
         # Build Anthropic content blocks

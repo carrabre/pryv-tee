@@ -18,7 +18,7 @@ from typing import Any, Optional
 import attr
 
 from plans import APPLE_PRODUCT_TIER_MAP
-from utils import DEBUG, dbg, now
+from utils import DEBUG, now
 
 try:
     from appstoreserverlibrary.api_client import AppStoreServerAPIClient
@@ -152,7 +152,7 @@ _APPLE_DEGRADED_VALIDATION_WARNED = False
 
 
 def dbg_apple(*args):
-    dbg("[Apple IAP]", *args)
+    return None
 
 
 @dataclass

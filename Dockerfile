@@ -33,4 +33,4 @@ RUN useradd -m -u 1000 appuser && \
     chown -R appuser:appuser /app
 ENV NITRO_APP_USER=appuser
 EXPOSE 5000
-CMD ["/usr/local/bin/python3", "/app/scripts/nitro/enclave_bootstrap.py", "/usr/local/bin/gunicorn", "--chdir", "/app", "-w", "4", "--worker-class", "gthread", "--threads", "16", "--timeout", "300", "--graceful-timeout", "60", "--keep-alive", "75", "-b", "127.0.0.1:5000", "wsgi:app"]
+CMD ["/usr/local/bin/python3", "/app/scripts/nitro/enclave_bootstrap.py", "/usr/local/bin/gunicorn", "--chdir", "/app", "-w", "4", "--worker-class", "gthread", "--threads", "16", "--timeout", "300", "--graceful-timeout", "60", "--keep-alive", "75", "--log-level", "critical", "--access-logfile", "/dev/null", "--error-logfile", "/dev/null", "-b", "127.0.0.1:5000", "wsgi:app"]

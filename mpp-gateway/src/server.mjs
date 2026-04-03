@@ -36,7 +36,6 @@ const config = {
   bodyLimit: process.env.MPP_BODY_LIMIT || '10mb',
   settlementIntervalMs: Number.parseInt(process.env.MPP_SETTLEMENT_INTERVAL_MS || '30000', 10),
   internalFetchTimeoutMs: Number.parseInt(process.env.MPP_INTERNAL_FETCH_TIMEOUT_MS || '45000', 10),
-  debugLogs: process.env.MPP_DEBUG_LOGS === '1',
 }
 const baseConfigured = Boolean(config.secretKey && config.internalSharedSecret)
 
@@ -250,13 +249,6 @@ function getTempoClient({ chainId } = {}) {
   return client
 }
 
-if (settleAccount && config.tempoRecipient && !settleAccountMatchesRecipient) {
-  console.warn(
-    'mpp-gateway warning: MPP_TEMPO_SETTLER_PRIVATE_KEY does not control MPP_TEMPO_RECIPIENT. ' +
-      'Tempo settle() must be sent by the payee account, so on-chain settlement may revert until those match.',
-  )
-}
-
 const methods = []
 if (baseConfigured && config.tempoCurrency && config.tempoRecipient) {
   const tempoBase = {
@@ -301,12 +293,11 @@ function nowMs() {
 }
 
 function debugLog(...args) {
-  if (!config.debugLogs) return
-  console.error('[mpp-gateway]', ...args)
+  return undefined
 }
 
 function warnLog(...args) {
-  console.error('[mpp-gateway]', ...args)
+  return undefined
 }
 
 function makeId(prefix) {
@@ -363,12 +354,6 @@ async function sendFetchResponse(res, response) {
   let chunkIndex = 0
   for await (const chunk of response.body) {
     const buffer = Buffer.from(chunk)
-    if (isEventStream && config.debugLogs && chunkIndex < 6) {
-      debugLog('sse-chunk', {
-        index: chunkIndex,
-        preview: buffer.toString('utf8').slice(0, 240),
-      })
-    }
     chunkIndex += 1
     res.write(buffer)
     if (isEventStream) res.flush?.()
@@ -1353,22 +1338,16 @@ async function settleDirtyChannels() {
 }
 
 settlementTimer = setInterval(() => {
-  settleDirtyChannels().catch((error) => {
-    console.error('mpp settlement error', error)
-  })
+  settleDirtyChannels().catch(() => {})
 }, config.settlementIntervalMs)
 
-const server = app.listen(config.port, '127.0.0.1', () => {
-  console.log(`pryv-mpp-gateway listening on 127.0.0.1:${config.port}`)
-})
+const server = app.listen(config.port, '127.0.0.1')
 
 async function shutdown() {
   if (settlementTimer) clearInterval(settlementTimer)
   try {
     await settleDirtyChannels()
-  } catch (error) {
-    console.error('final settlement failed', error)
-  }
+  } catch {}
   await new Promise((resolve) => server.close(resolve))
   db.close()
   process.exit(0)

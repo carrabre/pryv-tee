@@ -108,7 +108,6 @@ from utils import (
     MONTH_MILLISECONDS,
     MAX_CONTEXT_LENGTH,
     MAX_IMAGES_PER_REQUEST,
-    DEBUG_LOGS_ENABLED,
     camelize_json,
     compact_id,
     dbg,
@@ -134,23 +133,15 @@ def check_tesseract():
     # Unit tests / local environments may not have Tesseract installed.
     # Allow explicitly skipping this hard requirement.
     if os.environ.get("SKIP_TESSERACT_CHECK", "0") == "1":
-        if DEBUG_LOGS_ENABLED:
-            print("[STARTUP] SKIP_TESSERACT_CHECK=1 (skipping tesseract probe)")
         return
     try:
-        result = subprocess.run(
+        subprocess.run(
             ["tesseract", "--version"],
             capture_output=True,
             check=True,
             timeout=5
         )
-        if DEBUG_LOGS_ENABLED:
-            print(f"[STARTUP] Tesseract OK: {result.stdout.decode()[:50]}")
-    except Exception as e:
-        print(f"[STARTUP ERROR] Tesseract OCR not found: {e}")
-        print("[INSTALL] macOS: brew install tesseract")
-        print("[INSTALL] Ubuntu: sudo apt-get install tesseract-ocr")
-        print("[INSTALL] Windows: choco install tesseract")
+    except Exception:
         sys.exit(1)
 
 
@@ -1520,11 +1511,9 @@ def create_app():
     # Cap request body to prevent overly large JSON payloads from frontend
     # Increased to allow small inline PDFs as base64 for Claude/Grok flows
     app.config["MAX_CONTENT_LENGTH"] = 40 * 1024 * 1024  # 40 MiB
-    # Silence Werkzeug/Flask request logs in non-DEBUG environments
-    if not DEBUG:
-        logging.getLogger("werkzeug").setLevel(logging.ERROR)
-        app.logger.setLevel(logging.ERROR)
-        app.logger.propagate = False
+    logging.getLogger("werkzeug").disabled = True
+    logging.getLogger("gunicorn.access").disabled = True
+    logging.getLogger("gunicorn.error").disabled = True
 
     # Validate critical environment variables
     required_env_vars = [
@@ -1543,10 +1532,6 @@ def create_app():
 
     missing_vars = [var for var in required_env_vars if not os.environ.get(var)]
     if missing_vars:
-        missing_msg = f"Missing required environment variables: {', '.join(missing_vars)}"
-        app.logger.error(missing_msg)
-        app.logger.error("Please check your .env file and ensure all required variables are set.")
-        # Don't exit in production, but fail fast in debug
         if DEBUG:
             raise EnvironmentError(f"Missing required environment variables: {missing_vars}")
 
@@ -1557,7 +1542,6 @@ def create_app():
             apple_iap_issues = validate_apple_iap_configuration()
             if apple_iap_issues:
                 apple_iap_msg = "Apple IAP configuration invalid: " + "; ".join(apple_iap_issues)
-                app.logger.error(apple_iap_msg)
                 raise EnvironmentError(apple_iap_msg)
     except Exception:
         raise
@@ -3533,20 +3517,11 @@ def create_app():
         
         # Helper to log and return uniform error responses for validation issues
         def log_and_return_error(message: str, code: str | None = None, extra: dict | None = None, status: int = 400):
-            try:
-                payload = {"error": message}
-                if code is not None:
-                    payload["code"] = code
-                if isinstance(extra, dict) and extra:
-                    payload["details"] = extra
-                dbg("prompt_validation_error", payload)
-                try:
-                    # Ensure visibility even when DEBUG is off
-                    current_app.logger.error({"prompt_validation_error": payload})
-                except Exception:
-                    pass
-            except Exception:
-                pass
+            payload = {"error": message}
+            if code is not None:
+                payload["code"] = code
+            if isinstance(extra, dict) and extra:
+                payload["details"] = extra
             try:
                 # Include error code/details as headers for easier debugging client-side
                 resp = Response(json.dumps(payload), status=status, mimetype="application/json")
@@ -5537,19 +5512,6 @@ def create_app():
         refresh_mode = str(request.args.get("refresh") or "").strip().lower()
         allow_live_refresh = refresh_mode == "live"
 
-        def log_status_line(uid: str, status_obj: dict):
-            try:
-                if not DEBUG:
-                    return
-                line = f"{int(time.time()*1000)},{uid},{status_obj.get('has_subscription')},{status_obj.get('status')}\n"
-                log_path = os.environ.get(
-                    "SUBSCRIPTION_STATUS_LOG_PATH", "subscription_status.log"
-                )
-                with open(log_path, "a") as f:
-                    f.write(line)
-            except Exception as e:
-                dbg_stripe(f"⚠️ Failed to write status log: {e}")
-
         try:
             status_lookup_started = time.perf_counter()
             status = check_user_has_active_subscription(
@@ -5578,8 +5540,6 @@ def create_app():
                 )
                 apple_context_ms = None
             elapsed_ms = int((time.perf_counter() - request_started) * 1000)
-            dbg_stripe(f"✅ Status result: {status}")
-            log_status_line(user_id, status)
             _persist_account_diagnostic(
                 "subscription.status.ok",
                 {

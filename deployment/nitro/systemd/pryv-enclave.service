@@ -13,8 +13,8 @@ ExecStart=/opt/pryv/current/scripts/nitro/run_enclave.sh
 ExecStop=/opt/pryv/current/scripts/nitro/terminate_enclave.sh
 TimeoutStartSec=1200
 TimeoutStopSec=120
-StandardOutput=journal
-StandardError=journal
+StandardOutput=null
+StandardError=null
 
 [Install]
 WantedBy=multi-user.target

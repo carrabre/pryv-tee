@@ -9,7 +9,6 @@ import shutil
 import socket
 import subprocess
 import sys
-import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -41,9 +40,12 @@ DEFAULT_APP_COMMAND = [
     "60",
     "--keep-alive",
     "75",
-    "--capture-output",
+    "--log-level",
+    "critical",
+    "--access-logfile",
+    "/dev/null",
     "--error-logfile",
-    "-",
+    "/dev/null",
     "-b",
     "127.0.0.1:5000",
     "wsgi:app",
@@ -186,10 +188,6 @@ def load_bootstrap_credentials_with_retries() -> dict[str, str]:
             return load_bootstrap_credentials()
         except Exception as exc:  # pragma: no cover - exercised in integration flows
             last_error = exc
-            print(
-                f"[nitro-bootstrap] credential fetch attempt {attempt}/{attempts} failed: {exc}",
-                file=sys.stderr,
-            )
             if attempt < attempts:
                 time.sleep(delay_seconds)
 
@@ -242,15 +240,6 @@ def configure_outbound_proxy_env() -> str:
     no_proxy = ",".join(no_proxy_values)
     os.environ["NO_PROXY"] = no_proxy
     os.environ["no_proxy"] = no_proxy
-
-    try:
-        print(
-            "[nitro-bootstrap] outbound proxy configured",
-            {"proxy": proxy_url, "no_proxy": no_proxy},
-            file=sys.stderr,
-        )
-    except Exception:
-        pass
 
     return proxy_url
 
@@ -359,10 +348,6 @@ def decrypt_secret_bundle_with_retries(
             return
         except Exception as exc:  # pragma: no cover - exercised in integration flows
             last_error = exc
-            print(
-                f"[nitro-bootstrap] secret decrypt attempt {attempt}/{attempts} failed: {exc}",
-                file=sys.stderr,
-            )
             if attempt < attempts:
                 time.sleep(delay_seconds)
 
@@ -468,10 +453,6 @@ def build_forwarder_specs() -> list[ForwarderSpec]:
     app_vsock_port = int(os.environ.get("APP_VSOCK_PORT", str(app_port)))
     egress_proxy_port = int(os.environ.get("PARENT_EGRESS_PROXY_PORT", "3128"))
     kms_proxy_port = int(os.environ.get("KMS_PROXY_PORT", "8000"))
-    app_log_port = int(os.environ.get("ENCLAVE_LOG_PORT", "0") or "0")
-    parent_log_vsock_port = int(
-        os.environ.get("PARENT_ENCLAVE_LOG_VSOCK_PORT", str(app_log_port)) or "0"
-    )
     forwarder = "/app/scripts/nitro/vsock_forwarder.py"
 
     specs = [
@@ -526,65 +507,22 @@ def build_forwarder_specs() -> list[ForwarderSpec]:
             ready_port=kms_proxy_port,
         ),
     ]
-
-    if app_log_port > 0 and parent_log_vsock_port > 0:
-        specs.append(
-            ForwarderSpec(
-                name=f"tcp-log-{app_log_port}",
-                command=[
-                    sys.executable,
-                    forwarder,
-                    "listen-tcp",
-                    "--tcp-host",
-                    "127.0.0.1",
-                    "--tcp-port",
-                    str(app_log_port),
-                    "--vsock-cid",
-                    str(parent_cid),
-                    "--vsock-port",
-                    str(parent_log_vsock_port),
-                ],
-                ready_host="127.0.0.1",
-                ready_port=app_log_port,
-            )
-        )
-
     return specs
 
 
-def _forwarder_log_dir() -> Path:
-    log_dir = Path(os.environ.get("NITRO_FORWARDER_LOG_DIR", "/tmp/nitro/runtime/forwarders"))
-    log_dir.mkdir(parents=True, exist_ok=True)
-    return log_dir
-
-
-def _forwarder_log_path(spec: ForwarderSpec) -> Path:
-    return _forwarder_log_dir() / f"{spec.name}.log"
-
-
 def spawn_forwarder(spec: ForwarderSpec) -> subprocess.Popen[str]:
-    log_path = _forwarder_log_path(spec)
-    with log_path.open("ab", buffering=0) as log_handle:
-        child = subprocess.Popen(
-            spec.command,
-            text=False,
-            stdin=subprocess.DEVNULL,
-            stdout=log_handle,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+    child = subprocess.Popen(
+        spec.command,
+        text=False,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
 
     time.sleep(float(os.environ.get("NITRO_FORWARDER_STARTUP_DELAY_SEC", "0.2")))
     if child.poll() is not None:
-        tail = ""
-        try:
-            tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
-        except Exception:
-            pass
-        raise RuntimeError(
-            f"Forwarder exited immediately: {' '.join(spec.command)}"
-            + (f" log_tail={tail}" if tail else "")
-        )
+        raise RuntimeError(f"Forwarder exited immediately: {' '.join(spec.command)}")
 
     if spec.ready_host and spec.ready_port:
         wait_for_local_tcp_listener(
@@ -610,10 +548,6 @@ def ensure_forwarders_running(
         if child.poll() is None:
             continue
         spec = specs[idx]
-        print(
-            f"[nitro-bootstrap] forwarder exited; restarting {spec.name} rc={child.returncode}",
-            file=sys.stderr,
-        )
         refreshed[idx] = spawn_forwarder(spec)
     return refreshed
 
@@ -627,24 +561,9 @@ def run_supervised_app(
         app_command,
         env=dict(os.environ),
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        bufsize=0,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
-    log_thread: threading.Thread | None = None
-    if app_process.stdout is not None:
-        log_thread = threading.Thread(
-            target=relay_app_output,
-            args=(app_process.stdout,),
-            kwargs={
-                "log_path": _app_log_path(),
-                "tcp_host": "127.0.0.1",
-                "tcp_port": _resolve_optional_port(os.environ.get("ENCLAVE_LOG_PORT")),
-            },
-            daemon=True,
-            name="nitro-app-log-relay",
-        )
-        log_thread.start()
     try:
         while True:
             rc = app_process.poll()
@@ -660,100 +579,6 @@ def run_supervised_app(
             except subprocess.TimeoutExpired:
                 app_process.kill()
                 app_process.wait(timeout=5)
-        if app_process.stdout is not None:
-            try:
-                app_process.stdout.close()
-            except Exception:
-                pass
-        if log_thread is not None:
-            log_thread.join(timeout=5)
-
-
-def _app_log_dir() -> Path:
-    log_dir = Path(os.environ.get("NITRO_APP_LOG_DIR", "/tmp/nitro/runtime/app"))
-    log_dir.mkdir(parents=True, exist_ok=True)
-    return log_dir
-
-
-def _app_log_path() -> Path:
-    configured = str(os.environ.get("NITRO_APP_LOG_PATH", "")).strip()
-    if configured:
-        path = Path(configured)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        return path
-    return _app_log_dir() / "gunicorn.log"
-
-
-def _resolve_optional_port(value: str | None) -> int | None:
-    if not isinstance(value, str):
-        return None
-    normalized = value.strip()
-    if not normalized:
-        return None
-    try:
-        port = int(normalized)
-    except ValueError:
-        return None
-    return port if port > 0 else None
-
-
-def _connect_app_log_socket(*, tcp_host: str, tcp_port: int) -> socket.socket | None:
-    timeout_seconds = float(os.environ.get("NITRO_APP_LOG_CONNECT_TIMEOUT_SEC", "1"))
-    try:
-        return socket.create_connection((tcp_host, tcp_port), timeout=timeout_seconds)
-    except OSError:
-        return None
-
-
-def relay_app_output(
-    stream,
-    *,
-    log_path: Path,
-    tcp_host: str | None = None,
-    tcp_port: int | None = None,
-) -> None:
-    reconnect_delay_seconds = float(os.environ.get("NITRO_APP_LOG_RECONNECT_DELAY_SEC", "1"))
-    next_connect_attempt_at = 0.0
-    tcp_socket: socket.socket | None = None
-
-    with log_path.open("ab", buffering=0) as log_handle:
-        while True:
-            chunk = stream.readline()
-            if not chunk:
-                break
-
-            try:
-                log_handle.write(chunk)
-            except Exception:
-                pass
-
-            if not tcp_host or not tcp_port:
-                continue
-
-            now_monotonic = time.monotonic()
-            if tcp_socket is None and now_monotonic >= next_connect_attempt_at:
-                tcp_socket = _connect_app_log_socket(tcp_host=tcp_host, tcp_port=tcp_port)
-                if tcp_socket is None:
-                    next_connect_attempt_at = now_monotonic + reconnect_delay_seconds
-
-            if tcp_socket is None:
-                continue
-
-            try:
-                tcp_socket.sendall(chunk)
-            except OSError:
-                try:
-                    tcp_socket.close()
-                except Exception:
-                    pass
-                tcp_socket = None
-                next_connect_attempt_at = now_monotonic + reconnect_delay_seconds
-
-    if tcp_socket is not None:
-        try:
-            tcp_socket.close()
-        except Exception:
-            pass
 
 
 def wait_for_local_tcp_listener(*, host: str, port: int, timeout_seconds: float) -> None:
@@ -781,17 +606,36 @@ def normalize_app_command(command: list[str]) -> list[str]:
     saw_bind = False
 
     idx = 0
+    filtered: list[str] = []
     while idx < len(normalized):
         arg = normalized[idx]
+        if arg == "--capture-output":
+            idx += 1
+            continue
+        if arg in {"--access-logfile", "--error-logfile", "--log-level"} and idx + 1 < len(normalized):
+            idx += 2
+            continue
+        if (
+            arg.startswith("--access-logfile=")
+            or arg.startswith("--error-logfile=")
+            or arg.startswith("--log-level=")
+        ):
+            idx += 1
+            continue
         if arg in {"-b", "--bind"} and idx + 1 < len(normalized):
-            normalized[idx + 1] = bind_value
+            filtered.extend([arg, bind_value])
             saw_bind = True
             idx += 2
             continue
         if arg.startswith("--bind="):
-            normalized[idx] = f"--bind={bind_value}"
+            filtered.append(f"--bind={bind_value}")
             saw_bind = True
+            idx += 1
+            continue
+        filtered.append(arg)
         idx += 1
+
+    normalized = filtered
 
     if not saw_bind:
         normalized.extend(["-b", bind_value])
@@ -802,6 +646,17 @@ def normalize_app_command(command: list[str]) -> list[str]:
             f"Unable to locate executable '{normalized[0]}' on PATH '{os.environ.get('PATH', '')}'"
         )
     normalized[0] = resolved_executable
+    if os.path.basename(resolved_executable) == "gunicorn":
+        normalized.extend(
+            [
+                "--log-level",
+                "critical",
+                "--access-logfile",
+                "/dev/null",
+                "--error-logfile",
+                "/dev/null",
+            ]
+        )
     return normalized
 
 
@@ -835,5 +690,4 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except (FileNotFoundError, RuntimeError, SecretBundleError) as exc:
-        print(f"[nitro-bootstrap] {exc}", file=sys.stderr)
         raise SystemExit(1) from exc

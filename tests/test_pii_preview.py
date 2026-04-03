@@ -35,18 +35,7 @@ def _fake_anonymize_prompt(prompt, entities=None):
 
 
 @pytest.fixture
-def runtime_events(monkeypatch):
-    events = []
-
-    def capture_runtime_log(event, payload=None, *, level="INFO"):
-        events.append({"event": event, "payload": payload or {}, "level": level})
-
-    monkeypatch.setattr(app_module, "runtime_log", capture_runtime_log)
-    return events
-
-
-@pytest.fixture
-def flask_app(monkeypatch, runtime_events):
+def flask_app(monkeypatch):
     monkeypatch.setenv("PNT_GATEWAY_HOST", "http://pinata.local")
     monkeypatch.setenv("PNT_JWT", "pinata-jwt")
     monkeypatch.setenv("OPENAI_API_KEY", "openai-test")
@@ -125,10 +114,13 @@ def _make_payload(model_id):
     }
 
 
-def test_pii_preview_returns_redacted_csv_preview_and_logs_corr(client, runtime_events):
+def test_pii_preview_returns_redacted_csv_preview(client):
     model_id = next(iter(app_module.models.keys()))
-    corr = "preview-corr-123"
-    response = client.post("/pii/preview", json=_make_payload(model_id), headers={"X-Request-Id": corr})
+    response = client.post(
+        "/pii/preview",
+        json=_make_payload(model_id),
+        headers={"X-Request-Id": "preview-corr-123"},
+    )
 
     assert response.status_code == 200
     body = response.get_json()
@@ -140,13 +132,6 @@ def test_pii_preview_returns_redacted_csv_preview_and_logs_corr(client, runtime_
     assert "<PHONE_NUMBER_1>" in csv_part["text"]
     assert "ada@example.com" not in csv_part["text"]
     assert "415-555-0123" not in csv_part["text"]
-
-    preview_events = [entry for entry in runtime_events if entry["event"].startswith("pii.preview")]
-    assert preview_events
-    assert any(entry["payload"].get("corr") == corr for entry in preview_events)
-    assert any(entry["event"] == "pii.preview.request_start" for entry in preview_events)
-    assert any(entry["event"] == "pii.preview.draft_stored" for entry in preview_events)
-    assert any(entry["event"] == "pii.preview.response_emitted" for entry in preview_events)
 
 
 def test_pii_preview_hides_csv_body_when_redacted_media_is_disabled(client):
@@ -235,6 +220,21 @@ def test_pii_preview_hides_pdf_body_when_redacted_media_is_disabled(client, monk
     parts = body["preview"]["contentForModel"]
     pdf_part = next(part for part in parts if part["type"] == "input_pdf")
     assert pdf_part["base64"]["omitted"] is True
+
+
+def test_pii_preview_emits_no_server_output(client, capsys):
+    model_id = next(iter(app_module.models.keys()))
+
+    response = client.post(
+        "/pii/preview",
+        json=_make_payload(model_id),
+        headers={"X-Request-Id": "preview-corr-silent"},
+    )
+
+    assert response.status_code == 200
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
 
 
 def test_pii_preview_respects_skip_pdf_redaction(client, monkeypatch):

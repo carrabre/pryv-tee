@@ -358,7 +358,6 @@ Gateway-side env:
 - optional `STRIPE_SECRET_KEY`
 - `MPP_SETTLEMENT_INTERVAL_MS`
 - `MPP_BODY_LIMIT`
-- `MPP_DEBUG_LOGS`
 
 Enclave/app-side env:
 
@@ -370,7 +369,7 @@ Enclave/app-side env:
 
 Key operational note:
 
-- If `MPP_TEMPO_SETTLER_PRIVATE_KEY` does not control `MPP_TEMPO_RECIPIENT`, on-chain settlement can revert. The gateway logs a warning for this exact condition.
+- If `MPP_TEMPO_SETTLER_PRIVATE_KEY` does not control `MPP_TEMPO_RECIPIENT`, on-chain settlement can revert.
 
 ### 2. Deploy and verify health
 

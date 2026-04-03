@@ -13,8 +13,8 @@ WorkingDirectory=/opt/pryv/current/mpp-gateway
 ExecStart=/usr/bin/env node /opt/pryv/current/mpp-gateway/src/server.mjs
 Restart=always
 RestartSec=3
-StandardOutput=journal
-StandardError=journal
+StandardOutput=null
+StandardError=null
 
 [Install]
 WantedBy=multi-user.target

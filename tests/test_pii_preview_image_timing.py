@@ -9,18 +9,7 @@ SAMPLE_IMAGE_DATA_URL = (
 
 
 @pytest.fixture
-def runtime_events(monkeypatch):
-    events = []
-
-    def capture_runtime_log(event, payload=None, *, level="INFO"):
-        events.append({"event": event, "payload": payload or {}, "level": level})
-
-    monkeypatch.setattr(app_module, "runtime_log", capture_runtime_log)
-    return events
-
-
-@pytest.fixture
-def flask_app(monkeypatch, runtime_events):
+def flask_app(monkeypatch):
     monkeypatch.setenv("PNT_GATEWAY_HOST", "http://pinata.local")
     monkeypatch.setenv("PNT_JWT", "pinata-jwt")
     monkeypatch.setenv("OPENAI_API_KEY", "openai-test")
@@ -59,7 +48,7 @@ def client(flask_app):
     return flask_app.test_client()
 
 
-def test_pii_preview_logs_image_stage_summary(client, runtime_events, monkeypatch):
+def test_pii_preview_returns_redacted_image_preview(client, monkeypatch):
     import utils as utils_module
 
     def fake_redact_image_with_style(
@@ -128,24 +117,3 @@ def test_pii_preview_logs_image_stage_summary(client, runtime_events, monkeypatc
     image_part = next(part for part in parts if part["type"] == "input_image")
     assert isinstance(image_part["imageUrl"], str)
     assert image_part["imageUrl"].startswith("data:image/png;base64,")
-
-    image_event = next(
-        entry for entry in runtime_events if entry["event"] == "pii.preview.image.finish"
-    )
-    assert image_event["payload"]["corr"] == "preview-corr-image"
-    assert image_event["payload"]["fetch_or_extract_ms"] is not None
-    assert image_event["payload"]["decode_load_ms"] == 4
-    assert image_event["payload"]["analyzer_setup_ms"] == 6
-    assert image_event["payload"]["ocr_redaction_ms"] == 18
-    assert image_event["payload"]["face_blur_ms"] == 5
-    assert image_event["payload"]["encode_ms"] == 3
-    assert image_event["payload"]["engine_cache"]["cache_hit"] is True
-
-    summary_event = next(
-        entry for entry in runtime_events if entry["event"] == "pii.preview.summary"
-    )
-    assert summary_event["payload"]["corr"] == "preview-corr-image"
-    assert summary_event["payload"]["route_stages_ms"]["payload_build_ms"] is not None
-    assert summary_event["payload"]["build_stage_summary"]["text_redaction_ms"] is not None
-    assert summary_event["payload"]["build_stage_summary"]["payload_build_ms"] is not None
-    assert summary_event["payload"]["build_stage_summary"]["images"][0]["engine_cache"]["cache_hit"] is True

@@ -1,8 +1,5 @@
 import importlib
-import io
-import socket
 import sys
-import threading
 import types
 
 
@@ -82,7 +79,7 @@ def test_build_forwarder_specs_includes_persistent_egress_and_kms(monkeypatch):
     assert specs[2].ready_port == 8000
 
 
-def test_build_forwarder_specs_adds_log_bridge_when_configured(monkeypatch):
+def test_build_forwarder_specs_ignores_log_bridge_env(monkeypatch):
     monkeypatch.setenv("APP_PORT", "5000")
     monkeypatch.setenv("PARENT_VSOCK_CID", "3")
     monkeypatch.setenv("PARENT_EGRESS_PROXY_PORT", "3128")
@@ -103,13 +100,10 @@ def test_build_forwarder_specs_adds_log_bridge_when_configured(monkeypatch):
         "vsock-app-5000",
         "tcp-egress-3128",
         "tcp-kms-8000",
-        "tcp-log-5501",
     ]
-    assert specs[3].ready_host == "127.0.0.1"
-    assert specs[3].ready_port == 5501
 
 
-def test_relay_app_output_writes_to_file_and_socket(tmp_path, monkeypatch):
+def test_normalize_app_command_strips_logging_flags(monkeypatch):
     monkeypatch.setitem(sys.modules, "boto3", types.SimpleNamespace(client=None))
     monkeypatch.setitem(
         sys.modules,
@@ -117,38 +111,32 @@ def test_relay_app_output_writes_to_file_and_socket(tmp_path, monkeypatch):
         types.SimpleNamespace(Config=lambda **kwargs: kwargs),
     )
     bootstrap_mod = importlib.import_module("scripts.nitro.enclave_bootstrap")
-    received: list[bytes] = []
+    monkeypatch.setenv("APP_PORT", "5000")
+    monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
 
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    listener.bind(("127.0.0.1", 0))
-    listener.listen(1)
+    normalized = bootstrap_mod.normalize_app_command(
+        [
+            "gunicorn",
+            "--log-level",
+            "debug",
+            "--access-logfile",
+            "-",
+            "--error-logfile",
+            "-",
+            "--capture-output",
+            "-b",
+            "0.0.0.0:9999",
+            "wsgi:app",
+        ]
+    )
 
-    def _accept() -> None:
-        conn, _addr = listener.accept()
-        with conn:
-            while True:
-                chunk = conn.recv(4096)
-                if not chunk:
-                    break
-                received.append(chunk)
-
-    thread = threading.Thread(target=_accept, daemon=True)
-    thread.start()
-
-    log_path = tmp_path / "gunicorn.log"
-    try:
-        bootstrap_mod.relay_app_output(
-            io.BytesIO(b"first line\nsecond line\n"),
-            log_path=log_path,
-            tcp_host="127.0.0.1",
-            tcp_port=listener.getsockname()[1],
-        )
-    finally:
-        listener.close()
-        thread.join(timeout=2)
-
-    assert log_path.read_text(encoding="utf-8") == "first line\nsecond line\n"
-    assert b"".join(received) == b"first line\nsecond line\n"
+    assert "--capture-output" not in normalized
+    assert normalized.count("--log-level") == 1
+    assert normalized[normalized.index("--log-level") + 1] == "critical"
+    assert normalized[normalized.index("--access-logfile") + 1] == "/dev/null"
+    assert normalized[normalized.index("--error-logfile") + 1] == "/dev/null"
+    bind_index = normalized.index("-b")
+    assert normalized[bind_index + 1] == "127.0.0.1:5000"
 
 
 def test_ensure_forwarders_running_restarts_dead_forwarder(monkeypatch):

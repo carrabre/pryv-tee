@@ -7,8 +7,6 @@ from eth_abi import encode as abi_encode
 from web3 import Web3
 from web3.auto import w3
 
-from utils import DEBUG_LOGS_ENABLED
-
 _UNIVERSAL_VALIDATOR_BYTECODE = (
     "0x608060405234801561000f575f5ffd5b506040516106fb3803806106fb8339810160"
     "4081905261002e91610559565b5f61003a848484610045565b9050805f526001601ff3"
@@ -105,9 +103,8 @@ def verify_signature(message: str, signature: str, claimed_address: str) -> bool
                 return call_result == b"\x01"
             if call_result:
                 return call_result[-1:] == b"\x01"
-        except Exception as e:
-            if DEBUG_LOGS_ENABLED:
-                print(f"[CRYPTO] Universal signature verify failed: {type(e).__name__}: {e}")
+        except Exception:
+            pass
 
     # Fallback: EOA-only recovery (legacy behavior)
     encoded_msg = encode_defunct(text=message)
@@ -116,16 +113,10 @@ def verify_signature(message: str, signature: str, claimed_address: str) -> bool
             encoded_msg,
             signature=normalized_sig,
         )
-    except Exception as e:
-        if DEBUG_LOGS_ENABLED:
-            print(f"[CRYPTO] Signature recovery failed: {type(e).__name__}: {e}")
-            print(f"[CRYPTO] Signature length: {len(normalized_sig)}")
-            print(f"[CRYPTO] Message: {message}")
+    except Exception:
         return False
 
     match = recovered_address.lower() == claimed_address.lower()
-    if not match and DEBUG_LOGS_ENABLED:
-        print(f"[CRYPTO] Address mismatch: recovered={recovered_address}, claimed={claimed_address}")
     return match
 
 

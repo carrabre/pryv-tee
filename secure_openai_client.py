@@ -11,9 +11,6 @@ from typing import Iterable
 from urllib.parse import urlparse
 
 
-_PROXY_CONFIG_LOGGED: set[str] = set()
-
-
 def _sanitize_proxy_url(proxy_url: str) -> str:
     try:
         parsed = urlparse(proxy_url)
@@ -54,25 +51,7 @@ def resolve_proxy_url_from_env() -> tuple[str | None, str | None]:
 
 
 def _maybe_log_proxy_resolution(proxy_url: str | None, source: str | None) -> None:
-    if os.environ.get("ENABLE_RUNTIME_DIAGNOSTIC_LOGS", "1") != "1":
-        return
-    log_key = f"{source}:{proxy_url}"
-    if log_key in _PROXY_CONFIG_LOGGED:
-        return
-    _PROXY_CONFIG_LOGGED.add(log_key)
-    if proxy_url:
-        print(
-            "[secure-httpx] outbound proxy configured",
-            {"source": source or "unknown", "proxy": _sanitize_proxy_url(proxy_url)},
-        )
-    elif os.environ.get("NITRO_ENCLAVE_MODE") == "1":
-        print(
-            "[secure-httpx] outbound proxy missing in Nitro mode",
-            {
-                "http_proxy_present": bool(str(os.environ.get("HTTP_PROXY") or "").strip()),
-                "https_proxy_present": bool(str(os.environ.get("HTTPS_PROXY") or "").strip()),
-            },
-        )
+    return None
 
 
 class SecureHTTPXClient(httpx.Client):

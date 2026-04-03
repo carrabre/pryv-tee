@@ -15,7 +15,6 @@ required_vars=(
 )
 for var_name in "${required_vars[@]}"; do
   if [[ -z "${!var_name:-}" ]]; then
-    echo "Missing required enclave env var: ${var_name}" >&2
     exit 1
   fi
 done
@@ -24,11 +23,9 @@ mkdir -p "$(dirname "$ENCLAVE_ID_FILE")"
 rm -f "$ENCLAVE_ID_FILE"
 
 output="$(nitro-cli run-enclave --config "${RUN_ENCLAVE_CONFIG_PATH}")"
-echo "$output"
 
 enclave_id="$(printf '%s' "$output" | jq -r '.EnclaveID // .EnclaveId // .enclave_id // empty')"
 if [[ -z "$enclave_id" ]]; then
-  echo "nitro-cli run-enclave did not return an enclave id." >&2
   exit 1
 fi
 
