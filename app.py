@@ -1295,13 +1295,52 @@ def _api_key_user_id_from_request():
     return key_rec.get("account_user_id"), None
 
 
-def _wallet_user_id_from_request(*, expected_action: str):
-    body = request.get_json(silent=True) or {}
-    src = body if isinstance(body, dict) else {}
-    wallet_address = src.get("walletAddress") or request.args.get("walletAddress")
-    auth_message = src.get("authMessage") or src.get("auth_message")
-    message = auth_message if isinstance(auth_message, str) and auth_message else (src.get("message") or request.args.get("message"))
-    signature = src.get("signature") or request.args.get("signature")
+def _extract_wallet_auth_fields(parsed_body: dict | None = None) -> tuple[str | None, str | None, str | None]:
+    src = parsed_body if isinstance(parsed_body, dict) else {}
+    if not src:
+        body = request.get_json(silent=True) or {}
+        if isinstance(body, dict):
+            src = body
+
+    wallet_address = (
+        request.headers.get("x-wallet-address")
+        or src.get("walletAddress")
+        or src.get("wallet_address")
+        or request.form.get("walletAddress")
+        or request.form.get("wallet_address")
+        or request.args.get("walletAddress")
+        or request.args.get("wallet_address")
+    )
+    auth_message = (
+        request.headers.get("x-pryv-tee-auth-message")
+        or src.get("authMessage")
+        or src.get("auth_message")
+        or request.form.get("authMessage")
+        or request.form.get("auth_message")
+    )
+    message = (
+        auth_message
+        if isinstance(auth_message, str) and auth_message
+        else (
+            src.get("message")
+            or request.form.get("message")
+            or request.args.get("message")
+            or request.args.get("authMessage")
+            or request.args.get("auth_message")
+        )
+    )
+    signature = (
+        request.headers.get("x-pryv-tee-auth-signature")
+        or request.headers.get("x-auth-sig")
+        or src.get("signature")
+        or request.form.get("signature")
+        or request.args.get("signature")
+    )
+    return wallet_address, message, signature
+
+
+def _wallet_user_id_from_request(*, expected_action: str, parsed_body: dict | None = None):
+    wallet_address, message, signature = _extract_wallet_auth_fields(parsed_body)
     auth_diag = wallet_auth_diagnostics(
         wallet_address=wallet_address,
         message=message,
@@ -1360,7 +1399,7 @@ def _is_loopback_addr(addr: str | None) -> bool:
     return addr in ("127.0.0.1", "::1", "localhost")
 
 
-def _local_dev_auth_bypass(expected_user_id: str | None) -> str | None:
+def _local_dev_auth_bypass(expected_user_id: str | None, parsed_body: dict | None = None) -> str | None:
     """
     Allow unauthenticated access in local DEBUG mode only.
     Useful for local frontend dev where wallet auth headers are not wired.
@@ -1378,21 +1417,16 @@ def _local_dev_auth_bypass(expected_user_id: str | None) -> str | None:
         return None
     if request.headers.get("Authorization"):
         return None
-    try:
-        body = request.get_json(silent=True) or {}
-    except Exception:
-        body = {}
-    wallet_address = request.args.get("walletAddress") or body.get("walletAddress")
-    signature = request.args.get("signature") or body.get("signature")
+    wallet_address, _message, signature = _extract_wallet_auth_fields(parsed_body)
     # Only treat as wallet-auth when wallet/signature present (prompt payload also uses "message").
     if wallet_address or signature:
         return None
     return _normalize_user_id(expected_user_id) or expected_user_id
 
 
-def _require_user_auth(expected_user_id: str | None, *, expected_action: str | None = None):
+def _require_user_auth(expected_user_id: str | None, *, expected_action: str | None = None, parsed_body: dict | None = None):
     normalized_expected = _normalize_user_id(expected_user_id)
-    bypass_user_id = _local_dev_auth_bypass(expected_user_id)
+    bypass_user_id = _local_dev_auth_bypass(expected_user_id, parsed_body)
     if bypass_user_id is not None:
         runtime_log(
             "auth.require.accept",
@@ -1458,7 +1492,10 @@ def _require_user_auth(expected_user_id: str | None, *, expected_action: str | N
             level="WARNING",
         )
         return None, ({"error": "Missing wallet auth action"}, 401)
-    wallet_user_id, wallet_err = _wallet_user_id_from_request(expected_action=expected_action)
+    wallet_user_id, wallet_err = _wallet_user_id_from_request(
+        expected_action=expected_action,
+        parsed_body=parsed_body,
+    )
     if wallet_err is not None:
         runtime_log(
             "auth.require.reject",
@@ -1508,9 +1545,11 @@ def create_app():
     app = Flask(__name__)
     # Ensure background executors are created inside this process.
     _ensure_prompt_executors()
-    # Cap request body to prevent overly large JSON payloads from frontend
-    # Increased to allow small inline PDFs as base64 for Claude/Grok flows
-    app.config["MAX_CONTENT_LENGTH"] = 40 * 1024 * 1024  # 40 MiB
+    # Keep the framework body limit above the per-file video cap so multipart
+    # overhead does not trigger a 413 before VIDEO_MAX_MB validation runs.
+    video_max_mb = max(1, int(os.environ.get("VIDEO_MAX_MB", "100")))
+    max_request_mb = max(40, video_max_mb + 5)
+    app.config["MAX_CONTENT_LENGTH"] = max_request_mb * 1024 * 1024
     logging.getLogger("werkzeug").disabled = True
     logging.getLogger("gunicorn.access").disabled = True
     logging.getLogger("gunicorn.error").disabled = True
@@ -3720,7 +3759,11 @@ def create_app():
         if isinstance(user_id, str) and user_id.startswith("0x") and len(user_id) == 42:
             user_id = salt_wallet_address(user_id)
 
-        _, auth_err = _require_user_auth(user_id, expected_action="prompt")
+        _, auth_err = _require_user_auth(
+            user_id,
+            expected_action="prompt",
+            parsed_body=json_data,
+        )
         if auth_err is not None:
             return auth_err
 

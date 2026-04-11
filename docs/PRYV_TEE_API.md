@@ -1006,8 +1006,10 @@ Use `/prompt` with `multipart/form-data` to attach a video. The server samples 1
 - Content type must be `multipart/form-data`.
 - JSON payload goes in `payload` (or `json`) as a string.
 - The video file goes in `file` (or `video`).
+- Preferred auth is the standard wallet auth headers; clients may also duplicate the auth fields inside `payload` for compatibility with older integrations.
 - Vision-capable models only: `openai`, `xai`, `anthropic`.
 - Default max size is 100MB (`VIDEO_MAX_MB`). You can raise it by increasing `VIDEO_MAX_MB` on the server.
+- The Flask request cap is kept slightly above `VIDEO_MAX_MB` so multipart overhead does not reject valid uploads before the video-size check runs.
 - Accepted file types: any upload with a `video/*` MIME type. Actual decoding support depends on the server's FFmpeg build, so use widely supported formats (e.g. MP4) for best compatibility.
 - To see the exact formats supported on a given server, run `ffmpeg -formats` (look for `D` demuxers) or `ffmpeg -demuxers`.
 - Tradeoffs of larger limits: longer uploads, higher bandwidth and disk usage, longer ffmpeg processing time, increased CPU/RAM load, and higher risk of request timeouts from proxies/load balancers.

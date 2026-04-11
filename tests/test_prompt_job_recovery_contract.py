@@ -1,4 +1,7 @@
+import io
 import json
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -49,6 +52,7 @@ def client(monkeypatch):
     monkeypatch.setenv("WALLET_HASH_SALT", "wallet-salt")
     monkeypatch.setenv("PII_APPROVAL_HMAC_SECRET", "pii-secret")
     monkeypatch.setenv("API_KEY_INDEX_PEPPER", "pepper")
+    monkeypatch.setenv("SKIP_FFMPEG_CHECK", "1")
 
     monkeypatch.setattr(app_module, "check_tesseract", lambda: None)
     monkeypatch.setattr(app_module, "setup_pinata", lambda: None)
@@ -63,6 +67,10 @@ def client(monkeypatch):
     return flask_app.test_client()
 
 
+def test_prompt_app_max_content_length_allows_100mb_video_limit(client):
+    assert client.application.config["MAX_CONTENT_LENGTH"] == 105 * 1024 * 1024
+
+
 def test_prompt_respond_async_header_returns_202_and_persists_user_message(client, monkeypatch):
     saved_chat_snapshots = []
     chat_record = {"messages": []}
@@ -75,7 +83,7 @@ def test_prompt_respond_async_header_returns_202_and_persists_user_message(clien
     monkeypatch.setattr(
         app_module,
         "_require_user_auth",
-        lambda expected_user_id, expected_action=None: (expected_user_id, None),
+        lambda expected_user_id, expected_action=None, parsed_body=None: (expected_user_id, None),
     )
     monkeypatch.setattr(app_module, "get_user", lambda user_id: (user_record, "user-file"))
     monkeypatch.setattr(app_module, "get_chat", lambda user_id, chat_id: (chat_record, "chat-file"))
@@ -153,7 +161,7 @@ def test_prompt_stream_failure_returns_structured_job_error_without_chat_fallbac
     monkeypatch.setattr(
         app_module,
         "_require_user_auth",
-        lambda expected_user_id, expected_action=None: (expected_user_id, None),
+        lambda expected_user_id, expected_action=None, parsed_body=None: (expected_user_id, None),
     )
     monkeypatch.setattr(app_module, "get_user", lambda user_id: (user_record, "user-file"))
     monkeypatch.setattr(app_module, "get_chat", lambda user_id, chat_id: (chat_record, "chat-file"))
@@ -244,6 +252,172 @@ def test_prompt_stream_failure_returns_structured_job_error_without_chat_fallbac
     assert [message["content"] for message in chat_record["messages"]] == ["hello from test"]
 
 
+def test_prompt_disconnect_after_acceptance_keeps_job_recoverable(client, monkeypatch):
+    saved_jobs_by_id = {}
+    saved_jobs_by_request_id = {}
+    chat_record = {"messages": []}
+    user_record = {
+        "tier": "basic",
+        "period_begin_time": app_module.now(),
+        "usd_spent_in_period": 0.0,
+    }
+    executor = ThreadPoolExecutor(max_workers=1)
+
+    monkeypatch.setattr(
+        app_module,
+        "_require_user_auth",
+        lambda expected_user_id, expected_action=None, parsed_body=None: (expected_user_id, None),
+    )
+    monkeypatch.setattr(app_module, "get_user", lambda user_id: (user_record, "user-file"))
+    monkeypatch.setattr(app_module, "get_chat", lambda user_id, chat_id: (chat_record, "chat-file"))
+
+    def _save_chat(chat, user_id, chat_id, old_chat_file_id):
+        chat_record["messages"] = list(chat.get("messages", []))
+        return "chat-file"
+
+    def _save_prompt_job(job, *, job_id, user_id, chat_id, request_id=None, old_file_id=None):
+        snapshot = json.loads(json.dumps(job))
+        saved_jobs_by_id[job_id] = snapshot
+        if isinstance(request_id, str) and request_id:
+            saved_jobs_by_request_id[request_id] = snapshot
+        return "job-file"
+
+    def _persist_assistant_turn_sync_best_effort(
+        *,
+        user_id,
+        chat_id,
+        assistant_message,
+        clean_prompt,
+        pii_parameters,
+        request_id=None,
+        job_id=None,
+        max_attempts=3,
+        attempt_delay_s=0.5,
+    ):
+        existing_ids = {message.get("id") for message in chat_record["messages"] if isinstance(message, dict)}
+        if assistant_message.get("id") not in existing_ids:
+            chat_record["messages"].append(json.loads(json.dumps(assistant_message)))
+        return (True, None)
+
+    def _stream_ai_response(*_args, **_kwargs):
+        yield ["Recovered"]
+        time.sleep(0.05)
+        yield ["response"]
+
+    monkeypatch.setattr(app_module, "save_chat", _save_chat)
+    monkeypatch.setattr(
+        app_module,
+        "check_user_has_active_subscription",
+        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+    )
+    monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
+    monkeypatch.setattr(app_module, "save_prompt_job", _save_prompt_job)
+    monkeypatch.setattr(
+        app_module,
+        "get_prompt_job",
+        lambda job_id: (saved_jobs_by_id.get(job_id), "job-file"),
+    )
+    monkeypatch.setattr(
+        app_module,
+        "get_prompt_job_by_request_id",
+        lambda request_id: (saved_jobs_by_request_id.get(request_id), "job-file"),
+    )
+    monkeypatch.setattr(app_module, "_ensure_prompt_executors", lambda: None)
+    monkeypatch.setattr(app_module, "PROMPT_FETCH_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "PROMPT_JOB_EXECUTOR", executor)
+    monkeypatch.setattr(app_module, "PROMPT_POST_EXECUTOR", _NoopExecutor())
+    monkeypatch.setattr(app_module, "_PROMPT_JOBS", {})
+    monkeypatch.setattr(app_module, "_PROMPT_JOBS_BY_REQUEST_ID", {})
+    monkeypatch.setattr(
+        app_module,
+        "_persist_assistant_turn_sync_best_effort",
+        _persist_assistant_turn_sync_best_effort,
+    )
+    monkeypatch.setattr(app_module, "stream_ai_response", _stream_ai_response)
+
+    model_id = next(iter(app_module.models.keys()))
+
+    try:
+        response = client.post(
+            "/prompt",
+            json={
+                "userId": "user-1234567890",
+                "chatId": "chat-1234567890",
+                "modelId": model_id,
+                "message": {
+                    "id": "msg-1234567890",
+                    "content": "hello from disconnect test",
+                    "role": "user",
+                    "createdAt": app_module.now(),
+                },
+            },
+            headers={"X-Request-Id": "req-disconnect-midstream"},
+            buffered=False,
+        )
+
+        assert response.status_code == 200
+        assert response.mimetype == "application/x-ndjson"
+
+        iterator = response.response
+        first_chunk = next(iterator)
+        first_frame = json.loads(first_chunk.decode("utf-8").splitlines()[0])
+        response.close()
+
+        assert first_frame["requestId"] == "req-disconnect-midstream"
+        assert isinstance(first_frame["jobId"], str) and first_frame["jobId"]
+        assert isinstance(first_frame["assistantMessageId"], str) and first_frame["assistantMessageId"]
+
+        first_lookup = client.get(
+            "/jobs",
+            query_string={
+                "requestId": "req-disconnect-midstream",
+                "userId": "user-1234567890",
+            },
+        )
+        assert first_lookup.status_code == 200
+        assert first_lookup.get_json()["jobId"] == first_frame["jobId"]
+
+        deadline = time.time() + 5
+        final_job = None
+        while time.time() < deadline:
+            job_response = client.get(
+                "/jobs",
+                query_string={
+                    "requestId": "req-disconnect-midstream",
+                    "userId": "user-1234567890",
+                },
+            )
+            assert job_response.status_code == 200
+            final_job = job_response.get_json()
+            if final_job["status"] in {"completed", "failed"}:
+                break
+            time.sleep(0.05)
+
+        assert final_job is not None
+        assert final_job["status"] in {"completed", "failed"}
+
+        if final_job["status"] == "completed":
+            chat_response = client.get(
+                "/chat",
+                query_string={
+                    "userId": "user-1234567890",
+                    "chatId": "chat-1234567890",
+                },
+            )
+            assert chat_response.status_code == 200
+            chat_payload = chat_response.get_json()
+            assistant_messages = [
+                message
+                for message in chat_payload["messages"]
+                if message.get("role") == "assistant"
+            ]
+            assert assistant_messages
+            assert assistant_messages[-1]["id"] == first_frame["assistantMessageId"]
+            assert assistant_messages[-1]["content"] == "Recovered response"
+    finally:
+        executor.shutdown(wait=True)
+
+
 def test_prompt_job_aliases_match_canonical_jobs_routes(client, monkeypatch):
     job_record = {
         "jobId": "job-1234567890",
@@ -295,3 +469,167 @@ def test_prompt_job_aliases_match_canonical_jobs_routes(client, monkeypatch):
     assert alias_request.status_code == 200
     assert alias_job.get_json() == canonical_job.get_json()
     assert alias_request.get_json() == canonical_request.get_json()
+
+
+def test_prompt_multipart_auth_accepts_header_only_fields(client, monkeypatch):
+    saved_messages = []
+    wallet_address = "0x817312E75736A5301e44BbD1A5d5377729890a18"
+    user_record = {
+        "tier": "basic",
+        "period_begin_time": app_module.now(),
+        "usd_spent_in_period": 0.0,
+    }
+
+    monkeypatch.setattr(app_module, "get_user", lambda user_id: (user_record, "user-file"))
+    monkeypatch.setattr(app_module, "get_chat", lambda user_id, chat_id: ({"messages": []}, "chat-file"))
+    monkeypatch.setattr(
+        app_module,
+        "save_chat",
+        lambda chat, user_id, chat_id, old_chat_file_id: saved_messages.extend(chat.get("messages", [])) or "chat-file",
+    )
+    monkeypatch.setattr(
+        app_module,
+        "check_user_has_active_subscription",
+        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+    )
+    monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
+    monkeypatch.setattr(app_module, "_ensure_prompt_executors", lambda: None)
+    monkeypatch.setattr(app_module, "PROMPT_FETCH_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "stream_ai_response", lambda *args, **kwargs: iter([["MULTIPART_OK"]]))
+    monkeypatch.setattr(app_module, "_run_ffprobe_json", lambda _video_path: {"format": {"duration": "1.0"}})
+    monkeypatch.setattr(app_module, "_extract_frame_data_url", lambda **kwargs: "data:image/jpeg;base64,ZmFrZQ==")
+    monkeypatch.setattr(
+        app_module,
+        "verify_wallet_auth_message",
+        lambda wallet_address, message, signature, expected_action: type(
+            "VerifyResult",
+            (),
+            {"ok": True, "code": None},
+        )(),
+    )
+    monkeypatch.setattr(app_module, "get_ai_response", lambda **kwargs: "video summary from test")
+
+    model_id = next(iter(app_module.models.keys()))
+    response = client.post(
+        "/prompt",
+        data={
+            "payload": json.dumps(
+                {
+                    "userId": wallet_address,
+                    "chatId": "chat-1234567890",
+                    "modelId": model_id,
+                    "skipPiiRedaction": {"image": True},
+                    "message": {
+                        "id": "msg-1234567890",
+                        "content": "tell me what happens",
+                        "role": "user",
+                        "createdAt": app_module.now(),
+                    },
+                }
+            ),
+            "file": (io.BytesIO(b"fake-video"), "clip.mp4", "video/mp4"),
+        },
+        content_type="multipart/form-data",
+        headers={
+            "x-wallet-address": wallet_address,
+            "x-pryv-tee-auth-message": "Pryv TEE | action=prompt | nonce=test | ts=2026-04-11T00:00:00.000Z",
+            "x-pryv-tee-auth-signature": "0xtest",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.mimetype == "application/x-ndjson"
+    frames = [json.loads(line) for line in response.get_data(as_text=True).splitlines() if line.strip()]
+    assert any("complete" in frame for frame in frames)
+    assert saved_messages[0]["content"] == "tell me what happens"
+
+
+def test_prompt_multipart_auth_accepts_payload_fallback_fields(client, monkeypatch):
+    wallet_address = "0x817312E75736A5301e44BbD1A5d5377729890a18"
+    user_record = {
+        "tier": "basic",
+        "period_begin_time": app_module.now(),
+        "usd_spent_in_period": 0.0,
+    }
+
+    monkeypatch.setattr(app_module, "get_user", lambda user_id: (user_record, "user-file"))
+    monkeypatch.setattr(app_module, "get_chat", lambda user_id, chat_id: ({"messages": []}, "chat-file"))
+    monkeypatch.setattr(app_module, "save_chat", lambda chat, user_id, chat_id, old_chat_file_id: "chat-file")
+    monkeypatch.setattr(
+        app_module,
+        "check_user_has_active_subscription",
+        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+    )
+    monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
+    monkeypatch.setattr(app_module, "_ensure_prompt_executors", lambda: None)
+    monkeypatch.setattr(app_module, "PROMPT_FETCH_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "stream_ai_response", lambda *args, **kwargs: iter([["PAYLOAD_OK"]]))
+    monkeypatch.setattr(app_module, "_run_ffprobe_json", lambda _video_path: {"format": {"duration": "1.0"}})
+    monkeypatch.setattr(app_module, "_extract_frame_data_url", lambda **kwargs: "data:image/jpeg;base64,ZmFrZQ==")
+    monkeypatch.setattr(
+        app_module,
+        "verify_wallet_auth_message",
+        lambda wallet_address, message, signature, expected_action: type(
+            "VerifyResult",
+            (),
+            {"ok": True, "code": None},
+        )(),
+    )
+    monkeypatch.setattr(app_module, "get_ai_response", lambda **kwargs: "video summary from test")
+
+    model_id = next(iter(app_module.models.keys()))
+    response = client.post(
+        "/prompt",
+        data={
+            "payload": json.dumps(
+                {
+                    "userId": wallet_address,
+                    "chatId": "chat-1234567890",
+                    "modelId": model_id,
+                    "walletAddress": wallet_address,
+                    "authMessage": "Pryv TEE | action=prompt | nonce=test | ts=2026-04-11T00:00:00.000Z",
+                    "signature": "0xtest",
+                    "skipPiiRedaction": {"image": True},
+                    "message": {
+                        "id": "msg-1234567890",
+                        "content": "tell me what happens",
+                        "role": "user",
+                        "createdAt": app_module.now(),
+                    },
+                }
+            ),
+            "file": (io.BytesIO(b"fake-video"), "clip.mp4", "video/mp4"),
+        },
+        content_type="multipart/form-data",
+    )
+
+    assert response.status_code == 200
+    assert response.mimetype == "application/x-ndjson"
+
+
+def test_prompt_multipart_auth_requires_wallet_fields(client, monkeypatch):
+    model_id = next(iter(app_module.models.keys()))
+    response = client.post(
+        "/prompt",
+        data={
+            "payload": json.dumps(
+                {
+                    "userId": "user-1234567890",
+                    "chatId": "chat-1234567890",
+                    "modelId": model_id,
+                    "skipPiiRedaction": {"image": True},
+                    "message": {
+                        "id": "msg-1234567890",
+                        "content": "tell me what happens",
+                        "role": "user",
+                        "createdAt": app_module.now(),
+                    },
+                }
+            ),
+            "file": (io.BytesIO(b"fake-video"), "clip.mp4", "video/mp4"),
+        },
+        content_type="multipart/form-data",
+    )
+
+    assert response.status_code == 401
+    assert response.get_json() == {"error": "Missing wallet auth fields"}

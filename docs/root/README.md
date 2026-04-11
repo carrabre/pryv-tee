@@ -202,6 +202,8 @@ For `multipart/form-data`, the request can include a video file. The server:
 - images: up to 5, `data:` or `https://`, optional `detail`
 - PDFs: up to 3, combined payload limit 35 MiB
 - video: multipart upload path, max size controlled by `VIDEO_MAX_MB`
+  - web clients authenticate video uploads with the normal wallet auth headers; multipart `payload` may also duplicate the auth fields for compatibility
+  - the Flask request cap is kept slightly above `VIDEO_MAX_MB` so multipart overhead does not reject valid uploads early
 
 See the dedicated PII READMEs for specifics.
 
