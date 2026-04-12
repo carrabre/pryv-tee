@@ -140,11 +140,13 @@ All values below are USD per 1M text tokens.
 | Model | Provider | Current MPP input | Current MPP output | Prepaid API input at `1.25x` | Prepaid API output at `1.25x` |
 |---|---|---:|---:|---:|---:|
 | `gpt-5.4` | OpenAI | 2.50 | 15.00 | 3.125 | 18.75 |
-| `gpt-5.4-pro` | OpenAI | 30.00 | 180.00 | 37.50 | 225.00 |
 | `grok-4-1-fast-reasoning` | xAI | 0.20 | 0.50 | 0.25 | 0.625 |
 | `claude-sonnet-4-6` | Anthropic | 3.00 | 15.00 | 3.75 | 18.75 |
 | `claude-opus-4-6` | Anthropic | 5.00 | 25.00 | 6.25 | 31.25 |
 | `gemini-3.1-pro-preview` | Google | 2.00 | 12.00 | 2.50 | 15.00 |
+
+Legacy callers can still send `gpt-5.4-pro`; the server rewrites it to `gpt-5.4` with
+`reasoning.effort = "high"` before billing and execution.
 
 ### Current fixed-price routes
 

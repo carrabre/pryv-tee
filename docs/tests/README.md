@@ -39,11 +39,13 @@ This directory is no longer just the PII test area. It now covers auth, streamin
 The tests reflect the current catalog in `models.py`:
 
 - `gpt-5.4`
-- `gpt-5.4-pro`
 - `grok-4-1-fast-reasoning`
 - `claude-sonnet-4-6`
 - `claude-opus-4-6`
 - `gemini-3.1-pro-preview`
+
+Deprecated compatibility note: tests still cover `gpt-5.4-pro` as an accepted alias
+that normalizes to `gpt-5.4` with `reasoning.effort = "high"`.
 
 ## Recommended commands
 

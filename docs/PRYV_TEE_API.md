@@ -387,7 +387,8 @@
   ---|---|---|---|---
   userId | string | required | Hashed user ID or wallet address | min length 10
   chatId | string | required | Chat identifier | min length 10
-  modelId | string | required | Model identifier | gpt-5.4, gpt-5.4-pro, grok-4-1-fast-reasoning, claude-sonnet-4-6, claude-opus-4-6, gemini-3.1-pro-preview
+  modelId | string | required | Model identifier | gpt-5.4, grok-4-1-fast-reasoning, claude-sonnet-4-6, claude-opus-4-6, gemini-3.1-pro-preview
+  reasoning | object | optional | GPT-5.4 thinking configuration | { effort: "none" | "low" | "medium" | "high" | "xhigh" }
   message | PromptMessage | required | Message to send | See PromptMessage
   context | string | optional | Prior context string | Not specified in input
   tools | array | optional | Tool list (strings or PromptTool objects) | Not specified in input
@@ -424,7 +425,8 @@
   ---|---|---|---|---
   userId | string | required | Hashed user ID or wallet address | min length 10
   chatId | string | required | Chat identifier | min length 10
-  modelId | string | required | Model identifier | gpt-5.4, gpt-5.4-pro, grok-4-1-fast-reasoning, claude-sonnet-4-6, claude-opus-4-6, gemini-3.1-pro-preview
+  modelId | string | required | Model identifier | gpt-5.4, grok-4-1-fast-reasoning, claude-sonnet-4-6, claude-opus-4-6, gemini-3.1-pro-preview
+  reasoning | object | optional | GPT-5.4 thinking configuration | { effort: "none" | "low" | "medium" | "high" | "xhigh" }
   message | PromptMessage | required | Message to send | See PromptMessage
   context | string | optional | Prior context string | Not specified in input
   tools | array | optional | Tool list (strings or PromptTool objects) | Not specified in input

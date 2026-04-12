@@ -272,4 +272,3 @@ def wallet_auth_diagnostics(
         "message_len": len(message) if isinstance(message, str) else None,
         "signature_len": len(signature) if isinstance(signature, str) else None,
     }
-

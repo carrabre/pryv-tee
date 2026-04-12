@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import base64
 import csv
 import io
@@ -46,7 +48,12 @@ from ai_functions import (
     get_gemini_metadata,
 )
 from crypto_functions import salt_wallet_address, verify_signature
-from models import models
+from models import (
+    GPT_5_4_REASONING_EFFORTS,
+    models,
+    normalize_model_id,
+    normalize_reasoning_for_request,
+)
 from api_auth import require_api_key
 from rate_limiter import build_rate_limiter
 from api_key_functions import (
@@ -825,6 +832,28 @@ def _pii_drafts_cleanup(now_ms: int | None = None) -> None:
                 dead.append(draft_id)
         for did in dead:
             _PII_DRAFTS.pop(did, None)
+
+
+def _canonicalize_model_and_reasoning(
+    payload: dict,
+    *,
+    model_key: str = "model_id",
+    reasoning_key: str = "reasoning",
+) -> tuple[str | None, dict | None, bool]:
+    raw_model_id = payload.get(model_key)
+    if not isinstance(raw_model_id, str):
+        return None, None, False
+    normalized_model_id = normalize_model_id(raw_model_id)
+    normalized_reasoning, invalid_reasoning = normalize_reasoning_for_request(
+        raw_model_id,
+        payload.get(reasoning_key),
+    )
+    payload[model_key] = normalized_model_id
+    if normalized_reasoning is not None:
+        payload[reasoning_key] = normalized_reasoning
+    else:
+        payload.pop(reasoning_key, None)
+    return normalized_model_id, normalized_reasoning, invalid_reasoning
 
 
 def _pii_draft_digest(payload: dict) -> str:
@@ -3209,6 +3238,20 @@ def create_app():
         model_id = json_data.get("model_id")
         user_id = json_data.get("user_id")
         chat_id = json_data.get("chat_id")
+        reasoning = None
+
+        if isinstance(model_id, str):
+            model_id, reasoning, invalid_reasoning = _canonicalize_model_and_reasoning(json_data)
+            if invalid_reasoning:
+                return _err(
+                    "Invalid reasoning.effort",
+                    "INVALID_REASONING",
+                    400,
+                    {
+                        "modelId": model_id,
+                        "supportedEfforts": sorted(GPT_5_4_REASONING_EFFORTS),
+                    },
+                )
 
         if not isinstance(user_message, dict):
             return _err("Invalid message.", "INVALID_MESSAGE", 400)
@@ -3385,6 +3428,7 @@ def create_app():
 
         send_ready = {
             "model_id": model_id,
+            "reasoning": reasoning,
             "provider": built.get("provider"),
             "content_for_model": built.get("content_for_model"),
             "normalized_tools": built.get("normalized_tools"),
@@ -3406,6 +3450,7 @@ def create_app():
                 "user_id": user_id,
                 "chat_id": chat_id,
                 "model_id": model_id,
+                "reasoning": reasoning,
                 "message_id": user_message_id,
                 "input_sha256": input_sha,
                 "clean_prompt": built.get("clean_prompt"),
@@ -3470,6 +3515,7 @@ def create_app():
             "preview": {
                 "provider": built.get("provider"),
                 "model_id": model_id,
+                "reasoning": reasoning,
                 "clean_prompt": built.get("clean_prompt"),
                 "content_for_model": content_preview,
                 "normalized_tools": built.get("normalized_tools"),
@@ -3664,8 +3710,22 @@ def create_app():
         model_id = json_data["model_id"]
         user_id = json_data["user_id"]
         chat_id = json_data["chat_id"]
+        reasoning = None
         pii_draft_id = json_data.get("pii_draft_id")
         pii_approval_token = json_data.get("pii_approval_token")
+
+        if isinstance(model_id, str):
+            model_id, reasoning, invalid_reasoning = _canonicalize_model_and_reasoning(json_data)
+            if invalid_reasoning:
+                return log_and_return_error(
+                    "Invalid reasoning.effort.",
+                    code="INVALID_REASONING",
+                    extra={
+                        "modelId": model_id,
+                        "supportedEfforts": sorted(GPT_5_4_REASONING_EFFORTS),
+                    },
+                    status=400,
+                )
 
         # Parse skipPiiRedaction parameter (frontend-controlled PII redaction toggle)
         # Supports both boolean (skip all) or object format { text?: bool, pdf?: bool, image?: bool }
@@ -3997,6 +4057,7 @@ def create_app():
             context = d.get("context")
             pii_parameters = d.get("pii_parameters") or {}
             provider = d.get("provider")
+            reasoning = d.get("reasoning") if isinstance(d.get("reasoning"), dict) else None
             used_pii_draft = True
             if isinstance(context, str) and len(context) > MAX_CONTEXT_LENGTH:
                 return log_and_return_error(
@@ -4217,6 +4278,7 @@ def create_app():
                         attachment_ids if isinstance(attachment_ids, list) else None,
                         urls,
                         request_id,
+                        reasoning=reasoning,
                     ):
                         cancel_requested, last_cancel_check_at = _prompt_job_cancel_requested(job_id, last_cancel_check_at)
                         if cancel_requested:
@@ -7668,8 +7730,23 @@ def create_app():
         messages = json_data.get("messages")
         stream = bool(json_data.get("stream", False))
         max_tokens = json_data.get("max_tokens")
+        reasoning_in = _get_any(json_data, "reasoning")
 
-        if not isinstance(model_id, str) or model_id not in models:
+        if not isinstance(model_id, str):
+            return None, _openai_error("Invalid model", "invalid_model", 400)
+        model_id = normalize_model_id(model_id)
+        normalized_reasoning, invalid_reasoning = normalize_reasoning_for_request(
+            json_data.get("model"),
+            reasoning_in,
+        )
+        if invalid_reasoning:
+            return None, _openai_error(
+                "Invalid reasoning.effort",
+                "invalid_params",
+                400,
+                {"supportedEfforts": sorted(GPT_5_4_REASONING_EFFORTS)},
+            )
+        if model_id not in models:
             return None, _openai_error("Invalid model", "invalid_model", 400)
         if not isinstance(messages, list) or not messages:
             return None, _openai_error("messages is required", "invalid_params", 400)
@@ -7723,6 +7800,7 @@ def create_app():
         images = _extract_images_from_messages(norm_msgs)
         internal_payload = {
             "model_id": model_id,
+            "reasoning": normalized_reasoning,
             "tools": tools_in,
             "urls": urls_in,
             "images": images,
@@ -7749,6 +7827,7 @@ def create_app():
                 "skip_pii_image": skip_pii_image,
                 "no_pii_redaction": no_pii_redaction,
                 "pii_entities_list": pii_entities_list,
+                "reasoning": normalized_reasoning,
                 "internal_payload": internal_payload,
                 "tokens_est": tokens_est,
             },
@@ -8473,6 +8552,7 @@ def create_app():
                     attachment_ids if isinstance(attachment_ids, list) else None,
                     urls,
                     request_id,
+                    reasoning=normalized.get("reasoning"),
                 ):
                     chunk_text = " ".join(words)
                     if not chunk_text:
@@ -8612,6 +8692,7 @@ def create_app():
             attachment_ids if isinstance(attachment_ids, list) else None,
             urls,
             request_id,
+            reasoning=normalized.get("reasoning"),
         ):
             chunk_text = " ".join(words)
             if chunk_text:
@@ -8732,6 +8813,7 @@ def create_app():
         preview = {
             "provider": built.get("provider"),
             "modelId": model_id,
+            "reasoning": normalized.get("reasoning"),
             "cleanPrompt": built.get("clean_prompt", user_text),
             "contentForModel": built.get("content_for_model", user_text),
             "normalizedTools": built.get("normalized_tools"),
@@ -8842,6 +8924,7 @@ def create_app():
         preview = {
             "provider": built.get("provider"),
             "modelId": model_id,
+            "reasoning": normalized.get("reasoning"),
             "cleanPrompt": built.get("clean_prompt", user_text),
             "contentForModel": built.get("content_for_model", user_text),
             "normalizedTools": built.get("normalized_tools"),
@@ -9031,6 +9114,7 @@ def create_app():
                     attachment_ids if isinstance(attachment_ids, list) else None,
                     urls,
                     request_id,
+                    reasoning=normalized.get("reasoning"),
                 ):
                     chunk_text = " ".join(words).strip()
                     if not chunk_text:

@@ -40,13 +40,14 @@ This README reflects those caveats instead of describing aspirational behavior.
 `models.py` is the source of truth. The current server catalog is:
 
 - `gpt-5.4`
-- `gpt-5.4-pro`
 - `grok-4-1-fast-reasoning`
 - `claude-sonnet-4-6`
 - `claude-opus-4-6`
 - `gemini-3.1-pro-preview`
 
-All six are configured as web-search-capable in the current catalog.
+All five are configured as web-search-capable in the current catalog.
+Legacy requests using `gpt-5.4-pro` are still accepted and normalized to `gpt-5.4`
+with `reasoning.effort = "high"`.
 
 ## Main routes
 

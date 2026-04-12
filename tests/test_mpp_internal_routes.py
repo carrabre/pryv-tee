@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import hashlib
 import hmac
 import json
@@ -301,7 +303,16 @@ def test_internal_mpp_chat_accepts_regular_v1_option_surface(client, monkeypatch
         lambda text, io_type, model_id: 0.000002 if io_type == "output" else 0.000001,
     )
 
-    def fake_stream_ai_response(content_for_model, model_id, context2, normalized_tools, attachment_ids, urls, request_id):
+    def fake_stream_ai_response(
+        content_for_model,
+        model_id,
+        context2,
+        normalized_tools,
+        attachment_ids,
+        urls,
+        request_id,
+        reasoning=None,
+    ):
         captured["content_for_model"] = content_for_model
         captured["model_id"] = model_id
         captured["context"] = context2
@@ -309,6 +320,7 @@ def test_internal_mpp_chat_accepts_regular_v1_option_surface(client, monkeypatch
         captured["attachment_ids"] = attachment_ids
         captured["urls"] = urls
         captured["request_id"] = request_id
+        captured["reasoning"] = reasoning
         return iter([["done"]])
 
     monkeypatch.setattr(
@@ -385,8 +397,18 @@ def test_internal_mpp_chat_applies_text_redaction_when_enabled(client, monkeypat
             "pii_parameters": {"<EMAIL_ADDRESS_1>": "test@example.com"},
         }
 
-    def fake_stream_ai_response(content_for_model, model_id, context2, normalized_tools, attachment_ids, urls, request_id):
+    def fake_stream_ai_response(
+        content_for_model,
+        model_id,
+        context2,
+        normalized_tools,
+        attachment_ids,
+        urls,
+        request_id,
+        reasoning=None,
+    ):
         captured["content_for_model"] = content_for_model
+        captured["reasoning"] = reasoning
         return iter([["done"]])
 
     monkeypatch.setattr(app_module, "anonymize_prompt", fake_anonymize_prompt)
@@ -437,8 +459,18 @@ def test_internal_mpp_chat_skips_text_redaction_when_disabled(client, monkeypatc
         calls.append((prompt, entities))
         raise AssertionError("text redaction should be skipped")
 
-    def fake_stream_ai_response(content_for_model, model_id, context2, normalized_tools, attachment_ids, urls, request_id):
+    def fake_stream_ai_response(
+        content_for_model,
+        model_id,
+        context2,
+        normalized_tools,
+        attachment_ids,
+        urls,
+        request_id,
+        reasoning=None,
+    ):
         captured["content_for_model"] = content_for_model
+        captured["reasoning"] = reasoning
         return iter([["done"]])
 
     monkeypatch.setattr(app_module, "anonymize_prompt", fake_anonymize_prompt)

@@ -1,5 +1,7 @@
+from __future__ import annotations
+
 import os
-from typing import Literal, TypedDict
+from typing import Literal, TypedDict, cast
 
 # Make environment variables optional for testing and to avoid import-time crashes
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
@@ -9,7 +11,6 @@ GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY")
 
 ModelId = Literal[
     "gpt-5.4",
-    "gpt-5.4-pro",
     "grok-4-1-fast-reasoning",
     # Anthropic identifiers
     "claude-sonnet-4-6",
@@ -19,6 +20,11 @@ ModelId = Literal[
 ]
 
 Provider = Literal["openai", "xai", "anthropic", "google"]
+Gpt54ReasoningEffort = Literal["none", "low", "medium", "high", "xhigh"]
+
+
+class ReasoningConfig(TypedDict):
+    effort: Gpt54ReasoningEffort
 
 
 class Model(TypedDict):
@@ -45,17 +51,6 @@ models: dict[ModelId, Model] = {
         "api_key": OPENAI_API_KEY,
         "input_price": 2.5,
         "output_price": 15,
-        "supports_web_search": True,
-    },
-    "gpt-5.4-pro": {
-        "id": "gpt-5.4-pro",
-        "name": "GPT 5.4 Pro",
-        "description": "OpenAI's GPT 5.4 Pro model",
-        "provider": "openai",
-        "base_url": None,
-        "api_key": OPENAI_API_KEY,
-        "input_price": 30,
-        "output_price": 180,
         "supports_web_search": True,
     },
     "grok-4-1-fast-reasoning": {
@@ -109,3 +104,36 @@ models: dict[ModelId, Model] = {
         "supports_web_search": True,
     },
 }
+
+GPT_5_4_MODEL_ID = "gpt-5.4"
+LEGACY_GPT_5_4_PRO_MODEL_ID = "gpt-5.4-pro"
+GPT_5_4_REASONING_EFFORTS = {"none", "low", "medium", "high", "xhigh"}
+
+
+def normalize_model_id(model_id: str) -> str:
+    if model_id == LEGACY_GPT_5_4_PRO_MODEL_ID:
+        return GPT_5_4_MODEL_ID
+    return model_id
+
+
+def is_supported_model_id(model_id: str) -> bool:
+    return normalize_model_id(model_id) in models
+
+
+def normalize_reasoning_for_request(
+    model_id: str,
+    reasoning: object | None,
+) -> tuple[ReasoningConfig | None, bool]:
+    normalized_model_id = normalize_model_id(model_id)
+    if model_id == LEGACY_GPT_5_4_PRO_MODEL_ID:
+        return {"effort": "high"}, False
+    if normalized_model_id != GPT_5_4_MODEL_ID:
+        return None, False
+    if reasoning is None:
+        return None, False
+    if not isinstance(reasoning, dict):
+        return None, True
+    effort = reasoning.get("effort")
+    if not isinstance(effort, str) or effort not in GPT_5_4_REASONING_EFFORTS:
+        return None, True
+    return {"effort": cast(Gpt54ReasoningEffort, effort)}, False

@@ -223,7 +223,8 @@ Your implementation also supports web search for:
 
 ### OpenAI
 - Uses Responses API tools parameter
-- Enabled for `gpt-5.4` and `gpt-5.4-pro`
+- Enabled for `gpt-5.4`
+- Optional GPT-5.4 `reasoning.effort` values: `none`, `low`, `medium`, `high`, `xhigh`
 
 ## Testing
 
