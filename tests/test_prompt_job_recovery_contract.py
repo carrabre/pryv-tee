@@ -607,6 +607,153 @@ def test_prompt_multipart_auth_accepts_payload_fallback_fields(client, monkeypat
     assert response.mimetype == "application/x-ndjson"
 
 
+def test_prompt_multipart_video_upload_appends_summary_to_context(client, monkeypatch):
+    saved_messages = []
+    seen_contexts = []
+    wallet_address = "0x817312E75736A5301e44BbD1A5d5377729890a18"
+    user_record = {
+        "tier": "basic",
+        "period_begin_time": app_module.now(),
+        "usd_spent_in_period": 0.0,
+    }
+
+    monkeypatch.setattr(app_module, "get_user", lambda user_id: (user_record, "user-file"))
+    monkeypatch.setattr(app_module, "get_chat", lambda user_id, chat_id: ({"messages": []}, "chat-file"))
+    monkeypatch.setattr(
+        app_module,
+        "save_chat",
+        lambda chat, user_id, chat_id, old_chat_file_id: saved_messages.extend(chat.get("messages", [])) or "chat-file",
+    )
+    monkeypatch.setattr(
+        app_module,
+        "check_user_has_active_subscription",
+        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+    )
+    monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
+    monkeypatch.setattr(app_module, "_ensure_prompt_executors", lambda: None)
+    monkeypatch.setattr(app_module, "PROMPT_FETCH_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(
+        app_module,
+        "verify_wallet_auth_message",
+        lambda wallet_address, message, signature, expected_action: type(
+            "VerifyResult",
+            (),
+            {"ok": True, "code": None},
+        )(),
+    )
+    monkeypatch.setattr(app_module, "_get_upload_size", lambda _video_upload: 1024)
+    monkeypatch.setattr(app_module, "_run_ffprobe_json", lambda _video_path: {"format": {"duration": "1.0"}})
+    monkeypatch.setattr(app_module, "_extract_frame_data_url", lambda **kwargs: "data:image/jpeg;base64,ZmFrZQ==")
+    monkeypatch.setattr(app_module, "get_ai_response", lambda **kwargs: "video summary from test")
+
+    def _stream_ai_response(*args, **kwargs):
+        seen_contexts.append(args[2] if len(args) > 2 else kwargs.get("context"))
+        return iter([["VIDEO_OK"]])
+
+    monkeypatch.setattr(app_module, "stream_ai_response", _stream_ai_response)
+
+    model_id = next(iter(app_module.models.keys()))
+    response = client.post(
+        "/prompt",
+        data={
+            "payload": json.dumps(
+                {
+                    "userId": wallet_address,
+                    "chatId": "chat-1234567890",
+                    "modelId": model_id,
+                    "skipPiiRedaction": {"image": True},
+                    "message": {
+                        "id": "msg-1234567890",
+                        "content": "tell me what happens",
+                        "role": "user",
+                        "createdAt": app_module.now(),
+                    },
+                }
+            ),
+            "file": (io.BytesIO(b"fake-video"), "clip.mp4", "video/mp4"),
+        },
+        content_type="multipart/form-data",
+        headers={
+            "x-wallet-address": wallet_address,
+            "x-pryv-tee-auth-message": "Pryv TEE | action=prompt | nonce=test | ts=2026-04-11T00:00:00.000Z",
+            "x-pryv-tee-auth-signature": "0xtest",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.mimetype == "application/x-ndjson"
+    frames = [json.loads(line) for line in response.get_data(as_text=True).splitlines() if line.strip()]
+    assert any("complete" in frame for frame in frames)
+    assert saved_messages[0]["content"] == "tell me what happens"
+    assert seen_contexts
+    assert seen_contexts[0].startswith("Video summary (10 frames over 1.0s):\n")
+    assert "video summary from test" in seen_contexts[0]
+
+
+def test_prompt_multipart_video_rejects_oversize_upload(client, monkeypatch):
+    wallet_address = "0x817312E75736A5301e44BbD1A5d5377729890a18"
+    user_record = {
+        "tier": "basic",
+        "period_begin_time": app_module.now(),
+        "usd_spent_in_period": 0.0,
+    }
+
+    monkeypatch.setenv("VIDEO_MAX_MB", "1")
+    monkeypatch.setattr(app_module, "get_user", lambda user_id: (user_record, "user-file"))
+    monkeypatch.setattr(app_module, "get_chat", lambda user_id, chat_id: ({"messages": []}, "chat-file"))
+    monkeypatch.setattr(app_module, "save_chat", lambda chat, user_id, chat_id, old_chat_file_id: "chat-file")
+    monkeypatch.setattr(
+        app_module,
+        "check_user_has_active_subscription",
+        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+    )
+    monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
+    monkeypatch.setattr(app_module, "_ensure_prompt_executors", lambda: None)
+    monkeypatch.setattr(app_module, "PROMPT_FETCH_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(
+        app_module,
+        "verify_wallet_auth_message",
+        lambda wallet_address, message, signature, expected_action: type(
+            "VerifyResult",
+            (),
+            {"ok": True, "code": None},
+        )(),
+    )
+    monkeypatch.setattr(app_module, "_get_upload_size", lambda _video_upload: 2 * 1024 * 1024)
+
+    model_id = next(iter(app_module.models.keys()))
+    response = client.post(
+        "/prompt",
+        data={
+            "payload": json.dumps(
+                {
+                    "userId": wallet_address,
+                    "chatId": "chat-oversize-1234567890",
+                    "modelId": model_id,
+                    "skipPiiRedaction": {"image": True},
+                    "message": {
+                        "id": "msg-oversize-1234567890",
+                        "content": "tell me what happens",
+                        "role": "user",
+                        "createdAt": app_module.now(),
+                    },
+                }
+            ),
+            "file": (io.BytesIO(b"fake-video"), "clip.mp4", "video/mp4"),
+        },
+        content_type="multipart/form-data",
+        headers={
+            "x-wallet-address": wallet_address,
+            "x-pryv-tee-auth-message": "Pryv TEE | action=prompt | nonce=test | ts=2026-04-11T00:00:00.000Z",
+            "x-pryv-tee-auth-signature": "0xtest",
+        },
+    )
+
+    assert response.status_code == 413
+    assert response.get_json()["code"] == "VIDEO_TOO_LARGE"
+    assert response.get_json()["details"]["maxMb"] == 1
+
+
 def test_prompt_multipart_auth_requires_wallet_fields(client, monkeypatch):
     model_id = next(iter(app_module.models.keys()))
     response = client.post(
