@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 """
 Custom PII Recognizers for Aggressive Detection
 Provides pattern-based and context-aware recognizers to catch PII that NLP models miss.

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from typing import Iterable, Literal, Optional
 import json
 import os
@@ -7,7 +9,7 @@ import tiktoken
 from openai.types.chat import ChatCompletionMessageParam
 from presidio_analyzer import AnalyzerEngine
 
-from models import XAI_API_KEY, ModelId, models
+from models import XAI_API_KEY, ModelId, ReasoningConfig, models
 from secure_openai_client import SecureHTTPXClient, create_secure_openai_client, resolve_proxy_url_from_env
 from secure_anthropic_client import create_secure_anthropic_client
 from utils import (
@@ -471,6 +473,7 @@ def stream_ai_response(
     attachments: list[str] | None = None,
     urls: list[str] | None = None,
     request_id: str | None = None,
+    reasoning: ReasoningConfig | None = None,
     owner_user_id: str | None = None,
 ):
     model = models[model_id]
@@ -747,6 +750,8 @@ def stream_ai_response(
                 stream_kwargs["tools"] = tools
         except Exception:
             pass
+        if model_id == "gpt-5.4" and reasoning:
+            stream_kwargs["reasoning"] = reasoning
 
         # Attach files when provided (OpenAI only)
         try:
@@ -1554,6 +1559,7 @@ def get_ai_response(
     model_id: ModelId,
     messages: Iterable[ChatCompletionMessageParam],
     tools: list[dict] | None = None,
+    reasoning: ReasoningConfig | None = None,
 ):
     model = models[model_id]
     response_text = ""
@@ -1641,6 +1647,8 @@ def get_ai_response(
                 create_kwargs["tools"] = tools
         except Exception:
             pass
+        if model_id == "gpt-5.4" and reasoning:
+            create_kwargs["reasoning"] = reasoning
 
         response = ai.responses.create(**create_kwargs)
         # SDK helper to extract concatenated text

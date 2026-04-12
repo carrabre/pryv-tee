@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 """
 Secure OpenAI client implementation that uses secure HTTP transport
 based on network-hardening-playbook.md recommendations
@@ -168,5 +170,4 @@ def create_secure_openai_client(api_key: str, base_url: str = None):
 
     if base_url:
         client_kwargs["base_url"] = base_url
-
     return OpenAI(**client_kwargs)

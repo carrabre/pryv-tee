@@ -12,11 +12,24 @@ The public developer API is separate from the app subscription flow. It is API-k
 These return an OpenAI-style model list/detail. Current models come from `models.py`:
 
 - `gpt-5.4`
-- `gpt-5.4-pro`
 - `grok-4-1-fast-reasoning`
 - `claude-sonnet-4-6`
 - `claude-opus-4-6`
 - `gemini-3.1-pro-preview`
+
+For OpenAI requests, GPT-5.4 also accepts an optional top-level `reasoning` object:
+
+```json
+{
+  "reasoning": {
+    "effort": "none"
+  }
+}
+```
+
+Supported GPT-5.4 efforts are `none`, `low`, `medium`, `high`, and `xhigh`.
+Legacy callers can still send `model: "gpt-5.4-pro"`, which the server normalizes to
+`model: "gpt-5.4"` plus `reasoning: { "effort": "high" }`.
 
 ### Inference
 
@@ -114,6 +127,7 @@ It also supports repo-specific extensions:
 - `tools`
 - `urls`
 - `pdfs`
+- `reasoning`
 - `piiEntities`
 - `skipPiiRedaction`
 - `noPiiRedaction`

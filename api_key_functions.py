@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import hashlib
 import os
 import secrets
@@ -49,5 +51,3 @@ def verify_api_key_bcrypt(key: str, key_bcrypt_hash: str) -> bool:
     if not isinstance(key_bcrypt_hash, str) or not key_bcrypt_hash:
         return False
     return bcrypt.checkpw(key.encode("utf-8"), key_bcrypt_hash.encode("utf-8"))
-
-
