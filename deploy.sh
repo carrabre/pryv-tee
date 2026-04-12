@@ -89,18 +89,31 @@ validate_aws_session() {
   aws sts get-caller-identity --output json >/dev/null 2>&1 || die "AWS CLI is not authenticated. Run aws sso login or export credentials before deploying."
 }
 
+ensure_generated_deploy_secrets() {
+  if [[ -z "${MPP_SECRET_KEY:-}" ]]; then
+    MPP_SECRET_KEY="$(openssl rand -hex 32)"
+    export MPP_SECRET_KEY
+    log "Generated MPP_SECRET_KEY for this deploy because it was not provided."
+  fi
+
+  if [[ -z "${MPP_INTERNAL_SHARED_SECRET:-}" ]]; then
+    MPP_INTERNAL_SHARED_SECRET="$(openssl rand -hex 32)"
+    export MPP_INTERNAL_SHARED_SECRET
+    log "Generated MPP_INTERNAL_SHARED_SECRET for this deploy because it was not provided."
+  fi
+}
+
 overlay_env_from_local_dotenv() {
   local secret_json_path=$1
   local dotenv_path="${REPO_ROOT}/.env"
-
-  [[ -f "$dotenv_path" ]] || return 0
-
-  log "Overlaying managed secret-bundle env vars from local .env"
   (
-    set -a
-    # shellcheck disable=SC1090
-    source "$dotenv_path"
-    set +a
+    if [[ -f "$dotenv_path" ]]; then
+      log "Overlaying managed secret-bundle env vars from local .env"
+      set -a
+      # shellcheck disable=SC1090
+      source "$dotenv_path"
+      set +a
+    fi
     PRYV_REPO_ROOT="$REPO_ROOT" PRYV_DOTENV_PATH="$dotenv_path" python3 - "$secret_json_path" <<'PY'
 import json
 import os
@@ -143,13 +156,17 @@ managed_keys.update(
 
 dotenv_keys = []
 assignment_pattern = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=")
-with open(dotenv_path, "r", encoding="utf-8") as fh:
-    for line in fh:
-        match = assignment_pattern.match(line.strip())
-        if match:
-            dotenv_keys.append(match.group(1))
+if os.path.exists(dotenv_path):
+    with open(dotenv_path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            match = assignment_pattern.match(line.strip())
+            if match:
+                dotenv_keys.append(match.group(1))
 
-for key in dotenv_keys:
+overlay_keys = set(dotenv_keys)
+overlay_keys.update(MPP_ENCLAVE_ENV_VARS)
+
+for key in overlay_keys:
     if key not in managed_keys:
         continue
     value = os.environ.get(key)
@@ -389,6 +406,7 @@ run_live_health_check() {
 
 main() {
   validate_inputs
+  ensure_generated_deploy_secrets
   prepare_ssh_args
   resolve_ec2_host
   SSH_TARGET="${SSH_USER}@${EC2_HOST}"
