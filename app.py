@@ -435,6 +435,41 @@ def _prompt_job_queue_put_nowait(q: "queue.Queue[bytes] | None", line: str | byt
         return
 
 
+def _get_prompt_stream_keepalive_interval_ms() -> int:
+    try:
+        return max(0, int(os.environ.get("PROMPT_STREAM_KEEPALIVE_INTERVAL_MS", "5000")))
+    except Exception:
+        return 5000
+
+
+def _get_prompt_stream_still_working_after_ms() -> int:
+    try:
+        return max(0, int(os.environ.get("PROMPT_STREAM_STILL_WORKING_AFTER_MS", "10000")))
+    except Exception:
+        return 10000
+
+
+def _prompt_stream_poll_timeout_s(
+    keepalive_interval_ms: int,
+    still_working_after_ms: int,
+) -> float:
+    poll_ms = 500
+    if keepalive_interval_ms > 0:
+        poll_ms = min(poll_ms, max(10, keepalive_interval_ms // 4))
+    if still_working_after_ms > 0:
+        poll_ms = min(poll_ms, max(10, still_working_after_ms // 4))
+    return max(0.01, poll_ms / 1000.0)
+
+
+def _parse_prompt_stream_line(line: str | bytes) -> dict | None:
+    try:
+        raw = line.decode("utf-8", errors="ignore") if isinstance(line, bytes) else line
+        payload = json.loads(raw.strip())
+    except Exception:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
 def _prompt_job_cancel_requested(job_id: str, last_checked_at: int | None = None) -> tuple[bool, int | None]:
     """
     Check whether a prompt job has been canceled by the user.
@@ -4729,7 +4764,7 @@ def create_app():
 
         def ndjson_consumer():
             # First line: always emitted immediately for clients that can keep the stream alive.
-            yield (
+            initial_line = (
                 json.dumps(
                     {
                         "jobId": job_id,
@@ -4740,17 +4775,85 @@ def create_app():
                 )
                 + "\n"
             ).encode("utf-8")
+            keepalive_interval_ms = _get_prompt_stream_keepalive_interval_ms()
+            still_working_after_ms = _get_prompt_stream_still_working_after_ms()
+            poll_timeout_s = _prompt_stream_poll_timeout_s(
+                keepalive_interval_ms,
+                still_working_after_ms,
+            )
+            stream_started_mono = time.monotonic()
+            last_emit_mono = stream_started_mono
+            still_working_sent = False
+            saw_word_tokens = False
+            terminal_payload_sent = False
+            yield initial_line
             try:
                 while True:
+                    if terminal_payload_sent:
+                        break
                     if done_evt.is_set() and (q is None or q.empty()):
                         break
                     if q is None:
                         time.sleep(0.05)
                         continue
                     try:
-                        line = q.get(timeout=0.5)
+                        line = q.get(timeout=poll_timeout_s)
                     except queue.Empty:
+                        now_mono = time.monotonic()
+                        elapsed_ms = int((now_mono - stream_started_mono) * 1000)
+                        idle_ms = int((now_mono - last_emit_mono) * 1000)
+                        if (
+                            not saw_word_tokens
+                            and not still_working_sent
+                            and still_working_after_ms > 0
+                            and elapsed_ms >= still_working_after_ms
+                        ):
+                            still_working_sent = True
+                            last_emit_mono = now_mono
+                            status_payload = {
+                                "status": "stillWorking",
+                                "ttftMs": elapsed_ms,
+                                "requestId": request_id,
+                                "jobId": job_id,
+                                "assistantMessageId": assistant_message_id,
+                            }
+                            try:
+                                dbg(
+                                    "prompt_stream_still_working",
+                                    {
+                                        "request_id": request_id,
+                                        "job_id": job_id,
+                                        "assistant_message_id": assistant_message_id,
+                                        "ttft_ms": elapsed_ms,
+                                    },
+                                )
+                            except Exception:
+                                pass
+                            yield (json.dumps(status_payload) + "\n").encode("utf-8")
+                            continue
+                        if keepalive_interval_ms > 0 and idle_ms >= keepalive_interval_ms:
+                            last_emit_mono = now_mono
+                            try:
+                                dbg(
+                                    "prompt_stream_keepalive",
+                                    {
+                                        "request_id": request_id,
+                                        "job_id": job_id,
+                                        "before_first_token": not saw_word_tokens,
+                                        "idle_ms": idle_ms,
+                                    },
+                                )
+                            except Exception:
+                                pass
+                            yield b"\n"
                         continue
+                    payload = _parse_prompt_stream_line(line)
+                    if isinstance(payload, dict):
+                        if "w" in payload:
+                            saw_word_tokens = True
+                        if payload.get("complete") is True or "error" in payload or payload.get("canceled") is True:
+                            terminal_payload_sent = True
+                    last_emit_mono = time.monotonic()
                     if isinstance(line, str):
                         line = line.encode("utf-8")
                     yield line

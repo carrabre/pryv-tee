@@ -252,6 +252,161 @@ def test_prompt_stream_failure_returns_structured_job_error_without_chat_fallbac
     assert [message["content"] for message in chat_record["messages"]] == ["hello from test"]
 
 
+def test_prompt_stream_emits_still_working_before_first_token(client, monkeypatch):
+    saved_jobs = {}
+    chat_record = {"messages": []}
+    user_record = {
+        "tier": "basic",
+        "period_begin_time": app_module.now(),
+        "usd_spent_in_period": 0.0,
+    }
+    executor = ThreadPoolExecutor(max_workers=1)
+
+    monkeypatch.setenv("PROMPT_STREAM_KEEPALIVE_INTERVAL_MS", "20")
+    monkeypatch.setenv("PROMPT_STREAM_STILL_WORKING_AFTER_MS", "40")
+    monkeypatch.setattr(
+        app_module,
+        "_require_user_auth",
+        lambda expected_user_id, expected_action=None, parsed_body=None: (expected_user_id, None),
+    )
+    monkeypatch.setattr(app_module, "get_user", lambda user_id: (user_record, "user-file"))
+    monkeypatch.setattr(app_module, "get_chat", lambda user_id, chat_id: (chat_record, "chat-file"))
+    monkeypatch.setattr(app_module, "save_chat", lambda *args, **kwargs: "chat-file")
+    monkeypatch.setattr(
+        app_module,
+        "check_user_has_active_subscription",
+        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+    )
+    monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
+
+    def _save_prompt_job(job, *, job_id, user_id, chat_id, request_id=None, old_file_id=None):
+        saved_jobs[job_id] = json.loads(json.dumps(job))
+        return "job-file"
+
+    def _stream_ai_response(*_args, **_kwargs):
+        time.sleep(0.07)
+        yield ["Delayed"]
+
+    monkeypatch.setattr(app_module, "save_prompt_job", _save_prompt_job)
+    monkeypatch.setattr(app_module, "_ensure_prompt_executors", lambda: None)
+    monkeypatch.setattr(app_module, "PROMPT_FETCH_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "PROMPT_JOB_EXECUTOR", executor)
+    monkeypatch.setattr(app_module, "PROMPT_POST_EXECUTOR", _NoopExecutor())
+    monkeypatch.setattr(app_module, "_PROMPT_JOBS", {})
+    monkeypatch.setattr(app_module, "_PROMPT_JOBS_BY_REQUEST_ID", {})
+    monkeypatch.setattr(app_module, "stream_ai_response", _stream_ai_response)
+
+    model_id = next(iter(app_module.models.keys()))
+
+    try:
+        response = client.post(
+            "/prompt",
+            json={
+                "userId": "user-1234567890",
+                "chatId": "chat-1234567890",
+                "modelId": model_id,
+                "message": {
+                    "id": "msg-1234567890",
+                    "content": "hello from keepalive test",
+                    "role": "user",
+                    "createdAt": app_module.now(),
+                },
+            },
+            headers={"X-Request-Id": "req-still-working"},
+            buffered=False,
+        )
+
+        assert response.status_code == 200
+        raw = b"".join(response.response).decode("utf-8")
+    finally:
+        executor.shutdown(wait=True)
+
+    assert "\n\n" in raw
+    frames = [json.loads(line) for line in raw.splitlines() if line.strip()]
+    assert frames[0]["requestId"] == "req-still-working"
+    assert frames[0]["jobId"]
+    assert frames[1]["status"] == "stillWorking"
+    assert frames[1]["ttftMs"] >= 40
+    assert frames[1]["requestId"] == "req-still-working"
+    assert frames[1]["jobId"] == frames[0]["jobId"]
+    assert frames[1]["assistantMessageId"] == frames[0]["assistantMessageId"]
+    assert frames[2]["w"] == ["Delayed"]
+    assert frames[3]["complete"] is True
+
+
+def test_prompt_stream_emits_keepalive_during_midstream_idle_gap(client, monkeypatch):
+    chat_record = {"messages": []}
+    user_record = {
+        "tier": "basic",
+        "period_begin_time": app_module.now(),
+        "usd_spent_in_period": 0.0,
+    }
+    executor = ThreadPoolExecutor(max_workers=1)
+
+    monkeypatch.setenv("PROMPT_STREAM_KEEPALIVE_INTERVAL_MS", "20")
+    monkeypatch.setenv("PROMPT_STREAM_STILL_WORKING_AFTER_MS", "200")
+    monkeypatch.setattr(
+        app_module,
+        "_require_user_auth",
+        lambda expected_user_id, expected_action=None, parsed_body=None: (expected_user_id, None),
+    )
+    monkeypatch.setattr(app_module, "get_user", lambda user_id: (user_record, "user-file"))
+    monkeypatch.setattr(app_module, "get_chat", lambda user_id, chat_id: (chat_record, "chat-file"))
+    monkeypatch.setattr(app_module, "save_chat", lambda *args, **kwargs: "chat-file")
+    monkeypatch.setattr(
+        app_module,
+        "check_user_has_active_subscription",
+        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+    )
+    monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
+    monkeypatch.setattr(app_module, "save_prompt_job", lambda *args, **kwargs: "job-file")
+
+    def _stream_ai_response(*_args, **_kwargs):
+        yield ["First"]
+        time.sleep(0.07)
+        yield ["Second"]
+
+    monkeypatch.setattr(app_module, "_ensure_prompt_executors", lambda: None)
+    monkeypatch.setattr(app_module, "PROMPT_FETCH_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "PROMPT_JOB_EXECUTOR", executor)
+    monkeypatch.setattr(app_module, "PROMPT_POST_EXECUTOR", _NoopExecutor())
+    monkeypatch.setattr(app_module, "_PROMPT_JOBS", {})
+    monkeypatch.setattr(app_module, "_PROMPT_JOBS_BY_REQUEST_ID", {})
+    monkeypatch.setattr(app_module, "stream_ai_response", _stream_ai_response)
+
+    model_id = next(iter(app_module.models.keys()))
+
+    try:
+        response = client.post(
+            "/prompt",
+            json={
+                "userId": "user-1234567890",
+                "chatId": "chat-1234567890",
+                "modelId": model_id,
+                "message": {
+                    "id": "msg-1234567890",
+                    "content": "hello from midstream keepalive test",
+                    "role": "user",
+                    "createdAt": app_module.now(),
+                },
+            },
+            headers={"X-Request-Id": "req-midstream-keepalive"},
+            buffered=False,
+        )
+
+        assert response.status_code == 200
+        raw = b"".join(response.response).decode("utf-8")
+    finally:
+        executor.shutdown(wait=True)
+
+    assert "\n\n" in raw
+    frames = [json.loads(line) for line in raw.splitlines() if line.strip()]
+    assert frames[0]["requestId"] == "req-midstream-keepalive"
+    assert frames[1]["w"] == ["First"]
+    assert frames[2]["w"] == ["Second"]
+    assert frames[3]["complete"] is True
+
+
 def test_prompt_disconnect_after_acceptance_keeps_job_recoverable(client, monkeypatch):
     saved_jobs_by_id = {}
     saved_jobs_by_request_id = {}
