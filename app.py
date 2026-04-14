@@ -418,6 +418,8 @@ _PROMPT_JOBS: dict[str, dict] = {}
 _PROMPT_JOBS_BY_REQUEST_ID: dict[str, str] = {}
 _PROMPT_JOB_QUEUE_MAXSIZE = int(os.environ.get("PROMPT_JOB_QUEUE_MAXSIZE", "1024"))
 PROMPT_JOB_CANCEL_POLL_MS = int(os.environ.get("PROMPT_JOB_CANCEL_POLL_MS", "2000"))
+DEFAULT_PROMPT_JOB_MAX_RUNTIME_MS = 7 * 60 * 1000
+DEFAULT_PROMPT_JOB_PERSIST_SLACK_MS = 15000
 
 
 def _prompt_job_queue_put_nowait(q: "queue.Queue[bytes] | None", line: str | bytes) -> None:
@@ -447,6 +449,36 @@ def _get_prompt_stream_still_working_after_ms() -> int:
         return max(0, int(os.environ.get("PROMPT_STREAM_STILL_WORKING_AFTER_MS", "10000")))
     except Exception:
         return 10000
+
+
+def _get_prompt_job_max_runtime_ms() -> int:
+    try:
+        return max(
+            1,
+            int(
+                os.environ.get(
+                    "PROMPT_JOB_MAX_RUNTIME_MS",
+                    str(DEFAULT_PROMPT_JOB_MAX_RUNTIME_MS),
+                )
+            ),
+        )
+    except Exception:
+        return DEFAULT_PROMPT_JOB_MAX_RUNTIME_MS
+
+
+def _get_prompt_job_persist_slack_ms() -> int:
+    try:
+        return max(
+            0,
+            int(
+                os.environ.get(
+                    "PROMPT_JOB_PERSIST_SLACK_MS",
+                    str(DEFAULT_PROMPT_JOB_PERSIST_SLACK_MS),
+                )
+            ),
+        )
+    except Exception:
+        return DEFAULT_PROMPT_JOB_PERSIST_SLACK_MS
 
 
 def _prompt_stream_poll_timeout_s(
@@ -4249,15 +4281,13 @@ def create_app():
                 # Avoid blocking the stream on network persistence.
                 progress_flush_ms = 0
             last_flush_at = now()
-            job_max_runtime_ms = int(os.environ.get("PROMPT_JOB_MAX_RUNTIME_MS", str(4 * 60 * 1000)))  # 4 minutes
+            job_max_runtime_ms = _get_prompt_job_max_runtime_ms()
             # Use monotonic clock for watchdogs (immune to wall-clock changes).
             job_started_mono = time.monotonic()
             # Slack so we begin failure/persist before the client stops polling.
-            # Example: if MAX=240s and SLACK=15s, we stop upstream at ~225s and use remaining
+            # Example: if MAX=420s and SLACK=15s, we stop upstream at ~405s and use remaining
             # time to persist fallback + update job status.
-            job_persist_slack_ms = int(os.environ.get("PROMPT_JOB_PERSIST_SLACK_MS", "15000"))
-            if job_persist_slack_ms < 0:
-                job_persist_slack_ms = 0
+            job_persist_slack_ms = _get_prompt_job_persist_slack_ms()
             stop_upstream_after_ms = max(0, job_max_runtime_ms - job_persist_slack_ms)
             store_output_preview = os.environ.get("PROMPT_JOB_STORE_OUTPUT_PREVIEW", "0") == "1"
             output_bytes_so_far = 0
@@ -5147,8 +5177,8 @@ def create_app():
                 "updatedAt": updated_at,
                 "server": {
                     "promptJobWorkers": int(PROMPT_JOB_WORKERS),
-                    "promptJobMaxRuntimeMs": int(os.environ.get("PROMPT_JOB_MAX_RUNTIME_MS", str(4 * 60 * 1000))),
-                    "promptJobPersistSlackMs": int(os.environ.get("PROMPT_JOB_PERSIST_SLACK_MS", "15000")),
+                    "promptJobMaxRuntimeMs": _get_prompt_job_max_runtime_ms(),
+                    "promptJobPersistSlackMs": _get_prompt_job_persist_slack_ms(),
                 },
                 "persistence": {
                     "jobRecord": job_record_persistence,
