@@ -12,6 +12,11 @@ import time
 from typing import Iterable
 from urllib.parse import urlparse
 
+DEFAULT_OPENAI_CONNECT_TIMEOUT_S = 10.0
+DEFAULT_OPENAI_READ_TIMEOUT_S = 600.0
+DEFAULT_OPENAI_WRITE_TIMEOUT_S = 120.0
+DEFAULT_OPENAI_POOL_TIMEOUT_S = 60.0
+
 
 def _sanitize_proxy_url(proxy_url: str) -> str:
     try:
@@ -54,6 +59,35 @@ def resolve_proxy_url_from_env() -> tuple[str | None, str | None]:
 
 def _maybe_log_proxy_resolution(proxy_url: str | None, source: str | None) -> None:
     return None
+
+
+def _get_positive_timeout_seconds(env_name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(env_name, str(default)))
+    except Exception:
+        return default
+    return value if value > 0 else default
+
+
+def build_openai_timeout() -> httpx.Timeout:
+    return httpx.Timeout(
+        connect=_get_positive_timeout_seconds(
+            "OPENAI_CONNECT_TIMEOUT_S",
+            DEFAULT_OPENAI_CONNECT_TIMEOUT_S,
+        ),
+        read=_get_positive_timeout_seconds(
+            "OPENAI_READ_TIMEOUT_S",
+            DEFAULT_OPENAI_READ_TIMEOUT_S,
+        ),
+        write=_get_positive_timeout_seconds(
+            "OPENAI_WRITE_TIMEOUT_S",
+            DEFAULT_OPENAI_WRITE_TIMEOUT_S,
+        ),
+        pool=_get_positive_timeout_seconds(
+            "OPENAI_POOL_TIMEOUT_S",
+            DEFAULT_OPENAI_POOL_TIMEOUT_S,
+        ),
+    )
 
 
 class SecureHTTPXClient(httpx.Client):
@@ -160,7 +194,7 @@ def create_secure_openai_client(api_key: str, base_url: str = None):
     """
     # Create secure HTTPX client
     http_client = SecureHTTPXClient(
-        timeout=httpx.Timeout(connect=10.0, read=300.0, write=120.0, pool=60.0),
+        timeout=build_openai_timeout(),
         verify=True,  # Always verify SSL certificates
         follow_redirects=False,  # Don't follow redirects automatically
     )

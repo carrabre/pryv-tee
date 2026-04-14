@@ -71,6 +71,11 @@ def test_prompt_app_max_content_length_allows_100mb_video_limit(client):
     assert client.application.config["MAX_CONTENT_LENGTH"] == 105 * 1024 * 1024
 
 
+def test_prompt_job_runtime_defaults_allow_long_reasoning_budget():
+    assert app_module._get_prompt_job_max_runtime_ms() == 7 * 60 * 1000
+    assert app_module._get_prompt_job_persist_slack_ms() == 15000
+
+
 def test_prompt_respond_async_header_returns_202_and_persists_user_message(client, monkeypatch):
     saved_chat_snapshots = []
     chat_record = {"messages": []}
@@ -402,9 +407,12 @@ def test_prompt_stream_emits_keepalive_during_midstream_idle_gap(client, monkeyp
     assert "\n\n" in raw
     frames = [json.loads(line) for line in raw.splitlines() if line.strip()]
     assert frames[0]["requestId"] == "req-midstream-keepalive"
-    assert frames[1]["w"] == ["First"]
-    assert frames[2]["w"] == ["Second"]
-    assert frames[3]["complete"] is True
+    word_frames = [frame for frame in frames if "w" in frame]
+    assert word_frames == [
+        {"w": ["First"], "assistantMessageId": frames[0]["assistantMessageId"]},
+        {"w": ["Second"], "assistantMessageId": frames[0]["assistantMessageId"]},
+    ]
+    assert any(frame.get("complete") is True for frame in frames)
 
 
 def test_prompt_disconnect_after_acceptance_keeps_job_recoverable(client, monkeypatch):

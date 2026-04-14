@@ -144,7 +144,8 @@ def test_private_pii_preview_rejects_invalid_gpt54_reasoning(client):
     assert data["details"]["supportedEfforts"] == ["high", "low", "medium", "none", "xhigh"]
 
 
-def test_private_prompt_forwards_reasoning_only_for_gpt54(client, monkeypatch):
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh"])
+def test_private_prompt_forwards_reasoning_only_for_gpt54(client, monkeypatch, effort):
     captured = {}
 
     class _ImmediateFuture:
@@ -176,14 +177,14 @@ def test_private_prompt_forwards_reasoning_only_for_gpt54(client, monkeypatch):
 
     response = client.post(
         "/prompt",
-        json=_prompt_payload("gpt-5.4", reasoning={"effort": "medium"}),
+        json=_prompt_payload("gpt-5.4", reasoning={"effort": effort}),
         buffered=True,
     )
 
     assert response.status_code == 200
     response.get_data(as_text=True)
     assert captured["model_id"] == "gpt-5.4"
-    assert captured["reasoning"] == {"effort": "medium"}
+    assert captured["reasoning"] == {"effort": effort}
 
     captured.clear()
     response = client.post(
