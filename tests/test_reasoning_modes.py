@@ -153,6 +153,19 @@ def test_private_pii_preview_rejects_removed_opus46_model(client):
     assert data["details"]["modelId"] == "claude-opus-4-6"
 
 
+def test_private_prompt_rejects_web_search_for_anthropic_models(client):
+    payload = _prompt_payload("claude-opus-4-7")
+    payload["tools"] = ["web_search"]
+
+    response = client.post("/prompt", json=payload)
+
+    assert response.status_code == 400
+    data = response.get_json()
+    assert data["code"] == "UNSUPPORTED_TOOL_FOR_MODEL"
+    assert data["details"]["modelId"] == "claude-opus-4-7"
+    assert data["details"]["tool"] == "web_search"
+
+
 def test_private_prompt_logs_request_acceptance_and_invalid_reasoning(client, monkeypatch):
     logged_events = []
 

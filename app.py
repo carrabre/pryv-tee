@@ -2603,6 +2603,18 @@ def create_app():
                     normalized_tools.append({"type": t.get("type")})
                 elif isinstance(t, str):
                     normalized_tools.append({"type": t})
+        if isinstance(normalized_tools, list) and normalized_tools:
+            requested_web_search = any(
+                isinstance(tool, dict) and tool.get("type") == "web_search"
+                for tool in normalized_tools
+            )
+            if requested_web_search and not models[model_id].get("supports_web_search"):
+                raise _PromptBuildError(
+                    "web_search is not supported for this model",
+                    code="UNSUPPORTED_TOOL_FOR_MODEL",
+                    status=400,
+                    extra={"modelId": model_id, "tool": "web_search"},
+                )
 
         # Debug collection for request-level images (must be defined regardless of branches)
         image_debug = [] if collect_debug_meta else None
@@ -3696,6 +3708,15 @@ def create_app():
                     supported_efforts = extra.get("supportedEfforts")
                     if isinstance(supported_efforts, list) and supported_efforts:
                         log_payload["supported_efforts"] = supported_efforts
+                    validation_reasons = extra.get("reasons")
+                    if isinstance(validation_reasons, list) and validation_reasons:
+                        log_payload["validation_reasons"] = validation_reasons
+                    present_keys = extra.get("presentKeys")
+                    if isinstance(present_keys, list) and present_keys:
+                        log_payload["present_keys"] = present_keys
+                    present_message_keys = extra.get("presentMessageKeys")
+                    if isinstance(present_message_keys, list) and present_message_keys:
+                        log_payload["present_message_keys"] = present_message_keys
                 _mpp_runtime_log(
                     "prompt.request.rejected",
                     log_payload,
