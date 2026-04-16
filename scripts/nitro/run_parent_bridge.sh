@@ -38,19 +38,22 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+echo "[pryv-parent-bridge] ingress 127.0.0.1:${PARENT_PROXY_PORT} -> vsock:${ENCLAVE_CID}:${APP_VSOCK_PORT}" >&2
 socat \
   "TCP-LISTEN:${PARENT_PROXY_PORT},bind=127.0.0.1,reuseaddr,fork" \
-  "VSOCK-CONNECT:${ENCLAVE_CID}:${APP_VSOCK_PORT}" >/dev/null 2>&1 &
+  "VSOCK-CONNECT:${ENCLAVE_CID}:${APP_VSOCK_PORT}" &
 INGRESS_PID=$!
 
+echo "[pryv-parent-bridge] egress vsock:${PARENT_EGRESS_VSOCK_PORT} -> 127.0.0.1:${PARENT_EGRESS_PROXY_PORT}" >&2
 socat \
   "VSOCK-LISTEN:${PARENT_EGRESS_VSOCK_PORT},fork,reuseaddr" \
-  "TCP:127.0.0.1:${PARENT_EGRESS_PROXY_PORT}" >/dev/null 2>&1 &
+  "TCP:127.0.0.1:${PARENT_EGRESS_PROXY_PORT}" &
 EGRESS_PID=$!
 
+echo "[pryv-parent-bridge] credentials vsock:${PARENT_CREDENTIALS_VSOCK_PORT} -> IMDS ${AWS_REGION}" >&2
 AWS_REGION="$AWS_REGION" \
 PARENT_CREDENTIALS_VSOCK_PORT="$PARENT_CREDENTIALS_VSOCK_PORT" \
-python3 /opt/pryv/current/scripts/nitro/parent_credential_server.py >/dev/null 2>&1 &
+python3 /opt/pryv/current/scripts/nitro/parent_credential_server.py &
 CREDENTIALS_PID=$!
 
 wait -n "$INGRESS_PID" "$EGRESS_PID" "$CREDENTIALS_PID"

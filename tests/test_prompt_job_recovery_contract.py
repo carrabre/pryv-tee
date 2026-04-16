@@ -2,9 +2,12 @@ import io
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
+import httpx
 import pytest
 
+import ai_functions
 import app as app_module
 
 
@@ -255,6 +258,612 @@ def test_prompt_stream_failure_returns_structured_job_error_without_chat_fallbac
     assert job_status.get_json()["persistence"]["chatMessage"] == "skipped"
 
     assert [message["content"] for message in chat_record["messages"]] == ["hello from test"]
+
+
+def test_prompt_stream_internal_retry_completes_without_error_frame(client, monkeypatch):
+    saved_jobs = {}
+    saved_jobs_by_request_id = {}
+    chat_record = {"messages": []}
+    user_id = "user-retry-success-1234567890"
+    chat_id = "chat-retry-success-1234567890"
+    user_record = {
+        "tier": "basic",
+        "period_begin_time": app_module.now(),
+        "usd_spent_in_period": 0.0,
+    }
+    logged_events = []
+
+    monkeypatch.setattr(
+        app_module,
+        "_require_user_auth",
+        lambda expected_user_id, expected_action=None, parsed_body=None: (expected_user_id, None),
+    )
+    monkeypatch.setattr(app_module, "get_user", lambda user_id: (user_record, "user-file"))
+    monkeypatch.setattr(app_module, "get_chat", lambda user_id, chat_id: (chat_record, "chat-file"))
+
+    def _save_chat(chat, user_id, chat_id, old_chat_file_id):
+        chat_record["messages"] = list(chat.get("messages", []))
+        return "chat-file"
+
+    def _save_prompt_job(job, *, job_id, user_id, chat_id, request_id=None, old_file_id=None):
+        snapshot = json.loads(json.dumps(job))
+        saved_jobs[job_id] = snapshot
+        if isinstance(request_id, str) and request_id:
+            saved_jobs_by_request_id[request_id] = snapshot
+        return "job-file"
+
+    def _persist_assistant_turn_sync_best_effort(
+        *,
+        user_id,
+        chat_id,
+        assistant_message,
+        clean_prompt,
+        pii_parameters,
+        request_id=None,
+        job_id=None,
+        max_attempts=3,
+        attempt_delay_s=0.5,
+    ):
+        existing_ids = {message.get("id") for message in chat_record["messages"] if isinstance(message, dict)}
+        if assistant_message.get("id") not in existing_ids:
+            chat_record["messages"].append(json.loads(json.dumps(assistant_message)))
+        return (True, None)
+
+    class FakeStream:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def __iter__(self):
+            return iter([SimpleNamespace(type="response.output_text.delta", delta="hello world")])
+
+        def until_done(self):
+            return None
+
+        def get_final_response(self):
+            return SimpleNamespace(
+                id="resp_prompt_retry_ok",
+                status="completed",
+                usage={"input_tokens": 10, "output_tokens": 20, "total_tokens": 30},
+                output=[{"type": "message"}],
+            )
+
+    class FakeResponses:
+        def __init__(self):
+            self.calls = 0
+
+        def stream(self, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                raise httpx.RemoteProtocolError("incomplete chunked read")
+            return FakeStream()
+
+    fake_responses = FakeResponses()
+
+    class FakeClient:
+        responses = fake_responses
+
+    monkeypatch.setattr(app_module, "save_chat", _save_chat)
+    monkeypatch.setattr(
+        app_module,
+        "check_user_has_active_subscription",
+        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+    )
+    monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
+    monkeypatch.setattr(app_module, "save_prompt_job", _save_prompt_job)
+    monkeypatch.setattr(
+        app_module,
+        "get_prompt_job",
+        lambda job_id: (saved_jobs.get(job_id), "job-file"),
+    )
+    monkeypatch.setattr(
+        app_module,
+        "get_prompt_job_by_request_id",
+        lambda request_id: (saved_jobs_by_request_id.get(request_id), "job-file"),
+    )
+    monkeypatch.setattr(app_module, "_ensure_prompt_executors", lambda: None)
+    monkeypatch.setattr(app_module, "PROMPT_FETCH_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "PROMPT_JOB_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "PROMPT_POST_EXECUTOR", _NoopExecutor())
+    monkeypatch.setattr(app_module, "_PROMPT_JOBS", {})
+    monkeypatch.setattr(app_module, "_PROMPT_JOBS_BY_REQUEST_ID", {})
+    monkeypatch.setattr(
+        app_module,
+        "_persist_assistant_turn_sync_best_effort",
+        _persist_assistant_turn_sync_best_effort,
+    )
+    monkeypatch.setattr(app_module, "stream_ai_response", ai_functions.stream_ai_response)
+    monkeypatch.setattr(ai_functions, "create_secure_openai_client", lambda **kwargs: FakeClient())
+    monkeypatch.setattr(
+        ai_functions,
+        "runtime_log",
+        lambda event, payload, level="INFO": logged_events.append(
+            {"event": event, "payload": payload, "level": level}
+        ),
+    )
+
+    response = client.post(
+        "/prompt",
+        json={
+            "userId": user_id,
+            "chatId": chat_id,
+            "modelId": "gpt-5.4",
+            "reasoning": {"effort": "high"},
+            "message": {
+                "id": "msg-1234567890",
+                "content": "hello from retry test",
+                "role": "user",
+                "createdAt": app_module.now(),
+            },
+        },
+        headers={"X-Request-Id": "req-prompt-stream-retry-ok"},
+    )
+
+    assert response.status_code == 200
+    assert response.mimetype == "application/x-ndjson"
+
+    frames = [
+        json.loads(line)
+        for line in response.get_data(as_text=True).splitlines()
+        if line.strip()
+    ]
+    assert frames[0]["requestId"] == "req-prompt-stream-retry-ok"
+    assert isinstance(frames[0]["jobId"], str) and frames[0]["jobId"]
+    assert not any("error" in frame for frame in frames)
+
+    word_frames = [frame for frame in frames if "w" in frame]
+    assert [word for frame in word_frames for word in frame["w"]] == ["hello", "world"]
+    assert all(frame["assistantMessageId"] == frames[0]["assistantMessageId"] for frame in word_frames)
+
+    complete_frame = next(frame for frame in frames if frame.get("complete") is True)
+    assert complete_frame["assistantMessage"]["content"] == "hello world"
+    assert complete_frame["assistantMessageId"] == frames[0]["assistantMessageId"]
+
+    by_request = client.get(
+        "/jobs",
+        query_string={
+            "requestId": "req-prompt-stream-retry-ok",
+            "userId": user_id,
+        },
+    )
+    assert by_request.status_code == 200
+    assert by_request.get_json()["jobId"] == frames[0]["jobId"]
+    assert by_request.get_json()["status"] == "completed"
+
+    assert fake_responses.calls == 2
+    retry_events = [item for item in logged_events if item["event"] == "openai.responses.retry"]
+    assert len(retry_events) == 1
+    assert retry_events[0]["payload"]["request_id"] == "req-prompt-stream-retry-ok"
+    assert chat_record["messages"][-1]["content"] == "hello world"
+
+
+def test_prompt_stream_create_fallback_recovery_keeps_success_contract(client, monkeypatch):
+    saved_jobs = {}
+    saved_jobs_by_request_id = {}
+    chat_record = {"messages": []}
+    user_id = "user-fallback-success-1234567890"
+    chat_id = "chat-fallback-success-1234567890"
+    user_record = {
+        "tier": "basic",
+        "period_begin_time": app_module.now(),
+        "usd_spent_in_period": 0.0,
+    }
+    logged_events = []
+
+    monkeypatch.setattr(
+        app_module,
+        "_require_user_auth",
+        lambda expected_user_id, expected_action=None, parsed_body=None: (expected_user_id, None),
+    )
+    monkeypatch.setattr(app_module, "get_user", lambda user_id: (user_record, "user-file"))
+    monkeypatch.setattr(app_module, "get_chat", lambda user_id, chat_id: (chat_record, "chat-file"))
+
+    def _save_chat(chat, user_id, chat_id, old_chat_file_id):
+        chat_record["messages"] = list(chat.get("messages", []))
+        return "chat-file"
+
+    def _save_prompt_job(job, *, job_id, user_id, chat_id, request_id=None, old_file_id=None):
+        snapshot = json.loads(json.dumps(job))
+        saved_jobs[job_id] = snapshot
+        if isinstance(request_id, str) and request_id:
+            saved_jobs_by_request_id[request_id] = snapshot
+        return "job-file"
+
+    def _persist_assistant_turn_sync_best_effort(
+        *,
+        user_id,
+        chat_id,
+        assistant_message,
+        clean_prompt,
+        pii_parameters,
+        request_id=None,
+        job_id=None,
+        max_attempts=3,
+        attempt_delay_s=0.5,
+    ):
+        existing_ids = {message.get("id") for message in chat_record["messages"] if isinstance(message, dict)}
+        if assistant_message.get("id") not in existing_ids:
+            chat_record["messages"].append(json.loads(json.dumps(assistant_message)))
+        return (True, None)
+
+    class FakeResponses:
+        def __init__(self):
+            self.stream_calls = 0
+            self.create_calls = 0
+
+        def stream(self, **kwargs):
+            self.stream_calls += 1
+            raise httpx.RemoteProtocolError("incomplete chunked read")
+
+        def create(self, **kwargs):
+            self.create_calls += 1
+            return SimpleNamespace(
+                output_text="hello world",
+                id="resp_prompt_create_fallback_ok",
+                status="completed",
+                usage={"input_tokens": 10, "output_tokens": 20, "total_tokens": 30},
+                output=[{"type": "message"}],
+            )
+
+    fake_responses = FakeResponses()
+
+    monkeypatch.setattr(app_module, "save_chat", _save_chat)
+    monkeypatch.setattr(
+        app_module,
+        "check_user_has_active_subscription",
+        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+    )
+    monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
+    monkeypatch.setattr(app_module, "save_prompt_job", _save_prompt_job)
+    monkeypatch.setattr(
+        app_module,
+        "get_prompt_job",
+        lambda job_id: (saved_jobs.get(job_id), "job-file"),
+    )
+    monkeypatch.setattr(
+        app_module,
+        "get_prompt_job_by_request_id",
+        lambda request_id: (saved_jobs_by_request_id.get(request_id), "job-file"),
+    )
+    monkeypatch.setattr(app_module, "_ensure_prompt_executors", lambda: None)
+    monkeypatch.setattr(app_module, "PROMPT_FETCH_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "PROMPT_JOB_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "PROMPT_POST_EXECUTOR", _NoopExecutor())
+    monkeypatch.setattr(app_module, "_PROMPT_JOBS", {})
+    monkeypatch.setattr(app_module, "_PROMPT_JOBS_BY_REQUEST_ID", {})
+    monkeypatch.setattr(
+        app_module,
+        "_persist_assistant_turn_sync_best_effort",
+        _persist_assistant_turn_sync_best_effort,
+    )
+    monkeypatch.setattr(app_module, "stream_ai_response", ai_functions.stream_ai_response)
+    monkeypatch.setattr(
+        ai_functions,
+        "create_secure_openai_client",
+        lambda **kwargs: SimpleNamespace(responses=fake_responses),
+    )
+    monkeypatch.setattr(
+        ai_functions,
+        "runtime_log",
+        lambda event, payload, level="INFO": logged_events.append(
+            {"event": event, "payload": payload, "level": level}
+        ),
+    )
+
+    response = client.post(
+        "/prompt",
+        json={
+            "userId": user_id,
+            "chatId": chat_id,
+            "modelId": "gpt-5.4",
+            "reasoning": {"effort": "high"},
+            "message": {
+                "id": "msg-1234567890",
+                "content": "hello from create fallback success test",
+                "role": "user",
+                "createdAt": app_module.now(),
+            },
+        },
+        headers={"X-Request-Id": "req-prompt-create-fallback-ok"},
+    )
+
+    assert response.status_code == 200
+    assert response.mimetype == "application/x-ndjson"
+
+    frames = [
+        json.loads(line)
+        for line in response.get_data(as_text=True).splitlines()
+        if line.strip()
+    ]
+    assert frames[0]["requestId"] == "req-prompt-create-fallback-ok"
+    assert isinstance(frames[0]["jobId"], str) and frames[0]["jobId"]
+    assert not any("error" in frame for frame in frames)
+
+    word_frames = [frame for frame in frames if "w" in frame]
+    assert [word for frame in word_frames for word in frame["w"]] == ["hello", "world"]
+    assert all(frame["assistantMessageId"] == frames[0]["assistantMessageId"] for frame in word_frames)
+
+    complete_frame = next(frame for frame in frames if frame.get("complete") is True)
+    assert complete_frame["assistantMessage"]["content"] == "hello world"
+    assert complete_frame["assistantMessageId"] == frames[0]["assistantMessageId"]
+
+    by_request = client.get(
+        "/jobs",
+        query_string={
+            "requestId": "req-prompt-create-fallback-ok",
+            "userId": user_id,
+        },
+    )
+    assert by_request.status_code == 200
+    assert by_request.get_json()["jobId"] == frames[0]["jobId"]
+    assert by_request.get_json()["status"] == "completed"
+
+    assert fake_responses.stream_calls == 2
+    assert fake_responses.create_calls == 1
+    retry_events = [item for item in logged_events if item["event"] == "openai.responses.retry"]
+    assert len(retry_events) == 1
+    fallback_events = [item for item in logged_events if item["event"] == "openai.responses.fallback"]
+    assert len(fallback_events) == 1
+    complete_events = [item for item in logged_events if item["event"] == "openai.responses.complete"]
+    assert any(item["payload"]["operation"] == "create_fallback" for item in complete_events)
+    assert chat_record["messages"][-1]["content"] == "hello world"
+
+
+def test_prompt_stream_create_fallback_failure_keeps_error_contract(client, monkeypatch):
+    saved_jobs = {}
+    chat_record = {"messages": []}
+    user_id = "user-retry-fail-1234567890"
+    chat_id = "chat-retry-fail-1234567890"
+    user_record = {
+        "tier": "basic",
+        "period_begin_time": app_module.now(),
+        "usd_spent_in_period": 0.0,
+    }
+    logged_events = []
+
+    monkeypatch.setattr(
+        app_module,
+        "_require_user_auth",
+        lambda expected_user_id, expected_action=None, parsed_body=None: (expected_user_id, None),
+    )
+    monkeypatch.setattr(app_module, "get_user", lambda user_id: (user_record, "user-file"))
+    monkeypatch.setattr(app_module, "get_chat", lambda user_id, chat_id: (chat_record, "chat-file"))
+
+    def _save_chat(chat, user_id, chat_id, old_chat_file_id):
+        chat_record["messages"] = list(chat.get("messages", []))
+        return "chat-file"
+
+    def _save_prompt_job(job, *, job_id, user_id, chat_id, request_id=None, old_file_id=None):
+        saved_jobs[job_id] = json.loads(json.dumps(job))
+        return "job-file"
+
+    class FakeResponses:
+        def __init__(self):
+            self.stream_calls = 0
+            self.create_calls = 0
+
+        def stream(self, **kwargs):
+            self.stream_calls += 1
+            raise httpx.RemoteProtocolError("incomplete chunked read")
+
+        def create(self, **kwargs):
+            self.create_calls += 1
+            raise httpx.RemoteProtocolError("fallback create failed")
+
+    fake_responses = FakeResponses()
+
+    monkeypatch.setattr(app_module, "save_chat", _save_chat)
+    monkeypatch.setattr(
+        app_module,
+        "check_user_has_active_subscription",
+        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+    )
+    monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
+    monkeypatch.setattr(app_module, "save_prompt_job", _save_prompt_job)
+    monkeypatch.setattr(
+        app_module,
+        "get_prompt_job",
+        lambda job_id: (saved_jobs.get(job_id), "job-file"),
+    )
+    monkeypatch.setattr(app_module, "_ensure_prompt_executors", lambda: None)
+    monkeypatch.setattr(app_module, "PROMPT_FETCH_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "PROMPT_JOB_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "PROMPT_POST_EXECUTOR", _NoopExecutor())
+    monkeypatch.setattr(app_module, "_PROMPT_JOBS", {})
+    monkeypatch.setattr(app_module, "_PROMPT_JOBS_BY_REQUEST_ID", {})
+    monkeypatch.setattr(app_module, "stream_ai_response", ai_functions.stream_ai_response)
+    monkeypatch.setattr(
+        ai_functions,
+        "create_secure_openai_client",
+        lambda **kwargs: SimpleNamespace(responses=fake_responses),
+    )
+    monkeypatch.setattr(
+        ai_functions,
+        "runtime_log",
+        lambda event, payload, level="INFO": logged_events.append(
+            {"event": event, "payload": payload, "level": level}
+        ),
+    )
+
+    response = client.post(
+        "/prompt",
+        json={
+            "userId": user_id,
+            "chatId": chat_id,
+            "modelId": "gpt-5.4",
+            "reasoning": {"effort": "high"},
+            "message": {
+                "id": "msg-1234567890",
+                "content": "hello from retry fail test",
+                "role": "user",
+                "createdAt": app_module.now(),
+            },
+        },
+        headers={"X-Request-Id": "req-prompt-stream-retry-fail"},
+    )
+
+    assert response.status_code == 200
+    assert response.mimetype == "application/x-ndjson"
+
+    frames = [
+        json.loads(line)
+        for line in response.get_data(as_text=True).splitlines()
+        if line.strip()
+    ]
+    assert len(frames) == 2
+    assert frames[0]["requestId"] == "req-prompt-stream-retry-fail"
+    assert frames[1]["error"]["code"] == "UPSTREAM_GENERATION_FAILED"
+    assert frames[1]["error"]["requestId"] == "req-prompt-stream-retry-fail"
+    assert frames[1]["error"]["jobId"] == frames[0]["jobId"]
+
+    job_status = client.get(
+        f"/jobs/{frames[0]['jobId']}",
+        query_string={"userId": user_id},
+    )
+    assert job_status.status_code == 200
+    assert job_status.get_json()["status"] == "failed"
+
+    assert fake_responses.stream_calls == 2
+    assert fake_responses.create_calls == 1
+    retry_events = [item for item in logged_events if item["event"] == "openai.responses.retry"]
+    assert len(retry_events) == 1
+    assert retry_events[0]["payload"]["request_id"] == "req-prompt-stream-retry-fail"
+    fallback_events = [item for item in logged_events if item["event"] == "openai.responses.fallback"]
+    assert len(fallback_events) == 1
+    error_events = [item for item in logged_events if item["event"] == "openai.responses.error"]
+    assert len(error_events) == 1
+    assert error_events[0]["payload"]["operation"] == "create_fallback"
+
+
+def test_prompt_stream_create_fallback_empty_output_keeps_error_contract(client, monkeypatch):
+    saved_jobs = {}
+    chat_record = {"messages": []}
+    user_id = "user-fallback-empty-1234567890"
+    chat_id = "chat-fallback-empty-1234567890"
+    user_record = {
+        "tier": "basic",
+        "period_begin_time": app_module.now(),
+        "usd_spent_in_period": 0.0,
+    }
+    logged_events = []
+
+    monkeypatch.setattr(
+        app_module,
+        "_require_user_auth",
+        lambda expected_user_id, expected_action=None, parsed_body=None: (expected_user_id, None),
+    )
+    monkeypatch.setattr(app_module, "get_user", lambda user_id: (user_record, "user-file"))
+    monkeypatch.setattr(app_module, "get_chat", lambda user_id, chat_id: (chat_record, "chat-file"))
+    monkeypatch.setattr(
+        app_module,
+        "save_chat",
+        lambda chat, user_id, chat_id, old_chat_file_id: "chat-file",
+    )
+    monkeypatch.setattr(
+        app_module,
+        "check_user_has_active_subscription",
+        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+    )
+    monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
+    def _save_prompt_job(job, *, job_id, user_id, chat_id, request_id=None, old_file_id=None):
+        saved_jobs[job_id] = json.loads(json.dumps(job))
+        return "job-file"
+
+    monkeypatch.setattr(app_module, "save_prompt_job", _save_prompt_job)
+    monkeypatch.setattr(
+        app_module,
+        "get_prompt_job",
+        lambda job_id: (saved_jobs.get(job_id), "job-file"),
+    )
+    monkeypatch.setattr(app_module, "_ensure_prompt_executors", lambda: None)
+    monkeypatch.setattr(app_module, "PROMPT_FETCH_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "PROMPT_JOB_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "PROMPT_POST_EXECUTOR", _NoopExecutor())
+    monkeypatch.setattr(app_module, "_PROMPT_JOBS", {})
+    monkeypatch.setattr(app_module, "_PROMPT_JOBS_BY_REQUEST_ID", {})
+    monkeypatch.setattr(app_module, "stream_ai_response", ai_functions.stream_ai_response)
+
+    class FakeResponses:
+        def __init__(self):
+            self.stream_calls = 0
+            self.create_calls = 0
+
+        def stream(self, **kwargs):
+            self.stream_calls += 1
+            raise httpx.RemoteProtocolError("incomplete chunked read")
+
+        def create(self, **kwargs):
+            self.create_calls += 1
+            return SimpleNamespace(
+                output_text="",
+                id="resp_prompt_create_fallback_empty",
+                status="completed",
+                usage={"input_tokens": 10, "output_tokens": 0, "total_tokens": 10},
+                output=[],
+            )
+
+    fake_responses = FakeResponses()
+
+    monkeypatch.setattr(
+        ai_functions,
+        "create_secure_openai_client",
+        lambda **kwargs: SimpleNamespace(responses=fake_responses),
+    )
+    monkeypatch.setattr(
+        ai_functions,
+        "runtime_log",
+        lambda event, payload, level="INFO": logged_events.append(
+            {"event": event, "payload": payload, "level": level}
+        ),
+    )
+
+    response = client.post(
+        "/prompt",
+        json={
+            "userId": user_id,
+            "chatId": chat_id,
+            "modelId": "gpt-5.4",
+            "reasoning": {"effort": "high"},
+            "message": {
+                "id": "msg-1234567890",
+                "content": "hello from create fallback empty test",
+                "role": "user",
+                "createdAt": app_module.now(),
+            },
+        },
+        headers={"X-Request-Id": "req-prompt-create-fallback-empty"},
+    )
+
+    assert response.status_code == 200
+    assert response.mimetype == "application/x-ndjson"
+
+    frames = [
+        json.loads(line)
+        for line in response.get_data(as_text=True).splitlines()
+        if line.strip()
+    ]
+    assert len(frames) == 2
+    assert frames[0]["requestId"] == "req-prompt-create-fallback-empty"
+    assert frames[1]["error"]["code"] == "UPSTREAM_GENERATION_FAILED"
+    assert frames[1]["error"]["requestId"] == "req-prompt-create-fallback-empty"
+    assert frames[1]["error"]["jobId"] == frames[0]["jobId"]
+
+    job_status = client.get(
+        f"/jobs/{frames[0]['jobId']}",
+        query_string={"userId": user_id},
+    )
+    assert job_status.status_code == 200
+    assert job_status.get_json()["status"] == "failed"
+
+    assert fake_responses.stream_calls == 2
+    assert fake_responses.create_calls == 1
+    fallback_events = [item for item in logged_events if item["event"] == "openai.responses.fallback"]
+    assert len(fallback_events) == 1
+    error_events = [item for item in logged_events if item["event"] == "openai.responses.error"]
+    assert len(error_events) == 1
+    assert error_events[0]["payload"]["operation"] == "create_fallback"
 
 
 def test_prompt_stream_emits_still_working_before_first_token(client, monkeypatch):
@@ -632,6 +1241,69 @@ def test_prompt_job_aliases_match_canonical_jobs_routes(client, monkeypatch):
     assert alias_request.status_code == 200
     assert alias_job.get_json() == canonical_job.get_json()
     assert alias_request.get_json() == canonical_request.get_json()
+
+
+def test_prompt_job_routes_emit_lookup_logs(client, monkeypatch):
+    job_record = {
+        "jobId": "job-1234567890",
+        "requestId": "req-1234567890",
+        "userId": "user-1234567890",
+        "chatId": "chat-1234567890",
+        "assistantMessageId": "assistant-1234567890",
+        "status": "completed",
+        "createdAt": 1,
+        "updatedAt": 2,
+        "error": None,
+        "outputBytes": 12,
+    }
+    logged_events = []
+
+    monkeypatch.setattr(
+        app_module,
+        "runtime_log",
+        lambda event, payload, level="INFO": logged_events.append(
+            {"event": event, "payload": payload, "level": level}
+        ),
+    )
+    monkeypatch.setattr(app_module, "get_prompt_job", lambda job_id: (job_record, "job-file"))
+    monkeypatch.setattr(
+        app_module,
+        "get_prompt_job_by_request_id",
+        lambda request_id: (job_record, "job-file"),
+    )
+    monkeypatch.setattr(
+        app_module,
+        "get_chat",
+        lambda user_id, chat_id: ({"messages": []}, "chat-file"),
+    )
+    monkeypatch.setattr(app_module, "_PROMPT_JOBS", {})
+    monkeypatch.setattr(app_module, "_PROMPT_JOBS_BY_REQUEST_ID", {})
+
+    by_job = client.get("/jobs/job-1234567890", query_string={"userId": "user-1234567890"})
+    by_request = client.get(
+        "/jobs",
+        query_string={
+            "requestId": "req-1234567890",
+            "userId": "user-1234567890",
+        },
+    )
+
+    assert by_job.status_code == 200
+    assert by_request.status_code == 200
+    assert any(
+        item["event"] == "prompt.jobs.job_lookup"
+        and item["payload"]["job_id"] == "job-1234567890"
+        and item["payload"]["prompt_request_id"] == "req-1234567890"
+        and item["payload"]["result"] == "hit"
+        for item in logged_events
+    )
+    assert any(
+        item["event"] == "prompt.jobs.request_lookup"
+        and item["payload"]["prompt_request_id"] == "req-1234567890"
+        and item["payload"]["job_id"] == "job-1234567890"
+        and item["payload"]["result"] == "hit"
+        for item in logged_events
+    )
 
 
 def test_prompt_multipart_auth_accepts_header_only_fields(client, monkeypatch):

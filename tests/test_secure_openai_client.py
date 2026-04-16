@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+import ai_functions
 import secure_openai_client as soc
 
 
@@ -32,3 +38,543 @@ def test_build_openai_timeout_honors_valid_env_overrides(monkeypatch):
     assert timeout.read == 601.0
     assert timeout.write == 121.0
     assert timeout.pool == 61.0
+
+
+def test_stream_ai_response_logs_openai_provider_status_and_body(monkeypatch):
+    logged_events = []
+
+    class FakeProviderError(Exception):
+        def __init__(self):
+            super().__init__("unsupported reasoning effort")
+            self.status_code = 400
+            self.request_id = "openai_req_123"
+            self.body = {
+                "error": {
+                    "message": "Unsupported reasoning effort: xhigh",
+                    "type": "invalid_request_error",
+                    "code": "unsupported_value",
+                    "param": "reasoning.effort",
+                }
+            }
+
+    class FakeResponses:
+        def stream(self, **kwargs):
+            raise FakeProviderError()
+
+    class FakeClient:
+        responses = FakeResponses()
+
+    monkeypatch.setattr(ai_functions, "create_secure_openai_client", lambda **kwargs: FakeClient())
+    monkeypatch.setattr(
+        ai_functions,
+        "runtime_log",
+        lambda event, payload, level="INFO": logged_events.append(
+            {"event": event, "payload": payload, "level": level}
+        ),
+    )
+
+    with pytest.raises(FakeProviderError):
+        list(
+            ai_functions.stream_ai_response(
+                "hello",
+                "gpt-5.4",
+                None,
+                None,
+                None,
+                None,
+                "req-openai-provider-error",
+                reasoning={"effort": "xhigh"},
+            )
+        )
+
+    provider_event = next(
+        item for item in logged_events if item["event"] == "openai.responses.error"
+    )
+    assert provider_event["level"] == "ERROR"
+    assert provider_event["payload"]["request_id"] == "req-openai-provider-error"
+    assert provider_event["payload"]["model_id"] == "gpt-5.4"
+    assert provider_event["payload"]["reasoning_effort"] == "xhigh"
+    assert provider_event["payload"]["upstream_status"] == 400
+    assert provider_event["payload"]["upstream_request_id"] == "openai_req_123"
+    assert provider_event["payload"]["upstream_error"] == {
+        "message": "Unsupported reasoning effort: xhigh",
+        "type": "invalid_request_error",
+        "code": "unsupported_value",
+        "param": "reasoning.effort",
+    }
+
+
+
+def test_secure_httpx_client_logs_proxy_resolution(monkeypatch):
+    logged_events = []
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.internal:3128")
+    monkeypatch.setattr(
+        soc,
+        "runtime_log",
+        lambda event, payload, level="INFO": logged_events.append(
+            {"event": event, "payload": payload, "level": level}
+        ),
+    )
+
+    client = soc.SecureHTTPXClient()
+    client.close()
+
+    proxy_event = next(item for item in logged_events if item["event"] == "ai.proxy.configured")
+    assert proxy_event["payload"]["proxy"] == "http://proxy.internal:3128"
+    assert proxy_event["payload"]["source"] == "env:HTTPS_PROXY"
+
+
+def test_stream_ai_response_logs_openai_stream_lifecycle(monkeypatch):
+    logged_events = []
+
+    class FakeStream:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def __iter__(self):
+            return iter([SimpleNamespace(type="response.output_text.delta", delta="hello world")])
+
+        def until_done(self):
+            return None
+
+        def get_final_response(self):
+            return SimpleNamespace(
+                id="resp_123",
+                status="completed",
+                usage={
+                    "input_tokens": 10,
+                    "output_tokens": 20,
+                    "total_tokens": 30,
+                    "output_tokens_details": {"reasoning_tokens": 7},
+                },
+                output=[{"type": "message"}],
+            )
+
+    class FakeResponses:
+        def stream(self, **kwargs):
+            return FakeStream()
+
+    class FakeClient:
+        responses = FakeResponses()
+
+    monkeypatch.setattr(ai_functions, "create_secure_openai_client", lambda **kwargs: FakeClient())
+    monkeypatch.setattr(
+        ai_functions,
+        "runtime_log",
+        lambda event, payload, level="INFO": logged_events.append(
+            {"event": event, "payload": payload, "level": level}
+        ),
+    )
+
+    chunks = list(
+        ai_functions.stream_ai_response(
+            "hello",
+            "gpt-5.4",
+            None,
+            None,
+            None,
+            None,
+            "req-stream",
+            reasoning={"effort": "medium"},
+        )
+    )
+
+    assert chunks
+    start_event = next(item for item in logged_events if item["event"] == "openai.responses.start")
+    assert start_event["payload"]["operation"] == "stream"
+    assert start_event["payload"]["request_id"] == "req-stream"
+    assert start_event["payload"]["reasoning_effort"] == "medium"
+
+    first_delta_event = next(item for item in logged_events if item["event"] == "openai.responses.first_delta")
+    assert first_delta_event["payload"]["request_id"] == "req-stream"
+    assert first_delta_event["payload"]["delta_chars"] == len("hello world")
+
+    complete_event = next(item for item in logged_events if item["event"] == "openai.responses.complete")
+    assert complete_event["payload"]["request_id"] == "req-stream"
+    assert complete_event["payload"]["response_id"] == "resp_123"
+    assert complete_event["payload"]["usage"]["reasoning_tokens"] == 7
+
+
+def test_stream_ai_response_retries_pre_first_token_disconnect_once(monkeypatch):
+    logged_events = []
+
+    class FakeStream:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def __iter__(self):
+            return iter([SimpleNamespace(type="response.output_text.delta", delta="hello world")])
+
+        def until_done(self):
+            return None
+
+        def get_final_response(self):
+            return SimpleNamespace(
+                id="resp_retry_ok",
+                status="completed",
+                usage={"input_tokens": 10, "output_tokens": 20, "total_tokens": 30},
+                output=[{"type": "message"}],
+            )
+
+    class FakeResponses:
+        def __init__(self):
+            self.calls = 0
+
+        def stream(self, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                raise httpx.RemoteProtocolError("incomplete chunked read")
+            return FakeStream()
+
+    fake_responses = FakeResponses()
+
+    class FakeClient:
+        responses = fake_responses
+
+    monkeypatch.setattr(ai_functions, "create_secure_openai_client", lambda **kwargs: FakeClient())
+    monkeypatch.setattr(
+        ai_functions,
+        "runtime_log",
+        lambda event, payload, level="INFO": logged_events.append(
+            {"event": event, "payload": payload, "level": level}
+        ),
+    )
+
+    chunks = list(
+        ai_functions.stream_ai_response(
+            "hello",
+            "gpt-5.4",
+            None,
+            None,
+            None,
+            None,
+            "req-stream-retry-ok",
+            reasoning={"effort": "high"},
+        )
+    )
+
+    assert fake_responses.calls == 2
+    assert [word for chunk in chunks for word in chunk] == ["hello", "world"]
+
+    retry_events = [item for item in logged_events if item["event"] == "openai.responses.retry"]
+    assert len(retry_events) == 1
+    assert retry_events[0]["payload"]["request_id"] == "req-stream-retry-ok"
+    assert retry_events[0]["payload"]["attempt"] == 1
+    assert retry_events[0]["payload"]["max_attempts"] == 2
+    assert retry_events[0]["payload"]["error_type"] == "RemoteProtocolError"
+    assert retry_events[0]["payload"]["had_delta"] is False
+
+    assert any(item["event"] == "openai.responses.complete" for item in logged_events)
+    assert not any(item["event"] == "openai.responses.error" for item in logged_events)
+
+
+def test_stream_ai_response_falls_back_to_create_after_retry_exhaustion(monkeypatch):
+    logged_events = []
+    client_factory_calls = []
+
+    class FakeResponses:
+        def __init__(self):
+            self.stream_calls = 0
+            self.create_calls = 0
+
+        def stream(self, **kwargs):
+            self.stream_calls += 1
+            raise httpx.RemoteProtocolError("incomplete chunked read")
+
+        def create(self, **kwargs):
+            self.create_calls += 1
+            return SimpleNamespace(
+                output_text="hello world",
+                id="resp_create_fallback_ok",
+                status="completed",
+                usage={"input_tokens": 10, "output_tokens": 20, "total_tokens": 30},
+                output=[{"type": "message"}],
+            )
+
+    fake_responses = FakeResponses()
+
+    def _create_client(**kwargs):
+        client_factory_calls.append(kwargs)
+        return SimpleNamespace(responses=fake_responses)
+
+    monkeypatch.setattr(ai_functions, "create_secure_openai_client", _create_client)
+    monkeypatch.setattr(
+        ai_functions,
+        "runtime_log",
+        lambda event, payload, level="INFO": logged_events.append(
+            {"event": event, "payload": payload, "level": level}
+        ),
+    )
+
+    chunks = list(
+        ai_functions.stream_ai_response(
+            "hello",
+            "gpt-5.4",
+            None,
+            None,
+            None,
+            None,
+            "req-stream-create-fallback-ok",
+            reasoning={"effort": "high"},
+        )
+    )
+
+    assert [word for chunk in chunks for word in chunk] == ["hello", "world"]
+    assert fake_responses.stream_calls == 2
+    assert fake_responses.create_calls == 1
+    assert len(client_factory_calls) == 2
+
+    retry_events = [item for item in logged_events if item["event"] == "openai.responses.retry"]
+    assert len(retry_events) == 1
+    fallback_events = [item for item in logged_events if item["event"] == "openai.responses.fallback"]
+    assert len(fallback_events) == 1
+    assert fallback_events[0]["payload"]["request_id"] == "req-stream-create-fallback-ok"
+    assert fallback_events[0]["payload"]["stream_attempts"] == 2
+
+    complete_event = next(item for item in logged_events if item["event"] == "openai.responses.complete")
+    assert complete_event["payload"]["operation"] == "create_fallback"
+    assert complete_event["payload"]["request_id"] == "req-stream-create-fallback-ok"
+    assert complete_event["payload"]["response_id"] == "resp_create_fallback_ok"
+    assert not any(item["event"] == "openai.responses.error" for item in logged_events)
+
+
+def test_stream_ai_response_errors_when_create_fallback_fails(monkeypatch):
+    logged_events = []
+
+    class FakeResponses:
+        def __init__(self):
+            self.stream_calls = 0
+            self.create_calls = 0
+
+        def stream(self, **kwargs):
+            self.stream_calls += 1
+            raise httpx.RemoteProtocolError("incomplete chunked read")
+
+        def create(self, **kwargs):
+            self.create_calls += 1
+            raise httpx.RemoteProtocolError("fallback create failed")
+
+    fake_responses = FakeResponses()
+
+    monkeypatch.setattr(
+        ai_functions,
+        "create_secure_openai_client",
+        lambda **kwargs: SimpleNamespace(responses=fake_responses),
+    )
+    monkeypatch.setattr(
+        ai_functions,
+        "runtime_log",
+        lambda event, payload, level="INFO": logged_events.append(
+            {"event": event, "payload": payload, "level": level}
+        ),
+    )
+
+    with pytest.raises(httpx.RemoteProtocolError, match="fallback create failed"):
+        list(
+            ai_functions.stream_ai_response(
+                "hello",
+                "gpt-5.4",
+                None,
+                None,
+                None,
+                None,
+                "req-stream-create-fallback-fail",
+                reasoning={"effort": "high"},
+            )
+        )
+
+    assert fake_responses.stream_calls == 2
+    assert fake_responses.create_calls == 1
+
+    retry_events = [item for item in logged_events if item["event"] == "openai.responses.retry"]
+    assert len(retry_events) == 1
+    fallback_events = [item for item in logged_events if item["event"] == "openai.responses.fallback"]
+    assert len(fallback_events) == 1
+    error_events = [item for item in logged_events if item["event"] == "openai.responses.error"]
+    assert len(error_events) == 1
+    assert error_events[0]["payload"]["operation"] == "create_fallback"
+    assert error_events[0]["payload"]["request_id"] == "req-stream-create-fallback-fail"
+
+
+def test_stream_ai_response_errors_when_create_fallback_returns_empty_output(monkeypatch):
+    logged_events = []
+
+    class FakeResponses:
+        def __init__(self):
+            self.stream_calls = 0
+            self.create_calls = 0
+
+        def stream(self, **kwargs):
+            self.stream_calls += 1
+            raise httpx.RemoteProtocolError("incomplete chunked read")
+
+        def create(self, **kwargs):
+            self.create_calls += 1
+            return SimpleNamespace(
+                output_text="",
+                id="resp_create_fallback_empty",
+                status="completed",
+                usage={"input_tokens": 10, "output_tokens": 0, "total_tokens": 10},
+                output=[],
+            )
+
+    fake_responses = FakeResponses()
+
+    monkeypatch.setattr(
+        ai_functions,
+        "create_secure_openai_client",
+        lambda **kwargs: SimpleNamespace(responses=fake_responses),
+    )
+    monkeypatch.setattr(
+        ai_functions,
+        "runtime_log",
+        lambda event, payload, level="INFO": logged_events.append(
+            {"event": event, "payload": payload, "level": level}
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="empty output"):
+        list(
+            ai_functions.stream_ai_response(
+                "hello",
+                "gpt-5.4",
+                None,
+                None,
+                None,
+                None,
+                "req-stream-create-fallback-empty",
+                reasoning={"effort": "high"},
+            )
+        )
+
+    assert fake_responses.stream_calls == 2
+    assert fake_responses.create_calls == 1
+    fallback_events = [item for item in logged_events if item["event"] == "openai.responses.fallback"]
+    assert len(fallback_events) == 1
+    error_events = [item for item in logged_events if item["event"] == "openai.responses.error"]
+    assert len(error_events) == 1
+    assert error_events[0]["payload"]["operation"] == "create_fallback"
+
+
+def test_stream_ai_response_skips_create_fallback_when_attachments_present(monkeypatch):
+    logged_events = []
+
+    class FakeResponses:
+        def __init__(self):
+            self.stream_calls = 0
+            self.create_calls = 0
+
+        def stream(self, **kwargs):
+            self.stream_calls += 1
+            raise httpx.RemoteProtocolError("incomplete chunked read")
+
+        def create(self, **kwargs):
+            self.create_calls += 1
+            return SimpleNamespace(output_text="should not run")
+
+    fake_responses = FakeResponses()
+
+    monkeypatch.setattr(
+        ai_functions,
+        "create_secure_openai_client",
+        lambda **kwargs: SimpleNamespace(responses=fake_responses),
+    )
+    monkeypatch.setattr(
+        ai_functions,
+        "runtime_log",
+        lambda event, payload, level="INFO": logged_events.append(
+            {"event": event, "payload": payload, "level": level}
+        ),
+    )
+
+    with pytest.raises(httpx.RemoteProtocolError, match="incomplete chunked read"):
+        list(
+            ai_functions.stream_ai_response(
+                "hello",
+                "gpt-5.4",
+                None,
+                None,
+                ["file_123"],
+                None,
+                "req-stream-create-fallback-skipped",
+                reasoning={"effort": "high"},
+            )
+        )
+
+    assert fake_responses.stream_calls == 2
+    assert fake_responses.create_calls == 0
+
+    skipped_events = [item for item in logged_events if item["event"] == "openai.responses.fallback_skipped"]
+    assert len(skipped_events) == 1
+    assert skipped_events[0]["payload"]["request_id"] == "req-stream-create-fallback-skipped"
+    assert skipped_events[0]["payload"]["reason"] == "attachments_present"
+    error_events = [item for item in logged_events if item["event"] == "openai.responses.error"]
+    assert len(error_events) == 1
+    assert error_events[0]["payload"]["operation"] == "stream"
+
+
+def test_stream_ai_response_does_not_retry_after_first_delta(monkeypatch):
+    logged_events = []
+
+    class FakeStream:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def __iter__(self):
+            yield SimpleNamespace(type="response.output_text.delta", delta="hello world")
+            raise httpx.RemoteProtocolError("incomplete chunked read")
+
+        def until_done(self):
+            return None
+
+    class FakeResponses:
+        def __init__(self):
+            self.calls = 0
+
+        def stream(self, **kwargs):
+            self.calls += 1
+            return FakeStream()
+
+    fake_responses = FakeResponses()
+
+    class FakeClient:
+        responses = fake_responses
+
+    monkeypatch.setattr(ai_functions, "create_secure_openai_client", lambda **kwargs: FakeClient())
+    monkeypatch.setattr(
+        ai_functions,
+        "runtime_log",
+        lambda event, payload, level="INFO": logged_events.append(
+            {"event": event, "payload": payload, "level": level}
+        ),
+    )
+
+    stream = ai_functions.stream_ai_response(
+        "hello",
+        "gpt-5.4",
+        None,
+        None,
+        None,
+        None,
+        "req-stream-no-retry-after-delta",
+        reasoning={"effort": "high"},
+    )
+
+    assert next(stream) == ["hello"]
+    with pytest.raises(httpx.RemoteProtocolError):
+        next(stream)
+
+    assert fake_responses.calls == 1
+    assert any(item["event"] == "openai.responses.first_delta" for item in logged_events)
+    assert not any(item["event"] == "openai.responses.retry" for item in logged_events)
+    assert any(item["event"] == "openai.responses.error" for item in logged_events)

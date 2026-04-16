@@ -96,10 +96,12 @@ cleanup() {
     systemctl stop pryv-enclave.service 2>/dev/null || true
     systemctl stop pryv-parent-bridge.service 2>/dev/null || true
     systemctl stop pryv-egress-proxy.service 2>/dev/null || true
+    systemctl stop pryv-runtime-log-bridge.service 2>/dev/null || true
     restore_previous_runtime_resources 2>/dev/null || true
     systemctl start pryv-kms-proxy.service 2>/dev/null || true
     systemctl start pryv-egress-proxy.service 2>/dev/null || true
     systemctl start pryv-parent-bridge.service 2>/dev/null || true
+    systemctl start pryv-runtime-log-bridge.service 2>/dev/null || true
     systemctl start pryv-enclave.service 2>/dev/null || true
     systemctl start pryv-mpp-gateway.service 2>/dev/null || true
   fi
@@ -158,6 +160,7 @@ MPP_GATEWAY_PORT="${MPP_GATEWAY_PORT:-3001}"
 PARENT_EGRESS_PROXY_PORT="${PARENT_EGRESS_PROXY_PORT}"
 PARENT_EGRESS_VSOCK_PORT="${PARENT_EGRESS_PROXY_PORT}"
 PARENT_CREDENTIALS_VSOCK_PORT="${PARENT_CREDENTIALS_VSOCK_PORT}"
+PARENT_RUNTIME_LOG_VSOCK_PORT="${PARENT_RUNTIME_LOG_VSOCK_PORT:-7100}"
 KMS_PROXY_PORT="${KMS_PROXY_PORT}"
 PARENT_VSOCK_CID="3"
 PRYV_DEPLOY_USER="${PRYV_DEPLOY_USER}"
@@ -288,6 +291,7 @@ write_enclave_runtime_config() {
     --arg app_vsock_port "$APP_PORT" \
     --arg parent_egress_proxy_port "$PARENT_EGRESS_PROXY_PORT" \
     --arg parent_credentials_vsock_port "$PARENT_CREDENTIALS_VSOCK_PORT" \
+    --arg parent_runtime_log_vsock_port "$PARENT_RUNTIME_LOG_VSOCK_PORT" \
     --arg kms_proxy_port "$KMS_PROXY_PORT" \
     --arg parent_vsock_cid "3" \
     '{
@@ -298,6 +302,7 @@ write_enclave_runtime_config() {
         APP_VSOCK_PORT: $app_vsock_port,
         PARENT_EGRESS_PROXY_PORT: $parent_egress_proxy_port,
         PARENT_CREDENTIALS_VSOCK_PORT: $parent_credentials_vsock_port,
+        PARENT_RUNTIME_LOG_VSOCK_PORT: $parent_runtime_log_vsock_port,
         KMS_PROXY_PORT: $kms_proxy_port,
         PARENT_VSOCK_CID: $parent_vsock_cid
       }
@@ -390,6 +395,9 @@ install_units() {
     "${RELEASE_DIR}/deployment/nitro/systemd/pryv-kms-proxy.service" \
     /etc/systemd/system/pryv-kms-proxy.service
   install -m 0644 \
+    "${RELEASE_DIR}/deployment/nitro/systemd/pryv-runtime-log-bridge.service" \
+    /etc/systemd/system/pryv-runtime-log-bridge.service
+  install -m 0644 \
     "${RELEASE_DIR}/deployment/nitro/systemd/pryv-mpp-gateway.service" \
     /etc/systemd/system/pryv-mpp-gateway.service
   systemctl daemon-reload
@@ -398,6 +406,7 @@ install_units() {
     pryv-egress-proxy.service \
     pryv-parent-bridge.service \
     pryv-kms-proxy.service \
+    pryv-runtime-log-bridge.service \
     pryv-mpp-gateway.service
 }
 
@@ -436,13 +445,15 @@ verify_eif() {
 }
 
 build_release() {
-  local tmp_eif_path nitro_cli_home
+  local tmp_eif_path final_eif_path nitro_cli_home
   cd "$RELEASE_DIR"
   docker build --pull -t "${DOCKER_IMAGE_NAME}:${REMOTE_RELEASE_NAME}" .
 
   nitro_cli_home="${TMP_BUILD_ROOT}/home"
-  tmp_eif_path="${TMP_BUILD_ROOT}/${EIF_OUTPUT_NAME}"
+  final_eif_path="${ARTIFACTS_DIR}/${EIF_OUTPUT_NAME}"
+  tmp_eif_path="${ARTIFACTS_DIR}/${EIF_OUTPUT_NAME}.tmp"
   rm -rf "$TMP_BUILD_ROOT"
+  rm -f "$tmp_eif_path" "$final_eif_path"
   mkdir -p "$nitro_cli_home"
 
   HOME="$nitro_cli_home" nitro-cli build-enclave \
@@ -463,7 +474,7 @@ build_release() {
     PRYV_SKIP_PACKAGE_INSTALL=1 bash "${RELEASE_DIR}/scripts/nitro/bootstrap_parent.sh" --configure-only "$NITRO_ENV_FILE"
   fi
 
-  install -m 0644 "$tmp_eif_path" "${ARTIFACTS_DIR}/${EIF_OUTPUT_NAME}"
+  mv "$tmp_eif_path" "$final_eif_path"
   render_run_enclave_config
   verify_eif
   shred -u "$SIGNING_KEY_BUILD_PATH" 2>/dev/null || rm -f "$SIGNING_KEY_BUILD_PATH"
@@ -575,10 +586,12 @@ systemctl stop pryv-enclave.service 2>/dev/null || true
 systemctl stop pryv-mpp-gateway.service 2>/dev/null || true
 systemctl stop pryv-parent-bridge.service 2>/dev/null || true
 systemctl stop pryv-egress-proxy.service 2>/dev/null || true
+systemctl stop pryv-runtime-log-bridge.service 2>/dev/null || true
 systemctl restart nitro-enclaves-allocator.service
 systemctl restart pryv-kms-proxy.service
 systemctl restart pryv-egress-proxy.service
 systemctl restart pryv-parent-bridge.service
+systemctl restart pryv-runtime-log-bridge.service
 systemctl restart pryv-mpp-gateway.service
 systemctl start pryv-enclave.service
 

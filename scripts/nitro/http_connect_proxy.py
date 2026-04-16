@@ -3,8 +3,21 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import json
 import socket
 import threading
+from datetime import datetime, timezone
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _log(event: str, payload: dict | None = None, *, level: str = "INFO") -> None:
+    record = {"ts": _now_iso(), "level": level, "event": event}
+    if isinstance(payload, dict) and payload:
+        record["payload"] = payload
+    print(json.dumps(record, ensure_ascii=False, separators=(",", ":")), flush=True)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -26,6 +39,14 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = build_parser().parse_args()
     allowed_ports = set(args.allow_port)
+    _log(
+        "nitro.http_connect_proxy.start",
+        {
+            "listen_host": args.listen_host,
+            "listen_port": args.listen_port,
+            "allowed_ports": sorted(allowed_ports),
+        },
+    )
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -47,6 +68,10 @@ def handle_client(
     address: tuple[str, int],
     allowed_ports: set[int],
 ) -> None:
+    client_ref = f"{address[0]}:{address[1]}"
+    method = None
+    host = None
+    port = None
     with contextlib.closing(client):
         try:
             request_buffer = recv_headers(client)
@@ -58,20 +83,42 @@ def handle_client(
             request_line = lines[0]
             method, target, _version = request_line.split(" ", 2)
             if method.upper() != "CONNECT":
+                _log(
+                    "nitro.http_connect_proxy.reject",
+                    {"client": client_ref, "reason": "METHOD_NOT_ALLOWED", "method": method},
+                    level="WARNING",
+                )
                 send_error(client, 405, "Only CONNECT is supported")
                 return
 
             host, port = parse_target(target)
             if port not in allowed_ports:
+                _log(
+                    "nitro.http_connect_proxy.reject",
+                    {"client": client_ref, "reason": "PORT_NOT_ALLOWED", "host": host, "port": port},
+                    level="WARNING",
+                )
                 send_error(client, 403, f"Port {port} is not allowed")
                 return
 
             upstream = socket.create_connection((host, port), timeout=10)
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            _log(
+                "nitro.http_connect_proxy.error",
+                {
+                    "client": client_ref,
+                    "method": method,
+                    "host": host,
+                    "port": port,
+                    "error": str(exc),
+                },
+                level="WARNING",
+            )
             send_error(client, 502, "Bad gateway")
             return
 
         with contextlib.closing(upstream):
+            restore_blocking_mode(client, upstream)
             client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             pump_bidirectional(client, upstream)
 
@@ -105,6 +152,12 @@ def send_error(client: socket.socket, code: int, message: str) -> None:
     ).encode("utf-8")
     with contextlib.suppress(OSError):
         client.sendall(payload)
+
+
+def restore_blocking_mode(*sockets: socket.socket) -> None:
+    for sock in sockets:
+        with contextlib.suppress(OSError):
+            sock.settimeout(None)
 
 
 def pump_bidirectional(left: socket.socket, right: socket.socket) -> None:

@@ -142,7 +142,7 @@ All values below are USD per 1M text tokens.
 | `gpt-5.4` | OpenAI | 2.50 | 15.00 | 3.125 | 18.75 |
 | `grok-4-1-fast-reasoning` | xAI | 0.20 | 0.50 | 0.25 | 0.625 |
 | `claude-sonnet-4-6` | Anthropic | 3.00 | 15.00 | 3.75 | 18.75 |
-| `claude-opus-4-6` | Anthropic | 5.00 | 25.00 | 6.25 | 31.25 |
+| `claude-opus-4-7` | Anthropic | 5.00 | 25.00 | 6.25 | 31.25 |
 | `gemini-3.1-pro-preview` | Google | 2.00 | 12.00 | 2.50 | 15.00 |
 
 Legacy callers can still send `gpt-5.4-pro`; the server rewrites it to `gpt-5.4` with

@@ -12,7 +12,7 @@ Before using, verify the Claude model ID in `models.py` is correct:
 2. Common model IDs (as of early 2025):
    - `claude-sonnet-4-6` - Claude 4.6 Sonnet (latest)
    - `claude-3.5-sonnet-20241022` - Claude 3.5 Sonnet
-   - `claude-opus-4-6` - Claude 4.6 Opus
+   - `claude-opus-4-7` - Claude 4.7 Opus
 
 3. Update `models.py` if needed:
 ```python
