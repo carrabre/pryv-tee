@@ -71,25 +71,25 @@ models: dict[ModelId, Model] = {
         # Use the Anthropic API name directly (no version suffix)
         "id": "claude-sonnet-4-6",
         "name": "Claude Sonnet 4.6",
-        "description": "Anthropic Sonnet 4.6 (web search + vision)",
+        "description": "Anthropic Sonnet 4.6 (vision)",
         "provider": "anthropic",
         "base_url": None,
         "api_key": CLAUDE_API_KEY,
         "input_price": 3,   # $3 per 1M input tokens
         "output_price": 15, # $15 per 1M output tokens
-        "supports_web_search": True,
+        "supports_web_search": False,
     },
     "claude-opus-4-7": {
         # Use the Anthropic API name directly (no version suffix)
         "id": "claude-opus-4-7",
         "name": "Claude Opus 4.7",
-        "description": "Anthropic Opus 4.7 (premium reasoning, web search + vision)",
+        "description": "Anthropic Opus 4.7 (premium reasoning + vision)",
         "provider": "anthropic",
         "base_url": None,
         "api_key": CLAUDE_API_KEY,
         "input_price": 5,   # $5 per 1M input tokens
         "output_price": 25, # $25 per 1M output tokens
-        "supports_web_search": True,
+        "supports_web_search": False,
     },
     # Google Gemini text-token pricing is per 1M tokens.
     "gemini-3.1-pro-preview": {
