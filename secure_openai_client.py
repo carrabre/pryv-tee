@@ -12,10 +12,58 @@ import time
 from typing import Iterable
 from urllib.parse import urlparse
 
+from utils import runtime_log
+
 DEFAULT_OPENAI_CONNECT_TIMEOUT_S = 10.0
 DEFAULT_OPENAI_READ_TIMEOUT_S = 600.0
 DEFAULT_OPENAI_WRITE_TIMEOUT_S = 120.0
 DEFAULT_OPENAI_POOL_TIMEOUT_S = 60.0
+
+
+_AI_PROVIDER_HOSTS = (
+    ("openai", "openai.com"),
+    ("xai", "x.ai"),
+    ("anthropic", "anthropic.com"),
+    ("google", "googleapis.com"),
+    ("google", "generativelanguage.googleapis.com"),
+)
+
+
+def _provider_label_for_host(host: str | None) -> str | None:
+    if not isinstance(host, str) or not host:
+        return None
+    host_l = host.lower()
+    for label, suffix in _AI_PROVIDER_HOSTS:
+        if host_l == suffix or host_l.endswith(f".{suffix}"):
+            return label
+    return None
+
+
+def _should_trace_transport(provider: str | None) -> bool:
+    return provider is not None or os.environ.get("SECURE_HTTPX_TRACE_ALL", "0") == "1"
+
+
+def _sanitize_request_path(url: str) -> str | None:
+    try:
+        path = urlparse(url).path or "/"
+    except Exception:
+        return None
+    return path[:120] if len(path) > 120 else path
+
+
+def _extract_upstream_request_id(response: httpx.Response) -> str | None:
+    for header_name in ("x-request-id", "request-id", "anthropic-request-id", "x-goog-request-id"):
+        value = str(response.headers.get(header_name, "") or "").strip()
+        if value:
+            return value
+    return None
+
+
+def _log_transport_event(event: str, payload: dict[str, object], *, level: str = "INFO") -> None:
+    try:
+        runtime_log(event, payload, level=level)
+    except Exception:
+        pass
 
 
 def _sanitize_proxy_url(proxy_url: str) -> str:
@@ -58,6 +106,16 @@ def resolve_proxy_url_from_env() -> tuple[str | None, str | None]:
 
 
 def _maybe_log_proxy_resolution(proxy_url: str | None, source: str | None) -> None:
+    if not proxy_url and not source:
+        return None
+    _log_transport_event(
+        "ai.proxy.configured",
+        {
+            "proxy": _sanitize_proxy_url(proxy_url) if isinstance(proxy_url, str) and proxy_url else None,
+            "source": source,
+            "nitro_mode": os.environ.get("NITRO_ENCLAVE_MODE") == "1",
+        },
+    )
     return None
 
 
@@ -156,9 +214,37 @@ class SecureHTTPXClient(httpx.Client):
         attempts = self._retries + 1
         last_exc = None
         method_upper = str(method).upper()
+        request_url = str(url)
+        parsed = urlparse(request_url)
+        host = parsed.hostname or None
+        provider = _provider_label_for_host(host)
+        should_trace = _should_trace_transport(provider)
+        path = _sanitize_request_path(request_url)
         for attempt in range(attempts):
+            attempt_started_at = time.monotonic()
             try:
-                return super().request(method, url, **kwargs)
+                response = super().request(method, url, **kwargs)
+                if should_trace:
+                    elapsed_ms = int((time.monotonic() - attempt_started_at) * 1000)
+                    payload: dict[str, object] = {
+                        "provider": provider or "unknown",
+                        "method": method_upper,
+                        "host": host,
+                        "path": path,
+                        "status": response.status_code,
+                        "elapsed_ms": elapsed_ms,
+                        "attempt": attempt + 1,
+                        "max_attempts": attempts,
+                    }
+                    upstream_request_id = _extract_upstream_request_id(response)
+                    if isinstance(upstream_request_id, str) and upstream_request_id:
+                        payload["upstream_request_id"] = upstream_request_id
+                    _log_transport_event(
+                        "ai.http.response",
+                        payload,
+                        level="WARNING" if response.status_code >= 500 or elapsed_ms >= 5000 else "INFO",
+                    )
+                return response
             except (
                 httpx.ReadError,
                 httpx.ConnectError,
@@ -167,13 +253,25 @@ class SecureHTTPXClient(httpx.Client):
                 httpx.TimeoutException,
             ) as exc:
                 last_exc = exc
-                # Only retry for chosen methods
-                if method_upper not in self._retry_on_methods:
+                should_retry = method_upper in self._retry_on_methods and attempt < self._retries
+                if should_trace:
+                    _log_transport_event(
+                        "ai.http.retry" if should_retry else "ai.http.error",
+                        {
+                            "provider": provider or "unknown",
+                            "method": method_upper,
+                            "host": host,
+                            "path": path,
+                            "attempt": attempt + 1,
+                            "max_attempts": attempts,
+                            "elapsed_ms": int((time.monotonic() - attempt_started_at) * 1000),
+                            "error_type": type(exc).__name__,
+                            "error": str(exc),
+                        },
+                        level="WARNING" if should_retry else "ERROR",
+                    )
+                if not should_retry:
                     break
-                # Stop if this was our last attempt
-                if attempt >= self._retries:
-                    break
-                # Exponential backoff
                 sleep_s = self._backoff * (2 ** attempt)
                 time.sleep(sleep_s)
                 continue

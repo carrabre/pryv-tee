@@ -42,7 +42,7 @@ This README reflects those caveats instead of describing aspirational behavior.
 - `gpt-5.4`
 - `grok-4-1-fast-reasoning`
 - `claude-sonnet-4-6`
-- `claude-opus-4-6`
+- `claude-opus-4-7`
 - `gemini-3.1-pro-preview`
 
 All five are configured as web-search-capable in the current catalog.

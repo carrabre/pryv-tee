@@ -5,6 +5,7 @@ import json
 import os
 import time
 
+import httpx
 import tiktoken
 from openai.types.chat import ChatCompletionMessageParam
 from presidio_analyzer import AnalyzerEngine
@@ -25,6 +26,7 @@ from utils import (
     TITLE_SYSTEM_PROMPT,
     dbg,
     multireplace,
+    runtime_log,
     swap_dict_keys_values,
     CONTEXT_TOKEN_BUDGET,
 )
@@ -40,6 +42,567 @@ ai_httpx = SecureHTTPXClient(
     verify=True,  # Always verify SSL certificates
     follow_redirects=False,  # Don't follow redirects automatically
 )
+
+
+_OPENAI_STREAM_RETRYABLE_ERRORS = (
+    httpx.RemoteProtocolError,
+    httpx.ReadError,
+    httpx.TimeoutException,
+    httpx.ConnectError,
+    httpx.WriteError,
+)
+_OPENAI_STREAM_MAX_ATTEMPTS = 2
+
+
+def _truncate_log_value(value: object, *, limit: int = 256) -> str | None:
+    try:
+        text = str(value).strip()
+    except Exception:
+        return None
+    if not text:
+        return None
+    if len(text) > limit:
+        return text[:limit]
+    return text
+
+
+def _summarize_provider_error_body(body: object) -> dict | None:
+    if isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict):
+            preview: dict[str, object] = {}
+            for key in ("type", "code", "param", "message"):
+                value = error.get(key)
+                truncated = _truncate_log_value(value)
+                if truncated is not None:
+                    preview[key] = truncated
+            if preview:
+                return preview
+        try:
+            return {"keys": sorted(str(key) for key in body.keys())[:10]}
+        except Exception:
+            return {"kind": "dict"}
+    if isinstance(body, list):
+        return {"kind": "list", "items": len(body)}
+    truncated = _truncate_log_value(body)
+    if truncated is not None:
+        return {"message": truncated}
+    return None
+
+
+def _log_openai_responses_error(
+    operation: str,
+    *,
+    model_id: ModelId,
+    request_id: str | None,
+    reasoning: ReasoningConfig | None,
+    error: object,
+) -> None:
+    try:
+        payload: dict[str, object] = {
+            "provider": "openai",
+            "operation": operation,
+            "model_id": model_id,
+            "error_type": type(error).__name__,
+        }
+        if isinstance(request_id, str) and request_id:
+            payload["request_id"] = request_id
+        if isinstance(reasoning, dict):
+            effort = reasoning.get("effort")
+            if isinstance(effort, str) and effort:
+                payload["reasoning_effort"] = effort
+        status_code = getattr(error, "status_code", None)
+        if isinstance(status_code, int):
+            payload["upstream_status"] = status_code
+        upstream_request_id = getattr(error, "request_id", None)
+        if isinstance(upstream_request_id, str) and upstream_request_id:
+            payload["upstream_request_id"] = upstream_request_id
+        body = getattr(error, "body", None)
+        if body is None and isinstance(error, (dict, list, str)):
+            body = error
+        body_preview = _summarize_provider_error_body(body)
+        if body_preview is not None:
+            payload["upstream_error"] = body_preview
+        runtime_log("openai.responses.error", payload, level="ERROR")
+    except Exception:
+        pass
+
+
+def _usage_value(container: object, key: str) -> object:
+    if isinstance(container, dict):
+        return container.get(key)
+    return getattr(container, key, None)
+
+
+def _summarize_response_usage(usage: object) -> dict | None:
+    if usage is None:
+        return None
+
+    summary: dict[str, object] = {}
+    for key in ("input_tokens", "output_tokens", "total_tokens"):
+        value = _usage_value(usage, key)
+        if isinstance(value, int):
+            summary[key] = value
+
+    output_details = _usage_value(usage, "output_tokens_details")
+    reasoning_tokens = _usage_value(output_details, "reasoning_tokens")
+    if isinstance(reasoning_tokens, int):
+        summary["reasoning_tokens"] = reasoning_tokens
+
+    input_details = _usage_value(usage, "input_tokens_details")
+    cached_tokens = _usage_value(input_details, "cached_tokens")
+    if isinstance(cached_tokens, int):
+        summary["cached_input_tokens"] = cached_tokens
+
+    return summary or None
+
+
+def _summarize_response_metadata(response: object) -> dict[str, object]:
+    payload: dict[str, object] = {}
+    response_id = getattr(response, "id", None)
+    if isinstance(response_id, str) and response_id:
+        payload["response_id"] = response_id
+    response_status = getattr(response, "status", None)
+    if isinstance(response_status, str) and response_status:
+        payload["response_status"] = response_status
+    usage_summary = _summarize_response_usage(getattr(response, "usage", None))
+    if usage_summary is not None:
+        payload["usage"] = usage_summary
+    output = getattr(response, "output", None)
+    if isinstance(output, list):
+        payload["output_items"] = len(output)
+    return payload
+
+
+def _get_responses_final_response(stream: object) -> object | None:
+    for attr_name in ("get_final_response", "final_response", "response"):
+        attr = getattr(stream, attr_name, None)
+        if callable(attr):
+            try:
+                response = attr()
+            except TypeError:
+                continue
+            except Exception:
+                return None
+            if response is not None:
+                return response
+        elif attr is not None:
+            return attr
+    return None
+
+
+def _summarize_responses_input(input_payload: object) -> dict[str, object]:
+    if isinstance(input_payload, str):
+        return {"input_kind": "text", "input_chars": len(input_payload)}
+    if not isinstance(input_payload, list):
+        return {"input_kind": type(input_payload).__name__}
+
+    roles: list[str] = []
+    part_types: dict[str, int] = {}
+    text_chars = 0
+    messages_with_parts = 0
+    for message in input_payload:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        if isinstance(role, str) and role:
+            roles.append(role)
+        content = message.get("content")
+        if isinstance(content, str):
+            text_chars += len(content)
+            part_types["text"] = int(part_types.get("text", 0)) + 1
+        elif isinstance(content, list):
+            messages_with_parts += 1
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                part_type = str(part.get("type") or "unknown")
+                part_types[part_type] = int(part_types.get(part_type, 0)) + 1
+                if part_type in ("input_text", "text"):
+                    part_text = part.get("text")
+                    if isinstance(part_text, str):
+                        text_chars += len(part_text)
+    return {
+        "input_kind": "messages",
+        "message_count": len(input_payload),
+        "roles": roles[:8],
+        "messages_with_parts": messages_with_parts,
+        "part_types": part_types,
+        "text_chars": text_chars,
+    }
+
+
+def _log_openai_responses_start(
+    operation: str,
+    *,
+    model_id: ModelId,
+    request_id: str | None,
+    reasoning: ReasoningConfig | None,
+    input_payload: object,
+    tools: list[dict] | None = None,
+    attachments: list[str] | None = None,
+    urls: list[str] | None = None,
+) -> None:
+    try:
+        payload: dict[str, object] = {
+            "provider": "openai",
+            "operation": operation,
+            "model_id": model_id,
+            **_summarize_responses_input(input_payload),
+            "tools_count": len(tools) if isinstance(tools, list) else 0,
+            "attachment_count": len(attachments) if isinstance(attachments, list) else 0,
+            "url_count": len(urls) if isinstance(urls, list) else 0,
+        }
+        if isinstance(request_id, str) and request_id:
+            payload["request_id"] = request_id
+        if isinstance(reasoning, dict):
+            effort = reasoning.get("effort")
+            if isinstance(effort, str) and effort:
+                payload["reasoning_effort"] = effort
+        _proxy_url, proxy_source = resolve_proxy_url_from_env()
+        if isinstance(proxy_source, str) and proxy_source:
+            payload["proxy_source"] = proxy_source
+        runtime_log("openai.responses.start", payload)
+    except Exception:
+        pass
+
+
+def _log_openai_responses_first_delta(
+    operation: str,
+    *,
+    model_id: ModelId,
+    request_id: str | None,
+    reasoning: ReasoningConfig | None,
+    ttft_ms: int,
+    delta_chars: int,
+) -> None:
+    try:
+        payload: dict[str, object] = {
+            "provider": "openai",
+            "operation": operation,
+            "model_id": model_id,
+            "ttft_ms": ttft_ms,
+            "delta_chars": delta_chars,
+        }
+        if isinstance(request_id, str) and request_id:
+            payload["request_id"] = request_id
+        if isinstance(reasoning, dict):
+            effort = reasoning.get("effort")
+            if isinstance(effort, str) and effort:
+                payload["reasoning_effort"] = effort
+        runtime_log(
+            "openai.responses.first_delta",
+            payload,
+            level="WARNING" if ttft_ms >= 5000 else "INFO",
+        )
+    except Exception:
+        pass
+
+
+def _log_openai_responses_complete(
+    operation: str,
+    *,
+    model_id: ModelId,
+    request_id: str | None,
+    reasoning: ReasoningConfig | None,
+    elapsed_ms: int,
+    output_chars: int,
+    delta_events: int,
+    fallback_used: bool,
+    event_counts: dict[str, int] | None = None,
+    stream: object | None = None,
+    response: object | None = None,
+) -> None:
+    try:
+        payload: dict[str, object] = {
+            "provider": "openai",
+            "operation": operation,
+            "model_id": model_id,
+            "elapsed_ms": elapsed_ms,
+            "output_chars": output_chars,
+            "delta_events": delta_events,
+            "fallback_used": fallback_used,
+        }
+        if isinstance(request_id, str) and request_id:
+            payload["request_id"] = request_id
+        if isinstance(reasoning, dict):
+            effort = reasoning.get("effort")
+            if isinstance(effort, str) and effort:
+                payload["reasoning_effort"] = effort
+        if isinstance(event_counts, dict) and event_counts:
+            payload["event_counts"] = {key: event_counts[key] for key in sorted(event_counts)[:20]}
+        final_response = response if response is not None else _get_responses_final_response(stream)
+        if final_response is not None:
+            payload.update(_summarize_response_metadata(final_response))
+        runtime_log(
+            "openai.responses.complete",
+            payload,
+            level="WARNING" if output_chars == 0 or elapsed_ms >= 15000 else "INFO",
+        )
+    except Exception:
+        pass
+
+
+def _log_openai_responses_retry(
+    operation: str,
+    *,
+    model_id: ModelId,
+    request_id: str | None,
+    reasoning: ReasoningConfig | None,
+    error: object,
+    attempt: int,
+    max_attempts: int,
+    elapsed_ms: int,
+    had_delta: bool,
+) -> None:
+    try:
+        payload: dict[str, object] = {
+            "provider": "openai",
+            "operation": operation,
+            "model_id": model_id,
+            "attempt": attempt,
+            "max_attempts": max_attempts,
+            "elapsed_ms": elapsed_ms,
+            "error_type": type(error).__name__,
+            "had_delta": had_delta,
+        }
+        if isinstance(request_id, str) and request_id:
+            payload["request_id"] = request_id
+        if isinstance(reasoning, dict):
+            effort = reasoning.get("effort")
+            if isinstance(effort, str) and effort:
+                payload["reasoning_effort"] = effort
+        runtime_log("openai.responses.retry", payload, level="WARNING")
+    except Exception:
+        pass
+
+
+def _log_openai_responses_fallback(
+    operation: str,
+    *,
+    model_id: ModelId,
+    request_id: str | None,
+    reasoning: ReasoningConfig | None,
+    error: object,
+    elapsed_ms: int,
+    had_delta: bool,
+    stream_attempts: int,
+    reason: str,
+) -> None:
+    try:
+        payload: dict[str, object] = {
+            "provider": "openai",
+            "operation": operation,
+            "model_id": model_id,
+            "elapsed_ms": elapsed_ms,
+            "had_delta": had_delta,
+            "stream_attempts": stream_attempts,
+            "reason": reason,
+            "error_type": type(error).__name__,
+        }
+        if isinstance(request_id, str) and request_id:
+            payload["request_id"] = request_id
+        if isinstance(reasoning, dict):
+            effort = reasoning.get("effort")
+            if isinstance(effort, str) and effort:
+                payload["reasoning_effort"] = effort
+        runtime_log("openai.responses.fallback", payload, level="WARNING")
+    except Exception:
+        pass
+
+
+def _log_openai_responses_fallback_skipped(
+    operation: str,
+    *,
+    model_id: ModelId,
+    request_id: str | None,
+    reasoning: ReasoningConfig | None,
+    error: object,
+    had_delta: bool,
+    reason: str,
+) -> None:
+    try:
+        payload: dict[str, object] = {
+            "provider": "openai",
+            "operation": operation,
+            "model_id": model_id,
+            "had_delta": had_delta,
+            "reason": reason,
+            "error_type": type(error).__name__,
+        }
+        if isinstance(request_id, str) and request_id:
+            payload["request_id"] = request_id
+        if isinstance(reasoning, dict):
+            effort = reasoning.get("effort")
+            if isinstance(effort, str) and effort:
+                payload["reasoning_effort"] = effort
+        runtime_log("openai.responses.fallback_skipped", payload, level="WARNING")
+    except Exception:
+        pass
+
+
+def _extract_openai_response_text(response: object) -> str:
+    response_text = getattr(response, "output_text", None)
+    if isinstance(response_text, str) and response_text:
+        return response_text
+
+    try:
+        for item in getattr(response, "output", []) or []:
+            if _usage_value(item, "type") != "message":
+                continue
+            for content in _usage_value(item, "content") or []:
+                if _usage_value(content, "type") != "output_text":
+                    continue
+                text = _usage_value(content, "text")
+                if isinstance(text, str) and text:
+                    return text
+    except Exception:
+        return ""
+    return ""
+
+
+def _build_openai_responses_request_kwargs(
+    *,
+    clean_prompt: str | list,
+    context: str | None,
+    model_id: ModelId,
+    tools: list[dict] | None = None,
+    reasoning: ReasoningConfig | None = None,
+    attachments: list[str] | None = None,
+    include_attachments: bool,
+) -> dict[str, object]:
+    model = models[model_id]
+    request_kwargs: dict[str, object] = {
+        "model": model["id"],
+    }
+
+    if isinstance(clean_prompt, list):
+        openai_content = []
+        pdf_count = 0
+        pdf_skipped = 0
+        try:
+            for part in clean_prompt:
+                if not isinstance(part, dict):
+                    openai_content.append(part)
+                    continue
+                ptype = part.get("type")
+                if ptype == "input_pdf":
+                    b64 = part.get("base64")
+                    if isinstance(b64, str) and b64:
+                        data_url = f"data:application/pdf;base64,{b64}"
+                        file_part = {
+                            "type": "input_file",
+                            "file_data": data_url,
+                        }
+                        file_name = part.get("file_name")
+                        file_part["filename"] = file_name if file_name else "document.pdf"
+                        openai_content.append(file_part)
+                        pdf_count += 1
+                    else:
+                        dbg(
+                            "openai_pdf_skipped_invalid_base64",
+                            {"base64_type": type(b64).__name__, "is_empty": not b64},
+                        )
+                        pdf_skipped += 1
+                else:
+                    openai_content.append(part)
+            if pdf_count > 0:
+                dbg("openai_pdf_conversion", {"count": pdf_count})
+            if pdf_skipped > 0:
+                dbg("openai_pdf_conversion_skipped", {"skipped": pdf_skipped})
+            try:
+                content_summary = []
+                for i, item in enumerate(openai_content):
+                    if isinstance(item, dict):
+                        item_type = item.get("type", "unknown")
+                        if item_type == "input_file":
+                            file_len = len(str(item.get("file_data", "")))
+                            content_summary.append(f"[{i}]: input_file (file_len={file_len})")
+                        else:
+                            content_summary.append(f"[{i}]: {item_type}")
+                    else:
+                        content_summary.append(f"[{i}]: {type(item).__name__}")
+                dbg("openai_content_structure", {"parts": len(openai_content), "structure": content_summary})
+            except Exception:
+                pass
+        except Exception as e:
+            dbg("openai_pdf_conversion_error", str(e))
+            openai_content = clean_prompt
+
+        msgs: list[ChatCompletionMessageParam] = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+        ]
+        if context:
+            msgs.insert(1, {"role": "assistant", "content": context})
+        msgs.append({"role": "user", "content": openai_content})  # type: ignore[arg-type]
+        request_kwargs["input"] = msgs
+
+        try:
+            user_msg = msgs[-1] if msgs else None
+            if user_msg:
+                user_content = user_msg.get("content")
+                if isinstance(user_content, list):
+                    content_detail = []
+                    for idx, item in enumerate(user_content):
+                        if isinstance(item, dict):
+                            item_keys = list(item.keys())
+                            item_types = {k: type(v).__name__ for k, v in item.items()}
+                            if item.get("type") == "input_file" and "file_data" in item:
+                                file_data = str(item["file_data"])
+                                preview = file_data[:100] + "..." if len(file_data) > 100 else file_data
+                                content_detail.append(
+                                    {
+                                        "index": idx,
+                                        "type": item.get("type"),
+                                        "keys": item_keys,
+                                        "value_types": item_types,
+                                        "file_data_preview": preview,
+                                    }
+                                )
+                            else:
+                                content_detail.append(
+                                    {
+                                        "index": idx,
+                                        "type": item.get("type"),
+                                        "keys": item_keys,
+                                        "value_types": item_types,
+                                    }
+                                )
+                    dbg(
+                        "openai_request_detail",
+                        {
+                            "total_messages": len(msgs),
+                            "user_content_type": "list",
+                            "user_content_items": len(user_content),
+                            "content_detail": content_detail,
+                        },
+                    )
+        except Exception as e:
+            dbg("openai_request_logging_error", str(e))
+    else:
+        final_input = f"{context}\n\n{clean_prompt}" if context else clean_prompt  # type: ignore[str-bytes-safe]
+        request_kwargs["input"] = final_input
+        request_kwargs["instructions"] = SYSTEM_PROMPT
+
+    try:
+        if tools and models[model_id].get("supports_web_search"):
+            request_kwargs["tools"] = tools
+    except Exception:
+        pass
+    if model_id == "gpt-5.4" and reasoning:
+        request_kwargs["reasoning"] = reasoning
+
+    if include_attachments:
+        try:
+            if isinstance(attachments, list) and attachments:
+                att = [{"file_id": fid} for fid in attachments if isinstance(fid, str) and fid]
+                if att:
+                    dbg("openai_attachments", {"count": len(att)})
+                    request_kwargs["attachments"] = att
+        except Exception:
+            pass
+
+    return request_kwargs
 
 
 def get_analyzer() -> AnalyzerEngine:
@@ -630,212 +1193,274 @@ def stream_ai_response(
         pass
 
     if model["provider"] == "openai":
-        # Responses API streaming
-        stream_kwargs = {
-            "model": model["id"],
-        }
+        stream_kwargs = _build_openai_responses_request_kwargs(
+            clean_prompt=clean_prompt,
+            context=context,
+            model_id=model_id,
+            tools=tools,
+            reasoning=reasoning,
+            attachments=attachments,
+            include_attachments=True,
+        )
+        attachments_present = bool(
+            isinstance(attachments, list) and any(isinstance(fid, str) and fid for fid in attachments)
+        )
 
-        if is_multimodal:
-            # Convert input_pdf parts to input_file format for OpenAI
-            openai_content = []
-            pdf_count = 0
-            pdf_skipped = 0
+        event_counts: dict[str, int] = {}
+        output_chars = 0
+        delta_events = 0
+        fallback_used = False
+        _log_openai_responses_start(
+            "stream",
+            model_id=model_id,
+            request_id=request_id,
+            reasoning=reasoning,
+            input_payload=stream_kwargs.get("input"),
+            tools=stream_kwargs.get("tools"),
+            attachments=attachments if isinstance(attachments, list) else None,
+            urls=urls if isinstance(urls, list) else None,
+        )
+
+        stream_attempt = 1
+        while True:
             try:
-                for part in clean_prompt:  # type: ignore[assignment]
-                    if not isinstance(part, dict):
-                        openai_content.append(part)
-                        continue
-                    ptype = part.get("type")
-                    if ptype == "input_pdf":
-                        # Convert to OpenAI input_file format with data URL
-                        b64 = part.get("base64")
-                        if isinstance(b64, str) and b64:
-                            data_url = f"data:application/pdf;base64,{b64}"
-                            file_part = {
-                                "type": "input_file",
-                                "file_data": data_url
-                            }
-                            file_name = part.get("file_name")
-                            if file_name:
-                                file_part["filename"] = file_name
-                            else:
-                                file_part["filename"] = "document.pdf"  # default fallback
-                            openai_content.append(file_part)
-                            pdf_count += 1
+                with ai.responses.stream(**stream_kwargs) as stream:
+                    saw_text = False
+                    fallback_text = ""
+                    unhandled_event_types: set[str] = set()
+                    for event in stream:
+                        # The Responses API emits semantic events. We accumulate text deltas.
+                        evt_type = getattr(event, "type", None)
+                        if isinstance(evt_type, str) and evt_type:
+                            event_counts[evt_type] = int(event_counts.get(evt_type, 0)) + 1
+                        if evt_type in ("response.error", "error"):
+                            # Bubble up errors gracefully by raising after loop ends
+                            event_error = getattr(event, "error", "stream error")
+                            _log_openai_responses_error(
+                                "stream",
+                                model_id=model_id,
+                                request_id=request_id,
+                                reasoning=reasoning,
+                                error=event_error,
+                            )
+                            raise RuntimeError(event_error)
+
+                        delta_text = ""
+                        if evt_type in ("response.output_text.delta", "output_text.delta", "response.delta", "message.delta") or (
+                            isinstance(evt_type, str) and evt_type.endswith(".delta")
+                        ):
+                            delta_text = (
+                                getattr(event, "delta", "")
+                                or getattr(event, "output_text", "")
+                                or _extract_event_text(event)
+                            )
                         else:
-                            # PDF part has invalid/empty base64 data - log and skip to prevent malformed content array
-                            dbg("openai_pdf_skipped_invalid_base64", {"base64_type": type(b64).__name__, "is_empty": not b64})
-                            pdf_skipped += 1
-                    else:
-                        openai_content.append(part)
-                if pdf_count > 0:
-                    dbg("openai_pdf_conversion", {"count": pdf_count})
-                if pdf_skipped > 0:
-                    dbg("openai_pdf_conversion_skipped", {"skipped": pdf_skipped})
-                # Debug: log the structure of openai_content
-                try:
-                    content_summary = []
-                    for i, item in enumerate(openai_content):
-                        if isinstance(item, dict):
-                            item_type = item.get("type", "unknown")
-                            if item_type == "input_file":
-                                file_len = len(item.get("file", ""))
-                                content_summary.append(f"[{i}]: input_file (file_len={file_len})")
-                            else:
-                                content_summary.append(f"[{i}]: {item_type}")
-                        else:
-                            content_summary.append(f"[{i}]: {type(item).__name__}")
-                    dbg("openai_content_structure", {"parts": len(openai_content), "structure": content_summary})
-                except Exception:
-                    pass
-            except Exception as e:
-                dbg("openai_pdf_conversion_error", str(e))
-                openai_content = clean_prompt  # type: ignore[assignment]
-            
-            # Build messages: system/context as plain strings, user content as parts
-            msgs: list[ChatCompletionMessageParam] = [
-                {"role": "system", "content": SYSTEM_PROMPT},
-            ]
-            if context:
-                msgs.insert(1, {"role": "assistant", "content": context})
-            msgs.append({"role": "user", "content": openai_content})  # type: ignore[arg-type]
-            stream_kwargs["input"] = msgs
-            
-            # Enhanced debug logging: show exact request structure being sent to OpenAI
-            try:
-                # Log the user message content structure in detail
-                user_msg = msgs[-1] if msgs else None
-                if user_msg:
-                    user_content = user_msg.get("content")
-                    if isinstance(user_content, list):
-                        content_detail = []
-                        for idx, item in enumerate(user_content):
-                            if isinstance(item, dict):
-                                item_keys = list(item.keys())
-                                item_types = {k: type(v).__name__ for k, v in item.items()}
-                                # For file types, show first 100 chars of data URL
-                                if item.get("type") == "input_file" and "file_url" in item:
-                                    file_url = item["file_url"]
-                                    preview = file_url[:100] + "..." if len(file_url) > 100 else file_url
-                                    content_detail.append({
-                                        "index": idx,
-                                        "type": item.get("type"),
-                                        "keys": item_keys,
-                                        "value_types": item_types,
-                                        "file_url_preview": preview
-                                    })
-                                else:
-                                    content_detail.append({
-                                        "index": idx,
-                                        "type": item.get("type"),
-                                        "keys": item_keys,
-                                        "value_types": item_types
-                                    })
-                        dbg("openai_request_detail", {
-                            "total_messages": len(msgs),
-                            "user_content_type": "list",
-                            "user_content_items": len(user_content),
-                            "content_detail": content_detail
-                        })
-            except Exception as e:
-                dbg("openai_request_logging_error", str(e))
-        else:
-            # Text-only: send simple string input and use instructions for system prompt
-            final_input = f"{context}\n\n{clean_prompt}" if context else clean_prompt  # type: ignore[str-bytes-safe]
-            stream_kwargs["input"] = final_input
-            stream_kwargs["instructions"] = SYSTEM_PROMPT
-        # Pass tools when supported and provided
-        try:
-            if tools and models[model_id].get("supports_web_search"):
-                stream_kwargs["tools"] = tools
-        except Exception:
-            pass
-        if model_id == "gpt-5.4" and reasoning:
-            stream_kwargs["reasoning"] = reasoning
+                            candidate_text = _extract_event_text(event)
+                            if candidate_text and len(candidate_text) > len(fallback_text):
+                                fallback_text = candidate_text
+                            elif isinstance(evt_type, str):
+                                unhandled_event_types.add(evt_type)
 
-        # Attach files when provided (OpenAI only)
-        try:
-            if isinstance(attachments, list) and attachments:
-                att = [{"file_id": fid} for fid in attachments if isinstance(fid, str) and fid]
-                dbg("openai_attachments", {"count": len(att)})
-                stream_kwargs["attachments"] = att
-        except Exception:
-            pass
+                        if delta_text:
+                            saw_text = True
+                            buffer += delta_text
 
-        try:
-            with ai.responses.stream(**stream_kwargs) as stream:
-                saw_text = False
-                fallback_text = ""
-                unhandled_event_types: set[str] = set()
-                for event in stream:
-                    # The Responses API emits semantic events. We accumulate text deltas.
-                    evt_type = getattr(event, "type", None)
-                    if evt_type in ("response.error", "error"):
-                        # Bubble up errors gracefully by raising after loop ends
-                        raise RuntimeError(getattr(event, "error", "stream error"))
+                            output_chars += len(delta_text)
+                            delta_events += 1
+                            if not ttft_logged and delta_text:
+                                ttft_ms = int((time.time() - stream_start_ts) * 1000)
+                                dbg("TTFT (Responses)", f"{ttft_ms}ms")
+                                _log_openai_responses_first_delta(
+                                    "stream",
+                                    model_id=model_id,
+                                    request_id=request_id,
+                                    reasoning=reasoning,
+                                    ttft_ms=ttft_ms,
+                                    delta_chars=len(delta_text),
+                                )
+                                ttft_logged = True
 
-                    delta_text = ""
-                    if evt_type in ("response.output_text.delta", "output_text.delta", "response.delta", "message.delta") or (
-                        isinstance(evt_type, str) and evt_type.endswith(".delta")
-                    ):
-                        delta_text = (
-                            getattr(event, "delta", "")
-                            or getattr(event, "output_text", "")
-                            or _extract_event_text(event)
-                        )
-                    else:
-                        candidate_text = _extract_event_text(event)
-                        if candidate_text and len(candidate_text) > len(fallback_text):
-                            fallback_text = candidate_text
-                        elif isinstance(evt_type, str):
-                            unhandled_event_types.add(evt_type)
-
-                    if delta_text:
-                        saw_text = True
-                        buffer += delta_text
-
-                        if not ttft_logged and delta_text:
-                            ttft_ms = int((time.time() - stream_start_ts) * 1000)
-                            dbg("TTFT (Responses)", f"{ttft_ms}ms")
-                            ttft_logged = True
-
-                        buffer, words = _maybe_flush_buffer(buffer)
-                        if words:
-                            yield words
-                # Ensure we read to completion for responses.stream
-                try:
-                    stream.until_done()
-                except Exception:
-                    pass
-
-                if not saw_text and not buffer:
-                    final_text = _extract_responses_stream_final_text(stream)
-                    if final_text and len(final_text) > len(fallback_text):
-                        fallback_text = final_text
-
-                if not saw_text and not buffer and fallback_text:
-                    buffer += fallback_text
+                            buffer, words = _maybe_flush_buffer(buffer)
+                            if words:
+                                yield words
+                    # Ensure we read to completion for responses.stream
                     try:
-                        dbg(
-                            "responses_stream_final_text_fallback",
-                            {"provider": model["provider"], "model_id": model["id"], "chars": len(fallback_text)},
-                        )
+                        stream.until_done()
                     except Exception:
                         pass
-                elif not saw_text and unhandled_event_types:
-                    try:
-                        dbg(
-                            "responses_stream_unhandled_events",
-                            {
-                                "provider": model["provider"],
-                                "model_id": model["id"],
-                                "event_types": sorted(unhandled_event_types),
-                            },
+
+                    if not saw_text and not buffer:
+                        final_text = _extract_responses_stream_final_text(stream)
+                        if final_text and len(final_text) > len(fallback_text):
+                            fallback_text = final_text
+
+                    if not saw_text and not buffer and fallback_text:
+                        buffer += fallback_text
+                        fallback_used = True
+                        output_chars += len(fallback_text)
+                        try:
+                            dbg(
+                                "responses_stream_final_text_fallback",
+                                {"provider": model["provider"], "model_id": model["id"], "chars": len(fallback_text)},
+                            )
+                        except Exception:
+                            pass
+                    elif not saw_text and unhandled_event_types:
+                        try:
+                            dbg(
+                                "responses_stream_unhandled_events",
+                                {
+                                    "provider": model["provider"],
+                                    "model_id": model["id"],
+                                    "event_types": sorted(unhandled_event_types),
+                                },
+                            )
+                        except Exception:
+                            pass
+
+                    _log_openai_responses_complete(
+                        "stream",
+                        model_id=model_id,
+                        request_id=request_id,
+                        reasoning=reasoning,
+                        elapsed_ms=int((time.time() - stream_start_ts) * 1000),
+                        output_chars=output_chars,
+                        delta_events=delta_events,
+                        fallback_used=fallback_used,
+                        event_counts=event_counts,
+                        stream=stream,
+                    )
+                break
+            except _OPENAI_STREAM_RETRYABLE_ERRORS as e:
+                had_delta = bool(ttft_logged or delta_events > 0 or output_chars > 0 or buffer)
+                should_retry = (
+                    model_id == "gpt-5.4"
+                    and stream_attempt < _OPENAI_STREAM_MAX_ATTEMPTS
+                    and not had_delta
+                )
+                if should_retry:
+                    _log_openai_responses_retry(
+                        "stream",
+                        model_id=model_id,
+                        request_id=request_id,
+                        reasoning=reasoning,
+                        error=e,
+                        attempt=stream_attempt,
+                        max_attempts=_OPENAI_STREAM_MAX_ATTEMPTS,
+                        elapsed_ms=int((time.time() - stream_start_ts) * 1000),
+                        had_delta=had_delta,
+                    )
+                    stream_attempt += 1
+                    buffer = ""
+                    last_flush_ts = time.monotonic()
+                    first_flush_pending = eager_first_chunk
+                    event_counts = {}
+                    output_chars = 0
+                    delta_events = 0
+                    fallback_used = False
+                    continue
+                should_attempt_create_fallback = (
+                    model_id == "gpt-5.4"
+                    and stream_attempt >= _OPENAI_STREAM_MAX_ATTEMPTS
+                    and not had_delta
+                )
+                if should_attempt_create_fallback:
+                    if attachments_present:
+                        _log_openai_responses_fallback_skipped(
+                            "create_fallback",
+                            model_id=model_id,
+                            request_id=request_id,
+                            reasoning=reasoning,
+                            error=e,
+                            had_delta=had_delta,
+                            reason="attachments_present",
                         )
-                    except Exception:
-                        pass
-        except Exception as e:
-            raise
+                    else:
+                        _log_openai_responses_fallback(
+                            "create_fallback",
+                            model_id=model_id,
+                            request_id=request_id,
+                            reasoning=reasoning,
+                            error=e,
+                            elapsed_ms=int((time.time() - stream_start_ts) * 1000),
+                            had_delta=had_delta,
+                            stream_attempts=stream_attempt,
+                            reason="stream_retry_exhausted_pre_first_token",
+                        )
+                        fallback_ai = create_secure_openai_client(
+                            api_key=model["api_key"],
+                            base_url=model["base_url"],
+                        )
+                        create_kwargs = _build_openai_responses_request_kwargs(
+                            clean_prompt=clean_prompt,
+                            context=context,
+                            model_id=model_id,
+                            tools=tools,
+                            reasoning=reasoning,
+                            attachments=None,
+                            include_attachments=False,
+                        )
+                        _log_openai_responses_start(
+                            "create_fallback",
+                            model_id=model_id,
+                            request_id=request_id,
+                            reasoning=reasoning,
+                            input_payload=create_kwargs.get("input"),
+                            tools=create_kwargs.get("tools"),
+                            attachments=None,
+                            urls=urls if isinstance(urls, list) else None,
+                        )
+                        create_started_at = time.time()
+                        try:
+                            response = fallback_ai.responses.create(**create_kwargs)
+                            response_text = _extract_openai_response_text(response)
+                            if not response_text.strip():
+                                raise RuntimeError("OpenAI create fallback returned empty output")
+                            _log_openai_responses_complete(
+                                "create_fallback",
+                                model_id=model_id,
+                                request_id=request_id,
+                                reasoning=reasoning,
+                                elapsed_ms=int((time.time() - create_started_at) * 1000),
+                                output_chars=len(response_text),
+                                delta_events=0,
+                                fallback_used=False,
+                                response=response,
+                            )
+                            buffer += response_text
+                            output_chars = len(response_text)
+                            while True:
+                                buffer, words = _maybe_flush_buffer(buffer)
+                                if not words:
+                                    break
+                                yield words
+                            break
+                        except Exception as fallback_error:
+                            _log_openai_responses_error(
+                                "create_fallback",
+                                model_id=model_id,
+                                request_id=request_id,
+                                reasoning=reasoning,
+                                error=fallback_error,
+                            )
+                            raise
+                _log_openai_responses_error(
+                    "stream",
+                    model_id=model_id,
+                    request_id=request_id,
+                    reasoning=reasoning,
+                    error=e,
+                )
+                raise
+            except Exception as e:
+                _log_openai_responses_error(
+                    "stream",
+                    model_id=model_id,
+                    request_id=request_id,
+                    reasoning=reasoning,
+                    error=e,
+                )
+                raise
     elif model["provider"] == "anthropic":
         # Build Anthropic content blocks
         content_blocks: list[dict] = []
@@ -1650,23 +2275,38 @@ def get_ai_response(
         if model_id == "gpt-5.4" and reasoning:
             create_kwargs["reasoning"] = reasoning
 
-        response = ai.responses.create(**create_kwargs)
-        # SDK helper to extract concatenated text
-        response_text = getattr(response, "output_text", None) or ""
-        if not response_text:
-            # Fallback: try to read first output message text
-            try:
-                for item in getattr(response, "output", []) or []:
-                    if getattr(item, "type", None) == "message":
-                        for content in getattr(item, "content", []) or []:
-                            if getattr(content, "type", None) == "output_text":
-                                response_text = getattr(content, "text", "")
-                                if response_text:
-                                    break
-                        if response_text:
-                            break
-            except Exception:
-                pass
+        create_started_at = time.time()
+        _log_openai_responses_start(
+            "create",
+            model_id=model_id,
+            request_id=None,
+            reasoning=reasoning,
+            input_payload=create_kwargs.get("input"),
+            tools=create_kwargs.get("tools"),
+        )
+        try:
+            response = ai.responses.create(**create_kwargs)
+        except Exception as e:
+            _log_openai_responses_error(
+                "create",
+                model_id=model_id,
+                request_id=None,
+                reasoning=reasoning,
+                error=e,
+            )
+            raise
+        response_text = _extract_openai_response_text(response)
+        _log_openai_responses_complete(
+            "create",
+            model_id=model_id,
+            request_id=None,
+            reasoning=reasoning,
+            elapsed_ms=int((time.time() - create_started_at) * 1000),
+            output_chars=len(response_text),
+            delta_events=0,
+            fallback_used=False,
+            response=response,
+        )
     elif model["provider"] == "xai":
         # xAI Responses API with search tools (grok)
         converted_msgs = []

@@ -71,12 +71,15 @@ def test_build_forwarder_specs_includes_persistent_egress_and_kms(monkeypatch):
     assert [spec.name for spec in specs] == [
         "vsock-app-5000",
         "tcp-egress-3128",
+        "tcp-runtime-log-7100",
         "tcp-kms-8000",
     ]
     assert specs[1].ready_host == "127.0.0.1"
     assert specs[1].ready_port == 3128
     assert specs[2].ready_host == "127.0.0.1"
-    assert specs[2].ready_port == 8000
+    assert specs[2].ready_port == 7100
+    assert specs[3].ready_host == "127.0.0.1"
+    assert specs[3].ready_port == 8000
 
 
 def test_build_forwarder_specs_ignores_log_bridge_env(monkeypatch):
@@ -99,6 +102,7 @@ def test_build_forwarder_specs_ignores_log_bridge_env(monkeypatch):
     assert [spec.name for spec in specs] == [
         "vsock-app-5000",
         "tcp-egress-3128",
+        "tcp-runtime-log-7100",
         "tcp-kms-8000",
     ]
 
@@ -113,6 +117,11 @@ def test_normalize_app_command_strips_logging_flags(monkeypatch):
     bootstrap_mod = importlib.import_module("scripts.nitro.enclave_bootstrap")
     monkeypatch.setenv("APP_PORT", "5000")
     monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+    monkeypatch.setattr(
+        bootstrap_mod,
+        "resolve_executable",
+        lambda executable: f"/usr/local/bin/{executable}",
+    )
 
     normalized = bootstrap_mod.normalize_app_command(
         [
@@ -173,3 +182,49 @@ def test_ensure_forwarders_running_restarts_dead_forwarder(monkeypatch):
     refreshed = bootstrap_mod.ensure_forwarders_running(specs, [_DeadProc()])
 
     assert refreshed == [restarted]
+
+
+def test_http_connect_proxy_restores_blocking_mode_for_established_tunnel(monkeypatch):
+    proxy_mod = importlib.import_module("scripts.nitro.http_connect_proxy")
+
+    class _FakeSocket:
+        def __init__(self):
+            self.timeout = None
+            self.timeouts = []
+            self.sent = []
+            self.closed = False
+
+        def settimeout(self, value):
+            self.timeout = value
+            self.timeouts.append(value)
+
+        def sendall(self, data):
+            self.sent.append(data)
+
+        def close(self):
+            self.closed = True
+
+    client = _FakeSocket()
+    upstream = _FakeSocket()
+    client.settimeout(10)
+    upstream.settimeout(10)
+    pump_calls = []
+
+    monkeypatch.setattr(
+        proxy_mod,
+        "recv_headers",
+        lambda _client: b"CONNECT api.openai.com:443 HTTP/1.1\r\nHost: api.openai.com:443\r\n\r\n",
+    )
+    monkeypatch.setattr(proxy_mod.socket, "create_connection", lambda address, timeout=10: upstream)
+    monkeypatch.setattr(
+        proxy_mod,
+        "pump_bidirectional",
+        lambda left, right: pump_calls.append((left.timeout, right.timeout)),
+    )
+
+    proxy_mod.handle_client(client, ("127.0.0.1", 4242), {443})
+
+    assert client.sent == [b"HTTP/1.1 200 Connection Established\r\n\r\n"]
+    assert pump_calls == [(None, None)]
+    assert client.timeouts[-1] is None
+    assert upstream.timeouts[-1] is None

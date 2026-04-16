@@ -4,6 +4,9 @@ import json
 import os
 import ipaddress
 import re
+import socket
+import sys
+from datetime import datetime, timezone
 import pydash
 import uuid
 import time
@@ -63,10 +66,8 @@ _LOG_SENSITIVE_KEY_PARTS = (
     "customer",
     "prompt",
     "content",
-    "message",
     "user_id",
     "chat_id",
-    "request_id",
 )
 _ETH_ADDRESS_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
 _JWT_RE = re.compile(r"^[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}$")
@@ -127,6 +128,17 @@ def sanitize_for_logging(value: Any, parent_key: str | None = None, depth: int =
     return value
 
 
+_RUNTIME_LOG_LEVEL_VALUES = {
+    "DEBUG": 10,
+    "INFO": 20,
+    "WARNING": 30,
+    "WARN": 30,
+    "ERROR": 40,
+}
+_RUNTIME_LOG_SOCKET_LOCK = threading.Lock()
+_RUNTIME_LOG_SOCKET: socket.socket | None = None
+
+
 def _noop_logger(*args, **kwargs):
     return None
 
@@ -145,12 +157,152 @@ def compact_id(value: Any, prefix: int = 12, suffix: int = 4) -> str | None:
     return f"{text[:prefix]}...{text[-suffix:]}"
 
 
-def runtime_log(event: str, payload: Any = None, *, level: str = "INFO"):
+def _runtime_log_level_value(level: str) -> int:
+    return _RUNTIME_LOG_LEVEL_VALUES.get(str(level or "INFO").upper(), 20)
+
+
+def _runtime_log_min_level() -> int:
+    default_level = "DEBUG" if DEBUG else "INFO"
+    configured = str(os.environ.get("RUNTIME_LOG_LEVEL", default_level)).strip().upper() or default_level
+    return _runtime_log_level_value(configured)
+
+
+def _runtime_log_stdout_enabled() -> bool:
+    default_value = "0" if os.environ.get("NITRO_ENCLAVE_MODE") == "1" or not DEBUG else "1"
+    return os.environ.get("RUNTIME_LOG_STDOUT", default_value) == "1"
+
+
+def _runtime_log_tcp_port() -> int | None:
+    for key in ("RUNTIME_LOG_TCP_PORT", "PARENT_RUNTIME_LOG_VSOCK_PORT"):
+        raw = str(os.environ.get(key, "") or "").strip()
+        if not raw:
+            continue
+        try:
+            port = int(raw)
+        except Exception:
+            continue
+        if port > 0:
+            return port
     return None
 
 
-dbg = _noop_logger
-dbg_stripe = _noop_logger
+def _close_runtime_log_socket() -> None:
+    global _RUNTIME_LOG_SOCKET
+    sock = _RUNTIME_LOG_SOCKET
+    _RUNTIME_LOG_SOCKET = None
+    if sock is not None:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def _runtime_log_connect_socket() -> socket.socket | None:
+    port = _runtime_log_tcp_port()
+    if os.environ.get("NITRO_ENCLAVE_MODE") != "1" or not isinstance(port, int):
+        return None
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=0.25)
+        sock.settimeout(0.25)
+        return sock
+    except Exception:
+        return None
+
+
+def _runtime_log_send_line(line: str) -> bool:
+    global _RUNTIME_LOG_SOCKET
+    if os.environ.get("NITRO_ENCLAVE_MODE") != "1":
+        return False
+    data = (line + "\n").encode("utf-8", errors="replace")
+    with _RUNTIME_LOG_SOCKET_LOCK:
+        if _RUNTIME_LOG_SOCKET is None:
+            _RUNTIME_LOG_SOCKET = _runtime_log_connect_socket()
+        if _RUNTIME_LOG_SOCKET is None:
+            return False
+        for attempt in range(2):
+            try:
+                _RUNTIME_LOG_SOCKET.sendall(data)
+                return True
+            except OSError:
+                _close_runtime_log_socket()
+                if attempt == 0:
+                    _RUNTIME_LOG_SOCKET = _runtime_log_connect_socket()
+        return False
+
+
+def _runtime_log_print(line: str) -> None:
+    try:
+        print(line, file=sys.stdout, flush=True)
+    except Exception:
+        pass
+
+
+def runtime_log(event: str, payload: Any = None, *, level: str = "INFO"):
+    level_name = str(level or "INFO").upper()
+    if _runtime_log_level_value(level_name) < _runtime_log_min_level():
+        return None
+
+    record: dict[str, Any] = {
+        "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        "level": "WARNING" if level_name == "WARN" else level_name,
+        "event": str(event or "runtime_log"),
+        "pid": os.getpid(),
+        "thread": threading.current_thread().name,
+    }
+    if payload is not None:
+        record["payload"] = sanitize_for_logging(payload)
+
+    try:
+        line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+    except Exception:
+        try:
+            fallback = sanitize_for_logging({"event": event, "payload": payload, "level": level_name})
+            line = json.dumps(fallback, ensure_ascii=False, separators=(",", ":"))
+        except Exception:
+            return None
+
+    sent = _runtime_log_send_line(line)
+    if _runtime_log_stdout_enabled() or not sent:
+        _runtime_log_print(line)
+    return None
+
+
+def _debug_logger(*parts):
+    if not parts:
+        return None
+    event = str(parts[0] or "debug")
+    if len(parts) == 2 and isinstance(parts[1], dict):
+        payload = parts[1]
+    elif len(parts) == 2:
+        payload = {"value": parts[1]}
+    elif len(parts) > 1:
+        payload = {"args": list(parts[1:])}
+    else:
+        payload = None
+    runtime_log(event, payload, level="DEBUG")
+    return None
+
+
+def _debug_stripe_logger(*parts):
+    if not parts:
+        return None
+    event = str(parts[0] or "stripe.debug")
+    if not event.startswith("stripe."):
+        event = f"stripe.{event}"
+    if len(parts) == 2 and isinstance(parts[1], dict):
+        payload = parts[1]
+    elif len(parts) == 2:
+        payload = {"value": parts[1]}
+    elif len(parts) > 1:
+        payload = {"args": list(parts[1:])}
+    else:
+        payload = None
+    runtime_log(event, payload, level="DEBUG")
+    return None
+
+
+dbg = _debug_logger
+dbg_stripe = _debug_stripe_logger
 
 _IMAGE_REDACTION_RUNTIME_LOCK = threading.Lock()
 _IMAGE_REDACTION_RUNTIME: dict[str, Any] | None = None

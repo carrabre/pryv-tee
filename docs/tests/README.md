@@ -41,7 +41,7 @@ The tests reflect the current catalog in `models.py`:
 - `gpt-5.4`
 - `grok-4-1-fast-reasoning`
 - `claude-sonnet-4-6`
-- `claude-opus-4-6`
+- `claude-opus-4-7`
 - `gemini-3.1-pro-preview`
 
 Deprecated compatibility note: tests still cover `gpt-5.4-pro` as an accepted alias

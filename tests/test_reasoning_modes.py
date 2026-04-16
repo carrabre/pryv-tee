@@ -144,6 +144,91 @@ def test_private_pii_preview_rejects_invalid_gpt54_reasoning(client):
     assert data["details"]["supportedEfforts"] == ["high", "low", "medium", "none", "xhigh"]
 
 
+def test_private_pii_preview_rejects_removed_opus46_model(client):
+    response = client.post("/pii/preview", json=_prompt_payload("claude-opus-4-6"))
+
+    assert response.status_code == 400
+    data = response.get_json()
+    assert data["code"] == "INVALID_PARAMETERS"
+    assert data["details"]["modelId"] == "claude-opus-4-6"
+
+
+def test_private_prompt_logs_request_acceptance_and_invalid_reasoning(client, monkeypatch):
+    logged_events = []
+
+    class _ImmediateFuture:
+        def result(self):
+            return None
+
+    class _ImmediateExecutor:
+        def submit(self, fn, *args, **kwargs):
+            fn(*args, **kwargs)
+            return _ImmediateFuture()
+
+    def fake_stream_ai_response(
+        content_for_model,
+        model_id,
+        context,
+        tools,
+        attachments,
+        urls,
+        request_id,
+        reasoning=None,
+        owner_user_id=None,
+    ):
+        return iter([["done"]])
+
+    monkeypatch.setattr(
+        app_module,
+        "runtime_log",
+        lambda event, payload, level="INFO": logged_events.append(
+            {"event": event, "payload": payload, "level": level}
+        ),
+    )
+    monkeypatch.setattr(app_module, "PROMPT_JOB_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "stream_ai_response", fake_stream_ai_response)
+
+    accepted = client.post(
+        "/prompt",
+        json=_prompt_payload("gpt-5.4", reasoning={"effort": "medium"}),
+        headers={"X-Request-Id": "req-accepted"},
+        buffered=True,
+    )
+
+    assert accepted.status_code == 200
+    acceptance_event = next(
+        item for item in logged_events if item["event"] == "prompt.request.accepted"
+    )
+    assert acceptance_event["payload"]["request_id"] == "req-accepted"
+    assert acceptance_event["payload"]["model_id"] == "gpt-5.4"
+    assert acceptance_event["payload"]["reasoning_effort"] == "medium"
+    assert acceptance_event["payload"]["content_mode"] == "json"
+
+    logged_events.clear()
+
+    rejected = client.post(
+        "/prompt",
+        json=_prompt_payload("gpt-5.4", reasoning={"effort": "minimal"}),
+        headers={"X-Request-Id": "req-rejected"},
+    )
+
+    assert rejected.status_code == 400
+    rejection_event = next(
+        item for item in logged_events if item["event"] == "prompt.request.rejected"
+    )
+    assert rejection_event["level"] == "WARN"
+    assert rejection_event["payload"]["request_id"] == "req-rejected"
+    assert rejection_event["payload"]["model_id"] == "gpt-5.4"
+    assert rejection_event["payload"]["requested_reasoning_effort"] == "minimal"
+    assert rejection_event["payload"]["supported_efforts"] == [
+        "high",
+        "low",
+        "medium",
+        "none",
+        "xhigh",
+    ]
+
+
 @pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh"])
 def test_private_prompt_forwards_reasoning_only_for_gpt54(client, monkeypatch, effort):
     captured = {}

@@ -3666,6 +3666,8 @@ def create_app():
     @app.post("/prompt")
     def prompt():
         t0 = time.time()
+        requested_reasoning_effort = None
+        requested_model_id = None
         
         # Helper to log and return uniform error responses for validation issues
         def log_and_return_error(message: str, code: str | None = None, extra: dict | None = None, status: int = 400):
@@ -3674,6 +3676,33 @@ def create_app():
                 payload["code"] = code
             if isinstance(extra, dict) and extra:
                 payload["details"] = extra
+            try:
+                log_payload: dict[str, object] = {
+                    "status": status,
+                    "error_code": code,
+                }
+                if isinstance(json_data, dict):
+                    logged_model_id = json_data.get("model_id")
+                    if isinstance(logged_model_id, str) and logged_model_id:
+                        log_payload["model_id"] = logged_model_id
+                    logged_reasoning = json_data.get("reasoning")
+                    if isinstance(logged_reasoning, dict):
+                        requested_effort = logged_reasoning.get("effort")
+                        if isinstance(requested_effort, str) and requested_effort:
+                            log_payload["requested_reasoning_effort"] = requested_effort
+                if isinstance(requested_reasoning_effort, str) and requested_reasoning_effort:
+                    log_payload["requested_reasoning_effort"] = requested_reasoning_effort
+                if isinstance(extra, dict):
+                    supported_efforts = extra.get("supportedEfforts")
+                    if isinstance(supported_efforts, list) and supported_efforts:
+                        log_payload["supported_efforts"] = supported_efforts
+                _mpp_runtime_log(
+                    "prompt.request.rejected",
+                    log_payload,
+                    level="WARN" if status < 500 else "ERROR",
+                )
+            except Exception:
+                pass
             try:
                 # Include error code/details as headers for easier debugging client-side
                 resp = Response(json.dumps(payload), status=status, mimetype="application/json")
@@ -3775,6 +3804,7 @@ def create_app():
         new_pii_parameters: dict[str, str] = {}
         #
         model_id = json_data["model_id"]
+        requested_model_id = model_id if isinstance(model_id, str) else None
         user_id = json_data["user_id"]
         chat_id = json_data["chat_id"]
         reasoning = None
@@ -3782,6 +3812,11 @@ def create_app():
         pii_approval_token = json_data.get("pii_approval_token")
 
         if isinstance(model_id, str):
+            raw_reasoning = json_data.get("reasoning")
+            if isinstance(raw_reasoning, dict):
+                raw_requested_effort = raw_reasoning.get("effort")
+                if isinstance(raw_requested_effort, str) and raw_requested_effort:
+                    requested_reasoning_effort = raw_requested_effort
             model_id, reasoning, invalid_reasoning = _canonicalize_model_and_reasoning(json_data)
             if invalid_reasoning:
                 return log_and_return_error(
@@ -4261,6 +4296,31 @@ def create_app():
             except Exception:
                 pass
 
+        _mpp_runtime_log(
+            "prompt.request.accepted",
+            {
+                "job_id": job_id,
+                "requested_model_id": requested_model_id,
+                "model_id": model_id,
+                "provider": models.get(model_id, {}).get("provider"),
+                "requested_reasoning_effort": requested_reasoning_effort,
+                "reasoning_effort": reasoning.get("effort") if isinstance(reasoning, dict) else None,
+                "content_mode": "multipart" if video_upload is not None else "json",
+                "content_kind": "list" if isinstance(content_for_model, list) else "text",
+                "content_parts": len(content_for_model) if isinstance(content_for_model, list) else None,
+                "context_chars": len(context) if isinstance(context, str) else 0,
+                "tool_count": len(normalized_tools) if isinstance(normalized_tools, list) else 0,
+                "attachment_count": len(attachment_ids) if isinstance(attachment_ids, list) else 0,
+                "url_count": len(urls) if isinstance(urls, list) else 0,
+                "async_requested": wants_async,
+                "has_pii_draft": isinstance(pii_draft_id, str) and bool(pii_draft_id),
+                "has_video": video_upload is not None,
+                "uid_ref": compact_id(user_id),
+                "chat_ref": compact_id(chat_id),
+                "message_ref": compact_id(user_message_id),
+            },
+        )
+
         def _prompt_job_run() -> None:
             """
             Runs generation independent of the HTTP connection.
@@ -4291,6 +4351,7 @@ def create_app():
             stop_upstream_after_ms = max(0, job_max_runtime_ms - job_persist_slack_ms)
             store_output_preview = os.environ.get("PROMPT_JOB_STORE_OUTPUT_PREVIEW", "0") == "1"
             output_bytes_so_far = 0
+            output_chunk_count = 0
 
             try:
                 with _PROMPT_JOBS_LOCK:
@@ -4332,6 +4393,22 @@ def create_app():
             except Exception:
                 pass
 
+            _mpp_runtime_log(
+                "prompt.job.started",
+                {
+                    "job_id": job_id,
+                    "model_id": model_id,
+                    "provider": models.get(model_id, {}).get("provider"),
+                    "reasoning_effort": reasoning.get("effort") if isinstance(reasoning, dict) else None,
+                    "streaming": (q is not None),
+                    "content_kind": "list" if isinstance(content_for_model, list) else "text",
+                    "content_parts": len(content_for_model) if isinstance(content_for_model, list) else None,
+                    "tool_count": len(normalized_tools) if isinstance(normalized_tools, list) else 0,
+                    "attachment_count": len(attachment_ids) if isinstance(attachment_ids, list) else 0,
+                    "url_count": len(urls) if isinstance(urls, list) else 0,
+                },
+            )
+
             try:
                 cancel_requested, last_cancel_check_at = _prompt_job_cancel_requested(job_id, last_cancel_check_at)
                 if not cancel_requested:
@@ -4361,7 +4438,20 @@ def create_app():
                         # Log time-to-first-chunk.
                         if t_stream0 is not None:
                             try:
-                                dbg("/prompt job", "ttft_ms", int((time.time() - t_stream0) * 1000), {"request_id": request_id, "job_id": job_id})
+                                ttft_ms = int((time.time() - t_stream0) * 1000)
+                                dbg("/prompt job", "ttft_ms", ttft_ms, {"request_id": request_id, "job_id": job_id})
+                                _mpp_runtime_log(
+                                    "prompt.job.first_chunk",
+                                    {
+                                        "job_id": job_id,
+                                        "model_id": model_id,
+                                        "provider": models.get(model_id, {}).get("provider"),
+                                        "reasoning_effort": reasoning.get("effort") if isinstance(reasoning, dict) else None,
+                                        "ttft_ms": ttft_ms,
+                                        "delta_words": len(words),
+                                    },
+                                    level="WARNING" if ttft_ms >= 5000 else "INFO",
+                                )
                             except Exception:
                                 pass
                             t_stream0 = None
@@ -4383,6 +4473,20 @@ def create_app():
                         # Enforce budget only if still in the same billing period.
                         if (not is_new_period) and projected_total_spend >= limit:
                             limit_reached_midstream = True
+                            _mpp_runtime_log(
+                                "prompt.job.limit_reached_midstream",
+                                {
+                                    "job_id": job_id,
+                                    "model_id": model_id,
+                                    "limit_usd": limit,
+                                    "projected_total_usd": round(projected_total_spend, 6),
+                                    "input_price_usd": round(float(input_price), 6),
+                                    "output_price_so_far_usd": round(float(output_price_so_far), 6),
+                                    "next_chunk_price_usd": round(float(chunk_price), 6),
+                                    "elapsed_ms": int((time.monotonic() - job_started_mono) * 1000),
+                                },
+                                level="WARNING",
+                            )
                             break
 
                         # Otherwise, stream the chunk and accumulate its price.
@@ -4399,6 +4503,7 @@ def create_app():
                         except Exception:
                             pass
                         output_price_so_far += float(chunk_price)
+                        output_chunk_count += 1
                         _prompt_job_queue_put_nowait(
                             q,
                             json.dumps({"w": words, "assistantMessageId": assistant_message_id}) + "\n",
@@ -4486,6 +4591,19 @@ def create_app():
                         dbg("prompt_job_spend_persist_failed", {"request_id": request_id, "job_id": job_id, "error": str(e)})
                     except Exception:
                         pass
+                _mpp_runtime_log(
+                    "prompt.job.canceled",
+                    {
+                        "job_id": job_id,
+                        "model_id": model_id,
+                        "provider": models.get(model_id, {}).get("provider"),
+                        "reasoning_effort": reasoning.get("effort") if isinstance(reasoning, dict) else None,
+                        "output_chunk_count": int(output_chunk_count),
+                        "output_bytes": int(output_bytes_so_far),
+                        "elapsed_ms": int((time.monotonic() - job_started_mono) * 1000),
+                    },
+                    level="WARNING",
+                )
                 done_evt.set()
                 return
 
@@ -4608,6 +4726,23 @@ def create_app():
                         dbg("prompt_job_spend_persist_failed", {"request_id": request_id, "job_id": job_id, "error": str(e)})
                     except Exception:
                         pass
+                _mpp_runtime_log(
+                    "prompt.job.failed",
+                    {
+                        "job_id": job_id,
+                        "model_id": model_id,
+                        "provider": models.get(model_id, {}).get("provider"),
+                        "reasoning_effort": reasoning.get("effort") if isinstance(reasoning, dict) else None,
+                        "error_code": error_payload.get("code"),
+                        "error_message": error_payload.get("message"),
+                        "output_chunk_count": int(output_chunk_count),
+                        "output_bytes": int(output_bytes_so_far),
+                        "output_price_usd": round(float(output_price_so_far), 6),
+                        "limit_reached_midstream": bool(limit_reached_midstream),
+                        "elapsed_ms": int((time.monotonic() - job_started_mono) * 1000),
+                    },
+                    level="ERROR",
+                )
                 done_evt.set()
                 return
 
@@ -4750,6 +4885,24 @@ def create_app():
                 )
             except Exception:
                 pass
+
+            _mpp_runtime_log(
+                "prompt.job.completed",
+                {
+                    "job_id": job_id,
+                    "model_id": model_id,
+                    "provider": models.get(model_id, {}).get("provider"),
+                    "reasoning_effort": reasoning.get("effort") if isinstance(reasoning, dict) else None,
+                    "output_chunk_count": int(output_chunk_count),
+                    "output_bytes": int(output_bytes_so_far),
+                    "output_price_usd": round(float(output_price_so_far), 6),
+                    "total_price_usd": round(float(total_price), 6),
+                    "message_chars": len(clean_message),
+                    "limit_reached_midstream": bool(limit_reached_midstream),
+                    "elapsed_ms": int((time.monotonic() - job_started_mono) * 1000),
+                },
+                level="WARNING" if limit_reached_midstream else "INFO",
+            )
 
             done_evt.set()
 
@@ -5057,6 +5210,14 @@ def create_app():
         """
         try:
             if not isinstance(job_id, str) or len(job_id) < MIN_UUID_LENGTH:
+                _mpp_runtime_log(
+                    "prompt.jobs.job_lookup",
+                    {
+                        "job_id": job_id,
+                        "result": "invalid",
+                    },
+                    level="WARN",
+                )
                 return {"error": "Invalid jobId"}, 400
 
             (job, _job_file_id) = (None, None)
@@ -5074,6 +5235,14 @@ def create_app():
                 mem = None
 
             if not isinstance(job, dict) and not isinstance(mem, dict):
+                _mpp_runtime_log(
+                    "prompt.jobs.job_lookup",
+                    {
+                        "job_id": job_id,
+                        "result": "not_found",
+                    },
+                    level="WARN",
+                )
                 return {"error": "Not found"}, 404
 
             # Prefer durable record fields, fall back to memory.
@@ -5087,6 +5256,15 @@ def create_app():
             try:
                 caller_user_id = request.args.get("userId")
                 if not isinstance(caller_user_id, str) or not caller_user_id:
+                    _mpp_runtime_log(
+                        "prompt.jobs.job_lookup",
+                        {
+                            "job_id": job_id,
+                            "prompt_request_id": request_id,
+                            "result": "missing_user_id",
+                        },
+                        level="WARN",
+                    )
                     return {"error": "userId is required"}, 400
                 # Normalize wallet inputs to stored hash format (same logic as /chat).
                 if caller_user_id.startswith("0x") and len(caller_user_id) == 42:
@@ -5095,6 +5273,15 @@ def create_app():
                 if isinstance(check_user_id, str) and check_user_id.startswith("0x") and len(check_user_id) == 42:
                     check_user_id = salt_wallet_address(check_user_id.lower())
                 if not isinstance(check_user_id, str) or caller_user_id != check_user_id:
+                    _mpp_runtime_log(
+                        "prompt.jobs.job_lookup",
+                        {
+                            "job_id": job_id,
+                            "prompt_request_id": request_id,
+                            "result": "not_found",
+                        },
+                        level="WARN",
+                    )
                     return {"error": "Not found"}, 404
             except Exception:
                 pass
@@ -5192,6 +5379,15 @@ def create_app():
             }
             if chat_check_err:
                 resp["persistence"]["chatCheckError"] = chat_check_err
+            _mpp_runtime_log(
+                "prompt.jobs.job_lookup",
+                {
+                    "job_id": job_id,
+                    "prompt_request_id": request_id,
+                    "result": "hit",
+                    "status": status,
+                },
+            )
             return resp, 200
         except Exception as e:
             try:
@@ -5208,9 +5404,24 @@ def create_app():
         """
         request_id = request.args.get("requestId")
         if not isinstance(request_id, str) or not request_id:
+            _mpp_runtime_log(
+                "prompt.jobs.request_lookup",
+                {
+                    "result": "missing_request_id",
+                },
+                level="WARN",
+            )
             return {"error": "requestId is required"}, 400
         caller_user_id = request.args.get("userId")
         if not isinstance(caller_user_id, str) or not caller_user_id:
+            _mpp_runtime_log(
+                "prompt.jobs.request_lookup",
+                {
+                    "prompt_request_id": request_id,
+                    "result": "missing_user_id",
+                },
+                level="WARN",
+            )
             return {"error": "userId is required"}, 400
         try:
             if caller_user_id.startswith("0x") and len(caller_user_id) == 42:
@@ -5231,7 +5442,24 @@ def create_app():
                     except Exception:
                         pass
                     if isinstance(juid, str) and juid and caller_user_id != juid:
+                        _mpp_runtime_log(
+                            "prompt.jobs.request_lookup",
+                            {
+                                "prompt_request_id": request_id,
+                                "job_id": job_id,
+                                "result": "not_found",
+                            },
+                            level="WARN",
+                        )
                         return {"error": "Not found"}, 404
+                    _mpp_runtime_log(
+                        "prompt.jobs.request_lookup",
+                        {
+                            "prompt_request_id": request_id,
+                            "job_id": job_id,
+                            "result": "hit",
+                        },
+                    )
                     return get_job_status(job_id)
 
             # Fallback: in-memory requestId->jobId mapping (best-effort)
@@ -5241,9 +5469,26 @@ def create_app():
             except Exception:
                 jid = None
             if isinstance(jid, str) and jid:
+                _mpp_runtime_log(
+                    "prompt.jobs.request_lookup",
+                    {
+                        "prompt_request_id": request_id,
+                        "job_id": jid,
+                        "result": "hit",
+                        "source": "memory",
+                    },
+                )
                 return get_job_status(jid)
 
             # Keep error explicit so clients don't crash on missing fields.
+            _mpp_runtime_log(
+                "prompt.jobs.request_lookup",
+                {
+                    "prompt_request_id": request_id,
+                    "result": "not_found",
+                },
+                level="WARN",
+            )
             return {"error": "Not found", "requestId": request_id, "jobId": None}, 404
         except Exception as e:
             try:

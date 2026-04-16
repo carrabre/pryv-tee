@@ -30,7 +30,7 @@ This guide explains how to pass images, PDFs, and trigger web search for each AI
 | `gpt-5.4` | OpenAI | ✅ | ✅ | ✅ | OpenAI chat model; optional `reasoning.effort` supports `none`, `low`, `medium`, `high`, `xhigh` |
 | `grok-4-1-fast-reasoning` | xAI | ✅ | ✅ | ✅ | PDFs converted to JPEG pages server-side (first 8 pages) |
 | `claude-sonnet-4-6` | Anthropic | ✅ | ✅ | ✅ | Native PDF support (best for PDFs) |
-| `claude-opus-4-6` | Anthropic | ✅ | ✅ | ✅ | Latest premium reasoning + native PDF support |
+| `claude-opus-4-7` | Anthropic | ✅ | ✅ | ✅ | Latest premium reasoning + native PDF support |
 | `gemini-3.1-pro-preview` | Google | ✅ | ✅ | ✅ | Supports URL grounding + enhanced reasoning (see [Gemini 3 Guide](../GEMINI_3_OVERVIEW.md)) |
 
 ### Base API Endpoint
@@ -601,7 +601,7 @@ const response = await fetch('/prompt', {
 |-------|---------|--------|----------|
 | `gpt-5.4` | ✅ **Native** | Inline base64 | Full PDF analysis (default OpenAI option) |
 | `claude-sonnet-4-6` | ✅ **Native** | Inline base64 | Recommended for PDFs |
-| `claude-opus-4-6` | ✅ **Native** | Inline base64 | Latest premium Claude PDF analysis |
+| `claude-opus-4-7` | ✅ **Native** | Inline base64 | Latest premium Claude PDF analysis |
 | `gemini-3.1-pro-preview` | ✅ **Native** | Inline base64 | Enhanced PDF reasoning (15MB limit) |
 | `grok-4-1-fast-reasoning` | ✅ Converted | Pages → JPEG images | Quick previews (8 pages) |
 
@@ -615,7 +615,7 @@ interface PDFRequest {
     role: "user";
     createdAt: number;
   };
-  modelId: "claude-sonnet-4-6" | "claude-opus-4-6" | "gemini-3.1-pro-preview" | "grok-4-1-fast-reasoning" | "gpt-5.4";
+  modelId: "claude-sonnet-4-6" | "claude-opus-4-7" | "gemini-3.1-pro-preview" | "grok-4-1-fast-reasoning" | "gpt-5.4";
   reasoning?: {
     effort: "none" | "low" | "medium" | "high" | "xhigh";
   };
@@ -1210,7 +1210,7 @@ That keeps the UI responsive and lets the caller show the stop/limit badge as so
 | Error Code | HTTP Status | Reason | Solution |
 |------------|-------------|--------|----------|
 | `MODEL_NOT_VISION_CAPABLE` | 400 | Model doesn't support images | Use gpt-5.4, claude-sonnet-4-6, grok-4-1-fast-reasoning, or gemini-* |
-| `MODEL_NOT_PDF_CAPABLE` | 400 | Model doesn't support PDFs | Use gpt-5.4, claude-sonnet-4-6, claude-opus-4-6, grok-4-1-fast-reasoning, or gemini-3.1-pro-preview |
+| `MODEL_NOT_PDF_CAPABLE` | 400 | Model doesn't support PDFs | Use gpt-5.4, claude-sonnet-4-6, claude-opus-4-7, grok-4-1-fast-reasoning, or gemini-3.1-pro-preview |
 | `TOO_MANY_IMAGES` | 400 | More than 5 images | Reduce to 5 or fewer images |
 | `TOO_MANY_PDFS` | 400 | More than 3 PDFs | Reduce to 3 or fewer PDFs |
 | `IMAGE_URL_INVALID_SCHEME` | 400 | URL not `data:` or `https:` | Use only data URLs or HTTPS URLs |
