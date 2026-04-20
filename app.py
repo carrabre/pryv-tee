@@ -14,6 +14,7 @@ import queue
 import hashlib
 import hmac
 import secrets
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from functools import wraps
 import shutil
@@ -69,6 +70,7 @@ from pinata import (
     MaxPinnedChatsReachedError,
     apply_api_balance_delta,
     append_direct_paid_usage_event,
+    branch_chat,
     check_user_has_active_subscription,
     delete_chat,
     delete_chat_history,
@@ -416,6 +418,8 @@ def _ensure_prompt_executors() -> None:
 _PROMPT_JOBS_LOCK = threading.Lock()
 _PROMPT_JOBS: dict[str, dict] = {}
 _PROMPT_JOBS_BY_REQUEST_ID: dict[str, str] = {}
+_PROMPT_JOB_LISTENERS_LOCK = threading.Lock()
+_PROMPT_JOB_LISTENERS: dict[str, set[queue.Queue[bytes]]] = {}
 _PROMPT_JOB_QUEUE_MAXSIZE = int(os.environ.get("PROMPT_JOB_QUEUE_MAXSIZE", "1024"))
 PROMPT_JOB_CANCEL_POLL_MS = int(os.environ.get("PROMPT_JOB_CANCEL_POLL_MS", "2000"))
 DEFAULT_PROMPT_JOB_MAX_RUNTIME_MS = 7 * 60 * 1000
@@ -435,6 +439,38 @@ def _prompt_job_queue_put_nowait(q: "queue.Queue[bytes] | None", line: str | byt
     except Exception:
         # queue.Full, shutdown, etc — drop
         return
+
+
+def _prompt_job_register_listener(job_id: str, q: "queue.Queue[bytes]") -> None:
+    if not isinstance(job_id, str) or not job_id or q is None:
+        return
+    with _PROMPT_JOB_LISTENERS_LOCK:
+        listeners = _PROMPT_JOB_LISTENERS.get(job_id)
+        if listeners is None:
+            listeners = set()
+            _PROMPT_JOB_LISTENERS[job_id] = listeners
+        listeners.add(q)
+
+
+def _prompt_job_unregister_listener(job_id: str, q: "queue.Queue[bytes] | None") -> None:
+    if not isinstance(job_id, str) or not job_id or q is None:
+        return
+    with _PROMPT_JOB_LISTENERS_LOCK:
+        listeners = _PROMPT_JOB_LISTENERS.get(job_id)
+        if not listeners:
+            return
+        listeners.discard(q)
+        if not listeners:
+            _PROMPT_JOB_LISTENERS.pop(job_id, None)
+
+
+def _prompt_job_broadcast(job_id: str, line: str | bytes) -> None:
+    if not isinstance(job_id, str) or not job_id:
+        return
+    with _PROMPT_JOB_LISTENERS_LOCK:
+        listeners = list(_PROMPT_JOB_LISTENERS.get(job_id) or ())
+    for listener in listeners:
+        _prompt_job_queue_put_nowait(listener, line)
 
 
 def _get_prompt_stream_keepalive_interval_ms() -> int:
@@ -479,6 +515,94 @@ def _get_prompt_job_persist_slack_ms() -> int:
         )
     except Exception:
         return DEFAULT_PROMPT_JOB_PERSIST_SLACK_MS
+
+
+def _build_prompt_job_record(
+    *,
+    job_id: str,
+    request_id: str,
+    user_id: str,
+    chat_id: str,
+    assistant_message_id: str,
+    status: str,
+) -> dict:
+    now_ms = now()
+    return {
+        "jobId": job_id,
+        "requestId": request_id,
+        "userId": user_id,
+        "chatId": chat_id,
+        "assistantMessageId": assistant_message_id,
+        "status": status,
+        "createdAt": now_ms,
+        "startedAt": None,
+        "finishedAt": None,
+        "updatedAt": now_ms,
+        "error": None,
+        "cancelRequested": False,
+        "cancelRequestedAt": None,
+        # Privacy: do NOT store output by default. Only store counters/timestamps.
+        "outputBytes": 0,
+        "lastTokenAt": None,
+    }
+
+
+def _persist_prompt_job_registration(
+    job_record: dict,
+    *,
+    job_id: str,
+    request_id: str,
+    user_id: str,
+    chat_id: str,
+    assistant_message_id: str,
+    streaming: bool,
+    old_file_id: str | None = None,
+) -> str | None:
+    job_file_id = old_file_id
+    try:
+        job_file_id = save_prompt_job(
+            job_record,
+            job_id=job_id,
+            user_id=user_id,
+            chat_id=chat_id,
+            request_id=request_id,
+            old_file_id=old_file_id,
+        )
+    except Exception as e:
+        try:
+            dbg(
+                "prompt_job_persist_failed",
+                {"request_id": request_id, "job_id": job_id, "error": str(e)},
+            )
+        except Exception:
+            pass
+
+    with _PROMPT_JOBS_LOCK:
+        rec = _PROMPT_JOBS.get(job_id) or {}
+        rec["job_id"] = job_id
+        rec["request_id"] = request_id
+        rec["user_id"] = user_id
+        rec["chat_id"] = chat_id
+        rec["assistant_message_id"] = assistant_message_id
+        rec["created_at"] = job_record.get("createdAt")
+        rec["started_at"] = job_record.get("startedAt")
+        rec["finished_at"] = job_record.get("finishedAt")
+        rec["status"] = job_record.get("status")
+        rec["error"] = job_record.get("error")
+        rec["cancel_requested"] = bool(job_record.get("cancelRequested"))
+        rec["cancel_requested_at"] = job_record.get("cancelRequestedAt")
+        if isinstance(job_record.get("lastTokenAt"), int):
+            rec["last_token_at"] = job_record.get("lastTokenAt")
+        if isinstance(job_record.get("outputPreview"), str):
+            rec["output_preview"] = job_record.get("outputPreview")
+        rec["streaming"] = streaming
+        rec["stream_disconnected"] = bool(rec.get("stream_disconnected"))
+        rec["job_file_id"] = job_file_id or rec.get("job_file_id")
+        _PROMPT_JOBS[job_id] = rec
+        if isinstance(request_id, str) and request_id:
+            _PROMPT_JOBS_BY_REQUEST_ID[request_id] = job_id
+
+    return job_file_id
 
 
 def _prompt_stream_poll_timeout_s(
@@ -875,30 +999,273 @@ _CHAT_OVERLAY: dict[tuple[str, str], dict[str, dict]] = {}
 _CHAT_OVERLAY_TTL_MS = int(os.environ.get("CHAT_OVERLAY_TTL_MS", str(30 * 60 * 1000)))  # 30 minutes
 
 # =============================================================================
-# PII preview/approval drafts (in-memory, per-process)
+# PII preview/approval drafts (shared SQLite store)
 # =============================================================================
-_PII_DRAFTS_LOCK = threading.Lock()
-_PII_DRAFTS: dict[str, dict] = {}
 _PII_DRAFT_TTL_MS = int(os.environ.get("PII_DRAFT_TTL_MS", str(10 * 60 * 1000)))  # 10 minutes
 _PII_APPROVAL_HMAC_SECRET = os.environ.get("PII_APPROVAL_HMAC_SECRET")
+_PII_DRAFT_STORE = "sqlite"
+_PII_DRAFT_DB_INIT_LOCK = threading.Lock()
 
 
 def _get_pii_approval_secret() -> str:
-    if not isinstance(_PII_APPROVAL_HMAC_SECRET, str) or not _PII_APPROVAL_HMAC_SECRET:
+    secret = os.environ.get("PII_APPROVAL_HMAC_SECRET") or _PII_APPROVAL_HMAC_SECRET
+    if not isinstance(secret, str) or not secret:
         raise RuntimeError("PII_APPROVAL_HMAC_SECRET must be set")
-    return _PII_APPROVAL_HMAC_SECRET
+    return secret
 
 
-def _pii_drafts_cleanup(now_ms: int | None = None) -> None:
+def _get_pii_draft_db_path() -> str:
+    return os.environ.get("PII_DRAFT_DB_PATH", "/tmp/nitro/runtime/pii_drafts.sqlite3")
+
+
+def _ensure_pii_draft_db(conn: sqlite3.Connection) -> None:
+    with _PII_DRAFT_DB_INIT_LOCK:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pii_drafts (
+                draft_id TEXT PRIMARY KEY,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                approved_at INTEGER,
+                draft_digest TEXT NOT NULL,
+                provider TEXT,
+                user_id TEXT NOT NULL,
+                chat_id TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                reasoning_json TEXT,
+                message_id TEXT NOT NULL,
+                input_sha256 TEXT,
+                clean_prompt TEXT,
+                content_for_model_json TEXT,
+                normalized_tools_json TEXT,
+                attachment_ids_json TEXT,
+                urls_json TEXT,
+                context_json TEXT,
+                pii_parameters_json TEXT
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pii_drafts_expires_at ON pii_drafts (expires_at)"
+        )
+        conn.commit()
+
+
+def _pii_draft_db_connect() -> sqlite3.Connection:
+    path = _get_pii_draft_db_path()
+    parent_dir = os.path.dirname(path)
+    if isinstance(parent_dir, str) and parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=2.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout = 2000")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    _ensure_pii_draft_db(conn)
+    return conn
+
+
+def _pii_draft_json_dumps(value):
+    if value is None:
+        return None
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _pii_draft_json_loads(value):
+    if not isinstance(value, str) or not value:
+        return None
+    return json.loads(value)
+
+
+def _pii_draft_decode_row(row: sqlite3.Row) -> dict:
+    return {
+        "created_at": row["created_at"],
+        "expires_at": row["expires_at"],
+        "approved_at": row["approved_at"],
+        "draft_digest": row["draft_digest"],
+        "provider": row["provider"],
+        "user_id": row["user_id"],
+        "chat_id": row["chat_id"],
+        "model_id": row["model_id"],
+        "reasoning": _pii_draft_json_loads(row["reasoning_json"]),
+        "message_id": row["message_id"],
+        "input_sha256": row["input_sha256"],
+        "clean_prompt": row["clean_prompt"],
+        "content_for_model": _pii_draft_json_loads(row["content_for_model_json"]),
+        "normalized_tools": _pii_draft_json_loads(row["normalized_tools_json"]),
+        "attachment_ids": _pii_draft_json_loads(row["attachment_ids_json"]),
+        "urls": _pii_draft_json_loads(row["urls_json"]),
+        "context": _pii_draft_json_loads(row["context_json"]),
+        "pii_parameters": _pii_draft_json_loads(row["pii_parameters_json"]) or {},
+    }
+
+
+def _pii_drafts_cleanup_conn(
+    conn: sqlite3.Connection,
+    now_ms: int,
+    *,
+    exclude_draft_id: str | None = None,
+) -> int:
+    if isinstance(exclude_draft_id, str) and exclude_draft_id:
+        cursor = conn.execute(
+            """
+            DELETE FROM pii_drafts
+            WHERE (expires_at IS NULL OR expires_at <= ?)
+              AND draft_id != ?
+            """,
+            (int(now_ms), exclude_draft_id),
+        )
+    else:
+        cursor = conn.execute(
+            "DELETE FROM pii_drafts WHERE expires_at IS NULL OR expires_at <= ?",
+            (int(now_ms),),
+        )
+    return max(0, int(cursor.rowcount or 0))
+
+
+def _pii_drafts_cleanup(now_ms: int | None = None) -> int:
     now_ms = int(now_ms if isinstance(now_ms, int) else now())
-    with _PII_DRAFTS_LOCK:
-        dead: list[str] = []
-        for draft_id, d in _PII_DRAFTS.items():
-            exp = d.get("expires_at")
-            if not isinstance(exp, int) or exp <= now_ms:
-                dead.append(draft_id)
-        for did in dead:
-            _PII_DRAFTS.pop(did, None)
+    with _pii_draft_db_connect() as conn:
+        deleted = _pii_drafts_cleanup_conn(conn, now_ms)
+        conn.commit()
+        return deleted
+
+
+def _pii_draft_store(draft_id: str, record: dict, *, now_ms: int | None = None) -> dict:
+    now_ms = int(now_ms if isinstance(now_ms, int) else now())
+    with _pii_draft_db_connect() as conn:
+        cleanup_deleted = _pii_drafts_cleanup_conn(conn, now_ms)
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO pii_drafts (
+                draft_id,
+                created_at,
+                expires_at,
+                approved_at,
+                draft_digest,
+                provider,
+                user_id,
+                chat_id,
+                model_id,
+                reasoning_json,
+                message_id,
+                input_sha256,
+                clean_prompt,
+                content_for_model_json,
+                normalized_tools_json,
+                attachment_ids_json,
+                urls_json,
+                context_json,
+                pii_parameters_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                draft_id,
+                record.get("created_at"),
+                record.get("expires_at"),
+                record.get("approved_at"),
+                record.get("draft_digest"),
+                record.get("provider"),
+                record.get("user_id"),
+                record.get("chat_id"),
+                record.get("model_id"),
+                _pii_draft_json_dumps(record.get("reasoning")),
+                record.get("message_id"),
+                record.get("input_sha256"),
+                record.get("clean_prompt"),
+                _pii_draft_json_dumps(record.get("content_for_model")),
+                _pii_draft_json_dumps(record.get("normalized_tools")),
+                _pii_draft_json_dumps(record.get("attachment_ids")),
+                _pii_draft_json_dumps(record.get("urls")),
+                _pii_draft_json_dumps(record.get("context")),
+                _pii_draft_json_dumps(record.get("pii_parameters") or {}),
+            ),
+        )
+        conn.commit()
+    return {
+        "store": _PII_DRAFT_STORE,
+        "cleanup_deleted": cleanup_deleted,
+    }
+
+
+def _pii_draft_load(draft_id: str, *, now_ms: int | None = None) -> tuple[dict | None, dict]:
+    now_ms = int(now_ms if isinstance(now_ms, int) else now())
+    with _pii_draft_db_connect() as conn:
+        row = conn.execute(
+            """
+            SELECT
+                draft_id,
+                created_at,
+                expires_at,
+                approved_at,
+                draft_digest,
+                provider,
+                user_id,
+                chat_id,
+                model_id,
+                reasoning_json,
+                message_id,
+                input_sha256,
+                clean_prompt,
+                content_for_model_json,
+                normalized_tools_json,
+                attachment_ids_json,
+                urls_json,
+                context_json,
+                pii_parameters_json
+            FROM pii_drafts
+            WHERE draft_id = ?
+            """,
+            (draft_id,),
+        ).fetchone()
+        cleanup_deleted = _pii_drafts_cleanup_conn(conn, now_ms, exclude_draft_id=draft_id)
+        if row is None:
+            conn.commit()
+            return None, {
+                "store": _PII_DRAFT_STORE,
+                "lookup_result": "miss",
+                "cleanup_deleted": cleanup_deleted,
+            }
+        record = _pii_draft_decode_row(row)
+        expires_at = record.get("expires_at")
+        if not isinstance(expires_at, int) or expires_at <= now_ms:
+            conn.execute("DELETE FROM pii_drafts WHERE draft_id = ?", (draft_id,))
+            conn.commit()
+            return None, {
+                "store": _PII_DRAFT_STORE,
+                "lookup_result": "expired",
+                "cleanup_deleted": cleanup_deleted,
+            }
+        conn.commit()
+    return record, {
+        "store": _PII_DRAFT_STORE,
+        "lookup_result": "hit",
+        "cleanup_deleted": cleanup_deleted,
+    }
+
+
+def _pii_draft_mark_approved(draft_id: str, approved_at: int) -> bool:
+    with _pii_draft_db_connect() as conn:
+        cursor = conn.execute(
+            "UPDATE pii_drafts SET approved_at = ? WHERE draft_id = ?",
+            (int(approved_at), draft_id),
+        )
+        conn.commit()
+        return int(cursor.rowcount or 0) > 0
+
+
+def _pii_draft_get_for_testing(draft_id: str) -> dict | None:
+    record, _ = _pii_draft_load(draft_id)
+    return record
+
+
+def _pii_draft_reset_store_for_testing() -> None:
+    path = _get_pii_draft_db_path()
+    for suffix in ("", "-shm", "-wal"):
+        try:
+            os.remove(f"{path}{suffix}")
+        except FileNotFoundError:
+            pass
 
 
 def _canonicalize_model_and_reasoning(
@@ -936,7 +1303,7 @@ def _pii_draft_digest(payload: dict) -> str:
 
 def _pii_approval_token_sign(draft_id: str, draft_digest: str, expires_at: int) -> str:
     """
-    HMAC token bound to (draft_id, digest, expires_at). Token is only meaningful on this process.
+    HMAC token bound to (draft_id, digest, expires_at).
     """
     msg = f"{draft_id}.{draft_digest}.{expires_at}".encode("utf-8")
     secret = _get_pii_approval_secret()
@@ -1041,6 +1408,14 @@ def _chat_overlay_list(user_id: str, chat_id: str) -> list[dict]:
         return msgs
 
 
+def _clone_message_for_storage(message: dict) -> dict:
+    """Persist an isolated copy so in-request mutations cannot rewrite saved turns."""
+    try:
+        return json.loads(json.dumps(message))
+    except Exception:
+        return dict(message)
+
+
 def _persist_assistant_turn_with_retries(
     user_id: str,
     chat_id: str,
@@ -1082,7 +1457,7 @@ def _persist_assistant_turn_with_retries(
                     already = True
                     break
             if not already:
-                msgs.append(assistant_message)
+                msgs.append(_clone_message_for_storage(assistant_message))
 
             save_chat(latest_chat, user_id, chat_id, latest_file_id)
 
@@ -1181,7 +1556,7 @@ def _persist_assistant_turn_sync_best_effort(
                     already = True
                     break
             if not already:
-                msgs.append(assistant_message)
+                msgs.append(_clone_message_for_storage(assistant_message))
 
             save_chat(latest_chat, user_id, chat_id, latest_file_id)
 
@@ -2545,6 +2920,16 @@ def create_app():
                 status=400,
                 extra={"max": MAX_CONTEXT_LENGTH, "length": len(context)},
             )
+        live_redaction_requested = not no_pii_redaction and not (
+            skip_pii_text and skip_pii_pdf and skip_pii_image and skip_pii_csv
+        )
+        if isinstance(attachment_ids, list) and attachment_ids and live_redaction_requested:
+            raise _PromptBuildError(
+                "attachmentIds are unsupported while PII redaction is active",
+                code="OPAQUE_ATTACHMENTS_UNSUPPORTED_WHEN_PII_REDACTION_ACTIVE",
+                status=400,
+                extra={"attachmentCount": len(attachment_ids)},
+            )
 
         # Vision guard + strict validation
         images_count = len(images) if isinstance(images, list) else 0
@@ -2628,7 +3013,14 @@ def create_app():
                 pass
 
         if image_redaction_enabled and not skip_pii_image and isinstance(images, list) and images:
-            from utils import data_url_to_base64, parts_to_data_url, redact_image_with_style, fetch_image_to_base64
+            from utils import (
+                MetadataScrubError,
+                data_url_to_base64,
+                fetch_image_to_base64,
+                parts_to_data_url,
+                redact_image_with_style,
+                scrub_file_metadata_with_exiftool,
+            )
             redacted_images = []
             image_stage_summaries = build_stage_summary["images"]
             for image_index, img in enumerate(images):
@@ -2648,6 +3040,42 @@ def create_app():
                         image_transport_ms = int((time.monotonic() - image_transport_started_at) * 1000)
                         if b64 and media_type and media_type in ("image/png", "image/jpeg", "image/jpg", "image/webp"):
                             try:
+                                raw_image_bytes = base64.b64decode(b64)
+                                metadata_scrub_started_at = time.monotonic()
+                                _builder_log(
+                                    "pii.preview.image.metadata_scrub.start",
+                                    {
+                                        "image_index": image_index,
+                                        "source": image_source,
+                                        "media_type": media_type,
+                                        "input_bytes": len(raw_image_bytes),
+                                    },
+                                )
+                                scrubbed_image_bytes = scrub_file_metadata_with_exiftool(
+                                    raw_image_bytes,
+                                    media_type=media_type,
+                                )
+                                metadata_scrub_ms = int((time.monotonic() - metadata_scrub_started_at) * 1000)
+                                timings_ms = image_stage_meta.setdefault("timings_ms", {})
+                                if isinstance(timings_ms, dict):
+                                    timings_ms["metadata_scrub_ms"] = metadata_scrub_ms
+                                image_stage_meta["metadata_scrub"] = {
+                                    "input_bytes": len(raw_image_bytes),
+                                    "output_bytes": len(scrubbed_image_bytes),
+                                }
+                                _builder_log(
+                                    "pii.preview.image.metadata_scrub.finish",
+                                    {
+                                        "image_index": image_index,
+                                        "source": image_source,
+                                        "media_type": media_type,
+                                        "input_bytes": len(raw_image_bytes),
+                                        "output_bytes": len(scrubbed_image_bytes),
+                                        "elapsed_ms": metadata_scrub_ms,
+                                    },
+                                    level=_phase_level(metadata_scrub_ms),
+                                )
+                                b64 = base64.b64encode(scrubbed_image_bytes).decode("ascii")
                                 rb64 = redact_image_with_style(
                                     b64,
                                     style="enforced",
@@ -2656,6 +3084,27 @@ def create_app():
                                     faces_cfg=faces_cfg,
                                     debug=collect_debug_meta,
                                     debug_meta=image_stage_meta,
+                                )
+                            except MetadataScrubError as e:
+                                _builder_log(
+                                    "pii.preview.image.metadata_scrub.error",
+                                    {
+                                        "image_index": image_index,
+                                        "source": image_source,
+                                        "media_type": media_type,
+                                        "error": str(e),
+                                    },
+                                    level="WARNING",
+                                )
+                                raise _PromptBuildError(
+                                    "image metadata scrub failed",
+                                    code="METADATA_SCRUB_FAILED",
+                                    status=500,
+                                    extra={
+                                        "error": str(e),
+                                        "hint": "Check server runtime for exiftool availability and image temp-file access.",
+                                        "image": describe_image_item(img),
+                                    },
                                 )
                             except Exception as e:
                                 raise _PromptBuildError(
@@ -2685,6 +3134,42 @@ def create_app():
                         image_transport_ms = int((time.monotonic() - image_transport_started_at) * 1000)
                         if b64 and media_type and media_type in ("image/png", "image/jpeg", "image/jpg", "image/webp"):
                             try:
+                                raw_image_bytes = base64.b64decode(b64)
+                                metadata_scrub_started_at = time.monotonic()
+                                _builder_log(
+                                    "pii.preview.image.metadata_scrub.start",
+                                    {
+                                        "image_index": image_index,
+                                        "source": image_source,
+                                        "media_type": media_type,
+                                        "input_bytes": len(raw_image_bytes),
+                                    },
+                                )
+                                scrubbed_image_bytes = scrub_file_metadata_with_exiftool(
+                                    raw_image_bytes,
+                                    media_type=media_type,
+                                )
+                                metadata_scrub_ms = int((time.monotonic() - metadata_scrub_started_at) * 1000)
+                                timings_ms = image_stage_meta.setdefault("timings_ms", {})
+                                if isinstance(timings_ms, dict):
+                                    timings_ms["metadata_scrub_ms"] = metadata_scrub_ms
+                                image_stage_meta["metadata_scrub"] = {
+                                    "input_bytes": len(raw_image_bytes),
+                                    "output_bytes": len(scrubbed_image_bytes),
+                                }
+                                _builder_log(
+                                    "pii.preview.image.metadata_scrub.finish",
+                                    {
+                                        "image_index": image_index,
+                                        "source": image_source,
+                                        "media_type": media_type,
+                                        "input_bytes": len(raw_image_bytes),
+                                        "output_bytes": len(scrubbed_image_bytes),
+                                        "elapsed_ms": metadata_scrub_ms,
+                                    },
+                                    level=_phase_level(metadata_scrub_ms),
+                                )
+                                b64 = base64.b64encode(scrubbed_image_bytes).decode("ascii")
                                 rb64 = redact_image_with_style(
                                     b64,
                                     style="enforced",
@@ -2693,6 +3178,27 @@ def create_app():
                                     faces_cfg=faces_cfg,
                                     debug=collect_debug_meta,
                                     debug_meta=image_stage_meta,
+                                )
+                            except MetadataScrubError as e:
+                                _builder_log(
+                                    "pii.preview.image.metadata_scrub.error",
+                                    {
+                                        "image_index": image_index,
+                                        "source": image_source,
+                                        "media_type": media_type,
+                                        "error": str(e),
+                                    },
+                                    level="WARNING",
+                                )
+                                raise _PromptBuildError(
+                                    "image metadata scrub failed",
+                                    code="METADATA_SCRUB_FAILED",
+                                    status=500,
+                                    extra={
+                                        "error": str(e),
+                                        "hint": "Check server runtime for exiftool availability and image temp-file access.",
+                                        "image": describe_image_item(img),
+                                    },
                                 )
                             except Exception as e:
                                 raise _PromptBuildError(
@@ -2723,6 +3229,9 @@ def create_app():
                     "image_index": image_index,
                     "source": image_source,
                     "fetch_or_extract_ms": image_transport_ms,
+                    "metadata_scrub_ms": timings_ms.get("metadata_scrub_ms")
+                    if isinstance(timings_ms, dict)
+                    else None,
                     "decode_load_ms": timings_ms.get("decode_load_ms")
                     if isinstance(timings_ms, dict)
                     else None,
@@ -3519,8 +4028,9 @@ def create_app():
         input_sha = hashlib.sha256(user_message_content.encode("utf-8")).hexdigest()
 
         draft_store_started_at = time.monotonic()
-        with _PII_DRAFTS_LOCK:
-            _PII_DRAFTS[draft_id] = {
+        draft_store_meta = _pii_draft_store(
+            draft_id,
+            {
                 "created_at": now_ms,
                 "expires_at": expires_at,
                 "approved_at": None,
@@ -3539,7 +4049,9 @@ def create_app():
                 "urls": built.get("urls"),
                 "context": built.get("context"),
                 "pii_parameters": built.get("pii_parameters") or {},
-            }
+            },
+            now_ms=now_ms,
+        )
         draft_stored_at = time.monotonic()
         _preview_log(
             "pii.preview.draft_stored",
@@ -3548,6 +4060,9 @@ def create_app():
                 "draft_digest_ref": compact_id(draft_digest, 10, 4),
                 "expires_in_ms": int(expires_at - now_ms),
                 "draft_store_ms": _stage_duration_ms(draft_store_started_at, draft_stored_at),
+                "message_ref": compact_id(user_message_id),
+                "store": draft_store_meta.get("store"),
+                "cleanup_deleted": draft_store_meta.get("cleanup_deleted"),
             },
         )
 
@@ -3652,25 +4167,34 @@ def create_app():
             return _err("draftId is required", "MISSING_DRAFT_ID", 400)
 
         now_ms = now()
-        with _PII_DRAFTS_LOCK:
-            d = _PII_DRAFTS.get(draft_id)
-            if not d:
-                return _err("draft not found", "DRAFT_NOT_FOUND", 404)
-            exp = d.get("expires_at")
-            if not isinstance(exp, int) or exp <= now_ms:
-                _PII_DRAFTS.pop(draft_id, None)
+        d, draft_lookup_meta = _pii_draft_load(draft_id, now_ms=now_ms)
+        _mpp_runtime_log(
+            "pii.approve.draft_lookup",
+            {
+                "draft_ref": compact_id(draft_id),
+                "message_ref": compact_id(d.get("message_id")) if isinstance(d, dict) else None,
+                "store": draft_lookup_meta.get("store"),
+                "lookup_result": draft_lookup_meta.get("lookup_result"),
+                "cleanup_deleted": draft_lookup_meta.get("cleanup_deleted"),
+            },
+            level="WARNING" if draft_lookup_meta.get("lookup_result") != "hit" else "INFO",
+        )
+        if not d:
+            lookup_result = draft_lookup_meta.get("lookup_result")
+            if lookup_result == "expired":
                 return _err("draft expired", "DRAFT_EXPIRED", 410)
-            digest = d.get("draft_digest")
-            if not isinstance(digest, str) or not digest:
-                return _err("draft invalid", "DRAFT_INVALID", 500)
-            if isinstance(client_digest, str) and client_digest and client_digest != digest:
-                return _err("draft digest mismatch", "DRAFT_DIGEST_MISMATCH", 409, {"expected": digest, "got": client_digest})
-            draft_user_id = d.get("user_id")
-            _, auth_err = _require_user_auth(draft_user_id, expected_action="pii_approve")
-            if auth_err is not None:
-                return auth_err
-            d["approved_at"] = now_ms
-            _PII_DRAFTS[draft_id] = d
+            return _err("draft not found", "DRAFT_NOT_FOUND", 404)
+        exp = d.get("expires_at")
+        digest = d.get("draft_digest")
+        if not isinstance(digest, str) or not digest:
+            return _err("draft invalid", "DRAFT_INVALID", 500)
+        if isinstance(client_digest, str) and client_digest and client_digest != digest:
+            return _err("draft digest mismatch", "DRAFT_DIGEST_MISMATCH", 409, {"expected": digest, "got": client_digest})
+        draft_user_id = d.get("user_id")
+        _, auth_err = _require_user_auth(draft_user_id, expected_action="pii_approve")
+        if auth_err is not None:
+            return auth_err
+        _pii_draft_mark_approved(draft_id, now_ms)
 
         token = _pii_approval_token_sign(draft_id, digest, int(exp))
         return {"draft_id": draft_id, "expires_at": int(exp), "approval_token": token}, 200
@@ -3971,6 +4495,18 @@ def create_app():
         if not isinstance(no_pii_redaction, bool):
             no_pii_redaction = False
 
+        # Async accept is opt-in: only honor explicit `Prefer: respond-async`.
+        prefer = request.headers.get("Prefer", "")
+        wants_async = isinstance(prefer, str) and ("respond-async" in prefer.lower())
+
+        # Correlation IDs are needed before long-running video preprocessing so
+        # request recovery can observe in-flight uploads.
+        request_id = request.headers.get("X-Request-Id") or generate_uuid()
+        assistant_message_id = generate_uuid()
+        job_id = generate_uuid()
+        job_record: dict | None = None
+        job_file_id: str | None = None
+
         if video_upload is not None:
             provider = models.get(model_id, {}).get("provider")
             if provider not in ("openai", "xai", "anthropic", "google"):
@@ -4019,6 +4555,36 @@ def create_app():
                 )
 
             video_cfg = json_data.get("video") if isinstance(json_data.get("video"), dict) else None
+            if job_record is None:
+                job_record = _build_prompt_job_record(
+                    job_id=job_id,
+                    request_id=request_id,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    assistant_message_id=assistant_message_id,
+                    status="preprocessing",
+                )
+                job_file_id = _persist_prompt_job_registration(
+                    job_record,
+                    job_id=job_id,
+                    request_id=request_id,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    assistant_message_id=assistant_message_id,
+                    streaming=(not wants_async),
+                    old_file_id=job_file_id,
+                )
+                _mpp_runtime_log(
+                    "prompt.request.preprocessing",
+                    {
+                        "job_id": job_id,
+                        "requested_model_id": requested_model_id,
+                        "model_id": model_id,
+                        "provider": provider,
+                        "content_mode": "multipart",
+                        "has_video": True,
+                    },
+                )
             try:
                 with tempfile.TemporaryDirectory(prefix="video_upload_") as tmp_dir:
                     filename = getattr(video_upload, "filename", "") or "upload"
@@ -4039,11 +4605,26 @@ def create_app():
             except _VideoProcessingError as e:
                 try:
                     dbg(
-                        "video_processing_error",
-                        {"code": e.code, "status": e.status, "details": e.details, "rss_mb": _rss_mb()},
-                    )
+                            "video_processing_error",
+                            {"code": e.code, "status": e.status, "details": e.details, "rss_mb": _rss_mb()},
+                        )
                 except Exception:
                     pass
+                if job_record is not None:
+                    job_record["status"] = "failed"
+                    job_record["finishedAt"] = now()
+                    job_record["updatedAt"] = now()
+                    job_record["error"] = {"code": e.code, "message": e.message}
+                    job_file_id = _persist_prompt_job_registration(
+                        job_record,
+                        job_id=job_id,
+                        request_id=request_id,
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        assistant_message_id=assistant_message_id,
+                        streaming=(not wants_async),
+                        old_file_id=job_file_id,
+                    )
                 return log_and_return_error(
                     e.message,
                     code=e.code,
@@ -4128,7 +4709,7 @@ def create_app():
         # Save user message
         if not no_save:
             t_save_user_msg0 = time.time()
-            chat["messages"].append(user_message)
+            chat["messages"].append(_clone_message_for_storage(user_message))
             old_chat_file_id = save_chat(
                 chat,
                 user_id,
@@ -4145,11 +4726,22 @@ def create_app():
             and pii_approval_token
             and video_upload is None
         ):
-            _pii_drafts_cleanup()
             now_ms = now()
-            with _PII_DRAFTS_LOCK:
-                d = _PII_DRAFTS.get(pii_draft_id)
+            d, draft_lookup_meta = _pii_draft_load(pii_draft_id, now_ms=now_ms)
+            _mpp_runtime_log(
+                "prompt.request.draft_lookup",
+                {
+                    "draft_ref": compact_id(pii_draft_id),
+                    "message_ref": compact_id(d.get("message_id")) if isinstance(d, dict) else compact_id(user_message_id),
+                    "store": draft_lookup_meta.get("store"),
+                    "lookup_result": draft_lookup_meta.get("lookup_result"),
+                    "cleanup_deleted": draft_lookup_meta.get("cleanup_deleted"),
+                },
+                level="WARNING" if draft_lookup_meta.get("lookup_result") != "hit" else "INFO",
+            )
             if not d:
+                if draft_lookup_meta.get("lookup_result") == "expired":
+                    return log_and_return_error("draft expired", code="DRAFT_EXPIRED", status=410)
                 return log_and_return_error("draft not found", code="DRAFT_NOT_FOUND", status=404)
             exp = d.get("expires_at")
             if not isinstance(exp, int) or exp <= now_ms:
@@ -4234,19 +4826,11 @@ def create_app():
                 "daysUntilReset": days_until_reset,
             }, 200
 
-        # Async accept is opt-in: only honor explicit `Prefer: respond-async`.
-        prefer = request.headers.get("Prefer", "")
-        wants_async = isinstance(prefer, str) and ("respond-async" in prefer.lower())
-
-        # Correlation ID: accept from header or generate.
-        request_id = request.headers.get("X-Request-Id") or generate_uuid()
-        assistant_message_id = generate_uuid()
-        job_id = generate_uuid()
-
         # Only create a stream queue when we're actually streaming.
         q: queue.Queue[bytes] | None = None
         if not wants_async:
             q = queue.Queue(maxsize=_PROMPT_JOB_QUEUE_MAXSIZE)
+            _prompt_job_register_listener(job_id, q)
 
         done_evt = threading.Event()
 
@@ -4254,68 +4838,30 @@ def create_app():
         app_ref = current_app._get_current_object()
         async_chat_persist = os.environ.get("ASYNC_CHAT_PERSIST", "1") == "1"
 
-        # Create a durable job record immediately (best-effort).
-        # NOTE: This is still "best-effort" in the sense that Pinata may be unavailable;
-        # the streaming+persist path must keep working even if job persistence fails.
-        now_ms = now()
-        job_record = {
-            "jobId": job_id,
-            "requestId": request_id,
-            "userId": user_id,
-            "chatId": chat_id,
-            "assistantMessageId": assistant_message_id,
-            "status": "queued",
-            "createdAt": now_ms,
-            "startedAt": None,
-            "finishedAt": None,
-            "updatedAt": now_ms,
-            "error": None,
-            "cancelRequested": False,
-            "cancelRequestedAt": None,
-            # Privacy: do NOT store output by default. Only store counters/timestamps.
-            "outputBytes": 0,
-            "lastTokenAt": None,
-        }
-        job_file_id: str | None = None
-        try:
-            job_file_id = save_prompt_job(
-                job_record,
+        if job_record is None:
+            job_record = _build_prompt_job_record(
                 job_id=job_id,
+                request_id=request_id,
                 user_id=user_id,
                 chat_id=chat_id,
-                request_id=request_id,
-                old_file_id=None,
+                assistant_message_id=assistant_message_id,
+                status="queued",
             )
-        except Exception as e:
-            try:
-                dbg("prompt_job_persist_failed", {"request_id": request_id, "job_id": job_id, "error": str(e)})
-            except Exception:
-                pass
-
-        # Track job in-memory for debugging (best-effort, per-process).
-        with _PROMPT_JOBS_LOCK:
-            _PROMPT_JOBS[job_id] = {
-                "job_id": job_id,
-                "request_id": request_id,
-                "user_id": user_id,
-                "chat_id": chat_id,
-                "assistant_message_id": assistant_message_id,
-                "created_at": now(),
-                "started_at": None,
-                "finished_at": None,
-                "status": "queued",
-                "error": None,
-                "cancel_requested": False,
-                "cancel_requested_at": None,
-                "streaming": (not wants_async),
-                "stream_disconnected": False,
-                "job_file_id": job_file_id,
-            }
-            try:
-                if isinstance(request_id, str) and request_id:
-                    _PROMPT_JOBS_BY_REQUEST_ID[request_id] = job_id
-            except Exception:
-                pass
+        else:
+            job_record["status"] = "queued"
+            job_record["updatedAt"] = now()
+            job_record["finishedAt"] = None
+            job_record["error"] = None
+        job_file_id = _persist_prompt_job_registration(
+            job_record,
+            job_id=job_id,
+            request_id=request_id,
+            user_id=user_id,
+            chat_id=chat_id,
+            assistant_message_id=assistant_message_id,
+            streaming=(not wants_async),
+            old_file_id=job_file_id,
+        )
 
         _mpp_runtime_log(
             "prompt.request.accepted",
@@ -4373,12 +4919,14 @@ def create_app():
             store_output_preview = os.environ.get("PROMPT_JOB_STORE_OUTPUT_PREVIEW", "0") == "1"
             output_bytes_so_far = 0
             output_chunk_count = 0
+            output_text_so_far = ""
 
             try:
                 with _PROMPT_JOBS_LOCK:
                     rec = _PROMPT_JOBS.get(job_id) or {}
                     rec["status"] = "running"
                     rec["started_at"] = now()
+                    rec["output_text"] = rec.get("output_text") or ""
                     _PROMPT_JOBS[job_id] = rec
             except Exception:
                 pass
@@ -4478,8 +5026,9 @@ def create_app():
                             t_stream0 = None
 
                         # Calculate cost for this chunk before sending to avoid overspend.
+                        chunk_text = ""
                         try:
-                            chunk_text = " ".join(words)
+                            chunk_text = " ".join([w for w in words if isinstance(w, str)])
                             chunk_price = calculate_price_for_text(chunk_text, "output", model_id)
                         except Exception:
                             chunk_price = 0.0
@@ -4517,19 +5066,32 @@ def create_app():
                             # Defensive: if provider returns weird types, skip accumulation.
                             pass
                         # Track output size without storing content (privacy).
-                        try:
-                            chunk_text = " ".join([w for w in words if isinstance(w, str)])
-                            if chunk_text:
+                        if chunk_text:
+                            try:
                                 output_bytes_so_far += len(chunk_text.encode("utf-8"))
-                        except Exception:
-                            pass
+                            except Exception:
+                                pass
+                            output_text_so_far = (
+                                f"{output_text_so_far} {chunk_text}".strip()
+                                if output_text_so_far
+                                else chunk_text
+                            )
                         output_price_so_far += float(chunk_price)
                         output_chunk_count += 1
-                        _prompt_job_queue_put_nowait(
-                            q,
-                            json.dumps({"w": words, "assistantMessageId": assistant_message_id}) + "\n",
+                        token_line = (
+                            json.dumps({"w": words, "assistantMessageId": assistant_message_id}) + "\n"
                         )
+                        _prompt_job_broadcast(job_id, token_line)
                         t_last_chunk_yield = time.time()
+
+                        try:
+                            with _PROMPT_JOBS_LOCK:
+                                rec = _PROMPT_JOBS.get(job_id) or {}
+                                rec["output_text"] = output_text_so_far
+                                rec["last_token_at"] = now()
+                                _PROMPT_JOBS[job_id] = rec
+                        except Exception:
+                            pass
 
                         # Best-effort incremental job progress persistence (throttled).
                         # This is NOT the chat source-of-truth; it is a debug/progress aid.
@@ -4574,7 +5136,7 @@ def create_app():
 
             if cancel_requested:
                 try:
-                    _prompt_job_queue_put_nowait(q, json.dumps({"canceled": True}) + "\n")
+                    _prompt_job_broadcast(job_id, json.dumps({"canceled": True}) + "\n")
                 except Exception:
                     pass
                 try:
@@ -4584,6 +5146,7 @@ def create_app():
                         rec["cancel_requested"] = True
                         rec["cancel_requested_at"] = rec.get("cancel_requested_at") or now()
                         rec["finished_at"] = now()
+                        rec["output_text"] = output_text_so_far
                         _PROMPT_JOBS[job_id] = rec
                 except Exception:
                     pass
@@ -4708,7 +5271,7 @@ def create_app():
                     pass
 
                 try:
-                    _prompt_job_queue_put_nowait(q, json.dumps({"error": error_payload}) + "\n")
+                    _prompt_job_broadcast(job_id, json.dumps({"error": error_payload}) + "\n")
                 except Exception:
                     pass
 
@@ -4718,6 +5281,7 @@ def create_app():
                         rec["status"] = "failed"
                         rec["error"] = error_payload
                         rec["finished_at"] = now()
+                        rec["output_text"] = output_text_so_far
                         _PROMPT_JOBS[job_id] = rec
                 except Exception:
                     pass
@@ -4818,7 +5382,7 @@ def create_app():
             except Exception:
                 pass
 
-            _prompt_job_queue_put_nowait(q, json.dumps(complete_payload) + "\n")
+            _prompt_job_broadcast(job_id, json.dumps(complete_payload) + "\n")
 
             # Persist chat/history (best-effort) after the completion line is emitted.
             if not no_save:
@@ -4877,14 +5441,15 @@ def create_app():
             except Exception:
                 pass
 
-            try:
-                with _PROMPT_JOBS_LOCK:
-                    rec = _PROMPT_JOBS.get(job_id) or {}
-                    rec["status"] = "completed"
-                    rec["finished_at"] = now()
-                    _PROMPT_JOBS[job_id] = rec
-            except Exception:
-                pass
+                try:
+                    with _PROMPT_JOBS_LOCK:
+                        rec = _PROMPT_JOBS.get(job_id) or {}
+                        rec["status"] = "completed"
+                        rec["finished_at"] = now()
+                        rec["output_text"] = assistant_message.get("content") or output_text_so_far
+                        _PROMPT_JOBS[job_id] = rec
+                except Exception:
+                    pass
 
             # Durable job record update (best-effort)
             try:
@@ -5075,6 +5640,8 @@ def create_app():
                 except Exception:
                     pass
                 return
+            finally:
+                _prompt_job_unregister_listener(job_id, q)
 
         resp = Response(
             stream_with_context(ndjson_consumer()),
@@ -5569,6 +6136,269 @@ def create_app():
                 pass
             return {"error": "Internal error"}, 500
 
+    def _lookup_prompt_job_for_user(job_id: str, caller_user_id: str):
+        job = None
+        try:
+            (job, _job_file_id) = get_prompt_job(job_id)
+        except Exception:
+            job = None
+
+        mem = None
+        try:
+            with _PROMPT_JOBS_LOCK:
+                mem = _PROMPT_JOBS.get(job_id)
+        except Exception:
+            mem = None
+
+        if not isinstance(job, dict) and not isinstance(mem, dict):
+            return None, None, ({"error": "Job not found"}, 404)
+
+        job_user_id = _normalize_user_id((job or {}).get("userId") or (mem or {}).get("user_id"))
+        if isinstance(job_user_id, str) and job_user_id and caller_user_id != job_user_id:
+            return None, None, ({"error": "Job not found"}, 404)
+
+        return job, mem, None
+
+    def _get_prompt_job_output_text(job: dict | None, mem: dict | None) -> str:
+        candidates = [
+            (mem or {}).get("output_text"),
+            (job or {}).get("outputPreview"),
+            (mem or {}).get("output_preview"),
+        ]
+        for candidate in candidates:
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate
+        return ""
+
+    def _build_prompt_job_terminal_stream_payload(
+        *,
+        status: str,
+        request_id: str | None,
+        job_id: str,
+        user_id: str | None,
+        chat_id: str | None,
+        assistant_message_id: str | None,
+        job: dict | None,
+        mem: dict | None,
+    ) -> dict | None:
+        if status not in ("completed", "failed", "canceled"):
+            return None
+
+        output_text = _get_prompt_job_output_text(job, mem)
+
+        if status == "completed":
+            assistant_message = None
+            if (
+                isinstance(user_id, str)
+                and user_id
+                and isinstance(chat_id, str)
+                and chat_id
+                and isinstance(assistant_message_id, str)
+                and assistant_message_id
+            ):
+                try:
+                    chat, _ = get_chat(user_id, chat_id)
+                    messages = chat.get("messages") if isinstance(chat, dict) else None
+                    if isinstance(messages, list):
+                        assistant_message = next(
+                            (
+                                message
+                                for message in messages
+                                if isinstance(message, dict)
+                                and message.get("id") == assistant_message_id
+                                and message.get("role") == "assistant"
+                            ),
+                            None,
+                        )
+                except Exception:
+                    assistant_message = None
+
+            if not isinstance(assistant_message, dict):
+                assistant_message = {
+                    "id": assistant_message_id,
+                    "content": output_text,
+                    "role": "assistant",
+                    "created_at": now(),
+                }
+
+            return {
+                "complete": True,
+                "requestId": request_id,
+                "jobId": job_id,
+                "assistantMessageId": assistant_message_id,
+                "assistantMessage": assistant_message,
+            }
+
+        if status == "canceled":
+            return {
+                "canceled": True,
+                "requestId": request_id,
+                "jobId": job_id,
+                "assistantMessageId": assistant_message_id,
+            }
+
+        error_payload = (job or {}).get("error") or (mem or {}).get("error") or {
+            "code": "UPSTREAM_GENERATION_FAILED",
+            "message": "Upstream generation failed",
+        }
+        return {
+            "error": error_payload,
+            "requestId": request_id,
+            "jobId": job_id,
+            "assistantMessageId": assistant_message_id,
+        }
+
+    @app.get("/prompt/jobs/<job_id>/stream")
+    def stream_prompt_job_alias(job_id: str):
+        caller_user_id = request.args.get("userId")
+        if not isinstance(caller_user_id, str) or not caller_user_id:
+            return {"error": "userId is required"}, 400
+        caller_user_id = _normalize_user_id(caller_user_id) or caller_user_id
+
+        _, auth_err = _require_user_auth(caller_user_id, expected_action="prompt")
+        if auth_err is not None:
+            return auth_err
+
+        job, mem, lookup_err = _lookup_prompt_job_for_user(job_id, caller_user_id)
+        if lookup_err is not None:
+            return lookup_err
+
+        request_id = (job or {}).get("requestId") or (mem or {}).get("request_id")
+        user_id = (job or {}).get("userId") or (mem or {}).get("user_id")
+        chat_id = (job or {}).get("chatId") or (mem or {}).get("chat_id")
+        assistant_message_id = (job or {}).get("assistantMessageId") or (mem or {}).get(
+            "assistant_message_id"
+        )
+        status = (job or {}).get("status") or (mem or {}).get("status") or "unknown"
+        initial_output_text = _get_prompt_job_output_text(job, mem)
+
+        listener_q: queue.Queue[bytes] | None = None
+        if status not in ("completed", "failed", "canceled"):
+            listener_q = queue.Queue(maxsize=_PROMPT_JOB_QUEUE_MAXSIZE)
+            _prompt_job_register_listener(job_id, listener_q)
+
+        def ndjson_consumer():
+            try:
+                initial_line = (
+                    json.dumps(
+                        {
+                            "jobId": job_id,
+                            "requestId": request_id,
+                            "assistantMessageId": assistant_message_id,
+                        }
+                    )
+                    + "\n"
+                ).encode("utf-8")
+                yield initial_line
+
+                if initial_output_text:
+                    yield (
+                        json.dumps(
+                            {
+                                "w": [initial_output_text],
+                                "jobId": job_id,
+                                "requestId": request_id,
+                                "assistantMessageId": assistant_message_id,
+                            }
+                        )
+                        + "\n"
+                    ).encode("utf-8")
+
+                terminal_payload = _build_prompt_job_terminal_stream_payload(
+                    status=status,
+                    request_id=request_id,
+                    job_id=job_id,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    assistant_message_id=assistant_message_id,
+                    job=job,
+                    mem=mem,
+                )
+                if terminal_payload is not None:
+                    yield (json.dumps(terminal_payload) + "\n").encode("utf-8")
+                    return
+
+                keepalive_interval_ms = _get_prompt_stream_keepalive_interval_ms()
+                poll_timeout_s = _prompt_stream_poll_timeout_s(
+                    keepalive_interval_ms,
+                    _get_prompt_stream_still_working_after_ms(),
+                )
+                last_emit_mono = time.monotonic()
+                terminal_payload_sent = False
+                while True:
+                    if terminal_payload_sent:
+                        break
+                    if listener_q is None:
+                        break
+                    try:
+                        line = listener_q.get(timeout=poll_timeout_s)
+                    except queue.Empty:
+                        now_mono = time.monotonic()
+                        idle_ms = int((now_mono - last_emit_mono) * 1000)
+                        latest_job, latest_mem, _ = _lookup_prompt_job_for_user(job_id, caller_user_id)
+                        latest_status = (latest_job or {}).get("status") or (latest_mem or {}).get("status") or "unknown"
+                        latest_terminal_payload = _build_prompt_job_terminal_stream_payload(
+                            status=latest_status,
+                            request_id=(latest_job or {}).get("requestId")
+                            or (latest_mem or {}).get("request_id")
+                            or request_id,
+                            job_id=job_id,
+                            user_id=(latest_job or {}).get("userId")
+                            or (latest_mem or {}).get("user_id")
+                            or user_id,
+                            chat_id=(latest_job or {}).get("chatId")
+                            or (latest_mem or {}).get("chat_id")
+                            or chat_id,
+                            assistant_message_id=(latest_job or {}).get("assistantMessageId")
+                            or (latest_mem or {}).get("assistant_message_id")
+                            or assistant_message_id,
+                            job=latest_job,
+                            mem=latest_mem,
+                        )
+                        if latest_terminal_payload is not None:
+                            yield (json.dumps(latest_terminal_payload) + "\n").encode("utf-8")
+                            break
+                        if keepalive_interval_ms > 0 and idle_ms >= keepalive_interval_ms:
+                            last_emit_mono = now_mono
+                            yield b"\n"
+                        continue
+
+                    payload = _parse_prompt_stream_line(line)
+                    if isinstance(payload, dict) and (
+                        payload.get("complete") is True
+                        or "error" in payload
+                        or payload.get("canceled") is True
+                    ):
+                        terminal_payload_sent = True
+                    last_emit_mono = time.monotonic()
+                    yield line if isinstance(line, bytes) else line.encode("utf-8")
+            finally:
+                _prompt_job_unregister_listener(job_id, listener_q)
+
+        resp = Response(
+            stream_with_context(ndjson_consumer()),
+            mimetype="application/x-ndjson",
+            direct_passthrough=True,
+        )
+        try:
+            resp.headers["X-Accel-Buffering"] = "no"
+            resp.headers["Cache-Control"] = "no-cache, no-transform"
+            resp.headers["Content-Encoding"] = "identity"
+            resp.headers.pop("Content-Length", None)
+        except Exception:
+            pass
+        try:
+            origin = request.headers.get("Origin")
+            if origin_is_allowed(origin):
+                resp.headers["Access-Control-Allow-Origin"] = origin
+                resp.headers["Vary"] = "Origin"
+                resp.headers[
+                    "Access-Control-Expose-Headers"
+                ] = "X-Accel-Buffering, Cache-Control, X-Error-Code, X-Error-Details"
+        except Exception:
+            pass
+        return resp
+
     @app.get("/chat")
     @proper_casings
     def get_c(*args, **kwargs):
@@ -5630,6 +6460,76 @@ def create_app():
         except Exception as e:
             dbg(f"❌ GET /chat failed for user_id={user_id}, chat_id={chat_id}: {e}")
             raise
+
+    @app.post("/chat/branch")
+    @proper_casings
+    def branch_c(json_data: dict):
+        user_id = json_data.get("user_id")
+        source_chat_id = json_data.get("source_chat_id")
+        branch_from_message_id = json_data.get("branch_from_message_id")
+        new_chat_id = json_data.get("new_chat_id")
+
+        normalized_user_id = _normalize_user_id(user_id)
+        if normalized_user_id:
+            user_id = normalized_user_id
+
+        if (
+            not isinstance(user_id, str)
+            or len(user_id) < MIN_USER_ID_LENGTH
+            or not isinstance(source_chat_id, str)
+            or len(source_chat_id) < MIN_UUID_LENGTH
+            or not isinstance(branch_from_message_id, str)
+            or len(branch_from_message_id) < MIN_UUID_LENGTH
+            or not isinstance(new_chat_id, str)
+            or len(new_chat_id) < MIN_UUID_LENGTH
+        ):
+            return {
+                "error": "Missing or invalid parameters.",
+                "requires": ["userId", "sourceChatId", "branchFromMessageId", "newChatId"],
+            }, 400
+
+        _, auth_err = _require_user_auth(user_id, expected_action="chat_write", parsed_body=json_data)
+        if auth_err is not None:
+            return auth_err
+
+        try:
+            branched_chat, _ = branch_chat(
+                user_id=user_id,
+                source_chat_id=source_chat_id,
+                branch_from_message_id=branch_from_message_id,
+                new_chat_id=new_chat_id,
+            )
+        except ValueError as e:
+            msg = str(e)
+            if msg in (
+                "Source chat has no messages.",
+                "Branch message not found.",
+                "Branching is only supported from user messages.",
+            ):
+                return {"error": msg}, 400
+            if msg == "Destination chat already exists.":
+                return {"error": msg}, 409
+            return {"error": msg or "Invalid branch request."}, 400
+        except Exception as e:
+            dbg(
+                "branch_chat_failed",
+                {
+                    "user_id": compact_id(user_id),
+                    "source_chat_id": compact_id(source_chat_id),
+                    "new_chat_id": compact_id(new_chat_id),
+                    "branch_from_message_id": compact_id(branch_from_message_id),
+                    "error": str(e),
+                },
+            )
+            return {"error": "Failed to branch chat."}, 500
+
+        return {
+            "chat_id": new_chat_id,
+            "parent_chat_id": source_chat_id,
+            "branched_from_message_id": branch_from_message_id,
+            "chat": branched_chat,
+            "message_count": len(branched_chat.get("messages", [])),
+        }, 201
 
     @app.delete("/chat")
     @proper_casings

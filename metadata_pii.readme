@@ -14,6 +14,7 @@ This note is about transport and request metadata, not message-body PII.
 
 - wallet addresses are salted before normal chat persistence uses them as `userId`
 - outbound provider clients strip tracking-oriented headers and disable cookies
+- live image redaction now strips editable image metadata with `exiftool` before OCR/PII masking
 - PDF processing scrubs embedded metadata from uploaded documents
 - request bodies are size-limited to reduce oversized hidden-payload abuse
 - the server does not intentionally persist raw request headers to Pinata
@@ -36,12 +37,17 @@ The repo assumes edge/proxy hardening from `docs/guides/network-hardening-playbo
 
 The March 2026 security review concludes that chat transcripts and `pii_parameters` are persisted to Pinata as plaintext JSON. That is not metadata storage, but it is still part of the overall privacy posture and should be disclosed alongside metadata claims.
 
+### Opaque attachment caveat
+
+The current repo still cannot inspect opaque `attachmentIds`. When PII redaction is live, those requests are rejected instead of guessing that an upstream upload path already scrubbed metadata.
+
 ## Safe claims
 
 Reasonable current claims:
 
 - "Outbound provider requests use hardened HTTP clients that strip common tracking headers."
 - "The app salts wallet addresses before standard chat persistence."
+- "Live image redaction strips editable image metadata before provider dispatch."
 - "The repo does not intentionally persist raw request headers to Pinata."
 
 Claims to avoid:

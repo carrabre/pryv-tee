@@ -1,5 +1,6 @@
 import io
 import json
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -42,7 +43,7 @@ class _NoopExecutor:
 
 
 @pytest.fixture
-def client(monkeypatch):
+def client(monkeypatch, tmp_path):
     monkeypatch.setenv("PNT_GATEWAY_HOST", "http://pinata.local")
     monkeypatch.setenv("PNT_JWT", "pinata-jwt")
     monkeypatch.setenv("OPENAI_API_KEY", "openai-test")
@@ -54,6 +55,7 @@ def client(monkeypatch):
     monkeypatch.setenv("PLAN_MAX_USD_SPENT_PRO", "19")
     monkeypatch.setenv("WALLET_HASH_SALT", "wallet-salt")
     monkeypatch.setenv("PII_APPROVAL_HMAC_SECRET", "pii-secret")
+    monkeypatch.setenv("PII_DRAFT_DB_PATH", str(tmp_path / "pii-drafts.sqlite3"))
     monkeypatch.setenv("API_KEY_INDEX_PEPPER", "pepper")
     monkeypatch.setenv("SKIP_FFMPEG_CHECK", "1")
 
@@ -64,6 +66,7 @@ def client(monkeypatch):
     monkeypatch.setattr(app_module, "_MPP_NONCE_CACHE", {})
     monkeypatch.setitem(app_module.plans["basic"], "max_usd_spent", 6)
     monkeypatch.setitem(app_module.plans["pro"], "max_usd_spent", 19)
+    app_module._pii_draft_reset_store_for_testing()
 
     flask_app = app_module.create_app()
     flask_app.config["TESTING"] = True
@@ -1330,6 +1333,7 @@ def test_prompt_multipart_auth_accepts_header_only_fields(client, monkeypatch):
     monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
     monkeypatch.setattr(app_module, "_ensure_prompt_executors", lambda: None)
     monkeypatch.setattr(app_module, "PROMPT_FETCH_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "PROMPT_JOB_EXECUTOR", _ImmediateExecutor())
     monkeypatch.setattr(app_module, "stream_ai_response", lambda *args, **kwargs: iter([["MULTIPART_OK"]]))
     monkeypatch.setattr(app_module, "_run_ffprobe_json", lambda _video_path: {"format": {"duration": "1.0"}})
     monkeypatch.setattr(app_module, "_extract_frame_data_url", lambda **kwargs: "data:image/jpeg;base64,ZmFrZQ==")
@@ -1398,6 +1402,7 @@ def test_prompt_multipart_auth_accepts_payload_fallback_fields(client, monkeypat
     monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
     monkeypatch.setattr(app_module, "_ensure_prompt_executors", lambda: None)
     monkeypatch.setattr(app_module, "PROMPT_FETCH_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "PROMPT_JOB_EXECUTOR", _ImmediateExecutor())
     monkeypatch.setattr(app_module, "stream_ai_response", lambda *args, **kwargs: iter([["PAYLOAD_OK"]]))
     monkeypatch.setattr(app_module, "_run_ffprobe_json", lambda _video_path: {"format": {"duration": "1.0"}})
     monkeypatch.setattr(app_module, "_extract_frame_data_url", lambda **kwargs: "data:image/jpeg;base64,ZmFrZQ==")
@@ -1467,6 +1472,7 @@ def test_prompt_multipart_video_upload_appends_summary_to_context(client, monkey
     monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
     monkeypatch.setattr(app_module, "_ensure_prompt_executors", lambda: None)
     monkeypatch.setattr(app_module, "PROMPT_FETCH_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "PROMPT_JOB_EXECUTOR", _ImmediateExecutor())
     monkeypatch.setattr(
         app_module,
         "verify_wallet_auth_message",
@@ -1523,6 +1529,129 @@ def test_prompt_multipart_video_upload_appends_summary_to_context(client, monkey
     assert seen_contexts
     assert seen_contexts[0].startswith("Video summary (10 frames over 1.0s):\n")
     assert "video summary from test" in seen_contexts[0]
+
+
+def test_prompt_request_lookup_sees_video_job_during_preprocessing(client, monkeypatch):
+    wallet_address = "0x817312E75736A5301e44BbD1A5d5377729890a18"
+    user_hash = app_module.salt_wallet_address(wallet_address.lower())
+    user_record = {
+        "tier": "basic",
+        "period_begin_time": app_module.now(),
+        "usd_spent_in_period": 0.0,
+    }
+    chat_record = {"messages": []}
+    saved_jobs_by_id = {}
+    saved_jobs_by_request_id = {}
+    preprocessing_started = threading.Event()
+    finish_preprocessing = threading.Event()
+    response_holder = {}
+
+    monkeypatch.setattr(app_module, "get_user", lambda user_id: (user_record, "user-file"))
+    monkeypatch.setattr(app_module, "get_chat", lambda user_id, chat_id: (chat_record, "chat-file"))
+    monkeypatch.setattr(app_module, "save_chat", lambda chat, user_id, chat_id, old_chat_file_id: "chat-file")
+    monkeypatch.setattr(
+        app_module,
+        "check_user_has_active_subscription",
+        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+    )
+    monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
+    monkeypatch.setattr(app_module, "_ensure_prompt_executors", lambda: None)
+    monkeypatch.setattr(app_module, "PROMPT_FETCH_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "PROMPT_JOB_EXECUTOR", _NoopExecutor())
+    monkeypatch.setattr(
+        app_module,
+        "verify_wallet_auth_message",
+        lambda wallet_address, message, signature, expected_action: type(
+            "VerifyResult",
+            (),
+            {"ok": True, "code": None},
+        )(),
+    )
+    monkeypatch.setattr(app_module, "_get_upload_size", lambda _video_upload: 1024)
+
+    def _save_prompt_job(job, *, job_id, user_id, chat_id, request_id=None, old_file_id=None):
+        snapshot = json.loads(json.dumps(job))
+        saved_jobs_by_id[job_id] = snapshot
+        if isinstance(request_id, str) and request_id:
+            saved_jobs_by_request_id[request_id] = snapshot
+        return "job-file"
+
+    monkeypatch.setattr(app_module, "save_prompt_job", _save_prompt_job)
+    monkeypatch.setattr(
+        app_module,
+        "get_prompt_job",
+        lambda job_id: (saved_jobs_by_id.get(job_id), "job-file" if job_id in saved_jobs_by_id else None),
+    )
+    monkeypatch.setattr(
+        app_module,
+        "get_prompt_job_by_request_id",
+        lambda request_id: (
+            saved_jobs_by_request_id.get(request_id),
+            "job-file" if request_id in saved_jobs_by_request_id else None,
+        ),
+    )
+
+    def _run_ffprobe_json(_video_path):
+        preprocessing_started.set()
+        assert finish_preprocessing.wait(timeout=5)
+        return {"format": {"duration": "1.0"}}
+
+    monkeypatch.setattr(app_module, "_run_ffprobe_json", _run_ffprobe_json)
+    monkeypatch.setattr(app_module, "_extract_frame_data_url", lambda **kwargs: "data:image/jpeg;base64,ZmFrZQ==")
+    monkeypatch.setattr(app_module, "get_ai_response", lambda **kwargs: "video summary from test")
+    model_id = next(iter(app_module.models.keys()))
+    request_id = "req-video-preprocessing"
+
+    def _post_prompt():
+        with client.application.test_client() as post_client:
+            response_holder["response"] = post_client.post(
+                "/prompt",
+                data={
+                    "payload": json.dumps(
+                        {
+                            "userId": wallet_address,
+                            "chatId": "chat-video-preprocessing",
+                            "modelId": model_id,
+                            "skipPiiRedaction": {"image": True},
+                            "message": {
+                                "id": "msg-video-preprocessing",
+                                "content": "tell me what happens",
+                                "role": "user",
+                                "createdAt": app_module.now(),
+                            },
+                        }
+                    ),
+                    "file": (io.BytesIO(b"fake-video"), "clip.mp4", "video/mp4"),
+                },
+                content_type="multipart/form-data",
+                headers={
+                    "Prefer": "respond-async",
+                    "X-Request-Id": request_id,
+                    "x-wallet-address": wallet_address,
+                    "x-pryv-tee-auth-message": "Pryv TEE | action=prompt | nonce=test | ts=2026-04-11T00:00:00.000Z",
+                    "x-pryv-tee-auth-signature": "0xtest",
+                },
+            )
+
+    post_thread = threading.Thread(target=_post_prompt, daemon=True)
+    post_thread.start()
+
+    try:
+        assert preprocessing_started.wait(timeout=2)
+
+        with client.application.test_client() as lookup_client:
+            lookup_response = lookup_client.get(f"/prompt/requests/{request_id}?userId={user_hash}")
+
+        assert lookup_response.status_code == 200
+        lookup_body = lookup_response.get_json()
+        assert lookup_body["requestId"] == request_id
+        assert lookup_body["status"] == "preprocessing"
+    finally:
+        finish_preprocessing.set()
+        post_thread.join(timeout=5)
+
+    assert "response" in response_holder
+    assert response_holder["response"].status_code == 202
 
 
 def test_prompt_multipart_video_rejects_oversize_upload(client, monkeypatch):

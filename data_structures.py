@@ -22,9 +22,11 @@ class ChatMessage(ChatMessageRequiredFields, total=False):
     model_id: ModelId
 
 
-class Chat(TypedDict):
+class Chat(TypedDict, total=False):
     messages: list[ChatMessage]
     pii_parameters: dict[str, str]
+    parent_chat_id: str
+    branched_from_message_id: str
 
 
 class ChatHistoryItemRequiredFields(TypedDict):
@@ -37,6 +39,8 @@ class ChatHistoryItemRequiredFields(TypedDict):
 class ChatHistoryItem(ChatHistoryItemRequiredFields, total=False):
     is_pinned: bool
     pinned_at: int | None
+    parent_chat_id: str
+    branched_from_message_id: str
 
 
 ChatHistory = list[ChatHistoryItem]
