@@ -12,6 +12,7 @@ RUN apt-get update && \
         build-essential \
         ffmpeg \
         iproute2 \
+        libimage-exiftool-perl \
         tesseract-ocr \
         # Runtime libs commonly required by opencv-python on slim images
         libgl1 \

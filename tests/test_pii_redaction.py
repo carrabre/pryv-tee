@@ -1,5 +1,7 @@
 import uuid
 
+import pytest
+
 from ai_functions import anonymize_prompt
 from utils import build_presidio_analyzer
 import utils as utils_module
@@ -108,3 +110,49 @@ def test_build_image_redaction_runtime_uses_explicit_presidio_analyzer(monkeypat
     assert isinstance(created["ocr"], FakeTesseractOCR)
     assert created["image_analyzer_engine"] is not None
     assert runtime["redactor"] is not None
+
+
+def test_scrub_file_metadata_with_exiftool_invokes_expected_command(monkeypatch):
+    run_calls = []
+
+    class FakeCompletedProcess:
+        returncode = 0
+        stdout = "1 image files updated"
+        stderr = ""
+
+    def fake_run(args, stdout=None, stderr=None, text=None, check=None):
+        run_calls.append(args)
+        assert args[:3] == ["exiftool", "-overwrite_original", "-all="]
+        assert args[3].endswith(".png")
+        with open(args[3], "rb") as fh:
+            assert fh.read() == b"original-image-bytes"
+        with open(args[3], "wb") as fh:
+            fh.write(b"scrubbed-image-bytes")
+        return FakeCompletedProcess()
+
+    monkeypatch.setattr(utils_module.shutil, "which", lambda name: "/usr/bin/exiftool")
+    monkeypatch.setattr(utils_module.subprocess, "run", fake_run)
+
+    scrubbed = utils_module.scrub_file_metadata_with_exiftool(
+        b"original-image-bytes",
+        media_type="image/png",
+    )
+
+    assert scrubbed == b"scrubbed-image-bytes"
+    assert len(run_calls) == 1
+
+
+def test_scrub_file_metadata_with_exiftool_raises_on_subprocess_failure(monkeypatch):
+    class FakeCompletedProcess:
+        returncode = 1
+        stdout = ""
+        stderr = "fatal exiftool error"
+
+    monkeypatch.setattr(utils_module.shutil, "which", lambda name: "/usr/bin/exiftool")
+    monkeypatch.setattr(utils_module.subprocess, "run", lambda *args, **kwargs: FakeCompletedProcess())
+
+    with pytest.raises(utils_module.MetadataScrubError, match="fatal exiftool error"):
+        utils_module.scrub_file_metadata_with_exiftool(
+            b"broken-image-bytes",
+            media_type="image/png",
+        )

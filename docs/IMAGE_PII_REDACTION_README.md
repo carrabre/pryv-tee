@@ -25,13 +25,18 @@ Current request cap: 5 images.
 
 1. validate count, scheme, and size
 2. fetch and normalize remote `https://` images server-side
-3. OCR the image with Tesseract-backed helpers
-4. run Presidio entity detection
-5. mask detected text regions
-6. optionally apply face blur tuning from `piiConfig.image.faces`
-7. re-encode the redacted image before provider dispatch
+3. scrub editable image metadata with `exiftool`
+4. OCR the image with Tesseract-backed helpers
+5. run Presidio entity detection
+6. mask detected text regions
+7. optionally apply face blur tuning from `piiConfig.image.faces`
+8. re-encode the redacted image before provider dispatch
 
 Main helpers live in `utils.py`.
+
+## Runtime dependency
+
+The image metadata scrub step depends on the `exiftool` CLI. In the repo image this is provided by Debian bullseye's `libimage-exiftool-perl` package.
 
 ## Tuning
 
@@ -47,11 +52,15 @@ Important inputs and flags:
 
 The intended default is fail-closed. If image redaction fails, the request should error instead of sending the raw image upstream.
 
+That now includes the metadata scrub step: if `exiftool` is unavailable or metadata removal fails, the request returns `METADATA_SCRUB_FAILED`.
+
 However, there is still an explicit `PII_IMAGE_FAIL_OPEN=1` escape hatch in current code. Treat that as internal-only and risky.
 
 ## Request-level caveat
 
 Callers can still request `skipPiiRedaction.image` in the current shared builder. That is one of the hardening gaps noted by the security review.
+
+Opaque `attachmentIds` are also rejected while PII redaction is active because the current repo does not have an upload interception point that can scrub those bytes before provider dispatch.
 
 ## Provider notes
 

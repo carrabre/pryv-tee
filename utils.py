@@ -4,8 +4,11 @@ import json
 import os
 import ipaddress
 import re
+import shutil
 import socket
+import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 import pydash
 import uuid
@@ -141,6 +144,10 @@ _RUNTIME_LOG_SOCKET: socket.socket | None = None
 
 def _noop_logger(*args, **kwargs):
     return None
+
+
+class MetadataScrubError(RuntimeError):
+    pass
 
 
 def compact_id(value: Any, prefix: int = 12, suffix: int = 4) -> str | None:
@@ -540,6 +547,78 @@ def fetch_image_to_base64(url: str, timeout_s: float = 10.0) -> tuple[str, str]:
 
         data_b64 = _b64.b64encode(r.content).decode("utf-8")
         return data_b64, media_type
+
+
+def scrub_file_metadata_with_exiftool(
+    file_bytes: bytes,
+    *,
+    media_type: str,
+) -> bytes:
+    """
+    Strip editable metadata from a supported image file via exiftool.
+
+    Raises MetadataScrubError when the binary is unavailable, the command fails,
+    or no scrubbed output can be read back.
+    """
+    suffix_by_media_type = {
+        "image/jpeg": ".jpg",
+        "image/jpg": ".jpg",
+        "image/png": ".png",
+        "image/webp": ".webp",
+    }
+
+    if not isinstance(file_bytes, (bytes, bytearray)) or not file_bytes:
+        raise MetadataScrubError("file bytes missing")
+
+    suffix = suffix_by_media_type.get(str(media_type or "").lower())
+    if not isinstance(suffix, str):
+        raise MetadataScrubError(f"unsupported media type: {media_type}")
+
+    if shutil.which("exiftool") is None:
+        raise MetadataScrubError("exiftool binary not available")
+
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix="metadata_scrub_",
+            suffix=suffix,
+            delete=False,
+        ) as tmp_file:
+            tmp_file.write(bytes(file_bytes))
+            tmp_path = tmp_file.name
+
+        result = subprocess.run(
+            ["exiftool", "-overwrite_original", "-all=", tmp_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            stderr_text = (result.stderr or result.stdout or "").strip()
+            if stderr_text:
+                raise MetadataScrubError(f"exiftool failed: {stderr_text}")
+            raise MetadataScrubError("exiftool failed without stderr")
+
+        try:
+            with open(tmp_path, "rb") as fh:
+                scrubbed_bytes = fh.read()
+        except OSError as exc:
+            raise MetadataScrubError(f"scrubbed file unreadable: {exc}") from exc
+
+        if not scrubbed_bytes:
+            raise MetadataScrubError("scrubbed file empty")
+        return scrubbed_bytes
+    except MetadataScrubError:
+        raise
+    except OSError as exc:
+        raise MetadataScrubError(f"exiftool invocation failed: {exc}") from exc
+    finally:
+        if isinstance(tmp_path, str):
+            try:
+                os.remove(tmp_path)
+            except FileNotFoundError:
+                pass
 
 
 def _extract_hostname(raw: str | None) -> str | None:

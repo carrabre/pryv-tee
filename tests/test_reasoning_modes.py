@@ -43,7 +43,7 @@ def _chat_completion_payload(model_id: str, *, reasoning: dict | None = None) ->
 
 
 @pytest.fixture
-def flask_app(monkeypatch):
+def flask_app(monkeypatch, tmp_path):
     monkeypatch.setenv("PNT_GATEWAY_HOST", "http://pinata.local")
     monkeypatch.setenv("PNT_JWT", "pinata-jwt")
     monkeypatch.setenv("OPENAI_API_KEY", "openai-test")
@@ -55,6 +55,7 @@ def flask_app(monkeypatch):
     monkeypatch.setenv("PLAN_MAX_USD_SPENT_PRO", "100")
     monkeypatch.setenv("WALLET_HASH_SALT", "wallet-salt")
     monkeypatch.setenv("PII_APPROVAL_HMAC_SECRET", "pii-secret")
+    monkeypatch.setenv("PII_DRAFT_DB_PATH", str(tmp_path / "pii-drafts.sqlite3"))
     monkeypatch.setenv("API_KEY_INDEX_PEPPER", "pepper")
     monkeypatch.setenv("PII_IMAGE_REDACTION", "0")
 
@@ -107,7 +108,7 @@ def flask_app(monkeypatch):
         return wrapper
 
     monkeypatch.setattr(app_module, "require_api_key", fake_require_api_key)
-    app_module._PII_DRAFTS.clear()
+    app_module._pii_draft_reset_store_for_testing()
 
     app = app_module.create_app()
     app.config["TESTING"] = True
@@ -127,7 +128,7 @@ def test_private_pii_preview_normalizes_legacy_gpt54_pro(client):
     assert data["preview"]["modelId"] == "gpt-5.4"
     assert data["preview"]["reasoning"] == {"effort": "high"}
 
-    draft = app_module._PII_DRAFTS[data["draftId"]]
+    draft = app_module._pii_draft_get_for_testing(data["draftId"])
     assert draft["model_id"] == "gpt-5.4"
     assert draft["reasoning"] == {"effort": "high"}
 

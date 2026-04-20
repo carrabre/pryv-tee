@@ -1281,6 +1281,71 @@ def get_chat(user_id: str, chat_id: str) -> tuple[Chat, str | None]:
                     event.set()
 
 
+def branch_chat(
+    *,
+    user_id: str,
+    source_chat_id: str,
+    branch_from_message_id: str,
+    new_chat_id: str,
+) -> tuple[Chat, str | None]:
+    validate_user_id(user_id)
+    validate_chat_id(source_chat_id)
+    validate_chat_id(new_chat_id)
+    validate_chat_id(branch_from_message_id)
+
+    if source_chat_id == new_chat_id:
+        raise ValueError("new_chat_id must differ from source_chat_id")
+
+    source_chat, _source_file_id = get_chat(user_id, source_chat_id)
+    source_messages = source_chat.get("messages") if isinstance(source_chat, dict) else None
+    if not isinstance(source_messages, list) or len(source_messages) == 0:
+        raise ValueError("Source chat has no messages.")
+
+    fork_index = next(
+        (
+            index
+            for index, message in enumerate(source_messages)
+            if isinstance(message, dict) and message.get("id") == branch_from_message_id
+        ),
+        -1,
+    )
+    if fork_index < 0:
+        raise ValueError("Branch message not found.")
+
+    branch_anchor = source_messages[fork_index]
+    if not isinstance(branch_anchor, dict) or branch_anchor.get("role") != "user":
+        raise ValueError("Branching is only supported from user messages.")
+
+    existing_chat, existing_file_id = get_chat(user_id, new_chat_id)
+    existing_messages = existing_chat.get("messages") if isinstance(existing_chat, dict) else None
+    if existing_file_id or (isinstance(existing_messages, list) and len(existing_messages) > 0):
+        raise ValueError("Destination chat already exists.")
+
+    branched_chat: Chat = {
+        "messages": _deep_copy_json(source_messages[: fork_index + 1]),
+        "pii_parameters": _deep_copy_json(source_chat.get("pii_parameters") or {}),
+        "parent_chat_id": source_chat_id,
+        "branched_from_message_id": branch_from_message_id,
+    }
+
+    new_chat_file_id = save_chat(branched_chat, user_id, new_chat_id, existing_file_id)
+
+    anchor_content = branch_anchor.get("content")
+    if not isinstance(anchor_content, str) or not anchor_content.strip():
+        anchor_content = "Branched chat"
+
+    update_chat_history(
+        user_id,
+        new_chat_id,
+        clean_context=anchor_content,
+        pii_parameters=branched_chat.get("pii_parameters") or {},
+        parent_chat_id=source_chat_id,
+        branched_from_message_id=branch_from_message_id,
+    )
+
+    return branched_chat, new_chat_file_id
+
+
 def delete_chat(user_id: str, chat_id: str):
     if (
         not isinstance(user_id, str)
@@ -1419,6 +1484,13 @@ def _normalize_chat_history_item(item: Any, *, default_time: int) -> dict | None
         "updated_at": updated_at,
         "is_pinned": is_pinned,
         "pinned_at": pinned_at,
+        "parent_chat_id": item.get("parent_chat_id")
+        if isinstance(item.get("parent_chat_id"), str) and len(item.get("parent_chat_id")) >= MIN_UUID_LENGTH
+        else None,
+        "branched_from_message_id": item.get("branched_from_message_id")
+        if isinstance(item.get("branched_from_message_id"), str)
+        and len(item.get("branched_from_message_id")) >= MIN_UUID_LENGTH
+        else None,
     }
 
 
@@ -1456,6 +1528,8 @@ def update_chat_history(
     chat_id: str,
     clean_context: str = None,
     pii_parameters: dict[str, str] = None,
+    parent_chat_id: str | None = None,
+    branched_from_message_id: str | None = None,
 ):
     if (
         not isinstance(user_id, str)
@@ -1475,6 +1549,14 @@ def update_chat_history(
     dbg(f"📝 update_chat_history: Updating history for user_id={user_id}, chat_id={chat_id}")
 
     current_time = now()
+    lineage_fields = {}
+    if isinstance(parent_chat_id, str) and len(parent_chat_id) >= MIN_UUID_LENGTH:
+        lineage_fields["parent_chat_id"] = parent_chat_id
+    if (
+        isinstance(branched_from_message_id, str)
+        and len(branched_from_message_id) >= MIN_UUID_LENGTH
+    ):
+        lineage_fields["branched_from_message_id"] = branched_from_message_id
 
     form_data = {
         "network": PNT_NETWORK,
@@ -1496,6 +1578,7 @@ def update_chat_history(
                 "updated_at": current_time,
                 "is_pinned": False,
                 "pinned_at": None,
+                **lineage_fields,
             }
 
             save_res = save_json(
@@ -1520,6 +1603,8 @@ def update_chat_history(
 
         if chat_history_item:
             chat_history_item["updated_at"] = current_time
+            for key, value in lineage_fields.items():
+                chat_history_item[key] = value
             action = "updated"
         else:
             chat_history_item = {
@@ -1529,6 +1614,7 @@ def update_chat_history(
                 "updated_at": current_time,
                 "is_pinned": False,
                 "pinned_at": None,
+                **lineage_fields,
             }
             chat_history.append(chat_history_item)
             action = "added"

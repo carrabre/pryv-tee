@@ -35,7 +35,7 @@ def _fake_anonymize_prompt(prompt, entities=None):
 
 
 @pytest.fixture
-def flask_app(monkeypatch):
+def flask_app(monkeypatch, tmp_path):
     monkeypatch.setenv("PNT_GATEWAY_HOST", "http://pinata.local")
     monkeypatch.setenv("PNT_JWT", "pinata-jwt")
     monkeypatch.setenv("OPENAI_API_KEY", "openai-test")
@@ -47,6 +47,7 @@ def flask_app(monkeypatch):
     monkeypatch.setenv("PLAN_MAX_USD_SPENT_PRO", "100")
     monkeypatch.setenv("WALLET_HASH_SALT", "wallet-salt")
     monkeypatch.setenv("PII_APPROVAL_HMAC_SECRET", "pii-secret")
+    monkeypatch.setenv("PII_DRAFT_DB_PATH", str(tmp_path / "pii-drafts.sqlite3"))
     monkeypatch.setenv("API_KEY_INDEX_PEPPER", "pepper")
     monkeypatch.setenv("PII_IMAGE_REDACTION", "0")
 
@@ -64,6 +65,7 @@ def flask_app(monkeypatch):
         "get_chat",
         lambda user_id, chat_id: ({"messages": [], "pii_parameters": {}}, None),
     )
+    app_module._pii_draft_reset_store_for_testing()
 
     app = app_module.create_app()
     app.config["TESTING"] = True
@@ -222,7 +224,7 @@ def test_pii_preview_hides_pdf_body_when_redacted_media_is_disabled(client, monk
     assert pdf_part["base64"]["omitted"] is True
 
 
-def test_pii_preview_emits_no_server_output(client, capsys):
+def test_pii_preview_emits_runtime_logs_without_stderr_noise(client, capsys):
     model_id = next(iter(app_module.models.keys()))
 
     response = client.post(
@@ -233,7 +235,8 @@ def test_pii_preview_emits_no_server_output(client, capsys):
 
     assert response.status_code == 200
     captured = capsys.readouterr()
-    assert captured.out == ""
+    assert '"event":"pii.preview.request_start"' in captured.out
+    assert '"event":"pii.preview.draft_stored"' in captured.out
     assert captured.err == ""
 
 
@@ -264,3 +267,75 @@ def test_pii_preview_respects_skip_pdf_redaction(client, monkeypatch):
     parts = body["preview"]["contentForModel"]
     pdf_part = next(part for part in parts if part["type"] == "input_pdf")
     assert pdf_part["base64"] == SAMPLE_PDF_BASE64
+
+
+def test_pii_preview_rejects_attachment_ids_when_redaction_is_live(client):
+    model_id = next(iter(app_module.models.keys()))
+    payload = _make_payload(model_id)
+    payload["attachmentIds"] = ["file_opaque_123"]
+
+    response = client.post(
+        "/pii/preview",
+        json=payload,
+        headers={"X-Request-Id": "preview-corr-attachment-reject"},
+    )
+
+    assert response.status_code == 400
+    body = response.get_json()
+    assert body["code"] == "OPAQUE_ATTACHMENTS_UNSUPPORTED_WHEN_PII_REDACTION_ACTIVE"
+
+
+def test_pii_preview_preserves_attachment_ids_when_redaction_is_fully_bypassed(client):
+    model_id = next(iter(app_module.models.keys()))
+    payload = _make_payload(model_id)
+    payload["attachmentIds"] = ["file_opaque_123"]
+    payload["skipPiiRedaction"] = True
+
+    response = client.post(
+        "/pii/preview",
+        json=payload,
+        headers={"X-Request-Id": "preview-corr-attachment-bypass"},
+    )
+
+    assert response.status_code == 200
+    body = response.get_json()
+    draft = app_module._pii_draft_get_for_testing(body["draftId"])
+    assert draft is not None
+    assert draft["attachment_ids"] == ["file_opaque_123"]
+
+
+def test_pii_preview_pdf_path_does_not_use_exiftool_scrub(client, monkeypatch):
+    import utils as utils_module
+
+    monkeypatch.setattr(
+        utils_module,
+        "scrub_file_metadata_with_exiftool",
+        lambda *args, **kwargs: pytest.fail("pdf preview should not call exiftool image scrub"),
+    )
+    monkeypatch.setattr(
+        utils_module,
+        "redact_pdf_base64",
+        lambda *args, **kwargs: REDACTED_PDF_BASE64,
+        raising=False,
+    )
+
+    model_id = next(iter(app_module.models.keys()))
+    payload = _make_payload(model_id)
+    payload["pdfs"] = [{"base64": SAMPLE_PDF_BASE64, "fileName": "sample.pdf"}]
+    payload["piiConfig"]["pdf"] = {
+        "enabled": True,
+        "scoreThreshold": 0.2,
+        "maxPages": 3,
+    }
+
+    response = client.post(
+        "/pii/preview",
+        json=payload,
+        headers={"X-Request-Id": "preview-corr-pdf-no-exiftool"},
+    )
+
+    assert response.status_code == 200
+    body = response.get_json()
+    parts = body["preview"]["contentForModel"]
+    pdf_part = next(part for part in parts if part["type"] == "input_pdf")
+    assert pdf_part["base64"] == REDACTED_PDF_BASE64
