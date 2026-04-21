@@ -434,7 +434,10 @@ def create_keyize_json(key_modifier):
                 value = item_or_key
 
             if is_dict:
-                new_json[key_modifier(key)] = keyize_json(value)
+                next_key = key
+                if not (isinstance(key, str) and key.startswith("<") and key.endswith(">")):
+                    next_key = key_modifier(key)
+                new_json[next_key] = keyize_json(value)
             else:
                 new_json.append(keyize_json(value))
 

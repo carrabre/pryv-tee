@@ -77,12 +77,18 @@ from pinata import (
     get_available_price_ids,
     get_chat,
     get_chat_history,
+    get_encrypted_chat_document,
+    get_encrypted_chat_history_document,
     get_api_account,
     get_api_ledger,
     get_api_keys_by_user,
     get_api_key_by_index_hash,
+    get_encrypted_chat_file,
+    get_encrypted_chat_history_file,
     revoke_api_key,
     save_api_key,
+    save_encrypted_chat_document,
+    save_encrypted_chat_history_document,
     touch_api_key_last_used,
     get_prompt_job,
     get_prompt_job_file,
@@ -92,12 +98,16 @@ from pinata import (
     get_subscription_from_stripe,
     get_user,
     get_user_subscription,
+    is_user_encrypted_chat_v2_enabled,
     elog_on_pinata,
     remove_from_chat_history,
     remove_user_subscription,
     save_chat,
     save_user,
     save_user_subscription,
+    set_user_encrypted_chat_v2_enabled,
+    validate_encrypted_chat_document,
+    validate_encrypted_chat_history_document,
     set_chat_history_pin_state,
     setup_pinata,
     update_chat_history,
@@ -1697,6 +1707,28 @@ def _normalize_user_id(user_id: str | None) -> str | None:
         except Exception:
             return None
     return user_id
+
+
+def _coerce_encrypted_chat_v2_flag(value: object) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    return None
+
+
+def _normalize_chat_pii_parameters(value: object) -> dict[str, str] | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("chatPiiParameters must be an object")
+
+    normalized: dict[str, str] = {}
+    for key, raw_value in value.items():
+        if not isinstance(key, str) or not key:
+            raise ValueError("chatPiiParameters keys must be non-empty strings")
+        if not isinstance(raw_value, str):
+            raise ValueError("chatPiiParameters values must be strings")
+        normalized[key] = raw_value
+    return normalized
 
 
 def _persist_account_diagnostic(event: str, payload: dict | None = None, *, level: str = "INFO") -> None:
@@ -3779,6 +3811,7 @@ def create_app():
         auth_completed_at = None
         chat_fetch_completed_at = None
         payload_build_completed_at = None
+        draft_store_started_at = None
         draft_stored_at = None
 
         def _preview_elapsed_ms() -> int:
@@ -3908,6 +3941,13 @@ def create_app():
             },
         )
 
+        encrypted_chat_v2_requested = _coerce_encrypted_chat_v2_flag(json_data.get("encrypted_chat_v2"))
+        try:
+            supplied_chat_pii_parameters = _normalize_chat_pii_parameters(json_data.get("chat_pii_parameters"))
+        except ValueError as exc:
+            return _err(str(exc), "INVALID_CHAT_PII_PARAMETERS", 400)
+        encrypted_chat_v2 = bool(encrypted_chat_v2_requested) or is_user_encrypted_chat_v2_enabled(user_id)
+
         # Parse skipPiiRedaction + piiEntities (same as /prompt)
         skip_pii_param = json_data.get("skip_pii_redaction")
         skip_pii_text = False
@@ -3932,38 +3972,59 @@ def create_app():
         else:
             pii_entities = None
 
-        # For preview we do NOT persist anything; but we need chat pii_parameters for stable placeholders.
+        # For encrypted chat v2, preview must stay stateless and rely on client-supplied placeholder state.
         chat_fetch_started_at = time.monotonic()
-        _preview_log("pii.preview.chat_fetch.start", {"chat_ref": compact_id(chat_id)})
-        try:
-            (chat, _old_chat_file_id) = get_chat(user_id, chat_id)
-            chat_fetch_completed_at = time.monotonic()
-            _preview_log(
-                "pii.preview.chat_fetch.finish",
-                {
-                    "chat_ref": compact_id(chat_id),
-                    "message_count": len((chat or {}).get("messages") or []),
-                    "pii_parameter_count": len((chat or {}).get("pii_parameters") or {}),
-                    "chat_fetch_ms": _stage_duration_ms(chat_fetch_started_at, chat_fetch_completed_at),
-                },
-            )
-        except Exception:
-            # Fall back to empty chat state if Pinata is unavailable
-            chat = {"messages": [], "pii_parameters": {}}
+        _preview_log(
+            "pii.preview.chat_fetch.start",
+            {"chat_ref": compact_id(chat_id), "encrypted_chat_v2": bool(encrypted_chat_v2)},
+        )
+        if encrypted_chat_v2:
+            chat = {"messages": [], "pii_parameters": supplied_chat_pii_parameters or {}}
             chat_fetch_completed_at = time.monotonic()
             _preview_log(
                 "pii.preview.chat_fetch.finish",
                 {
                     "chat_ref": compact_id(chat_id),
                     "message_count": 0,
-                    "pii_parameter_count": 0,
-                    "fallback": True,
+                    "pii_parameter_count": len((supplied_chat_pii_parameters or {}).keys()),
+                    "stateless": True,
                     "chat_fetch_ms": _stage_duration_ms(chat_fetch_started_at, chat_fetch_completed_at),
                 },
-                level="WARNING",
             )
+        else:
+            try:
+                (chat, _old_chat_file_id) = get_chat(user_id, chat_id)
+                chat_fetch_completed_at = time.monotonic()
+                _preview_log(
+                    "pii.preview.chat_fetch.finish",
+                    {
+                        "chat_ref": compact_id(chat_id),
+                        "message_count": len((chat or {}).get("messages") or []),
+                        "pii_parameter_count": len((chat or {}).get("pii_parameters") or {}),
+                        "chat_fetch_ms": _stage_duration_ms(chat_fetch_started_at, chat_fetch_completed_at),
+                    },
+                )
+            except Exception:
+                # Fall back to empty chat state if Pinata is unavailable
+                chat = {"messages": [], "pii_parameters": {}}
+                chat_fetch_completed_at = time.monotonic()
+                _preview_log(
+                    "pii.preview.chat_fetch.finish",
+                    {
+                        "chat_ref": compact_id(chat_id),
+                        "message_count": 0,
+                        "pii_parameter_count": 0,
+                        "fallback": True,
+                        "chat_fetch_ms": _stage_duration_ms(chat_fetch_started_at, chat_fetch_completed_at),
+                    },
+                    level="WARNING",
+                )
 
-        chat_pii_parameters: dict[str, str] = (chat or {}).get("pii_parameters") or {}
+        chat_pii_parameters: dict[str, str] = (
+            supplied_chat_pii_parameters
+            if isinstance(supplied_chat_pii_parameters, dict)
+            else (chat or {}).get("pii_parameters") or {}
+        )
         no_pii_redaction = bool(json_data.get("no_pii_redaction")) if isinstance(json_data.get("no_pii_redaction"), bool) else False
 
         # DEV-only preview debug metadata (never enabled in production)
@@ -4010,10 +4071,6 @@ def create_app():
             level="WARNING" if _preview_elapsed_ms() >= 3000 else "INFO",
         )
 
-        draft_id = generate_uuid()
-        now_ms = now()
-        expires_at = now_ms + _PII_DRAFT_TTL_MS
-
         send_ready = {
             "model_id": model_id,
             "reasoning": reasoning,
@@ -4025,46 +4082,52 @@ def create_app():
             "context": built.get("context"),
         }
         draft_digest = _pii_draft_digest(send_ready)
-        input_sha = hashlib.sha256(user_message_content.encode("utf-8")).hexdigest()
+        draft_id = None
+        expires_at = None
+        if not encrypted_chat_v2:
+            draft_id = generate_uuid()
+            now_ms = now()
+            expires_at = now_ms + _PII_DRAFT_TTL_MS
+            input_sha = hashlib.sha256(user_message_content.encode("utf-8")).hexdigest()
 
-        draft_store_started_at = time.monotonic()
-        draft_store_meta = _pii_draft_store(
-            draft_id,
-            {
-                "created_at": now_ms,
-                "expires_at": expires_at,
-                "approved_at": None,
-                "draft_digest": draft_digest,
-                "provider": built.get("provider"),
-                "user_id": user_id,
-                "chat_id": chat_id,
-                "model_id": model_id,
-                "reasoning": reasoning,
-                "message_id": user_message_id,
-                "input_sha256": input_sha,
-                "clean_prompt": built.get("clean_prompt"),
-                "content_for_model": built.get("content_for_model"),
-                "normalized_tools": built.get("normalized_tools"),
-                "attachment_ids": built.get("attachment_ids"),
-                "urls": built.get("urls"),
-                "context": built.get("context"),
-                "pii_parameters": built.get("pii_parameters") or {},
-            },
-            now_ms=now_ms,
-        )
-        draft_stored_at = time.monotonic()
-        _preview_log(
-            "pii.preview.draft_stored",
-            {
-                "draft_ref": compact_id(draft_id),
-                "draft_digest_ref": compact_id(draft_digest, 10, 4),
-                "expires_in_ms": int(expires_at - now_ms),
-                "draft_store_ms": _stage_duration_ms(draft_store_started_at, draft_stored_at),
-                "message_ref": compact_id(user_message_id),
-                "store": draft_store_meta.get("store"),
-                "cleanup_deleted": draft_store_meta.get("cleanup_deleted"),
-            },
-        )
+            draft_store_started_at = time.monotonic()
+            draft_store_meta = _pii_draft_store(
+                draft_id,
+                {
+                    "created_at": now_ms,
+                    "expires_at": expires_at,
+                    "approved_at": None,
+                    "draft_digest": draft_digest,
+                    "provider": built.get("provider"),
+                    "user_id": user_id,
+                    "chat_id": chat_id,
+                    "model_id": model_id,
+                    "reasoning": reasoning,
+                    "message_id": user_message_id,
+                    "input_sha256": input_sha,
+                    "clean_prompt": built.get("clean_prompt"),
+                    "content_for_model": built.get("content_for_model"),
+                    "normalized_tools": built.get("normalized_tools"),
+                    "attachment_ids": built.get("attachment_ids"),
+                    "urls": built.get("urls"),
+                    "context": built.get("context"),
+                    "pii_parameters": built.get("pii_parameters") or {},
+                },
+                now_ms=now_ms,
+            )
+            draft_stored_at = time.monotonic()
+            _preview_log(
+                "pii.preview.draft_stored",
+                {
+                    "draft_ref": compact_id(draft_id),
+                    "draft_digest_ref": compact_id(draft_digest, 10, 4),
+                    "expires_in_ms": int(expires_at - now_ms),
+                    "draft_store_ms": _stage_duration_ms(draft_store_started_at, draft_stored_at),
+                    "message_ref": compact_id(user_message_id),
+                    "store": draft_store_meta.get("store"),
+                    "cleanup_deleted": draft_store_meta.get("cleanup_deleted"),
+                },
+            )
 
         # Preview output control (avoid huge payloads by default)
         include_redacted_media = False
@@ -4106,6 +4169,8 @@ def create_app():
             "draft_id": draft_id,
             "expires_at": expires_at,
             "draft_digest": draft_digest,
+            "stateless": bool(encrypted_chat_v2),
+            "encrypted_chat_v2": bool(encrypted_chat_v2),
             "preview": {
                 "provider": built.get("provider"),
                 "model_id": model_id,
@@ -4494,6 +4559,15 @@ def create_app():
             no_save = False
         if not isinstance(no_pii_redaction, bool):
             no_pii_redaction = False
+        encrypted_chat_v2_requested = _coerce_encrypted_chat_v2_flag(json_data.get("encrypted_chat_v2"))
+        try:
+            supplied_chat_pii_parameters = _normalize_chat_pii_parameters(json_data.get("chat_pii_parameters"))
+        except ValueError as exc:
+            return log_and_return_error(
+                str(exc),
+                code="INVALID_CHAT_PII_PARAMETERS",
+                status=400,
+            )
 
         # Async accept is opt-in: only honor explicit `Prefer: respond-async`.
         prefer = request.headers.get("Prefer", "")
@@ -4658,7 +4732,8 @@ def create_app():
             else:
                 json_data["context"] = video_context
 
-        # Get user and chat concurrently to hide Pinata latency without touching privacy logic
+        # Fetch the user first so encrypted-chat requests can stay stateless and avoid
+        # rehydrating plaintext chat state from Pinata.
         t_get_user_chat0 = time.time()
         app_ref = current_app._get_current_object()
         _ensure_prompt_executors()
@@ -4668,21 +4743,38 @@ def create_app():
             get_user,
             user_id,
         )
-        chat_future = PROMPT_FETCH_EXECUTOR.submit(
-            _run_with_app_context,
-            app_ref,
-            get_chat,
-            user_id,
-            chat_id,
-        )
-
         try:
             (user, old_user_file_id) = user_future.result()
-            (chat, old_chat_file_id) = chat_future.result()
         except Exception as e:
-            dbg("concurrent_get_user_chat_failed", str(e))
+            dbg("concurrent_get_user_failed", str(e))
             (user, old_user_file_id) = get_user(user_id)
-            (chat, old_chat_file_id) = get_chat(user_id, chat_id)
+
+        encrypted_chat_v2_enabled = bool(encrypted_chat_v2_requested) or bool(user.get("encrypted_chat_v2_enabled"))
+        if encrypted_chat_v2_enabled and not no_save:
+            return log_and_return_error(
+                "Encrypted chat v2 requires noSave=true.",
+                code="ENCRYPTED_CHAT_REQUIRES_NO_SAVE",
+                status=409,
+            )
+        if encrypted_chat_v2_enabled and (
+            (isinstance(pii_draft_id, str) and pii_draft_id)
+            or (isinstance(pii_approval_token, str) and pii_approval_token)
+        ):
+            return log_and_return_error(
+                "Encrypted chat v2 does not support persisted PII drafts.",
+                code="ENCRYPTED_CHAT_DRAFTS_UNSUPPORTED",
+                status=409,
+            )
+
+        if encrypted_chat_v2_enabled:
+            chat = {"messages": [], "pii_parameters": supplied_chat_pii_parameters or {}}
+            old_chat_file_id = None
+        else:
+            try:
+                (chat, old_chat_file_id) = get_chat(user_id, chat_id)
+            except Exception as e:
+                dbg("get_chat_failed", str(e))
+                (chat, old_chat_file_id) = ({"messages": [], "pii_parameters": {}}, None)
 
         dbg("/prompt phase", "get_user_chat_ms", int((time.time() - t_get_user_chat0) * 1000))
 
@@ -4783,7 +4875,11 @@ def create_app():
                 )
 
         if not used_pii_draft:
-            chat_pii_parameters: dict[str, str] = chat.get("pii_parameters") or {}
+            chat_pii_parameters: dict[str, str] = (
+                supplied_chat_pii_parameters
+                if isinstance(supplied_chat_pii_parameters, dict)
+                else chat.get("pii_parameters") or {}
+            )
             try:
                 built = _build_redacted_payload_and_content_for_model(
                     json_data=json_data,
@@ -4862,6 +4958,14 @@ def create_app():
             streaming=(not wants_async),
             old_file_id=job_file_id,
         )
+        try:
+            with _PROMPT_JOBS_LOCK:
+                rec = _PROMPT_JOBS.get(job_id) or {}
+                rec["pii_parameters"] = pii_parameters
+                rec["encrypted_chat_v2"] = bool(encrypted_chat_v2_enabled)
+                _PROMPT_JOBS[job_id] = rec
+        except Exception:
+            pass
 
         _mpp_runtime_log(
             "prompt.request.accepted",
@@ -4882,6 +4986,8 @@ def create_app():
                 "async_requested": wants_async,
                 "has_pii_draft": isinstance(pii_draft_id, str) and bool(pii_draft_id),
                 "has_video": video_upload is not None,
+                "encrypted_chat_v2": bool(encrypted_chat_v2_enabled),
+                "client_chat_pii_parameter_count": len((supplied_chat_pii_parameters or {}).keys()),
                 "uid_ref": compact_id(user_id),
                 "chat_ref": compact_id(chat_id),
                 "message_ref": compact_id(user_message_id),
@@ -4916,7 +5022,10 @@ def create_app():
             # time to persist fallback + update job status.
             job_persist_slack_ms = _get_prompt_job_persist_slack_ms()
             stop_upstream_after_ms = max(0, job_max_runtime_ms - job_persist_slack_ms)
-            store_output_preview = os.environ.get("PROMPT_JOB_STORE_OUTPUT_PREVIEW", "0") == "1"
+            store_output_preview = (
+                os.environ.get("PROMPT_JOB_STORE_OUTPUT_PREVIEW", "0") == "1"
+                and (not encrypted_chat_v2_enabled)
+            )
             output_bytes_so_far = 0
             output_chunk_count = 0
             output_text_so_far = ""
@@ -5523,6 +5632,8 @@ def create_app():
                         "jobId": job_id,
                         "chatId": chat_id,
                         "assistantMessageId": assistant_message_id,
+                        "piiParameters": pii_parameters,
+                        "encryptedChatV2": bool(encrypted_chat_v2_enabled),
                     }
                 ),
                 status=202,
@@ -6185,6 +6296,7 @@ def create_app():
             return None
 
         output_text = _get_prompt_job_output_text(job, mem)
+        pii_parameters = (mem or {}).get("pii_parameters")
 
         if status == "completed":
             assistant_message = None
@@ -6227,6 +6339,7 @@ def create_app():
                 "jobId": job_id,
                 "assistantMessageId": assistant_message_id,
                 "assistantMessage": assistant_message,
+                "piiParameters": pii_parameters if isinstance(pii_parameters, dict) else {},
             }
 
         if status == "canceled":
@@ -6246,6 +6359,7 @@ def create_app():
             "requestId": request_id,
             "jobId": job_id,
             "assistantMessageId": assistant_message_id,
+            "piiParameters": pii_parameters if isinstance(pii_parameters, dict) else {},
         }
 
     @app.get("/prompt/jobs/<job_id>/stream")
@@ -6271,6 +6385,7 @@ def create_app():
         )
         status = (job or {}).get("status") or (mem or {}).get("status") or "unknown"
         initial_output_text = _get_prompt_job_output_text(job, mem)
+        initial_pii_parameters = (mem or {}).get("pii_parameters")
 
         listener_q: queue.Queue[bytes] | None = None
         if status not in ("completed", "failed", "canceled"):
@@ -6285,6 +6400,7 @@ def create_app():
                             "jobId": job_id,
                             "requestId": request_id,
                             "assistantMessageId": assistant_message_id,
+                            "piiParameters": initial_pii_parameters if isinstance(initial_pii_parameters, dict) else {},
                         }
                     )
                     + "\n"
@@ -6399,6 +6515,122 @@ def create_app():
             pass
         return resp
 
+    @app.put("/v2/chat")
+    @proper_casings
+    def put_encrypted_chat_v2(json_data: dict | None = None):
+        if not isinstance(json_data, dict):
+            return {"error": "Content-Type must be application/json"}, 400
+
+        user_id = _normalize_user_id(json_data.get("user_id")) or json_data.get("user_id")
+        chat_id = json_data.get("chat_id")
+        document = None
+        for key in ("document", "encrypted_chat", "chat"):
+            candidate = json_data.get(key)
+            if isinstance(candidate, dict):
+                document = candidate
+                break
+
+        if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
+            return {"error": "userId is required"}, 400
+        if not isinstance(chat_id, str) or len(chat_id) < MIN_UUID_LENGTH:
+            return {"error": "chatId is required"}, 400
+        if not isinstance(document, dict):
+            return {"error": "document is required"}, 400
+
+        _, auth_err = _require_user_auth(user_id, expected_action="chat_write", parsed_body=json_data)
+        if auth_err is not None:
+            return auth_err
+
+        try:
+            validate_encrypted_chat_document(document, expected_chat_id=chat_id)
+        except ValueError as exc:
+            return {"error": str(exc)}, 400
+
+        _existing, old_file_id = get_encrypted_chat_document(user_id, chat_id)
+        save_encrypted_chat_document(document, user_id, chat_id, old_file_id)
+        set_user_encrypted_chat_v2_enabled(user_id, enabled=True)
+        return {"chat_id": chat_id, "encrypted": True, "version": 2}, 200
+
+    @app.get("/v2/chat")
+    def get_encrypted_chat_v2():
+        user_id = _normalize_user_id(request.args.get("userId")) or request.args.get("userId")
+        chat_id = request.args.get("chatId")
+
+        if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
+            return {"error": "userId is required"}, 400
+        if not isinstance(chat_id, str) or len(chat_id) < MIN_UUID_LENGTH:
+            return {"error": "chatId is required"}, 400
+
+        _, auth_err = _require_user_auth(user_id, expected_action="chat_read")
+        if auth_err is not None:
+            return auth_err
+
+        document, _file_id = get_encrypted_chat_document(user_id, chat_id)
+        if not isinstance(document, dict):
+            return {"error": "Not found"}, 404
+
+        payload = camelize_json({"chat_id": chat_id, "encrypted": True, "version": 2, "document": document})
+        resp = Response(json.dumps(payload), mimetype="application/json")
+        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private, max-age=0"
+        resp.headers["Pragma"] = "no-cache"
+        resp.headers["Expires"] = "0"
+        return resp
+
+    @app.put("/v2/chat-history")
+    @proper_casings
+    def put_encrypted_chat_history_v2(json_data: dict | None = None):
+        if not isinstance(json_data, dict):
+            return {"error": "Content-Type must be application/json"}, 400
+
+        user_id = _normalize_user_id(json_data.get("user_id")) or json_data.get("user_id")
+        document = None
+        for key in ("document", "encrypted_chat_history", "chat_history"):
+            candidate = json_data.get(key)
+            if isinstance(candidate, dict):
+                document = candidate
+                break
+
+        if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
+            return {"error": "userId is required"}, 400
+        if not isinstance(document, dict):
+            return {"error": "document is required"}, 400
+
+        _, auth_err = _require_user_auth(user_id, expected_action="chat_history_write", parsed_body=json_data)
+        if auth_err is not None:
+            return auth_err
+
+        try:
+            validate_encrypted_chat_history_document(document)
+        except ValueError as exc:
+            return {"error": str(exc)}, 400
+
+        _existing, old_file_id = get_encrypted_chat_history_document(user_id)
+        save_encrypted_chat_history_document(document, user_id, old_file_id)
+        set_user_encrypted_chat_v2_enabled(user_id, enabled=True)
+        return {"encrypted": True, "version": 2}, 200
+
+    @app.get("/v2/chat-history")
+    def get_encrypted_chat_history_v2():
+        user_id = _normalize_user_id(request.args.get("userId")) or request.args.get("userId")
+
+        if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
+            return {"error": "userId is required"}, 400
+
+        _, auth_err = _require_user_auth(user_id, expected_action="chat_history_read")
+        if auth_err is not None:
+            return auth_err
+
+        document, _file_id = get_encrypted_chat_history_document(user_id)
+        if not isinstance(document, dict):
+            return {"error": "Not found"}, 404
+
+        payload = camelize_json({"encrypted": True, "version": 2, "document": document})
+        resp = Response(json.dumps(payload), mimetype="application/json")
+        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private, max-age=0"
+        resp.headers["Pragma"] = "no-cache"
+        resp.headers["Expires"] = "0"
+        return resp
+
     @app.get("/chat")
     @proper_casings
     def get_c(*args, **kwargs):
@@ -6491,6 +6723,8 @@ def create_app():
         _, auth_err = _require_user_auth(user_id, expected_action="chat_write", parsed_body=json_data)
         if auth_err is not None:
             return auth_err
+        if is_user_encrypted_chat_v2_enabled(user_id):
+            return {"error": "Encrypted chat v2 branching is client-managed."}, 409
 
         try:
             branched_chat, _ = branch_chat(
@@ -6651,6 +6885,8 @@ def create_app():
         _, auth_err = _require_user_auth(user_id, expected_action="chat_history_write")
         if auth_err is not None:
             return auth_err
+        if is_user_encrypted_chat_v2_enabled(user_id):
+            return {"error": "Encrypted chat v2 pinning is client-managed."}, 409
 
         try:
             result = set_chat_history_pin_state(
@@ -6694,6 +6930,8 @@ def create_app():
         _, auth_err = _require_user_auth(user_id, expected_action="chat_history_write")
         if auth_err is not None:
             return auth_err
+        if is_user_encrypted_chat_v2_enabled(user_id):
+            return {"error": "Encrypted chat v2 pinning is client-managed."}, 409
 
         try:
             result = set_chat_history_pin_state(

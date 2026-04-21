@@ -46,6 +46,66 @@ class ChatHistoryItem(ChatHistoryItemRequiredFields, total=False):
 ChatHistory = list[ChatHistoryItem]
 
 
+class EncryptedValueEnvelope(TypedDict, total=False):
+    algorithm: str
+    nonce: str
+    ciphertext: str
+    aad: str
+    digest: str
+
+
+class EncryptedChatKeyEnvelope(TypedDict, total=False):
+    algorithm: str
+    nonce: str
+    wrapped_key: str
+    aad: str
+    salt: str
+    info: str
+    key_id: str
+
+
+class EncryptedChatMessage(TypedDict, total=False):
+    id: str
+    role: str
+    created_at: int
+    model_id: ModelId
+    content: EncryptedValueEnvelope
+    summary: EncryptedValueEnvelope
+
+
+class EncryptedChatDocument(TypedDict, total=False):
+    version: int | str
+    chat_id: str
+    revision: int
+    created_at: int
+    updated_at: int
+    encryption: EncryptedChatKeyEnvelope
+    messages: list[EncryptedChatMessage]
+    pii_parameters: EncryptedValueEnvelope
+    parent_chat_id: str
+    branched_from_message_id: str
+
+
+class EncryptedChatHistoryItem(TypedDict, total=False):
+    id: str
+    created_at: int
+    updated_at: int
+    is_pinned: bool
+    pinned_at: int | None
+    title: EncryptedValueEnvelope
+    parent_chat_id: str
+    branched_from_message_id: str
+
+
+class EncryptedChatHistoryDocument(TypedDict, total=False):
+    version: int | str
+    revision: int
+    created_at: int
+    updated_at: int
+    encryption: EncryptedChatKeyEnvelope
+    items: list[EncryptedChatHistoryItem]
+
+
 ###############################################################################
 # region User Structures
 ###############################################################################
@@ -64,6 +124,8 @@ class UserRequiredFields(TypedDict):
 
 class User(UserRequiredFields, total=False):
     apple_app_account_token: str
+    encrypted_chat_v2_enabled: bool
+    encrypted_chat_v2_enabled_at: int | None
 
 ###############################################################################
 # region Public API Key + Billing Structures
