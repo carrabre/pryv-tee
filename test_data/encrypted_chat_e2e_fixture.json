@@ -1,0 +1,166 @@
+{
+  "version": 1,
+  "constants": {
+    "hkdf": "sha256",
+    "algorithm": "xchacha20poly1305",
+    "encoding": "base64url",
+    "wrapInfo": "pryv/chat-wrap/v1",
+    "keyWrapAad": "pryv/chat-key-wrap/v1",
+    "messageAad": "pryv/chat-message/v1",
+    "historyAad": "pryv/chat-history/v1",
+    "walletHashSalt": "wallet-salt",
+    "wrapSalt": "fixture-wrap-salt-v1"
+  },
+  "ids": {
+    "chatId": "chat-encrypted-e2e-fixture-1234567890",
+    "userMessageId": "msg-user-encrypted-e2e-fixture-1234567890",
+    "assistantMessageId": "msg-assistant-encrypted-e2e-fixture-1234567890",
+    "historyItemId": "chat-encrypted-e2e-fixture-1234567890"
+  },
+  "timestamps": {
+    "createdAt": 1760000000000,
+    "updatedAt": 1760000005000
+  },
+  "wallets": {
+    "walletA": {
+      "address": "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a",
+      "privateKey": "0x1111111111111111111111111111111111111111111111111111111111111111",
+      "ownedSecretHex": "1111111111111111111111111111111111111111111111111111111111111111",
+      "expectedUserHash": "a8f2942ca60223f639453d2fb4f6dc629146c3e5ef8c51744e9c62dd12891659"
+    },
+    "walletB": {
+      "address": "0x1563915e194d8cfba1943570603f7606a3115508",
+      "privateKey": "0x2222222222222222222222222222222222222222222222222222222222222222",
+      "ownedSecretHex": "2222222222222222222222222222222222222222222222222222222222222222",
+      "expectedUserHash": "0a3cc1b0959b6100c3339851e8774f4b8791400ffad6c82c8d3c04fa13dfeaa1"
+    }
+  },
+  "generatedChatKeyHex": "3333333333333333333333333333333333333333333333333333333333333333",
+  "wrappedChatKeyEnvelope": {
+    "algorithm": "xchacha20poly1305",
+    "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYX",
+    "wrappedKey": "Pasw7SeLab5jUuCmH5zqcyFWPmKxLKTBdBxlWz-MDVQqipXBgdcTmLjlM-GOsUYa",
+    "aad": "cHJ5di9jaGF0LWtleS13cmFwL3Yx"
+  },
+  "encryptedValues": {
+    "userMessage": {
+      "algorithm": "xchacha20poly1305",
+      "nonce": "GBkaGxwdHh8gISIjJCUmJygpKissLS4v",
+      "ciphertext": "aivTqzoywMScUUhWrCE27YghS38CDshcGv09ZkCrU9jArs8ZjhT9y9QZZWSmOEsG7QOG8Gg8mWoYMymVd-3eXwm1VSC8ndzjJhokMggT4dfKMcgsfIPoYFuKLwEYxNo_BfTRCV4yaOUjYw",
+      "aad": "cHJ5di9jaGF0LW1lc3NhZ2UvdjE"
+    },
+    "assistantMessage": {
+      "algorithm": "xchacha20poly1305",
+      "nonce": "MDEyMzQ1Njc4OTo7PD0-P0BBQkNERUZH",
+      "ciphertext": "WVSXXOm1wCTC2cLUrc1USYWXV2WoA-OQ0N6ukR5WQSWeRFWvEr-Vvl38opbzGPXYf_vek4zxmjV_bqyZsmUhaFM3bIotV5Ddsz0i5zA3qXwtHVz3Rr2e4ap2Ctr1K8B50rqkMA",
+      "aad": "cHJ5di9jaGF0LW1lc3NhZ2UvdjE"
+    },
+    "assistantSummary": {
+      "algorithm": "xchacha20poly1305",
+      "nonce": "SElKS0xNTk9QUVJTVFVWV1hZWltcXV5f",
+      "ciphertext": "f3pxdEcwa-cSh55ktaonqIH3H79bwZ7C4HX7G9i6MwMG9PPI3QzhT0e5j1Mn1mM",
+      "aad": "cHJ5di9jaGF0LW1lc3NhZ2UvdjE"
+    },
+    "piiParameters": {
+      "algorithm": "xchacha20poly1305",
+      "nonce": "YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3",
+      "ciphertext": "v7v35k8wHDzsFTC-ObVL4xUhHtdWCs1EVjj3NBpQi_Jp5-NDFNEOsyqBEpKmxWRf5q8QjlEH5U0B2IUMVKFjW2_JC1695FKQ0Ar4",
+      "aad": "cHJ5di9jaGF0LW1lc3NhZ2UvdjE"
+    },
+    "historyTitle": {
+      "algorithm": "xchacha20poly1305",
+      "nonce": "eHl6e3x9fn-AgYKDhIWGh4iJiouMjY6P",
+      "ciphertext": "PFOQbPw5nSqI8dGg4oLmO0hTFIx4SZlvGAF7wxHgrNKuTxoy_VU",
+      "aad": "cHJ5di9jaGF0LWhpc3RvcnkvdjE"
+    }
+  },
+  "expectedPlaintext": {
+    "sentinel": "SENTINEL_ENCRYPTED_CHAT_FIXTURE_7f6d6fb0",
+    "userMessage": "SENTINEL_ENCRYPTED_CHAT_FIXTURE_7f6d6fb0 user payload for Ada Lovelace at ada@example.com.",
+    "assistantMessage": "SENTINEL_ENCRYPTED_CHAT_FIXTURE_7f6d6fb0 assistant reply visible only after decrypt.",
+    "assistantSummary": "Encrypted fixture reply summary",
+    "historyTitle": "Encrypted Fixture Chat",
+    "piiParameters": {
+      "<EMAIL_0>": "ada@example.com",
+      "<PERSON_0>": "Ada Lovelace"
+    }
+  },
+  "documents": {
+    "chat": {
+      "version": 2,
+      "chatId": "chat-encrypted-e2e-fixture-1234567890",
+      "revision": 1,
+      "createdAt": 1760000000000,
+      "updatedAt": 1760000005000,
+      "encryption": {
+        "algorithm": "xchacha20poly1305",
+        "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYX",
+        "wrappedKey": "Pasw7SeLab5jUuCmH5zqcyFWPmKxLKTBdBxlWz-MDVQqipXBgdcTmLjlM-GOsUYa",
+        "aad": "cHJ5di9jaGF0LWtleS13cmFwL3Yx"
+      },
+      "messages": [
+        {
+          "id": "msg-user-encrypted-e2e-fixture-1234567890",
+          "role": "user",
+          "createdAt": 1760000000000,
+          "content": {
+            "algorithm": "xchacha20poly1305",
+            "nonce": "GBkaGxwdHh8gISIjJCUmJygpKissLS4v",
+            "ciphertext": "aivTqzoywMScUUhWrCE27YghS38CDshcGv09ZkCrU9jArs8ZjhT9y9QZZWSmOEsG7QOG8Gg8mWoYMymVd-3eXwm1VSC8ndzjJhokMggT4dfKMcgsfIPoYFuKLwEYxNo_BfTRCV4yaOUjYw",
+            "aad": "cHJ5di9jaGF0LW1lc3NhZ2UvdjE"
+          }
+        },
+        {
+          "id": "msg-assistant-encrypted-e2e-fixture-1234567890",
+          "role": "assistant",
+          "createdAt": 1760000005000,
+          "content": {
+            "algorithm": "xchacha20poly1305",
+            "nonce": "MDEyMzQ1Njc4OTo7PD0-P0BBQkNERUZH",
+            "ciphertext": "WVSXXOm1wCTC2cLUrc1USYWXV2WoA-OQ0N6ukR5WQSWeRFWvEr-Vvl38opbzGPXYf_vek4zxmjV_bqyZsmUhaFM3bIotV5Ddsz0i5zA3qXwtHVz3Rr2e4ap2Ctr1K8B50rqkMA",
+            "aad": "cHJ5di9jaGF0LW1lc3NhZ2UvdjE"
+          },
+          "summary": {
+            "algorithm": "xchacha20poly1305",
+            "nonce": "SElKS0xNTk9QUVJTVFVWV1hZWltcXV5f",
+            "ciphertext": "f3pxdEcwa-cSh55ktaonqIH3H79bwZ7C4HX7G9i6MwMG9PPI3QzhT0e5j1Mn1mM",
+            "aad": "cHJ5di9jaGF0LW1lc3NhZ2UvdjE"
+          }
+        }
+      ],
+      "piiParameters": {
+        "algorithm": "xchacha20poly1305",
+        "nonce": "YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3",
+        "ciphertext": "v7v35k8wHDzsFTC-ObVL4xUhHtdWCs1EVjj3NBpQi_Jp5-NDFNEOsyqBEpKmxWRf5q8QjlEH5U0B2IUMVKFjW2_JC1695FKQ0Ar4",
+        "aad": "cHJ5di9jaGF0LW1lc3NhZ2UvdjE"
+      }
+    },
+    "chatHistory": {
+      "version": 2,
+      "revision": 1,
+      "createdAt": 1760000000000,
+      "updatedAt": 1760000005000,
+      "encryption": {
+        "algorithm": "xchacha20poly1305",
+        "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYX",
+        "wrappedKey": "Pasw7SeLab5jUuCmH5zqcyFWPmKxLKTBdBxlWz-MDVQqipXBgdcTmLjlM-GOsUYa",
+        "aad": "cHJ5di9jaGF0LWtleS13cmFwL3Yx"
+      },
+      "items": [
+        {
+          "id": "chat-encrypted-e2e-fixture-1234567890",
+          "createdAt": 1760000000000,
+          "updatedAt": 1760000005000,
+          "isPinned": false,
+          "pinnedAt": null,
+          "title": {
+            "algorithm": "xchacha20poly1305",
+            "nonce": "eHl6e3x9fn-AgYKDhIWGh4iJiouMjY6P",
+            "ciphertext": "PFOQbPw5nSqI8dGg4oLmO0hTFIx4SZlvGAF7wxHgrNKuTxoy_VU",
+            "aad": "cHJ5di9jaGF0LWhpc3RvcnkvdjE"
+          }
+        }
+      ]
+    }
+  }
+}

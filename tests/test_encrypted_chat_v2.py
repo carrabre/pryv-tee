@@ -1,0 +1,408 @@
+from __future__ import annotations
+
+import json
+from copy import deepcopy
+
+import pytest
+
+import app as app_module
+from encrypted_chat_fixture_data import clone_encrypted_chat_e2e_fixture
+
+
+class _ImmediateFuture:
+    def __init__(self, value):
+        self._value = value
+
+    def result(self, timeout=None):
+        return self._value
+
+
+class _ImmediateExecutor:
+    def submit(self, fn, *args, **kwargs):
+        return _ImmediateFuture(fn(*args, **kwargs))
+
+
+class _NoopExecutor:
+    def submit(self, _fn, *_args, **_kwargs):
+        return _ImmediateFuture(None)
+
+
+def _fixture() -> dict:
+    return clone_encrypted_chat_e2e_fixture()
+
+
+def _encrypted_chat_document(chat_id: str | None = None) -> dict:
+    document = deepcopy(_fixture()["documents"]["chat"])
+    if isinstance(chat_id, str) and chat_id:
+        document["chatId"] = chat_id
+    return document
+
+
+def _encrypted_chat_history_document(chat_id: str | None = None) -> dict:
+    document = deepcopy(_fixture()["documents"]["chatHistory"])
+    if isinstance(chat_id, str) and chat_id:
+        document["items"][0]["id"] = chat_id
+    return document
+
+
+def _fixture_user_id() -> str:
+    return str(_fixture()["wallets"]["walletA"]["expectedUserHash"])
+
+
+def _fixture_sentinel() -> str:
+    return str(_fixture()["expectedPlaintext"]["sentinel"])
+
+
+@pytest.fixture
+def client(monkeypatch, tmp_path):
+    monkeypatch.setenv("PNT_GATEWAY_HOST", "http://pinata.local")
+    monkeypatch.setenv("PNT_JWT", "pinata-jwt")
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-test")
+    monkeypatch.setenv("XAI_API_KEY", "xai-test")
+    monkeypatch.setenv("CLAUDE_API_KEY", "claude-test")
+    monkeypatch.setenv("GOOGLE_API_KEY", "google-test")
+    monkeypatch.setenv("PLAN_MAX_USD_SPENT_FREE", "0")
+    monkeypatch.setenv("PLAN_MAX_USD_SPENT_BASIC", "6")
+    monkeypatch.setenv("PLAN_MAX_USD_SPENT_PRO", "19")
+    monkeypatch.setenv("WALLET_HASH_SALT", "wallet-salt")
+    monkeypatch.setenv("PII_APPROVAL_HMAC_SECRET", "pii-secret")
+    monkeypatch.setenv("PII_DRAFT_DB_PATH", str(tmp_path / "pii-drafts.sqlite3"))
+    monkeypatch.setenv("API_KEY_INDEX_PEPPER", "pepper")
+    monkeypatch.setenv("SKIP_FFMPEG_CHECK", "1")
+
+    monkeypatch.setattr(app_module, "check_tesseract", lambda: None)
+    monkeypatch.setattr(app_module, "setup_pinata", lambda: None)
+    monkeypatch.setattr(app_module, "detect_spacy_model_name", lambda: "en_core_web_sm")
+    monkeypatch.setitem(app_module.plans["basic"], "max_usd_spent", 6)
+    monkeypatch.setitem(app_module.plans["pro"], "max_usd_spent", 19)
+    monkeypatch.setattr(
+        app_module,
+        "_require_user_auth",
+        lambda expected_user_id, expected_action=None, parsed_body=None: (expected_user_id, None),
+    )
+    app_module._pii_draft_reset_store_for_testing()
+
+    app = app_module.create_app()
+    app.config["TESTING"] = True
+    return app.test_client()
+
+
+def test_v2_chat_put_and_get_round_trip_marks_user_flag(client, monkeypatch):
+    chat_id = str(_fixture()["ids"]["chatId"])
+    user_id = _fixture_user_id()
+    stored_documents: dict[str, dict] = {}
+    enabled_flags: list[str] = []
+
+    monkeypatch.setattr(
+        app_module,
+        "get_encrypted_chat_document",
+        lambda _user_id, next_chat_id: (stored_documents.get(next_chat_id), "enc-file" if next_chat_id in stored_documents else None),
+    )
+    monkeypatch.setattr(
+        app_module,
+        "save_encrypted_chat_document",
+        lambda document, _user_id, next_chat_id, old_file_id=None: stored_documents.update(
+            {next_chat_id: json.loads(json.dumps(document))}
+        )
+        or "enc-file",
+    )
+    monkeypatch.setattr(
+        app_module,
+        "set_user_encrypted_chat_v2_enabled",
+        lambda next_user_id, enabled=True, enabled_at=None: enabled_flags.append(next_user_id) or {"encrypted_chat_v2_enabled": enabled},
+    )
+
+    put_response = client.put(
+        "/v2/chat",
+        json={
+            "userId": user_id,
+            "chatId": chat_id,
+            "document": _encrypted_chat_document(chat_id),
+        },
+    )
+
+    assert put_response.status_code == 200
+    assert put_response.get_json() == {
+        "chatId": chat_id,
+        "encrypted": True,
+        "version": 2,
+    }
+    assert enabled_flags == [user_id]
+
+    get_response = client.get(
+        "/v2/chat",
+        query_string={"userId": user_id, "chatId": chat_id},
+    )
+
+    assert get_response.status_code == 200
+    assert get_response.headers["Cache-Control"].startswith("no-store")
+    body = get_response.get_json()
+    assert body["encrypted"] is True
+    assert body["version"] == 2
+    assert body["chatId"] == chat_id
+    assert body["document"]["chatId"] == chat_id
+    assert _fixture_sentinel() not in json.dumps(body["document"], sort_keys=True)
+
+
+def test_v2_chat_history_put_and_get_round_trip_marks_user_flag(client, monkeypatch):
+    user_id = _fixture_user_id()
+    chat_id = str(_fixture()["ids"]["chatId"])
+    stored_document: dict[str, dict] = {}
+    enabled_flags: list[str] = []
+
+    monkeypatch.setattr(
+        app_module,
+        "get_encrypted_chat_history_document",
+        lambda _user_id: (stored_document.get("history"), "history-file" if "history" in stored_document else None),
+    )
+    monkeypatch.setattr(
+        app_module,
+        "save_encrypted_chat_history_document",
+        lambda document, _user_id, old_file_id=None: stored_document.update(
+            {"history": json.loads(json.dumps(document))}
+        )
+        or "history-file",
+    )
+    monkeypatch.setattr(
+        app_module,
+        "set_user_encrypted_chat_v2_enabled",
+        lambda next_user_id, enabled=True, enabled_at=None: enabled_flags.append(next_user_id) or {"encrypted_chat_v2_enabled": enabled},
+    )
+
+    put_response = client.put(
+        "/v2/chat-history",
+        json={
+            "userId": user_id,
+            "document": _encrypted_chat_history_document(chat_id),
+        },
+    )
+
+    assert put_response.status_code == 200
+    assert put_response.get_json() == {
+        "encrypted": True,
+        "version": 2,
+    }
+    assert enabled_flags == [user_id]
+
+    get_response = client.get(
+        "/v2/chat-history",
+        query_string={"userId": user_id},
+    )
+
+    assert get_response.status_code == 200
+    assert get_response.headers["Cache-Control"].startswith("no-store")
+    body = get_response.get_json()
+    assert body["encrypted"] is True
+    assert body["version"] == 2
+    assert body["document"]["items"][0]["id"] == chat_id
+    assert _fixture_sentinel() not in json.dumps(body["document"], sort_keys=True)
+
+
+def test_v2_chat_put_rejects_invalid_encryption_envelope(client):
+    payload = _encrypted_chat_document()
+    payload["encryption"]["wrappedKey"] = "not-base64url***"
+
+    response = client.put(
+        "/v2/chat",
+        json={
+            "userId": _fixture_user_id(),
+            "chatId": payload["chatId"],
+            "document": payload,
+        },
+    )
+
+    assert response.status_code == 400
+    assert "wrapped_key" in response.get_json()["error"]
+
+
+def test_pii_preview_encrypted_chat_v2_is_stateless_and_uses_client_pii_parameters(client, monkeypatch):
+    monkeypatch.setattr(app_module, "is_user_encrypted_chat_v2_enabled", lambda _user_id: True)
+    monkeypatch.setattr(app_module, "get_chat", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("get_chat should not be called")))
+    monkeypatch.setattr(app_module, "_pii_draft_store", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("draft store should not be used")))
+    monkeypatch.setattr(
+        app_module,
+        "_anonymize_prompt_with_timeout",
+        lambda prompt, entities=None: {
+            "clean_prompt": "Hi <PERSON_2>",
+            "pii_parameters": {"<PERSON_2>": "Ada"},
+        },
+    )
+
+    response = client.post(
+        "/pii/preview",
+        json={
+            "userId": "user-encrypted-v2-1234567890",
+            "chatId": "chat-encrypted-v2-1234567890",
+            "modelId": "gpt-5.4",
+            "encryptedChatV2": True,
+            "chatPiiParameters": {"<EMAIL_1>": "ada@example.com"},
+            "message": {
+                "id": "msg-encrypted-v2-1234567890",
+                "content": "Hi Ada",
+                "role": "user",
+                "createdAt": app_module.now(),
+            },
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["stateless"] is True
+    assert body["encryptedChatV2"] is True
+    assert body["draftId"] is None
+    assert body["expiresAt"] is None
+    assert body["piiParameters"] == {"<EMAIL_1>": "ada@example.com", "<PERSON_2>": "Ada"}
+
+
+def test_prompt_encrypted_chat_v2_requires_no_save_and_skips_plaintext_chat_io(client, monkeypatch):
+    user_record = {
+        "tier": "basic",
+        "period_begin_time": app_module.now(),
+        "usd_spent_in_period": 0.0,
+        "encrypted_chat_v2_enabled": True,
+    }
+    get_chat_calls: list[str] = []
+    save_chat_calls: list[str] = []
+
+    monkeypatch.setattr(app_module, "get_user", lambda _user_id: (dict(user_record), "user-file"))
+    monkeypatch.setattr(app_module, "get_chat", lambda *_args, **_kwargs: get_chat_calls.append("called") or ({"messages": [], "pii_parameters": {}}, "chat-file"))
+    monkeypatch.setattr(app_module, "save_chat", lambda *_args, **_kwargs: save_chat_calls.append("called") or "chat-file")
+    monkeypatch.setattr(
+        app_module,
+        "check_user_has_active_subscription",
+        lambda _user_id: {"has_subscription": True, "ui_state": "paid"},
+    )
+    monkeypatch.setattr(app_module, "calculate_price_for_text", lambda *args, **kwargs: 0.0)
+
+    response = client.post(
+        "/prompt",
+        json={
+            "userId": "user-encrypted-v2-1234567890",
+            "chatId": "chat-encrypted-v2-1234567890",
+            "modelId": "gpt-5.4",
+            "message": {
+                "id": "msg-encrypted-v2-1234567890",
+                "content": "hello from test",
+                "role": "user",
+                "createdAt": app_module.now(),
+            },
+        },
+    )
+
+    assert response.status_code == 409
+    assert response.get_json()["code"] == "ENCRYPTED_CHAT_REQUIRES_NO_SAVE"
+    assert get_chat_calls == []
+    assert save_chat_calls == []
+
+
+def test_prompt_encrypted_chat_v2_async_accept_includes_pii_parameters_and_stays_stateless(client, monkeypatch):
+    user_record = {
+        "tier": "basic",
+        "period_begin_time": app_module.now(),
+        "usd_spent_in_period": 0.0,
+        "encrypted_chat_v2_enabled": True,
+    }
+    sentinel = _fixture_sentinel()
+    get_chat_calls: list[str] = []
+    save_chat_calls: list[str] = []
+    saved_prompt_jobs: list[dict] = []
+
+    monkeypatch.setattr(app_module, "get_user", lambda _user_id: (dict(user_record), "user-file"))
+    monkeypatch.setattr(app_module, "get_chat", lambda *_args, **_kwargs: get_chat_calls.append("called") or ({"messages": [], "pii_parameters": {}}, "chat-file"))
+    monkeypatch.setattr(app_module, "save_chat", lambda *_args, **_kwargs: save_chat_calls.append("called") or "chat-file")
+    monkeypatch.setattr(
+        app_module,
+        "check_user_has_active_subscription",
+        lambda _user_id: {"has_subscription": True, "ui_state": "paid"},
+    )
+    monkeypatch.setattr(app_module, "calculate_price_for_text", lambda *args, **kwargs: 0.0)
+    monkeypatch.setattr(app_module, "count_tokens", lambda text, model_id: max(1, len(str(text).split())))
+    monkeypatch.setattr(
+        app_module,
+        "save_prompt_job",
+        lambda job, *args, **kwargs: saved_prompt_jobs.append(json.loads(json.dumps(job))) or "job-file",
+    )
+    monkeypatch.setattr(app_module, "_ensure_prompt_executors", lambda: None)
+    monkeypatch.setattr(app_module, "PROMPT_FETCH_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "PROMPT_JOB_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "PROMPT_POST_EXECUTOR", _NoopExecutor())
+    monkeypatch.setattr(app_module, "_finalize_user_spend_best_effort", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        app_module,
+        "_anonymize_prompt_with_timeout",
+        lambda prompt, entities=None: {
+            "clean_prompt": f"{sentinel} <EMAIL_ADDRESS_2>",
+            "pii_parameters": {"<EMAIL_ADDRESS_2>": "ada@example.com"},
+        },
+    )
+    monkeypatch.setattr(app_module, "stream_ai_response", lambda *args, **kwargs: iter([[sentinel, "reply"]]))
+
+    payload = {
+        "userId": "user-encrypted-v2-1234567890",
+        "chatId": "chat-encrypted-v2-1234567890",
+        "modelId": "gpt-5.4",
+        "noSave": True,
+        "chatPiiParameters": {"<EMAIL_0>": "previous@example.com"},
+        "message": {
+            "id": "msg-encrypted-v2-1234567890",
+            "content": f"hello {sentinel} ada@example.com",
+            "role": "user",
+            "createdAt": app_module.now(),
+        },
+    }
+    app = client.application
+    with app.test_request_context(
+        "/prompt",
+        method="POST",
+        json=payload,
+        headers={"Prefer": "respond-async", "X-Request-Id": "req-encrypted-v2"},
+        content_type="application/json",
+    ):
+        response = app.make_response(app.view_functions["prompt"]())
+
+    assert response.status_code == 202
+    assert response.headers["Cache-Control"] == "no-store"
+    body = json.loads(response.get_data(as_text=True))
+    assert body["accepted"] is True
+    assert body["encryptedChatV2"] is True
+    assert body["piiParameters"] == {
+        "<EMAIL_0>": "previous@example.com",
+        "<EMAIL_ADDRESS_2>": "ada@example.com",
+    }
+    assert get_chat_calls == []
+    assert save_chat_calls == []
+    assert saved_prompt_jobs
+    assert all("outputPreview" not in record for record in saved_prompt_jobs)
+    assert sentinel not in json.dumps(saved_prompt_jobs, sort_keys=True)
+
+
+def test_chat_history_pin_rejected_for_encrypted_chat_v2_users(client, monkeypatch):
+    monkeypatch.setattr(app_module, "is_user_encrypted_chat_v2_enabled", lambda _user_id: True)
+
+    response = client.post(
+        "/chat-history/pin",
+        json={
+            "userId": "user-encrypted-v2-1234567890",
+            "chatId": "chat-encrypted-v2-1234567890",
+        },
+    )
+
+    assert response.status_code == 409
+    assert response.get_json()["error"] == "Encrypted chat v2 pinning is client-managed."
+
+
+def test_chat_branch_rejected_for_encrypted_chat_v2_users(client, monkeypatch):
+    monkeypatch.setattr(app_module, "is_user_encrypted_chat_v2_enabled", lambda _user_id: True)
+
+    response = client.post(
+        "/chat/branch",
+        json={
+            "userId": "user-encrypted-v2-1234567890",
+            "sourceChatId": "chat-encrypted-v2-source-1234567890",
+            "branchFromMessageId": "msg-encrypted-v2-branch-1234567890",
+            "newChatId": "chat-encrypted-v2-new-1234567890",
+        },
+    )
+
+    assert response.status_code == 409
+    assert response.get_json()["error"] == "Encrypted chat v2 branching is client-managed."

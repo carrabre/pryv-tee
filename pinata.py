@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -20,6 +21,8 @@ from data_structures import (
     ChatHistory,
     CreditLedgerEntry,
     DirectPaidUsageEvent,
+    EncryptedChatDocument,
+    EncryptedChatHistoryDocument,
     User,
     validate_chat_id,
     validate_microusd,
@@ -31,6 +34,7 @@ from secure_openai_client import SecureHTTPXClient
 from user_functions import create_new_user
 from utils import (
     MIN_CID_LENGTH,
+    MIN_CREATION_TIME,
     MIN_USER_ID_LENGTH,
     MIN_UUID_LENGTH,
     compact_id,
@@ -101,6 +105,9 @@ _mpp_usage_cache = TTLCache(ttl_seconds=5, max_size=500)
 _prompt_job_cache = TTLCache(ttl_seconds=3, max_size=1000)
 _chat_file_cache = TTLCache(ttl_seconds=15, max_size=1000)
 _chat_payload_cache = TTLCache(ttl_seconds=30, max_size=1000)
+_encrypted_chat_file_cache = TTLCache(ttl_seconds=15, max_size=1000)
+_encrypted_chat_payload_cache = TTLCache(ttl_seconds=30, max_size=1000)
+_encrypted_chat_history_cache = TTLCache(ttl_seconds=15, max_size=1000)
 _cid_download_link_cache = TTLCache(ttl_seconds=900, max_size=3000)
 _cid_json_cache = TTLCache(ttl_seconds=30, max_size=3000)
 _chat_inflight_events: dict[str, threading.Event] = {}
@@ -148,6 +155,19 @@ def _chat_inflight_key(user_id: str, chat_id: str) -> str:
 def _invalidate_chat_read_caches(user_id: str, chat_id: str):
     _chat_file_cache.invalidate(_chat_file_cache_key(user_id, chat_id))
     _chat_payload_cache.invalidate(_chat_payload_cache_key(user_id, chat_id))
+
+
+def _encrypted_chat_file_cache_key(user_id: str, chat_id: str) -> str:
+    return f"encrypted_chat_file:{user_id}:{chat_id}"
+
+
+def _encrypted_chat_payload_cache_key(user_id: str, chat_id: str) -> str:
+    return f"encrypted_chat_payload:{user_id}:{chat_id}"
+
+
+def _invalidate_encrypted_chat_read_caches(user_id: str, chat_id: str):
+    _encrypted_chat_file_cache.invalidate(_encrypted_chat_file_cache_key(user_id, chat_id))
+    _encrypted_chat_payload_cache.invalidate(_encrypted_chat_payload_cache_key(user_id, chat_id))
 
 
 def _normalize_user_hash(user_id: str) -> str:
@@ -328,6 +348,8 @@ PNT_JWT = os.environ.get("PNT_JWT")
 PNT_NETWORK = "private"  # "private" or "public"
 PNT_CHAT_FILE_NAME = "chat.json"
 PNT_CHAT_HISTORY_FILE_NAME = "chat-history.json"
+PNT_ENCRYPTED_CHAT_FILE_NAME = "chat-encrypted-v2.json"
+PNT_ENCRYPTED_CHAT_HISTORY_FILE_NAME = "chat-history-encrypted-v2.json"
 PNT_STRIPE_SUB_FILE_NAME = "stripe-subscription.json"
 PNT_USER_FILE_NAME = "user.json"
 PNT_ERROR_LOG_FILE_NAME = "error-log.json"
@@ -393,6 +415,8 @@ def setup_pinata():
     groups_to_ensure = {
         "PNT_CHATS_GROUP_ID": ["chat_msgs", "chats"],
         "PNT_CHAT_HISTORIES_GROUP_ID": "chat_histories",
+        "PNT_ENCRYPTED_CHATS_GROUP_ID": "chat_encrypted_v2",
+        "PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID": "chat_histories_encrypted_v2",
         "PNT_PROMPT_JOBS_GROUP_ID": "prompt_jobs",
         "PNT_USER_SUBSCRIPTIONS_GROUP_ID": "user_subscriptions",
         "PNT_APPLE_IAP_EVENTS_GROUP_ID": "apple_iap_events",
@@ -487,6 +511,8 @@ def ensure_pinata_groups_initialized() -> bool:
         [
             "PNT_CHATS_GROUP_ID",
             "PNT_CHAT_HISTORIES_GROUP_ID",
+            "PNT_ENCRYPTED_CHATS_GROUP_ID",
+            "PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID",
             "PNT_PROMPT_JOBS_GROUP_ID",
             "PNT_USER_SUBSCRIPTIONS_GROUP_ID",
             "PNT_APPLE_IAP_EVENTS_GROUP_ID",
@@ -527,6 +553,13 @@ def ensure_chat_groups_initialized() -> bool:
 
 def ensure_chat_history_groups_initialized() -> bool:
     return _ensure_groups_initialized(["PNT_CHAT_HISTORIES_GROUP_ID"], "Chat history")
+
+
+def ensure_encrypted_chat_groups_initialized() -> bool:
+    return _ensure_groups_initialized(
+        ["PNT_ENCRYPTED_CHATS_GROUP_ID", "PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID"],
+        "Encrypted chat persistence",
+    )
 
 
 # ============================================================================
@@ -1346,6 +1379,370 @@ def branch_chat(
     return branched_chat, new_chat_file_id
 
 
+def _decode_base64url(raw_value: str, *, nested_field_name: str) -> bytes:
+    if not isinstance(raw_value, str) or not raw_value.strip():
+        raise ValueError(f"{nested_field_name} is required")
+    try:
+        padding = "=" * ((4 - (len(raw_value) % 4)) % 4)
+        decoded = base64.urlsafe_b64decode((raw_value + padding).encode("ascii"))
+    except Exception as exc:
+        raise ValueError(f"{nested_field_name} must be valid base64url") from exc
+    if len(decoded) == 0:
+        raise ValueError(f"{nested_field_name} must not decode to empty bytes")
+    return decoded
+
+
+def _validate_base64url_field(
+    raw_value: Any,
+    *,
+    field_name: str,
+    expected_length: int | None = None,
+    min_length: int | None = None,
+) -> None:
+    decoded = _decode_base64url(raw_value, nested_field_name=field_name)
+    if expected_length is not None and len(decoded) != expected_length:
+        raise ValueError(f"{field_name} must decode to {expected_length} bytes")
+    if min_length is not None and len(decoded) < min_length:
+        raise ValueError(f"{field_name} must decode to at least {min_length} bytes")
+
+
+def _validate_encrypted_value_envelope(value: Any, *, field_name: str) -> dict:
+    if not isinstance(value, dict):
+        raise ValueError(f"{field_name} must be an encrypted envelope object")
+
+    algorithm = value.get("algorithm")
+    nonce = value.get("nonce")
+    ciphertext = value.get("ciphertext")
+    aad = value.get("aad")
+    if algorithm != "xchacha20poly1305":
+        raise ValueError(f"{field_name}.algorithm must be xchacha20poly1305")
+    _validate_base64url_field(nonce, field_name=f"{field_name}.nonce", expected_length=24)
+    _validate_base64url_field(ciphertext, field_name=f"{field_name}.ciphertext", min_length=16)
+    _validate_base64url_field(aad, field_name=f"{field_name}.aad", min_length=1)
+    return value
+
+
+def _validate_encrypted_key_envelope(value: Any, *, field_name: str) -> dict:
+    if not isinstance(value, dict):
+        raise ValueError(f"{field_name} must be an encrypted key envelope object")
+
+    algorithm = value.get("algorithm")
+    nonce = value.get("nonce")
+    wrapped_key = value.get("wrapped_key")
+    aad = value.get("aad")
+    if algorithm != "xchacha20poly1305":
+        raise ValueError(f"{field_name}.algorithm must be xchacha20poly1305")
+    _validate_base64url_field(nonce, field_name=f"{field_name}.nonce", expected_length=24)
+    _validate_base64url_field(wrapped_key, field_name=f"{field_name}.wrapped_key", expected_length=48)
+    _validate_base64url_field(aad, field_name=f"{field_name}.aad", min_length=1)
+    return value
+
+
+def validate_encrypted_chat_document(document: EncryptedChatDocument, *, expected_chat_id: str | None = None) -> None:
+    if not isinstance(document, dict):
+        raise ValueError("Encrypted chat document must be an object")
+
+    version = document.get("version")
+    if version not in (2, "2", "v2"):
+        raise ValueError("Encrypted chat document version must be 2")
+
+    chat_id = document.get("chat_id")
+    if not isinstance(chat_id, str) or len(chat_id) < MIN_UUID_LENGTH:
+        raise ValueError("Encrypted chat document chat_id is invalid")
+    if isinstance(expected_chat_id, str) and chat_id != expected_chat_id:
+        raise ValueError("Encrypted chat document chat_id does not match request")
+
+    _validate_encrypted_key_envelope(document.get("encryption"), field_name="encryption")
+
+    messages = document.get("messages")
+    if not isinstance(messages, list):
+        raise ValueError("Encrypted chat document messages must be an array")
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            raise ValueError(f"messages[{index}] must be an object")
+        message_id = message.get("id")
+        role = message.get("role")
+        created_at = message.get("created_at")
+        if not isinstance(message_id, str) or len(message_id) < MIN_UUID_LENGTH:
+            raise ValueError(f"messages[{index}].id is invalid")
+        if not isinstance(role, str) or role not in ("user", "assistant"):
+            raise ValueError(f"messages[{index}].role is invalid")
+        if not isinstance(created_at, int) or created_at < MIN_CREATION_TIME:
+            raise ValueError(f"messages[{index}].created_at is invalid")
+        _validate_encrypted_value_envelope(message.get("content"), field_name=f"messages[{index}].content")
+        summary = message.get("summary")
+        if summary is not None:
+            _validate_encrypted_value_envelope(summary, field_name=f"messages[{index}].summary")
+
+    pii_parameters = document.get("pii_parameters")
+    if pii_parameters is not None:
+        _validate_encrypted_value_envelope(pii_parameters, field_name="pii_parameters")
+
+
+def validate_encrypted_chat_history_document(document: EncryptedChatHistoryDocument) -> None:
+    if not isinstance(document, dict):
+        raise ValueError("Encrypted chat history document must be an object")
+
+    version = document.get("version")
+    if version not in (2, "2", "v2"):
+        raise ValueError("Encrypted chat history document version must be 2")
+
+    _validate_encrypted_key_envelope(document.get("encryption"), field_name="encryption")
+
+    items = document.get("items")
+    if not isinstance(items, list):
+        raise ValueError("Encrypted chat history items must be an array")
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ValueError(f"items[{index}] must be an object")
+        chat_id = item.get("id")
+        created_at = item.get("created_at")
+        updated_at = item.get("updated_at")
+        if not isinstance(chat_id, str) or len(chat_id) < MIN_UUID_LENGTH:
+            raise ValueError(f"items[{index}].id is invalid")
+        if not isinstance(created_at, int) or created_at < MIN_CREATION_TIME:
+            raise ValueError(f"items[{index}].created_at is invalid")
+        if not isinstance(updated_at, int) or updated_at < MIN_CREATION_TIME:
+            raise ValueError(f"items[{index}].updated_at is invalid")
+        _validate_encrypted_value_envelope(item.get("title"), field_name=f"items[{index}].title")
+
+
+def save_encrypted_chat_document(
+    document: EncryptedChatDocument,
+    user_id: str,
+    chat_id: str,
+    old_file_id: str | None = None,
+):
+    validate_user_id(user_id)
+    validate_chat_id(chat_id)
+    validate_encrypted_chat_document(document, expected_chat_id=chat_id)
+    user_id = _normalize_user_hash(user_id)
+
+    if not current_app.config.get("PNT_ENCRYPTED_CHATS_GROUP_ID"):
+        if not ensure_encrypted_chat_groups_initialized():
+            dbg("Pinata not configured; skipping save_encrypted_chat_document")
+            return old_file_id
+
+    result_file_id = replace_json(
+        json_data=document,
+        form_data={
+            "network": PNT_NETWORK,
+            "group_id": current_app.config["PNT_ENCRYPTED_CHATS_GROUP_ID"],
+            "keyvalues": json.dumps(
+                {
+                    "type": "encrypted_chat_v2",
+                    "user_id": user_id,
+                    "chat_id": chat_id,
+                }
+            ),
+            "name": PNT_ENCRYPTED_CHAT_FILE_NAME,
+        },
+        old_file_id=old_file_id,
+    )
+    _invalidate_encrypted_chat_read_caches(user_id, chat_id)
+    if isinstance(result_file_id, str) and result_file_id:
+        _encrypted_chat_payload_cache.set(
+            _encrypted_chat_payload_cache_key(user_id, chat_id),
+            {
+                "document": _deep_copy_json(document),
+                "file_id": result_file_id,
+            },
+        )
+    return result_file_id
+
+
+def get_encrypted_chat_file(user_id: str, chat_id: str, bypass_cache: bool = False):
+    validate_user_id(user_id)
+    validate_chat_id(chat_id)
+    user_id = _normalize_user_hash(user_id)
+
+    cache_key = _encrypted_chat_file_cache_key(user_id, chat_id)
+    if not bypass_cache:
+        cached = _encrypted_chat_file_cache.get(cache_key)
+        if cached is not None:
+            return cached if cached != "__NONE__" else None
+
+    if not current_app.config.get("PNT_ENCRYPTED_CHATS_GROUP_ID"):
+        if not ensure_encrypted_chat_groups_initialized():
+            return None
+
+    res = pinata_httpx.get(
+        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+        params={
+            "group": current_app.config["PNT_ENCRYPTED_CHATS_GROUP_ID"],
+            "keyvalues[type]": "encrypted_chat_v2",
+            "keyvalues[user_id]": user_id,
+            "keyvalues[chat_id]": chat_id,
+            "order": "DESC",
+        },
+    )
+    files, error = safe_pinata_response(res, f"get_encrypted_chat_file({user_id}, {chat_id})")
+    if error:
+        return None
+    if len(files) == 0:
+        _encrypted_chat_file_cache.set(cache_key, "__NONE__")
+        return None
+
+    file = files[0]
+    _encrypted_chat_file_cache.set(cache_key, file)
+    return file
+
+
+def get_encrypted_chat_document(user_id: str, chat_id: str) -> tuple[EncryptedChatDocument | None, str | None]:
+    validate_user_id(user_id)
+    validate_chat_id(chat_id)
+    user_id = _normalize_user_hash(user_id)
+
+    payload_cache_key = _encrypted_chat_payload_cache_key(user_id, chat_id)
+    cached_payload = _encrypted_chat_payload_cache.get(payload_cache_key)
+    if isinstance(cached_payload, dict) and isinstance(cached_payload.get("document"), dict):
+        document = _deep_copy_json(cached_payload["document"])
+        file_id = cached_payload.get("file_id")
+        return document, file_id if isinstance(file_id, str) else None
+
+    file = get_encrypted_chat_file(user_id, chat_id)
+    if file is None:
+        return None, None
+
+    document = get_json_from_cid(file["cid"])
+    if not isinstance(document, dict):
+        return None, None
+
+    _encrypted_chat_payload_cache.set(
+        payload_cache_key,
+        {
+            "document": _deep_copy_json(document),
+            "file_id": file.get("id"),
+        },
+    )
+    return document, file.get("id")
+
+
+def delete_encrypted_chat_document(user_id: str, chat_id: str) -> None:
+    validate_user_id(user_id)
+    validate_chat_id(chat_id)
+    user_id = _normalize_user_hash(user_id)
+
+    if not current_app.config.get("PNT_ENCRYPTED_CHATS_GROUP_ID"):
+        if not ensure_encrypted_chat_groups_initialized():
+            _invalidate_encrypted_chat_read_caches(user_id, chat_id)
+            return
+
+    get_res = pinata_httpx.get(
+        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+        params={
+            "group": current_app.config["PNT_ENCRYPTED_CHATS_GROUP_ID"],
+            "keyvalues[user_id]": user_id,
+            "keyvalues[chat_id]": chat_id,
+            "order": "DESC",
+        },
+    )
+    files, error = safe_pinata_response(get_res, f"delete_encrypted_chat_document({user_id}, {chat_id})")
+    if error:
+        _invalidate_encrypted_chat_read_caches(user_id, chat_id)
+        return
+
+    for file in files:
+        file_id = file.get("id")
+        if isinstance(file_id, str) and file_id:
+            pinata_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file_id}")
+
+    _invalidate_encrypted_chat_read_caches(user_id, chat_id)
+
+
+def save_encrypted_chat_history_document(
+    document: EncryptedChatHistoryDocument,
+    user_id: str,
+    old_file_id: str | None = None,
+):
+    validate_user_id(user_id)
+    validate_encrypted_chat_history_document(document)
+    user_id = _normalize_user_hash(user_id)
+
+    if not current_app.config.get("PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID"):
+        if not ensure_encrypted_chat_groups_initialized():
+            dbg("Pinata not configured; skipping save_encrypted_chat_history_document")
+            return old_file_id
+
+    result_file_id = replace_json(
+        json_data=document,
+        form_data={
+            "network": PNT_NETWORK,
+            "group_id": current_app.config["PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID"],
+            "keyvalues": json.dumps(
+                {
+                    "type": "encrypted_chat_history_v2",
+                    "user_id": user_id,
+                }
+            ),
+            "name": PNT_ENCRYPTED_CHAT_HISTORY_FILE_NAME,
+        },
+        old_file_id=old_file_id,
+    )
+    _encrypted_chat_history_cache.invalidate(f"encrypted_chat_history:{user_id}")
+    return result_file_id
+
+
+def get_encrypted_chat_history_file(user_id: str, bypass_cache: bool = False):
+    validate_user_id(user_id)
+    user_id = _normalize_user_hash(user_id)
+
+    cache_key = f"encrypted_chat_history:{user_id}"
+    if not bypass_cache:
+        cached = _encrypted_chat_history_cache.get(cache_key)
+        if cached is not None:
+            return cached if cached != "__NONE__" else None
+
+    if not current_app.config.get("PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID"):
+        if not ensure_encrypted_chat_groups_initialized():
+            return None
+
+    res = pinata_httpx.get(
+        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+        params={
+            "group": current_app.config["PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID"],
+            "keyvalues[type]": "encrypted_chat_history_v2",
+            "keyvalues[user_id]": user_id,
+            "order": "DESC",
+        },
+    )
+    files, error = safe_pinata_response(res, f"get_encrypted_chat_history_file({user_id})")
+    if error:
+        return None
+    if len(files) == 0:
+        _encrypted_chat_history_cache.set(cache_key, "__NONE__")
+        return None
+
+    file = files[0]
+    _encrypted_chat_history_cache.set(cache_key, file)
+    return file
+
+
+def get_encrypted_chat_history_document(user_id: str) -> tuple[EncryptedChatHistoryDocument | None, str | None]:
+    file = get_encrypted_chat_history_file(user_id)
+    if file is None:
+        return None, None
+    document = get_json_from_cid(file["cid"])
+    if not isinstance(document, dict):
+        return None, None
+    return document, file.get("id")
+
+
+def delete_encrypted_chat_history_document(user_id: str) -> None:
+    validate_user_id(user_id)
+    user_id = _normalize_user_hash(user_id)
+
+    file = get_encrypted_chat_history_file(user_id, bypass_cache=True)
+    if file is None:
+        _encrypted_chat_history_cache.invalidate(f"encrypted_chat_history:{user_id}")
+        return
+
+    file_id = file.get("id")
+    if isinstance(file_id, str) and file_id:
+        pinata_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file_id}")
+    _encrypted_chat_history_cache.invalidate(f"encrypted_chat_history:{user_id}")
+
+
 def delete_chat(user_id: str, chat_id: str):
     if (
         not isinstance(user_id, str)
@@ -1359,6 +1756,7 @@ def delete_chat(user_id: str, chat_id: str):
         if not ensure_pinata_groups_initialized():
             dbg("Pinata not configured; skipping delete_chat")
             _invalidate_chat_read_caches(user_id, chat_id)
+            delete_encrypted_chat_document(user_id, chat_id)
             return
 
     # Get all files associated with chat
@@ -1388,6 +1786,7 @@ def delete_chat(user_id: str, chat_id: str):
         dbg("File deletion", res.status_code)
 
     _invalidate_chat_read_caches(user_id, chat_id)
+    delete_encrypted_chat_document(user_id, chat_id)
 
 
 def delete_all_chats(user_id: str) -> int:
@@ -1400,6 +1799,9 @@ def delete_all_chats(user_id: str) -> int:
             dbg("Pinata not configured; skipping delete_all_chats")
             _chat_file_cache.invalidate_prefix(f"chat_file:{user_id}:")
             _chat_payload_cache.invalidate_prefix(f"chat_payload:{user_id}:")
+            if current_app.config.get("PNT_ENCRYPTED_CHATS_GROUP_ID") or ensure_encrypted_chat_groups_initialized():
+                _encrypted_chat_file_cache.invalidate_prefix(f"encrypted_chat_file:{user_id}:")
+                _encrypted_chat_payload_cache.invalidate_prefix(f"encrypted_chat_payload:{user_id}:")
             return 0
 
     get_res = pinata_httpx.get(
@@ -1445,8 +1847,46 @@ def delete_all_chats(user_id: str) -> int:
     _chat_file_cache.invalidate_prefix(f"chat_file:{user_id}:")
     _chat_payload_cache.invalidate_prefix(f"chat_payload:{user_id}:")
     if deleted_chat_ids:
-        return len(deleted_chat_ids)
-    return deleted_file_count
+        deleted_count = len(deleted_chat_ids)
+    else:
+        deleted_count = deleted_file_count
+
+    encrypted_deleted = 0
+    if current_app.config.get("PNT_ENCRYPTED_CHATS_GROUP_ID") or ensure_encrypted_chat_groups_initialized():
+        get_res = pinata_httpx.get(
+            f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+            params={
+                "group": current_app.config["PNT_ENCRYPTED_CHATS_GROUP_ID"],
+                "keyvalues[user_id]": user_id,
+                "limit": 999,
+                "order": "DESC",
+            },
+        )
+        files, error = safe_pinata_response(get_res, f"delete_all_encrypted_chats({user_id})")
+        if not error:
+            touched_ids: set[str] = set()
+            deleted_ids: set[str] = set()
+            for file in files:
+                file_id = file.get("id")
+                if not isinstance(file_id, str) or not file_id:
+                    continue
+                res = pinata_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file_id}")
+                kv = file.get("keyvalues") or {}
+                chat_id = kv.get("chat_id") if isinstance(kv, dict) else None
+                if isinstance(chat_id, str) and len(chat_id) >= MIN_UUID_LENGTH:
+                    touched_ids.add(chat_id)
+                    if res.status_code in (200, 204):
+                        deleted_ids.add(chat_id)
+                if res.status_code in (200, 204):
+                    encrypted_deleted += 1
+            for chat_id in touched_ids:
+                _invalidate_encrypted_chat_read_caches(user_id, chat_id)
+            _encrypted_chat_file_cache.invalidate_prefix(f"encrypted_chat_file:{user_id}:")
+            _encrypted_chat_payload_cache.invalidate_prefix(f"encrypted_chat_payload:{user_id}:")
+            if deleted_ids:
+                deleted_count += len(deleted_ids)
+
+    return deleted_count if deleted_count > 0 else encrypted_deleted
 
 
 def _coerce_int(value: Any, default: int) -> int:
@@ -1817,6 +2257,7 @@ def delete_chat_history(user_id: str):
 
     if file is None:
         _chat_history_cache.invalidate(f"chat_history:{user_id}")
+        delete_encrypted_chat_history_document(user_id)
         return deleted_chat_files
 
     # Delete the chat history file
@@ -1827,6 +2268,7 @@ def delete_chat_history(user_id: str):
     
     # Invalidate chat history cache after deletion
     _chat_history_cache.invalidate(f"chat_history:{user_id}")
+    delete_encrypted_chat_history_document(user_id)
     return deleted_chat_files
 
 
@@ -3588,6 +4030,42 @@ def save_user(user: User, user_id: str, old_file_id: str = None):
     _user_cache.invalidate(f"user:{user_id}")
     
     return result
+
+
+def is_user_encrypted_chat_v2_enabled(user_id: str) -> bool:
+    validate_user_id(user_id)
+    user_id = _normalize_user_hash(user_id)
+    user, _old_user_file_id = get_user(user_id)
+    return bool(user.get("encrypted_chat_v2_enabled"))
+
+
+def set_user_encrypted_chat_v2_enabled(
+    user_id: str,
+    *,
+    enabled: bool = True,
+    enabled_at: int | None = None,
+) -> User:
+    validate_user_id(user_id)
+    user_id = _normalize_user_hash(user_id)
+    user, old_user_file_id = get_user(user_id)
+
+    next_enabled = bool(enabled)
+    changed = bool(user.get("encrypted_chat_v2_enabled")) != next_enabled
+    if changed:
+        user["encrypted_chat_v2_enabled"] = next_enabled
+
+    if next_enabled:
+        timestamp = enabled_at if isinstance(enabled_at, int) and enabled_at > 0 else now()
+        if not isinstance(user.get("encrypted_chat_v2_enabled_at"), int):
+            user["encrypted_chat_v2_enabled_at"] = timestamp
+            changed = True
+    elif "encrypted_chat_v2_enabled_at" in user:
+        user["encrypted_chat_v2_enabled_at"] = None
+        changed = True
+
+    if changed:
+        save_user(user, user_id, old_user_file_id)
+    return user
 
 
 def get_or_create_user_apple_app_account_token(user_id: str) -> str:
