@@ -87,7 +87,7 @@ def client(monkeypatch, tmp_path):
     return app.test_client()
 
 
-def test_v2_chat_put_and_get_round_trip_marks_user_flag(client, monkeypatch):
+def test_v2_chat_put_and_get_round_trip_does_not_auto_enable_user_flag(client, monkeypatch):
     chat_id = str(_fixture()["ids"]["chatId"])
     user_id = _fixture_user_id()
     stored_documents: dict[str, dict] = {}
@@ -127,7 +127,7 @@ def test_v2_chat_put_and_get_round_trip_marks_user_flag(client, monkeypatch):
         "encrypted": True,
         "version": 2,
     }
-    assert enabled_flags == [user_id]
+    assert enabled_flags == []
 
     get_response = client.get(
         "/v2/chat",
@@ -144,7 +144,7 @@ def test_v2_chat_put_and_get_round_trip_marks_user_flag(client, monkeypatch):
     assert _fixture_sentinel() not in json.dumps(body["document"], sort_keys=True)
 
 
-def test_v2_chat_history_put_and_get_round_trip_marks_user_flag(client, monkeypatch):
+def test_v2_chat_history_put_and_get_round_trip_does_not_auto_enable_user_flag(client, monkeypatch):
     user_id = _fixture_user_id()
     chat_id = str(_fixture()["ids"]["chatId"])
     stored_document: dict[str, dict] = {}
@@ -182,7 +182,7 @@ def test_v2_chat_history_put_and_get_round_trip_marks_user_flag(client, monkeypa
         "encrypted": True,
         "version": 2,
     }
-    assert enabled_flags == [user_id]
+    assert enabled_flags == []
 
     get_response = client.get(
         "/v2/chat-history",
@@ -213,6 +213,86 @@ def test_v2_chat_put_rejects_invalid_encryption_envelope(client):
 
     assert response.status_code == 400
     assert "wrapped_key" in response.get_json()["error"]
+
+
+def test_activate_encrypted_chat_v2_mode_sets_user_flag(client, monkeypatch):
+    user_id = _fixture_user_id()
+    activation_calls: list[tuple[str, bool]] = []
+
+    monkeypatch.setattr(
+        app_module,
+        "set_user_encrypted_chat_v2_enabled",
+        lambda next_user_id, enabled=True, enabled_at=None: activation_calls.append((next_user_id, enabled))
+        or {
+            "encrypted_chat_v2_enabled": enabled,
+            "encrypted_chat_v2_enabled_at": 1760000000000,
+        },
+    )
+
+    response = client.post(
+        "/v2/chat-mode/activate",
+        json={
+            "userId": user_id,
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.get_json() == {
+        "activated": True,
+        "encryptedChatV2Enabled": True,
+        "encryptedChatV2EnabledAt": 1760000000000,
+    }
+    assert activation_calls == [(user_id, True)]
+
+
+def test_user_route_exposes_encrypted_chat_v2_status(client, monkeypatch):
+    monkeypatch.setattr(
+        app_module,
+        "get_user",
+        lambda _user_id: (
+            {
+                "tier": "basic",
+                "requests_by_model": {"gpt-5.4": 1},
+                "usd_spent_in_period": 1.25,
+                "period_begin_time": app_module.now(),
+                "spent_on_model": {},
+                "encrypted_chat_v2_enabled": True,
+                "encrypted_chat_v2_enabled_at": 1760000000000,
+            },
+            "user-file",
+        ),
+    )
+    monkeypatch.setattr(app_module, "calc_requests_left", lambda *_args, **_kwargs: 3)
+
+    response = client.get(
+        "/user",
+        query_string={"userHash": _fixture_user_id()},
+    )
+
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["user"]["encryptedChatV2Enabled"] is True
+    assert body["user"]["encryptedChatV2EnabledAt"] == 1760000000000
+
+
+def test_delete_chat_history_storage_legacy_preserves_encrypted_documents(client, monkeypatch):
+    delete_calls: list[tuple[str, bool]] = []
+    monkeypatch.setattr(
+        app_module,
+        "delete_chat_history",
+        lambda user_id, include_encrypted=True: delete_calls.append((user_id, include_encrypted)) or 0,
+    )
+
+    response = client.delete(
+        "/chat-history",
+        query_string={"storage": "legacy"},
+        json={
+            "userId": _fixture_user_id(),
+        },
+    )
+
+    assert response.status_code == 204
+    assert delete_calls == [(_fixture_user_id(), False)]
 
 
 def test_pii_preview_encrypted_chat_v2_is_stateless_and_uses_client_pii_parameters(client, monkeypatch):

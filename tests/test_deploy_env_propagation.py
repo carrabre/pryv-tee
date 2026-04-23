@@ -73,11 +73,18 @@ write_deploy_env
     bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
     bundle_env = bundle["env"]
     assert bundle_env["MPP_INTERNAL_SHARED_SECRET"]
+    assert bundle_env["MCP_INTERNAL_SHARED_SECRET"]
     assert bundle_env["API_KEY_INDEX_PEPPER"]
 
     deploy_env_text = (tmp_path / "deploy.env").read_text(encoding="utf-8")
     assert 'MPP_SECRET_KEY="' in deploy_env_text
     assert 'MPP_INTERNAL_SHARED_SECRET="' in deploy_env_text
+    assert 'MCP_INTERNAL_SHARED_SECRET="' in deploy_env_text
+    assert 'MCP_DOMAIN_NAME="' in deploy_env_text
+    assert 'MCP_RESOURCE_SERVER_URL="' in deploy_env_text
+    assert 'MCP_WEB_APP_BASE_URL="' in deploy_env_text
+    assert 'PRYV_AUTH_SHARED_SECRET="' in deploy_env_text
+    assert 'MCP_ENABLE_WALLET_LOGIN_FALLBACK="' in deploy_env_text
     assert 'MPP_TEMPO_CURRENCY="' in deploy_env_text
     assert 'MPP_DEBUG_LOGS="' not in deploy_env_text
 

@@ -1,0 +1,329 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import hmac
+import os
+import time
+from hashlib import sha256
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from pryv_mcp.config import MCPConfig
+from pryv_mcp.shared_web_auth import PRYV_AUTH_COOKIE_NAME
+from pryv_mcp.server import build_server
+from starlette.testclient import TestClient
+
+os.environ.setdefault("WALLET_HASH_SALT", "test-wallet-hash-salt")
+
+
+def _config(tmp_path: Path) -> MCPConfig:
+    return MCPConfig(
+        host="127.0.0.1",
+        port=3002,
+        public_base_url="https://mcp.example.com",
+        issuer_url="https://mcp.example.com",
+        resource_server_url="https://mcp.example.com/mcp",
+        sqlite_path=str(tmp_path / "oauth.db"),
+        parent_proxy_port=5000,
+        internal_shared_secret="test-internal-secret",
+        access_token_ttl_sec=900,
+        refresh_token_ttl_sec=3600,
+        auth_request_ttl_sec=600,
+        browser_session_ttl_sec=3600,
+        cookie_name="pryv_mcp_session",
+        cookie_secure=True,
+        web_app_base_url="https://www.pryv.ai",
+        pryv_auth_shared_secret="shared-auth-secret",
+        enable_wallet_login_fallback=False,
+        service_documentation_url=None,
+        subscription_url=None,
+        jwt_private_key_path=str(tmp_path / "es256-private-key.pem"),
+        jwt_private_key_pem=None,
+        cookie_secret_raw=None,
+        required_scope="pryv:mcp",
+    )
+
+
+class DummyInternalClient:
+    def __init__(self, status: dict[str, object] | None = None):
+        self.status = status or {"has_subscription": True, "tier": "pro"}
+        self.calls: list[tuple[str, bool]] = []
+
+    async def get_account_status(self, *, user_id: str, allow_live_refresh: bool = False):
+        self.calls.append((user_id, allow_live_refresh))
+        return self.status
+
+
+def _make_pryv_auth_cookie(wallet_address: str, secret: str, *, expires_at: int | None = None) -> str:
+    exp = expires_at if expires_at is not None else int(time.time()) + 300
+    addr_b64 = base64.urlsafe_b64encode(wallet_address.encode("utf-8")).decode("utf-8").rstrip("=")
+    payload = f"{wallet_address}|{exp}".encode("utf-8")
+    sig = hmac.new(secret.encode("utf-8"), payload, sha256).digest()
+    sig_b64 = base64.urlsafe_b64encode(sig).decode("utf-8").rstrip("=")
+    return f"{addr_b64}.{exp}.{sig_b64}"
+
+
+def _seed_auth_request(server, request_id: str) -> None:
+    server.pryv_store.save_auth_request(
+        {
+            "request_id": request_id,
+            "client_id": "codex-cli",
+            "redirect_uri": "http://127.0.0.1:62859/callback",
+            "redirect_uri_provided_explicitly": True,
+            "state": "oauth-state",
+            "scopes": ["pryv:mcp"],
+            "code_challenge": "code-challenge",
+            "resource": server.pryv_config.resource_server_url,
+            "created_at": int(time.time()),
+            "expires_at": int(time.time()) + 600,
+            "wallet_nonce": None,
+            "wallet_message": None,
+            "wallet_message_expires_at": None,
+            "completed_at": None,
+            "browser_session_id": None,
+        }
+    )
+
+
+def _parse_redirect_params(location: str) -> dict[str, list[str]]:
+    parts = urlparse(location)
+    return parse_qs(parts.query or parts.fragment)
+
+
+def test_build_server_lists_tools_and_resources(tmp_path: Path) -> None:
+    server = build_server(config=_config(tmp_path))
+
+    tools = asyncio.run(server.list_tools())
+    resources = asyncio.run(server.list_resources())
+
+    tool_names = {tool.name for tool in tools}
+    assert tool_names == {"chat.run", "pii.preview", "account.status"}
+
+    chat_tool = next(tool for tool in tools if tool.name == "chat.run")
+    assert chat_tool.execution is not None
+    assert chat_tool.execution.taskSupport == "optional"
+
+    resource_uris = {str(resource.uri) for resource in resources}
+    assert resource_uris == {"pryv://models", "pryv://capabilities"}
+
+
+def test_streamable_http_accepts_public_mcp_host_header(tmp_path: Path) -> None:
+    server = build_server(config=_config(tmp_path), internal_client=DummyInternalClient())
+
+    with TestClient(server.streamable_http_app(), base_url="https://mcp.example.com") as client:
+        response = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest", "version": "1.0"},
+                },
+            },
+        )
+
+    assert response.status_code == 401
+    assert response.json()["error"] == "invalid_token"
+
+
+def test_oauth_interaction_redirects_to_pryv_login_without_shared_web_session(tmp_path: Path) -> None:
+    server = build_server(config=_config(tmp_path), internal_client=DummyInternalClient())
+    request_id = "authreq_" + ("1" * 32)
+    _seed_auth_request(server, request_id)
+
+    with TestClient(server.streamable_http_app()) as client:
+        response = client.get(
+            "/oauth/interaction",
+            params={"request_id": request_id},
+            follow_redirects=False,
+        )
+
+    assert response.status_code == 302
+    assert response.headers["location"] == (
+        "https://www.pryv.ai/login"
+        f"?redirect=%2Fmcp%2Fcontinue%3Frequest_id%3D{request_id}"
+    )
+
+
+def test_oauth_interaction_redirects_to_pryv_login_for_expired_shared_web_session(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    server = build_server(config=config, internal_client=DummyInternalClient())
+    request_id = "authreq_" + ("2" * 32)
+    _seed_auth_request(server, request_id)
+    expired_cookie = _make_pryv_auth_cookie(
+        "0x1111111111111111111111111111111111111111",
+        config.pryv_auth_shared_secret or "",
+        expires_at=int(time.time()) - 60,
+    )
+
+    with TestClient(server.streamable_http_app()) as client:
+        client.cookies.set(PRYV_AUTH_COOKIE_NAME, expired_cookie)
+        response = client.get(
+            "/oauth/interaction",
+            params={"request_id": request_id},
+            follow_redirects=False,
+        )
+
+    assert response.status_code == 302
+    assert response.headers["location"] == (
+        "https://www.pryv.ai/login"
+        f"?redirect=%2Fmcp%2Fcontinue%3Frequest_id%3D{request_id}"
+    )
+
+
+def test_valid_shared_web_session_renders_consent_and_sets_local_mcp_cookie(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    internal_client = DummyInternalClient({"has_subscription": True, "tier": "pro"})
+    server = build_server(config=config, internal_client=internal_client)
+    request_id = "authreq_" + ("3" * 32)
+    _seed_auth_request(server, request_id)
+    wallet_address = "0x1111111111111111111111111111111111111111"
+    cookie = _make_pryv_auth_cookie(
+        wallet_address,
+        config.pryv_auth_shared_secret or "",
+    )
+
+    with TestClient(server.streamable_http_app()) as client:
+        client.cookies.set(PRYV_AUTH_COOKIE_NAME, cookie)
+        response = client.get(
+            "/oauth/interaction",
+            params={"request_id": request_id},
+            follow_redirects=False,
+        )
+        local_cookie = client.cookies.get(config.cookie_name)
+
+    assert response.status_code == 200
+    assert "Approve Pryv MCP access" in response.text
+    assert "Already signed in to Pryv" in response.text
+    assert "Connected wallet:" in response.text
+    assert "0x1111...1111" in response.text
+    assert "Sign out and switch wallet" in response.text
+    assert "Sign in with the wallet" not in response.text
+    assert local_cookie
+    assert "pryv_mcp_session=" in (response.headers.get("set-cookie") or "")
+    assert internal_client.calls
+
+
+def test_switch_account_clears_local_mcp_session_and_redirects_to_pryv_logout(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    server = build_server(config=config, internal_client=DummyInternalClient())
+    request_id = "authreq_" + ("7" * 32)
+    _seed_auth_request(server, request_id)
+    session_id = "bs_switch_wallet"
+    server.pryv_store.save_browser_session(
+        session_id=session_id,
+        user_id="user_123",
+        wallet_address="0x4444444444444444444444444444444444444444",
+        expires_at=int(time.time()) + 600,
+    )
+
+    with TestClient(server.streamable_http_app()) as client:
+        client.cookies.set(config.cookie_name, session_id)
+        response = client.get(
+            "/oauth/switch-account",
+            params={"request_id": request_id},
+            follow_redirects=False,
+        )
+
+    assert response.status_code == 302
+    assert response.headers["location"] == (
+        "https://www.pryv.ai/logout"
+        f"?redirect=%2Fmcp%2Fcontinue%3Frequest_id%3D{request_id}"
+    )
+    assert server.pryv_store.get_browser_session(session_id) is None
+    assert config.cookie_name in (response.headers.get("set-cookie") or "")
+    assert "max-age=0" in (response.headers.get("set-cookie") or "").lower()
+
+
+def test_valid_shared_web_session_without_subscription_redirects_to_account_billing(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    internal_client = DummyInternalClient({"has_subscription": False, "tier": "free"})
+    server = build_server(config=config, internal_client=internal_client)
+    request_id = "authreq_" + ("4" * 32)
+    _seed_auth_request(server, request_id)
+    cookie = _make_pryv_auth_cookie(
+        "0x2222222222222222222222222222222222222222",
+        config.pryv_auth_shared_secret or "",
+    )
+
+    with TestClient(server.streamable_http_app()) as client:
+        client.cookies.set(PRYV_AUTH_COOKIE_NAME, cookie)
+        response = client.get(
+            "/oauth/interaction",
+            params={"request_id": request_id},
+            follow_redirects=False,
+        )
+
+    assert response.status_code == 302
+    assert response.headers["location"] == (
+        "https://www.pryv.ai/account"
+        f"?section=subscription&mcp_request_id={request_id}"
+    )
+
+
+def test_shared_web_session_preserves_consent_approve_and_deny_paths(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    internal_client = DummyInternalClient({"has_subscription": True, "tier": "basic"})
+    server = build_server(config=config, internal_client=internal_client)
+    deny_request_id = "authreq_" + ("5" * 32)
+    approve_request_id = "authreq_" + ("6" * 32)
+    _seed_auth_request(server, deny_request_id)
+    _seed_auth_request(server, approve_request_id)
+    cookie = _make_pryv_auth_cookie(
+        "0x3333333333333333333333333333333333333333",
+        config.pryv_auth_shared_secret or "",
+    )
+
+    with TestClient(server.streamable_http_app(), base_url="https://testserver") as client:
+        client.cookies.set(PRYV_AUTH_COOKIE_NAME, cookie)
+        deny_bootstrap = client.get(
+            "/oauth/interaction",
+            params={"request_id": deny_request_id},
+            follow_redirects=False,
+        )
+        assert deny_bootstrap.status_code == 200
+
+        deny_response = client.post(
+            "/oauth/interaction",
+            data={
+                "step": "consent",
+                "request_id": deny_request_id,
+                "decision": "deny",
+            },
+            follow_redirects=False,
+        )
+
+        approve_bootstrap = client.get(
+            "/oauth/interaction",
+            params={"request_id": approve_request_id},
+            follow_redirects=False,
+        )
+        assert approve_bootstrap.status_code == 200
+
+        approve_response = client.post(
+            "/oauth/interaction",
+            data={
+                "step": "consent",
+                "request_id": approve_request_id,
+                "decision": "approve",
+            },
+            follow_redirects=False,
+        )
+
+    assert deny_response.status_code == 302
+    deny_parts = urlparse(deny_response.headers["location"])
+    deny_query = _parse_redirect_params(deny_response.headers["location"])
+    assert deny_parts.scheme in {"http", "https"}
+    assert deny_query["error"] == ["access_denied"]
+    assert deny_query["state"] == ["oauth-state"]
+
+    assert approve_response.status_code == 302
+    approve_parts = urlparse(approve_response.headers["location"])
+    approve_query = _parse_redirect_params(approve_response.headers["location"])
+    assert approve_parts.scheme in {"http", "https"}
+    assert approve_query["state"] == ["oauth-state"]
+    assert approve_query["code"][0].startswith("code_")

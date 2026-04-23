@@ -1,0 +1,20 @@
+[Unit]
+Description=Pryv MCP sidecar
+After=network-online.target pryv-parent-bridge.service
+Wants=network-online.target
+Requires=pryv-parent-bridge.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/pryv/nitro.env
+EnvironmentFile=-/etc/pryv/local-dotenv.env
+EnvironmentFile=-/etc/pryv/mcp.env
+WorkingDirectory=/opt/pryv/current
+ExecStart=/opt/pryv/current/.mcp-venv/bin/python -m pryv_mcp.asgi
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

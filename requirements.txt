@@ -2,11 +2,12 @@ boto3==1.40.15
 Flask==3.1.1
 flask-cors==6.0.1
 Gunicorn==23.0.0
+mcp==1.27.0
 openai==1.99.9
 presidio_analyzer==2.2.359
 presidio_anonymizer==2.2.359
 presidio_image_redactor==0.0.57
-httpx==0.25.2
+httpx==0.27.2
 requests==2.31.0
 stripe==11.1.0
 pydash==8.0.5
@@ -19,7 +20,7 @@ Pillow==10.4.0
 spacy==3.7.6
 pytesseract==0.3.13
 opencv-python==4.10.0.84
-PyJWT==2.8.0
+PyJWT==2.10.1
 cryptography==42.0.5
 pyOpenSSL==24.0.0
 app-store-server-library==2.0.0

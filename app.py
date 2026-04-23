@@ -737,6 +737,10 @@ _MPP_NONCE_LOCK = threading.Lock()
 _MPP_NONCE_CACHE: dict[str, int] = {}
 _MPP_NONCE_TTL_MS = int(os.environ.get("MPP_INTERNAL_NONCE_TTL_MS", "300000"))
 _MPP_MAX_SKEW_MS = int(os.environ.get("MPP_INTERNAL_MAX_SKEW_MS", "300000"))
+_MCP_NONCE_LOCK = threading.Lock()
+_MCP_NONCE_CACHE: dict[str, int] = {}
+_MCP_NONCE_TTL_MS = int(os.environ.get("MCP_INTERNAL_NONCE_TTL_MS", "300000"))
+_MCP_MAX_SKEW_MS = int(os.environ.get("MCP_INTERNAL_MAX_SKEW_MS", "300000"))
 
 
 def _finalize_user_spend_best_effort(
@@ -2491,6 +2495,8 @@ def create_app():
         public_user["usdLeftInPeriod"] = usd_left
         public_user["timeUntilReset"] = time_until_reset
         public_user["daysUntilReset"] = days_until_reset
+        public_user["encryptedChatV2Enabled"] = bool(user.get("encrypted_chat_v2_enabled"))
+        public_user["encryptedChatV2EnabledAt"] = user.get("encrypted_chat_v2_enabled_at")
 
         # Calculate requests left for each model with at least one request made
         for model_id in user["requests_by_model"]:
@@ -6548,7 +6554,6 @@ def create_app():
 
         _existing, old_file_id = get_encrypted_chat_document(user_id, chat_id)
         save_encrypted_chat_document(document, user_id, chat_id, old_file_id)
-        set_user_encrypted_chat_v2_enabled(user_id, enabled=True)
         return {"chat_id": chat_id, "encrypted": True, "version": 2}, 200
 
     @app.get("/v2/chat")
@@ -6606,7 +6611,6 @@ def create_app():
 
         _existing, old_file_id = get_encrypted_chat_history_document(user_id)
         save_encrypted_chat_history_document(document, user_id, old_file_id)
-        set_user_encrypted_chat_v2_enabled(user_id, enabled=True)
         return {"encrypted": True, "version": 2}, 200
 
     @app.get("/v2/chat-history")
@@ -6630,6 +6634,30 @@ def create_app():
         resp.headers["Pragma"] = "no-cache"
         resp.headers["Expires"] = "0"
         return resp
+
+    @app.post("/v2/chat-mode/activate")
+    @proper_casings
+    def activate_encrypted_chat_v2_mode(json_data: dict | None = None):
+        if not isinstance(json_data, dict):
+            return {"error": "Content-Type must be application/json"}, 400
+
+        user_id = _normalize_user_id(json_data.get("user_id")) or json_data.get("user_id")
+        if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
+            return {"error": "userId is required"}, 400
+
+        _, auth_err = _require_user_auth(user_id, expected_action="chat_history_write", parsed_body=json_data)
+        if auth_err is not None:
+            return auth_err
+
+        user = set_user_encrypted_chat_v2_enabled(user_id, enabled=True)
+        payload = camelize_json(
+            {
+                "activated": True,
+                "encrypted_chat_v2_enabled": True,
+                "encrypted_chat_v2_enabled_at": user.get("encrypted_chat_v2_enabled_at"),
+            }
+        )
+        return payload, 200
 
     @app.get("/chat")
     @proper_casings
@@ -6792,11 +6820,22 @@ def create_app():
 
         return "", 204
 
-    def _delete_all_chats_for_user(json_data: dict):
-        user_id = json_data.get("user_id")
+    def _delete_all_chats_for_user(json_data: dict | None):
+        json_data = json_data if isinstance(json_data, dict) else {}
+        user_id = (
+            json_data.get("user_id")
+            or json_data.get("userId")
+            or request.args.get("userId")
+        )
         normalized_user_id = _normalize_user_id(user_id)
         if normalized_user_id:
             user_id = normalized_user_id
+        storage = (
+            request.args.get("storage")
+            or json_data.get("storage")
+            or json_data.get("cleanupStorage")
+        )
+        include_encrypted = storage != "legacy"
 
         if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
             return {"error": "Missing or invalid parameters."}, 400
@@ -6805,7 +6844,7 @@ def create_app():
         if auth_err is not None:
             return auth_err
 
-        delete_chat_history(user_id)
+        delete_chat_history(user_id, include_encrypted=include_encrypted)
         return "", 204
 
     @app.delete("/chats")
@@ -9504,6 +9543,253 @@ def create_app():
             None,
         )
 
+    def _mcp_usage_rate_limit_check(*, user_id: str, tokens_estimate: int = 0) -> tuple[dict, Response | None]:
+        try:
+            rpm_limit = int(os.environ.get("MCP_DEFAULT_RPM", os.environ.get("MPP_DEFAULT_RPM", "60")))
+            tpm_limit = int(os.environ.get("MCP_DEFAULT_TPM", os.environ.get("MPP_DEFAULT_TPM", "100000")))
+            allowed, info = public_rate_limiter.check_rate_limit(
+                key_id=f"mcp:{user_id}",
+                rpm_limit=rpm_limit,
+                tpm_limit=tpm_limit,
+                tokens=int(tokens_estimate or 0),
+            )
+            if allowed:
+                return info, None
+            retry_after = info.get("retry_after_s") or 1
+            resp = jsonify(
+                {
+                    "error": {
+                        "message": "Rate limit exceeded",
+                        "type": "rate_limit_error",
+                        "code": info.get("code") or "rate_limit_exceeded",
+                    }
+                }
+            )
+            resp.status_code = 429
+            resp.headers["Retry-After"] = str(int(retry_after))
+            return info, _attach_rate_headers(resp, info)
+        except Exception:
+            resp = jsonify(
+                {
+                    "error": {
+                        "message": "Rate limit exceeded",
+                        "type": "rate_limit_error",
+                        "code": "rate_limit_exceeded",
+                    }
+                }
+            )
+            resp.status_code = 429
+            resp.headers["Retry-After"] = "1"
+            return {}, resp
+
+    def _consume_mcp_nonce(nonce: str, ts_ms: int) -> bool:
+        now_ms = now()
+        with _MCP_NONCE_LOCK:
+            expired = [k for k, v in _MCP_NONCE_CACHE.items() if (now_ms - int(v)) > _MCP_NONCE_TTL_MS]
+            for k in expired:
+                _MCP_NONCE_CACHE.pop(k, None)
+            if nonce in _MCP_NONCE_CACHE:
+                return False
+            _MCP_NONCE_CACHE[nonce] = int(ts_ms)
+            return True
+
+    def _verify_internal_mcp_request() -> tuple[dict | None, tuple[dict, int] | None]:
+        shared_secret = os.environ.get("MCP_INTERNAL_SHARED_SECRET")
+        if not isinstance(shared_secret, str) or not shared_secret:
+            return None, ({"error": "MCP internal auth not configured"}, 500)
+
+        ts_raw = request.headers.get("X-Pryv-Mcp-Ts")
+        nonce = request.headers.get("X-Pryv-Mcp-Nonce")
+        body_sha256 = request.headers.get("X-Pryv-Mcp-Body-Sha256")
+        user_id = request.headers.get("X-Pryv-Mcp-User-Id")
+        signature = request.headers.get("X-Pryv-Mcp-Signature")
+        required = [ts_raw, nonce, body_sha256, user_id, signature]
+        if not all(isinstance(v, str) and v for v in required):
+            return None, ({"error": "Missing MCP auth headers"}, 401)
+
+        normalized_user_id = _normalize_user_id(user_id)
+        if normalized_user_id:
+            user_id = normalized_user_id
+        if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
+            return None, ({"error": "Invalid MCP user id"}, 401)
+
+        try:
+            ts_ms = int(ts_raw)
+        except Exception:
+            return None, ({"error": "Invalid MCP timestamp"}, 401)
+        if abs(now() - ts_ms) > _MCP_MAX_SKEW_MS:
+            return None, ({"error": "Stale MCP timestamp"}, 401)
+
+        raw_body = request.get_data(cache=True) or b""
+        expected_body_sha256 = hashlib.sha256(raw_body).hexdigest()
+        if not hmac.compare_digest(expected_body_sha256, str(body_sha256)):
+            return None, ({"error": "MCP body digest mismatch"}, 401)
+
+        canonical = "\n".join(
+            [
+                request.method.upper(),
+                request.path,
+                str(ts_ms),
+                str(nonce),
+                str(body_sha256),
+                str(user_id),
+            ]
+        )
+        expected_sig = hmac.new(
+            shared_secret.encode("utf-8"),
+            canonical.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        if not hmac.compare_digest(expected_sig, str(signature)):
+            return None, ({"error": "Invalid MCP signature"}, 401)
+        if not _consume_mcp_nonce(str(nonce), ts_ms):
+            return None, ({"error": "Replayed MCP nonce"}, 401)
+
+        return (
+            {
+                "user_id": str(user_id),
+                "body_sha256": str(body_sha256),
+            },
+            None,
+        )
+
+    def _internal_mcp_account_status_payload(
+        user_id: str,
+        *,
+        allow_live_refresh: bool = False,
+        include_apple_context: bool = True,
+    ) -> tuple[dict | None, tuple[dict, int] | None]:
+        try:
+            status = check_user_has_active_subscription(
+                user_id,
+                allow_live_refresh=allow_live_refresh,
+            )
+            if include_apple_context:
+                try:
+                    from apple_iap import APPLE_IAP_ENABLED, get_subscription_status_for_user_context
+
+                    if APPLE_IAP_ENABLED:
+                        status["appleIapContext"] = get_subscription_status_for_user_context(user_id)
+                except Exception:
+                    pass
+            return status, None
+        except Exception as exc:
+            return None, ({"error": str(exc)}, 400)
+
+    def _require_internal_mcp_subscription(
+        user_id: str,
+        *,
+        allow_live_refresh: bool = False,
+    ) -> tuple[dict | None, Response | None]:
+        status, status_err = _internal_mcp_account_status_payload(
+            user_id,
+            allow_live_refresh=allow_live_refresh,
+            include_apple_context=False,
+        )
+        if status_err is not None:
+            payload, code = status_err
+            resp = jsonify(payload)
+            resp.status_code = code
+            return None, resp
+        tier = str((status or {}).get("tier") or "free").lower()
+        if not bool((status or {}).get("has_subscription")) or tier not in ("basic", "pro"):
+            resp = jsonify(
+                {
+                    "error": {
+                        "message": "Active Pryv subscription required",
+                        "type": "subscription_error",
+                        "code": "subscription_required",
+                    },
+                    "status": status or {},
+                }
+            )
+            resp.status_code = 403
+            return None, resp
+        return status, None
+
+    def _prepare_chat_completion_execution(
+        normalized: dict,
+        *,
+        collect_debug_meta: bool = False,
+    ) -> tuple[dict | None, Response | None]:
+        model_id = normalized["model_id"]
+        user_text = normalized["user_text"]
+        try:
+            built = _build_redacted_payload_and_content_for_model(
+                json_data=normalized["internal_payload"],
+                user_message_content=user_text,
+                model_id=model_id,
+                chat_pii_parameters={},
+                skip_pii_text=bool(normalized["skip_pii_text"]),
+                skip_pii_pdf=bool(normalized["skip_pii_pdf"]),
+                skip_pii_image=bool(normalized["skip_pii_image"]),
+                pii_entities=normalized["pii_entities_list"],
+                no_pii_redaction=bool(normalized["no_pii_redaction"]),
+                collect_debug_meta=collect_debug_meta,
+            )
+        except _PromptBuildError as e:
+            return None, _openai_error(e.message, e.code, e.status, e.extra)
+
+        return (
+            {
+                "model_id": model_id,
+                "provider": built.get("provider"),
+                "user_text": user_text,
+                "clean_prompt": built.get("clean_prompt", user_text),
+                "content_for_model": built.get("content_for_model", user_text),
+                "preview_content_for_model": built.get("preview_content_for_model", built.get("content_for_model", user_text)),
+                "normalized_tools": built.get("normalized_tools"),
+                "attachment_ids": built.get("attachment_ids"),
+                "urls": built.get("urls"),
+                "context": built.get("context") or normalized.get("context"),
+                "pii_parameters": built.get("pii_parameters") or {},
+                "debug_meta": built.get("debug_meta"),
+                "reasoning": normalized.get("reasoning"),
+            },
+            None,
+        )
+
+    def _execute_nonstream_chat_completion(execution: dict, *, request_id: str) -> dict:
+        parts: list[str] = []
+        for words in stream_ai_response(
+            execution["content_for_model"],
+            execution["model_id"],
+            execution["context"],
+            execution["normalized_tools"],
+            execution["attachment_ids"] if isinstance(execution.get("attachment_ids"), list) else None,
+            execution["urls"],
+            request_id,
+            reasoning=execution.get("reasoning"),
+        ):
+            chunk_text = " ".join(words)
+            if chunk_text:
+                parts.append(chunk_text)
+
+        assistant_text = multireplace(text=" ".join(parts).strip(), rep=execution.get("pii_parameters") or {})
+        return {
+            "requestId": request_id,
+            "provider": execution.get("provider"),
+            "modelId": execution["model_id"],
+            "reasoning": execution.get("reasoning"),
+            "finishReason": "stop",
+            "assistantText": assistant_text,
+            "message": {"role": "assistant", "content": assistant_text},
+            "preview": {
+                "provider": execution.get("provider"),
+                "modelId": execution["model_id"],
+                "reasoning": execution.get("reasoning"),
+                "cleanPrompt": execution.get("clean_prompt", execution.get("user_text")),
+                "contentForModel": execution.get("preview_content_for_model", execution.get("content_for_model")),
+                "normalizedTools": execution.get("normalized_tools"),
+            },
+            "piiParameters": execution.get("pii_parameters") or {},
+            "usage": {
+                "promptTokens": None,
+                "completionTokens": None,
+                "totalTokens": None,
+            },
+        }
+
     def _load_credit_packs() -> list[dict]:
         """
         Credit packs config. Prefer env var:
@@ -10760,6 +11046,117 @@ def create_app():
         resp = Response(stream_with_context(_stream_internal_ndjson()), mimetype="application/x-ndjson")
         resp.headers["Cache-Control"] = "no-cache"
         resp.headers["X-Accel-Buffering"] = "no"
+        return _attach_rate_headers(resp, info)
+
+    @app.get("/internal/mcp/models")
+    def internal_mcp_models():
+        auth_meta, auth_err = _verify_internal_mcp_request()
+        if auth_err is not None:
+            return auth_err
+        _, sub_err = _require_internal_mcp_subscription(auth_meta["user_id"])
+        if sub_err is not None:
+            return sub_err
+        return _openai_models_list(), 200
+
+    @app.get("/internal/mcp/capabilities")
+    def internal_mcp_capabilities():
+        auth_meta, auth_err = _verify_internal_mcp_request()
+        if auth_err is not None:
+            return auth_err
+        _, sub_err = _require_internal_mcp_subscription(auth_meta["user_id"])
+        if sub_err is not None:
+            return sub_err
+        return jsonify(_chat_completion_capabilities_payload("/mcp"))
+
+    @app.get("/internal/mcp/account-status")
+    def internal_mcp_account_status():
+        auth_meta, auth_err = _verify_internal_mcp_request()
+        if auth_err is not None:
+            return auth_err
+        refresh_mode = str(request.args.get("refresh") or "").strip().lower()
+        status, status_err = _internal_mcp_account_status_payload(
+            auth_meta["user_id"],
+            allow_live_refresh=refresh_mode == "live",
+        )
+        if status_err is not None:
+            return status_err
+        return status, 200
+
+    @app.post("/internal/mcp/preview")
+    def internal_mcp_preview():
+        auth_meta, auth_err = _verify_internal_mcp_request()
+        if auth_err is not None:
+            return auth_err
+        _, sub_err = _require_internal_mcp_subscription(auth_meta["user_id"])
+        if sub_err is not None:
+            return sub_err
+
+        json_data = request.get_json(silent=True) or {}
+        normalized, err = _normalize_chat_completion_request(json_data)
+        if err is not None:
+            return err
+
+        info, rl = _mcp_usage_rate_limit_check(
+            user_id=auth_meta["user_id"],
+            tokens_estimate=int(normalized["tokens_est"]) + 64,
+        )
+        if rl is not None:
+            return rl
+
+        execution, exec_err = _prepare_chat_completion_execution(normalized, collect_debug_meta=True)
+        if exec_err is not None:
+            return exec_err
+
+        preview = {
+            "provider": execution.get("provider"),
+            "modelId": execution["model_id"],
+            "reasoning": execution.get("reasoning"),
+            "cleanPrompt": execution.get("clean_prompt", execution.get("user_text")),
+            "contentForModel": execution.get("preview_content_for_model", execution.get("content_for_model")),
+            "normalizedTools": execution.get("normalized_tools"),
+        }
+        resp = jsonify(
+            {
+                "requestId": request.headers.get("X-Request-Id") or generate_uuid(),
+                "preview": preview,
+                "piiParameters": execution.get("pii_parameters") or {},
+                "debug": execution.get("debug_meta"),
+            }
+        )
+        return _attach_rate_headers(resp, info)
+
+    @app.post("/internal/mcp/chat")
+    def internal_mcp_chat():
+        auth_meta, auth_err = _verify_internal_mcp_request()
+        if auth_err is not None:
+            return auth_err
+        _, sub_err = _require_internal_mcp_subscription(auth_meta["user_id"])
+        if sub_err is not None:
+            return sub_err
+
+        json_data = request.get_json(silent=True) or {}
+        normalized, err = _normalize_chat_completion_request(json_data)
+        if err is not None:
+            return err
+        if bool(normalized["stream"]):
+            return _openai_error("stream is unsupported for /internal/mcp/chat", "invalid_params", 400)
+
+        info, rl = _mcp_usage_rate_limit_check(
+            user_id=auth_meta["user_id"],
+            tokens_estimate=int(normalized["tokens_est"]),
+        )
+        if rl is not None:
+            return rl
+
+        execution, exec_err = _prepare_chat_completion_execution(normalized)
+        if exec_err is not None:
+            return exec_err
+
+        result = _execute_nonstream_chat_completion(
+            execution,
+            request_id=request.headers.get("X-Request-Id") or generate_uuid(),
+        )
+        resp = jsonify(result)
         return _attach_rate_headers(resp, info)
 
     @app.route("/temp")

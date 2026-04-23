@@ -62,6 +62,7 @@ CURRENT_LINK="${REMOTE_BASE_DIR}/current"
 SHARED_DIR="${REMOTE_BASE_DIR}/shared"
 REMOTE_RELEASE_NAME="${REMOTE_RELEASE_NAME:?REMOTE_RELEASE_NAME is required}"
 RELEASE_DIR="${REMOTE_RELEASES_DIR}/${REMOTE_RELEASE_NAME}"
+MCP_VENV_DIR="${RELEASE_DIR}/.mcp-venv"
 ARTIFACTS_STORAGE_ROOT="${ARTIFACTS_STORAGE_ROOT:-}"
 ARTIFACTS_DIR=""
 RENDERED_DIR="${RELEASE_DIR}/deployment/nitro/rendered"
@@ -70,6 +71,7 @@ EIF_PATH="${CURRENT_LINK}/artifacts/${EIF_OUTPUT_NAME}"
 ENCLAVE_ID_FILE="/run/pryv/enclave-id"
 NITRO_ENV_FILE="/etc/pryv/nitro.env"
 MPP_GATEWAY_ENV_FILE="/etc/pryv/mpp-gateway.env"
+MCP_ENV_FILE="/etc/pryv/mcp.env"
 LOCAL_DOTENV_REMOTE_PATH="${STAGING_DIR}/local-dotenv.env"
 LOCAL_DOTENV_ENV_FILE="/etc/pryv/local-dotenv.env"
 TMP_BUILD_ROOT=""
@@ -92,6 +94,7 @@ cleanup() {
   rm -rf "$TMP_BUILD_ROOT"
   if [[ $exit_code -ne 0 && $ROLLED_FORWARD -eq 1 && -n "$PREVIOUS_CURRENT" ]]; then
     ln -sfn "$PREVIOUS_CURRENT" "$CURRENT_LINK"
+    systemctl stop pryv-mcp.service 2>/dev/null || true
     systemctl stop pryv-mpp-gateway.service 2>/dev/null || true
     systemctl stop pryv-enclave.service 2>/dev/null || true
     systemctl stop pryv-parent-bridge.service 2>/dev/null || true
@@ -103,6 +106,11 @@ cleanup() {
     systemctl start pryv-parent-bridge.service 2>/dev/null || true
     systemctl start pryv-runtime-log-bridge.service 2>/dev/null || true
     systemctl start pryv-enclave.service 2>/dev/null || true
+    if [[ -x "${PREVIOUS_CURRENT}/.mcp-venv/bin/python" ]]; then
+      systemctl start pryv-mcp.service 2>/dev/null || true
+    else
+      systemctl reset-failed pryv-mcp.service 2>/dev/null || true
+    fi
     systemctl start pryv-mpp-gateway.service 2>/dev/null || true
   fi
   exit "$exit_code"
@@ -259,6 +267,28 @@ EOF
   chmod 0600 "$MPP_GATEWAY_ENV_FILE"
 }
 
+write_mcp_env_file() {
+  cat > "$MCP_ENV_FILE" <<EOF
+MCP_HOST="127.0.0.1"
+MCP_PORT="${MCP_PORT:-3002}"
+MCP_DOMAIN_NAME="${MCP_DOMAIN_NAME:-}"
+MCP_PUBLIC_BASE_URL="${MCP_PUBLIC_BASE_URL:-}"
+MCP_ISSUER_URL="${MCP_ISSUER_URL:-}"
+MCP_RESOURCE_SERVER_URL="${MCP_RESOURCE_SERVER_URL:-}"
+MCP_WEB_APP_BASE_URL="${MCP_WEB_APP_BASE_URL:-}"
+MCP_SQLITE_PATH="${MCP_SQLITE_PATH:-/var/lib/pryv/mcp/oauth.db}"
+MCP_INTERNAL_SHARED_SECRET="${MCP_INTERNAL_SHARED_SECRET:-}"
+PRYV_AUTH_SHARED_SECRET="${PRYV_AUTH_SHARED_SECRET:-}"
+MCP_JWT_PRIVATE_KEY_PATH="${MCP_JWT_PRIVATE_KEY_PATH:-/var/lib/pryv/mcp/es256-private-key.pem}"
+MCP_COOKIE_SECRET="${MCP_COOKIE_SECRET:-}"
+MCP_ENABLE_WALLET_LOGIN_FALLBACK="${MCP_ENABLE_WALLET_LOGIN_FALLBACK:-}"
+MCP_SERVICE_DOCUMENTATION_URL="${MCP_SERVICE_DOCUMENTATION_URL:-}"
+MCP_SUBSCRIPTION_URL="${MCP_SUBSCRIPTION_URL:-}"
+PARENT_PROXY_PORT="${PARENT_PROXY_PORT}"
+EOF
+  chmod 0600 "$MCP_ENV_FILE"
+}
+
 install_local_dotenv_env_file() {
   if [[ -f "$LOCAL_DOTENV_REMOTE_PATH" ]]; then
     install -m 0600 "$LOCAL_DOTENV_REMOTE_PATH" "$LOCAL_DOTENV_ENV_FILE"
@@ -336,10 +366,12 @@ ensure_nitro_ready() {
 
 write_nitro_env_file
 write_mpp_gateway_env_file
+write_mcp_env_file
 install_local_dotenv_env_file
 bash "${SRC_DIR}/scripts/nitro/bootstrap_parent.sh" "$NITRO_ENV_FILE"
 write_nitro_env_file
 write_mpp_gateway_env_file
+write_mcp_env_file
 install_local_dotenv_env_file
 ensure_instance_profile
 ensure_nitro_ready
@@ -359,11 +391,14 @@ if [[ -f "$KMSTOOL_REMOTE_PATH" ]]; then
   install -m 0755 "$KMSTOOL_REMOTE_PATH" "${RELEASE_DIR}/deployment/nitro/release/kmstool_enclave_cli"
 fi
 
-if [[ -n "${SIGNING_PRIVATE_KEY_PATH:-}" ]]; then
+if [[ -f "$SIGNING_KEY_REMOTE_PATH" ]]; then
   install -m 0600 "$SIGNING_KEY_REMOTE_PATH" "${RELEASE_DIR}/.signing-key.pem"
   SIGNING_KEY_BUILD_PATH="${RELEASE_DIR}/.signing-key.pem"
+elif [[ -n "${SIGNING_PRIVATE_KEY_PATH:-}" && -f "${SIGNING_PRIVATE_KEY_PATH}" ]]; then
+  install -m 0600 "${SIGNING_PRIVATE_KEY_PATH}" "${RELEASE_DIR}/.signing-key.pem"
+  SIGNING_KEY_BUILD_PATH="${RELEASE_DIR}/.signing-key.pem"
 else
-  echo "SIGNING_PRIVATE_KEY_PATH is required for this implementation." >&2
+  echo "A signing private key is required for this implementation." >&2
   exit 1
 fi
 
@@ -400,6 +435,9 @@ install_units() {
   install -m 0644 \
     "${RELEASE_DIR}/deployment/nitro/systemd/pryv-mpp-gateway.service" \
     /etc/systemd/system/pryv-mpp-gateway.service
+  install -m 0644 \
+    "${RELEASE_DIR}/deployment/nitro/systemd/pryv-mcp.service" \
+    /etc/systemd/system/pryv-mcp.service
   systemctl daemon-reload
   systemctl enable \
     pryv-enclave.service \
@@ -407,6 +445,7 @@ install_units() {
     pryv-parent-bridge.service \
     pryv-kms-proxy.service \
     pryv-runtime-log-bridge.service \
+    pryv-mcp.service \
     pryv-mpp-gateway.service
 }
 
@@ -447,6 +486,8 @@ verify_eif() {
 build_release() {
   local tmp_eif_path final_eif_path nitro_cli_home
   cd "$RELEASE_DIR"
+  docker image rm "${DOCKER_IMAGE_NAME}:${REMOTE_RELEASE_NAME}" >/dev/null 2>&1 || true
+  docker builder prune -af >/dev/null 2>&1 || true
   docker build --pull -t "${DOCKER_IMAGE_NAME}:${REMOTE_RELEASE_NAME}" .
 
   nitro_cli_home="${TMP_BUILD_ROOT}/home"
@@ -489,6 +530,41 @@ install_mpp_gateway_dependencies() {
   npm install --omit=dev
 }
 
+install_parent_python_dependencies() {
+  local requirements_file="${RELEASE_DIR}/requirements-mcp.txt"
+  if [[ ! -f "$requirements_file" ]]; then
+    requirements_file="${RELEASE_DIR}/requirements.txt"
+  fi
+  if [[ ! -f "$requirements_file" ]]; then
+    return
+  fi
+  local mcp_python=""
+  local candidate
+  for candidate in python3.12 python3.11 python3.10 python3; do
+    if ! command -v "$candidate" >/dev/null 2>&1; then
+      continue
+    fi
+    if "$candidate" - <<'PY' >/dev/null 2>&1
+import sys
+raise SystemExit(0 if sys.version_info >= (3, 11) else 1)
+PY
+    then
+      mcp_python="$candidate"
+      break
+    fi
+  done
+
+  if [[ -z "$mcp_python" ]]; then
+    echo "A Python 3.11+ interpreter is required for the MCP sidecar." >&2
+    exit 1
+  fi
+
+  rm -rf "$MCP_VENV_DIR"
+  "$mcp_python" -m venv "$MCP_VENV_DIR"
+  "$MCP_VENV_DIR/bin/python" -m pip install --upgrade pip setuptools wheel
+  "$MCP_VENV_DIR/bin/python" -m pip install --no-cache-dir -r "$requirements_file"
+}
+
 configure_caddy_if_needed() {
   local caddyfile managed_dir managed_snippet_path snippet_rendered
   if ! command -v caddy >/dev/null 2>&1; then
@@ -506,12 +582,14 @@ configure_caddy_if_needed() {
 
   snippet_rendered="$(sed \
     -e "s|__DOMAIN_NAME__|${DOMAIN_NAME}|g" \
+    -e "s|__MCP_DOMAIN_NAME__|${MCP_DOMAIN_NAME}|g" \
     -e "s|__PARENT_PROXY_PORT__|${PARENT_PROXY_PORT}|g" \
     -e "s|__MPP_GATEWAY_PORT__|${MPP_GATEWAY_PORT:-3001}|g" \
+    -e "s|__MCP_PORT__|${MCP_PORT:-3002}|g" \
     "${RELEASE_DIR}/deployment/nitro/caddy/pryv-nitro-proxy.caddy.tmpl")"
 
   if grep -Fq "$DOMAIN_NAME" "$caddyfile"; then
-    if grep -Fq "127.0.0.1:${PARENT_PROXY_PORT}" "$caddyfile" && grep -Fq "127.0.0.1:${MPP_GATEWAY_PORT:-3001}" "$caddyfile"; then
+    if grep -Fq "127.0.0.1:${PARENT_PROXY_PORT}" "$caddyfile" && grep -Fq "127.0.0.1:${MPP_GATEWAY_PORT:-3001}" "$caddyfile" && grep -Fq "${MCP_DOMAIN_NAME}" "$caddyfile" && grep -Fq "127.0.0.1:${MCP_PORT:-3002}" "$caddyfile"; then
       return
     fi
     if grep -Fq "reverse_proxy 127.0.0.1:${PARENT_PROXY_PORT}" "$caddyfile" && ! grep -Fq "import /etc/caddy/conf.d/*.caddy" "$caddyfile"; then
@@ -567,22 +645,36 @@ wait_for_local_health() {
   for attempt in $(seq 1 20); do
     status="$(curl -sS -o /tmp/pryv-mpp-health.json -w '%{http_code}' "http://127.0.0.1:${MPP_GATEWAY_PORT:-3001}/health" || true)"
     if [[ "$status" == "200" ]]; then
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$status" != "200" ]]; then
+    echo "Local MPP gateway health check failed after deployment." >&2
+    exit 1
+  fi
+
+  for attempt in $(seq 1 20); do
+    status="$(curl -sS -o /tmp/pryv-mcp-health.json -w '%{http_code}' "http://127.0.0.1:${MCP_PORT:-3002}/health" || true)"
+    if [[ "$status" == "200" ]]; then
       return
     fi
     sleep 1
   done
-  echo "Local MPP gateway health check failed after deployment." >&2
+  echo "Local MCP sidecar health check failed after deployment." >&2
   exit 1
 }
 
 install_units
 build_release
+install_parent_python_dependencies
 install_mpp_gateway_dependencies
 
 ln -sfn "$RELEASE_DIR" "$CURRENT_LINK"
 ROLLED_FORWARD=1
 
 systemctl stop pryv-enclave.service 2>/dev/null || true
+systemctl stop pryv-mcp.service 2>/dev/null || true
 systemctl stop pryv-mpp-gateway.service 2>/dev/null || true
 systemctl stop pryv-parent-bridge.service 2>/dev/null || true
 systemctl stop pryv-egress-proxy.service 2>/dev/null || true
@@ -592,6 +684,7 @@ systemctl restart pryv-kms-proxy.service
 systemctl restart pryv-egress-proxy.service
 systemctl restart pryv-parent-bridge.service
 systemctl restart pryv-runtime-log-bridge.service
+systemctl restart pryv-mcp.service
 systemctl restart pryv-mpp-gateway.service
 systemctl start pryv-enclave.service
 

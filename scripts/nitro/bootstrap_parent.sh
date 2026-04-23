@@ -75,6 +75,9 @@ install_packages() {
         docker \
         jq \
         python3 \
+        python3-pip \
+        python3.11 \
+        python3.11-pip \
         socat \
         aws-nitro-enclaves-cli \
         aws-nitro-enclaves-cli-devel
@@ -91,6 +94,7 @@ install_packages() {
         nodejs \
         npm \
         python3 \
+        python3-pip \
         socat \
         tar \
         aws-nitro-enclaves-cli \
@@ -239,12 +243,12 @@ ensure_pryv_runtime_dirs() {
   if ! id pryv >/dev/null 2>&1; then
     useradd --system --home /opt/pryv --shell /usr/sbin/nologin pryv || true
   fi
-  mkdir -p /var/lib/pryv/mpp /etc/pryv
+  mkdir -p /var/lib/pryv/mpp /var/lib/pryv/mcp /etc/pryv
   chown -R pryv:pryv /var/lib/pryv
 }
 
 require_binaries() {
-  local binaries=(docker jq nitro-cli node npm socat python3)
+  local binaries=(docker jq nitro-cli node npm socat python3 pip3)
   for binary in "${binaries[@]}"; do
     if ! command -v "$binary" >/dev/null 2>&1; then
       echo "Required binary is missing after bootstrap: ${binary}" >&2
