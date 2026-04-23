@@ -1743,7 +1743,7 @@ def delete_encrypted_chat_history_document(user_id: str) -> None:
     _encrypted_chat_history_cache.invalidate(f"encrypted_chat_history:{user_id}")
 
 
-def delete_chat(user_id: str, chat_id: str):
+def delete_chat(user_id: str, chat_id: str, *, include_encrypted: bool = True):
     if (
         not isinstance(user_id, str)
         or not isinstance(chat_id, str)
@@ -1756,7 +1756,8 @@ def delete_chat(user_id: str, chat_id: str):
         if not ensure_pinata_groups_initialized():
             dbg("Pinata not configured; skipping delete_chat")
             _invalidate_chat_read_caches(user_id, chat_id)
-            delete_encrypted_chat_document(user_id, chat_id)
+            if include_encrypted:
+                delete_encrypted_chat_document(user_id, chat_id)
             return
 
     # Get all files associated with chat
@@ -1786,10 +1787,11 @@ def delete_chat(user_id: str, chat_id: str):
         dbg("File deletion", res.status_code)
 
     _invalidate_chat_read_caches(user_id, chat_id)
-    delete_encrypted_chat_document(user_id, chat_id)
+    if include_encrypted:
+        delete_encrypted_chat_document(user_id, chat_id)
 
 
-def delete_all_chats(user_id: str) -> int:
+def delete_all_chats(user_id: str, *, include_encrypted: bool = True) -> int:
     """Delete all chat files for a user and return number of deleted files."""
     if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
         raise ValueError("Invalid parameters.")
@@ -1799,7 +1801,10 @@ def delete_all_chats(user_id: str) -> int:
             dbg("Pinata not configured; skipping delete_all_chats")
             _chat_file_cache.invalidate_prefix(f"chat_file:{user_id}:")
             _chat_payload_cache.invalidate_prefix(f"chat_payload:{user_id}:")
-            if current_app.config.get("PNT_ENCRYPTED_CHATS_GROUP_ID") or ensure_encrypted_chat_groups_initialized():
+            if include_encrypted and (
+                current_app.config.get("PNT_ENCRYPTED_CHATS_GROUP_ID")
+                or ensure_encrypted_chat_groups_initialized()
+            ):
                 _encrypted_chat_file_cache.invalidate_prefix(f"encrypted_chat_file:{user_id}:")
                 _encrypted_chat_payload_cache.invalidate_prefix(f"encrypted_chat_payload:{user_id}:")
             return 0
@@ -1852,7 +1857,9 @@ def delete_all_chats(user_id: str) -> int:
         deleted_count = deleted_file_count
 
     encrypted_deleted = 0
-    if current_app.config.get("PNT_ENCRYPTED_CHATS_GROUP_ID") or ensure_encrypted_chat_groups_initialized():
+    if include_encrypted and (
+        current_app.config.get("PNT_ENCRYPTED_CHATS_GROUP_ID") or ensure_encrypted_chat_groups_initialized()
+    ):
         get_res = pinata_httpx.get(
             f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
             params={
@@ -2247,17 +2254,18 @@ def remove_from_chat_history(user_id: str, chat_id: str):
         _chat_history_cache.invalidate(f"chat_history:{user_id}")
 
 
-def delete_chat_history(user_id: str):
+def delete_chat_history(user_id: str, *, include_encrypted: bool = True):
     """Delete all chats for a user and remove the chat history file."""
     if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
         raise ValueError("Invalid parameters.")
 
-    deleted_chat_files = delete_all_chats(user_id)
+    deleted_chat_files = delete_all_chats(user_id, include_encrypted=include_encrypted)
     file = get_chat_history_file(user_id, bypass_cache=True)
 
     if file is None:
         _chat_history_cache.invalidate(f"chat_history:{user_id}")
-        delete_encrypted_chat_history_document(user_id)
+        if include_encrypted:
+            delete_encrypted_chat_history_document(user_id)
         return deleted_chat_files
 
     # Delete the chat history file
@@ -2268,7 +2276,8 @@ def delete_chat_history(user_id: str):
     
     # Invalidate chat history cache after deletion
     _chat_history_cache.invalidate(f"chat_history:{user_id}")
-    delete_encrypted_chat_history_document(user_id)
+    if include_encrypted:
+        delete_encrypted_chat_history_document(user_id)
     return deleted_chat_files
 
 

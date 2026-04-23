@@ -1,0 +1,6 @@
+azure-ai-formrecognizer==3.3.3
+matplotlib==3.10.8
+opencv-python-headless==4.10.0.84
+pydicom==3.0.2
+pypng==0.20220715.0
+python-gdcm==3.2.2

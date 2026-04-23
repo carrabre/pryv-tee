@@ -5,27 +5,22 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     NITRO_ENCLAVE_MODE=1 \
     SPACY_MODEL_NAME=en_core_web_md
 
-# Install only runtime packages. Python dependencies in this repo resolve to wheels,
-# so keeping compilers out of the image reduces pressure on the parent host disk.
+# Keep the enclave image lean so Nitro builds can fit on the small parent host.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-        build-essential \
         ffmpeg \
         iproute2 \
         libimage-exiftool-perl \
         tesseract-ocr \
-        # Runtime libs commonly required by opencv-python on slim images
-        libgl1 \
-        libglib2.0-0 \
-        libsm6 \
-        libxext6 \
-        libxrender1 && \
+        libglib2.0-0 && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 
-COPY requirements.txt .
+COPY requirements-enclave.txt requirements-enclave-redactor.txt ./
 RUN pip install --upgrade pip
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements-enclave.txt
+RUN pip install --no-cache-dir -r requirements-enclave-redactor.txt
+RUN pip install --no-cache-dir --no-deps presidio_image_redactor==0.0.57
 RUN python -m spacy download "${SPACY_MODEL_NAME}"
 COPY . .
 RUN install -m 0755 /app/deployment/nitro/release/kmstool_enclave_cli /usr/local/bin/kmstool_enclave_cli && \
