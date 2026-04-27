@@ -5634,6 +5634,7 @@ def create_app():
                 json.dumps(
                     {
                         "accepted": True,
+                        "status": "accepted",
                         "requestId": request_id,
                         "jobId": job_id,
                         "chatId": chat_id,

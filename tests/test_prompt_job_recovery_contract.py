@@ -148,6 +148,7 @@ def test_prompt_respond_async_header_returns_202_and_persists_user_message(clien
     assert response.status_code == 202
     body = response.get_json()
     assert body["accepted"] is True
+    assert body["status"] == "accepted"
     assert body["requestId"] == "req-force-async"
     assert body["chatId"] == "chat-1234567890"
     assert isinstance(body["jobId"], str) and body["jobId"]
