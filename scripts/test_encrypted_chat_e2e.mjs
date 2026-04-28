@@ -291,7 +291,7 @@ async function verifyBackend(baseUrl, fixture, {expectPromptAccepted}) {
       body: {
         userId: walletA.expectedUserHash,
         chatId: fixture.documents.chat.chatId,
-        modelId: 'gpt-5.4',
+        modelId: 'gpt-5.5',
         encryptedChatV2: true,
         chatPiiParameters: fixture.expectedPlaintext.piiParameters,
         message: {
@@ -325,7 +325,7 @@ async function verifyBackend(baseUrl, fixture, {expectPromptAccepted}) {
       body: {
         userId: walletA.expectedUserHash,
         chatId: fixture.documents.chat.chatId,
-        modelId: 'gpt-5.4',
+        modelId: 'gpt-5.5',
         encryptedChatV2: true,
         message: {
           id: crypto.randomUUID(),
@@ -354,7 +354,7 @@ async function verifyBackend(baseUrl, fixture, {expectPromptAccepted}) {
       body: {
         userId: walletA.expectedUserHash,
         chatId: fixture.documents.chat.chatId,
-        modelId: 'gpt-5.4',
+        modelId: 'gpt-5.5',
         encryptedChatV2: true,
         noSave: true,
         chatPiiParameters: fixture.expectedPlaintext.piiParameters,

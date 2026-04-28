@@ -13,7 +13,7 @@ const privateKey =
 const url = process.env.MPP_SMOKE_URL || 'http://127.0.0.1:3901/mpp/v1/chat/completions'
 const maxDeposit = process.env.MPP_SMOKE_MAX_DEPOSIT || '0.01'
 const prompt = process.env.MPP_SMOKE_PROMPT || 'Reply with the word OK once.'
-const model = process.env.MPP_SMOKE_MODEL || 'gpt-5.4'
+const model = process.env.MPP_SMOKE_MODEL || 'gpt-5.5'
 
 function parseJsonEnv(name) {
   const raw = process.env[name]

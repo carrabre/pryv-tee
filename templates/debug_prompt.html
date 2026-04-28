@@ -28,7 +28,8 @@
     <div class="form-group">
         <label for="modelId">Model ID (required):</label>
         <select id="modelId" onchange="syncReasoningVisibility()">
-            <option value="gpt-5.4">gpt-5.4 (OpenAI - may fail due to region)</option>
+            <option value="gpt-5.5">gpt-5.5 (OpenAI - flagship)</option>
+            <option value="gpt-5.4">gpt-5.4 (OpenAI)</option>
             <option value="grok-4-1-fast-reasoning">grok-4-1-fast-reasoning (xAI - fast reasoning)</option>
             <option value="claude-sonnet-4-6">claude-sonnet-4-6 (Anthropic)</option>
             <option value="claude-opus-4-7">claude-opus-4-7 (Anthropic)</option>
@@ -37,7 +38,7 @@
     </div>
 
     <div class="form-group" id="reasoningGroup">
-        <label for="reasoningEffort">GPT-5.4 Thinking:</label>
+        <label for="reasoningEffort">GPT Thinking:</label>
         <select id="reasoningEffort">
             <option value="none">none</option>
             <option value="low">low</option>
@@ -99,7 +100,7 @@
         function syncReasoningVisibility() {
             const modelId = document.getElementById('modelId').value;
             const reasoningGroup = document.getElementById('reasoningGroup');
-            reasoningGroup.style.display = modelId === 'gpt-5.4' ? 'block' : 'none';
+            reasoningGroup.style.display = modelId === 'gpt-5.5' || modelId === 'gpt-5.4' ? 'block' : 'none';
         }
 
         function getFormData() {
@@ -110,7 +111,7 @@
                 chatId: document.getElementById('chatId').value,
             };
 
-            if (data.modelId === 'gpt-5.4') {
+            if (data.modelId === 'gpt-5.5' || data.modelId === 'gpt-5.4') {
                 data.reasoning = {
                     effort: document.getElementById('reasoningEffort').value,
                 };

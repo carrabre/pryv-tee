@@ -92,7 +92,7 @@ Free route. Returns the same minimal OpenAI-style model list shape as Pryv's reg
 {
   "object": "list",
   "data": [
-    {"id": "gpt-5.4", "object": "model", "created": 1677610602, "owned_by": "pryv"}
+    {"id": "gpt-5.5", "object": "model", "created": 1677610602, "owned_by": "pryv"}
   ]
 }
 ```
@@ -139,6 +139,7 @@ All values below are USD per 1M text tokens.
 
 | Model | Provider | Current MPP input | Current MPP output | Prepaid API input at `1.25x` | Prepaid API output at `1.25x` |
 |---|---|---:|---:|---:|---:|
+| `gpt-5.5` | OpenAI | 5.00 | 30.00 | 6.25 | 37.50 |
 | `gpt-5.4` | OpenAI | 2.50 | 15.00 | 3.125 | 18.75 |
 | `grok-4-1-fast-reasoning` | xAI | 0.20 | 0.50 | 0.25 | 0.625 |
 | `claude-sonnet-4-6` | Anthropic | 3.00 | 15.00 | 3.75 | 18.75 |
@@ -455,7 +456,7 @@ const stream = await session.sse('https://<domain>/mpp/v1/chat/completions', {
   method: 'POST',
   headers: { 'content-type': 'application/json' },
   body: JSON.stringify({
-    model: 'gpt-5.4',
+    model: 'gpt-5.5',
     messages: [{ role: 'user', content: 'Reply with OK.' }],
     stream: true,
     piiEntities: ['EMAIL_ADDRESS', 'US_SSN'],
@@ -494,7 +495,7 @@ Preview:
 
 ```json
 {
-  "model": "gpt-5.4",
+  "model": "gpt-5.5",
   "messages": [
     {"role": "user", "content": "Email me at test@example.com"}
   ],

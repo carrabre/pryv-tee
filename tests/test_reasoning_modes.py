@@ -133,10 +133,10 @@ def test_private_pii_preview_normalizes_legacy_gpt54_pro(client):
     assert draft["reasoning"] == {"effort": "high"}
 
 
-def test_private_pii_preview_rejects_invalid_gpt54_reasoning(client):
+def test_private_pii_preview_rejects_invalid_gpt_reasoning(client):
     response = client.post(
         "/pii/preview",
-        json=_prompt_payload("gpt-5.4", reasoning={"effort": "minimal"}),
+        json=_prompt_payload("gpt-5.5", reasoning={"effort": "minimal"}),
     )
 
     assert response.status_code == 400
@@ -204,7 +204,7 @@ def test_private_prompt_logs_request_acceptance_and_invalid_reasoning(client, mo
 
     accepted = client.post(
         "/prompt",
-        json=_prompt_payload("gpt-5.4", reasoning={"effort": "medium"}),
+        json=_prompt_payload("gpt-5.5", reasoning={"effort": "medium"}),
         headers={"X-Request-Id": "req-accepted"},
         buffered=True,
     )
@@ -214,7 +214,7 @@ def test_private_prompt_logs_request_acceptance_and_invalid_reasoning(client, mo
         item for item in logged_events if item["event"] == "prompt.request.accepted"
     )
     assert acceptance_event["payload"]["request_id"] == "req-accepted"
-    assert acceptance_event["payload"]["model_id"] == "gpt-5.4"
+    assert acceptance_event["payload"]["model_id"] == "gpt-5.5"
     assert acceptance_event["payload"]["reasoning_effort"] == "medium"
     assert acceptance_event["payload"]["content_mode"] == "json"
 
@@ -243,8 +243,9 @@ def test_private_prompt_logs_request_acceptance_and_invalid_reasoning(client, mo
     ]
 
 
+@pytest.mark.parametrize("model_id", ["gpt-5.5", "gpt-5.4"])
 @pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh"])
-def test_private_prompt_forwards_reasoning_only_for_gpt54(client, monkeypatch, effort):
+def test_private_prompt_forwards_reasoning_only_for_gpt_models(client, monkeypatch, model_id, effort):
     captured = {}
 
     class _ImmediateFuture:
@@ -276,13 +277,13 @@ def test_private_prompt_forwards_reasoning_only_for_gpt54(client, monkeypatch, e
 
     response = client.post(
         "/prompt",
-        json=_prompt_payload("gpt-5.4", reasoning={"effort": effort}),
+        json=_prompt_payload(model_id, reasoning={"effort": effort}),
         buffered=True,
     )
 
     assert response.status_code == 200
     response.get_data(as_text=True)
-    assert captured["model_id"] == "gpt-5.4"
+    assert captured["model_id"] == model_id
     assert captured["reasoning"] == {"effort": effort}
 
     captured.clear()
@@ -331,7 +332,18 @@ def test_public_chat_completions_normalizes_legacy_gpt54_pro_and_validates_reaso
 
     response = client.post(
         "/v1/chat/completions",
-        json=_chat_completion_payload("gpt-5.4", reasoning={"effort": "minimal"}),
+        json=_chat_completion_payload("gpt-5.5", reasoning={"effort": "medium"}),
+    )
+
+    assert response.status_code == 200
+    data = response.get_json()
+    assert data["model"] == "gpt-5.5"
+    assert captured["model_id"] == "gpt-5.5"
+    assert captured["reasoning"] == {"effort": "medium"}
+
+    response = client.post(
+        "/v1/chat/completions",
+        json=_chat_completion_payload("gpt-5.5", reasoning={"effort": "minimal"}),
     )
 
     assert response.status_code == 400

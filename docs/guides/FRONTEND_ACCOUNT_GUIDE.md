@@ -323,7 +323,7 @@ Minimum JSON body:
 {
   "userId": "<hashedUserId>",
   "chatId": "<chatId>",
-  "modelId": "gpt-5.4",
+  "modelId": "gpt-5.5",
   "message": {
     "id": "<messageId>",
     "content": "Hello",

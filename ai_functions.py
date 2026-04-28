@@ -10,7 +10,7 @@ import tiktoken
 from openai.types.chat import ChatCompletionMessageParam
 from presidio_analyzer import AnalyzerEngine
 
-from models import XAI_API_KEY, ModelId, ReasoningConfig, models
+from models import GPT_REASONING_MODEL_IDS, XAI_API_KEY, ModelId, ReasoningConfig, models
 from secure_openai_client import SecureHTTPXClient, create_secure_openai_client, resolve_proxy_url_from_env
 from secure_anthropic_client import create_secure_anthropic_client
 from utils import (
@@ -32,7 +32,7 @@ from utils import (
 )
 
 TITLE_MODEL_ID: ModelId = "grok-4-1-fast-reasoning"  # Restricted set
-SUMMARY_MODEL_ID: ModelId = "gpt-5.4"  # Restricted set
+SUMMARY_MODEL_ID: ModelId = "gpt-5.5"  # Restricted set
 
 _analyzer: Optional[AnalyzerEngine] = None
 
@@ -589,7 +589,7 @@ def _build_openai_responses_request_kwargs(
             request_kwargs["tools"] = tools
     except Exception:
         pass
-    if model_id == "gpt-5.4" and reasoning:
+    if model_id in GPT_REASONING_MODEL_IDS and reasoning:
         request_kwargs["reasoning"] = reasoning
 
     if include_attachments:
@@ -1334,7 +1334,7 @@ def stream_ai_response(
             except _OPENAI_STREAM_RETRYABLE_ERRORS as e:
                 had_delta = bool(ttft_logged or delta_events > 0 or output_chars > 0 or buffer)
                 should_retry = (
-                    model_id == "gpt-5.4"
+                    model_id in GPT_REASONING_MODEL_IDS
                     and stream_attempt < _OPENAI_STREAM_MAX_ATTEMPTS
                     and not had_delta
                 )
@@ -1360,7 +1360,7 @@ def stream_ai_response(
                     fallback_used = False
                     continue
                 should_attempt_create_fallback = (
-                    model_id == "gpt-5.4"
+                    model_id in GPT_REASONING_MODEL_IDS
                     and stream_attempt >= _OPENAI_STREAM_MAX_ATTEMPTS
                     and not had_delta
                 )
@@ -2272,7 +2272,7 @@ def get_ai_response(
                 create_kwargs["tools"] = tools
         except Exception:
             pass
-        if model_id == "gpt-5.4" and reasoning:
+        if model_id in GPT_REASONING_MODEL_IDS and reasoning:
             create_kwargs["reasoning"] = reasoning
 
         create_started_at = time.time()
