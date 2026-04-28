@@ -10,6 +10,7 @@ CLAUDE_API_KEY = os.environ.get("CLAUDE_API_KEY")
 GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY")
 
 ModelId = Literal[
+    "gpt-5.5",
     "gpt-5.4",
     "grok-4-1-fast-reasoning",
     # Anthropic identifiers
@@ -42,6 +43,17 @@ class Model(TypedDict):
 # Should always be kept in-sync with `models.ts` in `pryv-chat-ui`,
 # except for server-side variables.
 models: dict[ModelId, Model] = {
+    "gpt-5.5": {
+        "id": "gpt-5.5",
+        "name": "GPT 5.5",
+        "description": "OpenAI's GPT 5.5 flagship model",
+        "provider": "openai",
+        "base_url": None,
+        "api_key": OPENAI_API_KEY,
+        "input_price": 5.0,
+        "output_price": 30.0,
+        "supports_web_search": True,
+    },
     "gpt-5.4": {
         "id": "gpt-5.4",
         "name": "GPT 5.4",
@@ -105,9 +117,11 @@ models: dict[ModelId, Model] = {
     },
 }
 
+GPT_5_5_MODEL_ID = "gpt-5.5"
 GPT_5_4_MODEL_ID = "gpt-5.4"
 LEGACY_GPT_5_4_PRO_MODEL_ID = "gpt-5.4-pro"
 GPT_5_4_REASONING_EFFORTS = {"none", "low", "medium", "high", "xhigh"}
+GPT_REASONING_MODEL_IDS = {GPT_5_5_MODEL_ID, GPT_5_4_MODEL_ID}
 
 
 def normalize_model_id(model_id: str) -> str:
@@ -127,7 +141,7 @@ def normalize_reasoning_for_request(
     normalized_model_id = normalize_model_id(model_id)
     if model_id == LEGACY_GPT_5_4_PRO_MODEL_ID:
         return {"effort": "high"}, False
-    if normalized_model_id != GPT_5_4_MODEL_ID:
+    if normalized_model_id not in GPT_REASONING_MODEL_IDS:
         return None, False
     if reasoning is None:
         return None, False

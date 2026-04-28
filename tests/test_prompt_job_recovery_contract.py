@@ -159,6 +159,142 @@ def test_prompt_respond_async_header_returns_202_and_persists_user_message(clien
     assert saved_chat_snapshots[0]["chat"]["messages"][0]["content"] == "hello from test"
 
 
+def test_completed_async_job_exposes_assistant_message_when_chat_persistence_pending(
+    client, monkeypatch
+):
+    saved_jobs_by_id = {}
+    saved_jobs_by_request_id = {}
+    user_id = "user-async-recovery-1234567890"
+    chat_id = "chat-async-recovery-1234567890"
+    request_id = "req-async-recovery-pending"
+    user_record = {
+        "tier": "basic",
+        "period_begin_time": app_module.now(),
+        "usd_spent_in_period": 0.0,
+    }
+    logged_events = []
+
+    monkeypatch.setattr(
+        app_module,
+        "_require_user_auth",
+        lambda expected_user_id, expected_action=None, parsed_body=None: (expected_user_id, None),
+    )
+    monkeypatch.setattr(app_module, "get_user", lambda user_id: (user_record, "user-file"))
+    monkeypatch.setattr(
+        app_module,
+        "get_chat",
+        lambda user_id, chat_id: ({"messages": [], "pii_parameters": {}}, "chat-file"),
+    )
+    monkeypatch.setattr(app_module, "save_chat", lambda *args, **kwargs: "chat-file")
+    monkeypatch.setattr(
+        app_module,
+        "check_user_has_active_subscription",
+        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+    )
+    monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
+
+    def _save_prompt_job(job, *, job_id, user_id, chat_id, request_id=None, old_file_id=None):
+        snapshot = json.loads(json.dumps(job))
+        saved_jobs_by_id[job_id] = snapshot
+        if isinstance(request_id, str) and request_id:
+            saved_jobs_by_request_id[request_id] = snapshot
+        return "job-file"
+
+    monkeypatch.setattr(app_module, "save_prompt_job", _save_prompt_job)
+    monkeypatch.setattr(
+        app_module,
+        "get_prompt_job",
+        lambda job_id: (saved_jobs_by_id.get(job_id), "job-file"),
+    )
+    monkeypatch.setattr(
+        app_module,
+        "get_prompt_job_by_request_id",
+        lambda request_id: (saved_jobs_by_request_id.get(request_id), "job-file"),
+    )
+    monkeypatch.setattr(app_module, "_ensure_prompt_executors", lambda: None)
+    monkeypatch.setattr(app_module, "PROMPT_FETCH_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "PROMPT_JOB_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "PROMPT_POST_EXECUTOR", _NoopExecutor())
+    monkeypatch.setattr(app_module, "_PROMPT_JOBS", {})
+    monkeypatch.setattr(app_module, "_PROMPT_JOBS_BY_REQUEST_ID", {})
+    monkeypatch.setattr(app_module, "stream_ai_response", lambda *args, **kwargs: iter([["Recovered async"]]))
+    monkeypatch.setattr(app_module.time, "sleep", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        app_module,
+        "runtime_log",
+        lambda event, payload, level="INFO": logged_events.append(
+            {"event": event, "payload": payload, "level": level}
+        ),
+    )
+
+    model_id = next(iter(app_module.models.keys()))
+    response = client.post(
+        "/prompt",
+        json={
+            "userId": user_id,
+            "chatId": chat_id,
+            "modelId": model_id,
+            "message": {
+                "id": "msg-async-recovery-1234567890",
+                "content": "hello from async recovery test",
+                "role": "user",
+                "createdAt": app_module.now(),
+            },
+        },
+        headers={
+            "Prefer": "respond-async",
+            "X-Request-Id": request_id,
+        },
+    )
+
+    assert response.status_code == 202
+    accepted = response.get_json()
+    job_id = accepted["jobId"]
+    assistant_message_id = accepted["assistantMessageId"]
+    assert saved_jobs_by_id[job_id]["assistantMessage"]["id"] == assistant_message_id
+    assert saved_jobs_by_id[job_id]["assistantMessage"]["content"] == "Recovered async"
+
+    # Simulate a follow-up /jobs request landing on a different worker: durable
+    # job state must still be recoverable even when per-process memory is empty.
+    app_module._PROMPT_JOBS.clear()
+    app_module._PROMPT_JOBS_BY_REQUEST_ID.clear()
+
+    by_request = client.get(
+        "/jobs",
+        query_string={
+            "requestId": request_id,
+            "userId": user_id,
+        },
+    )
+    assert by_request.status_code == 200
+    job_payload = by_request.get_json()
+    assert job_payload["status"] == "completed"
+    assert job_payload["persistence"]["chatMessage"] == "pending"
+    assert job_payload["assistantMessage"]["id"] == assistant_message_id
+    assert job_payload["assistantMessage"]["content"] == "Recovered async"
+
+    stream_response = client.get(
+        f"/prompt/jobs/{job_id}/stream",
+        query_string={"userId": user_id},
+    )
+    assert stream_response.status_code == 200
+    frames = [
+        json.loads(line)
+        for line in stream_response.get_data(as_text=True).splitlines()
+        if line.strip()
+    ]
+    complete_frame = next(frame for frame in frames if frame.get("complete") is True)
+    assert complete_frame["assistantMessageId"] == assistant_message_id
+    assert complete_frame["assistantMessage"]["content"] == "Recovered async"
+
+    assert any(
+        item["event"] == "prompt.job.chat_persist.failed"
+        and item["payload"]["request_id"] == request_id
+        and item["payload"]["job_id"] == job_id
+        for item in logged_events
+    )
+
+
 def test_prompt_stream_failure_returns_structured_job_error_without_chat_fallback(
     client, monkeypatch
 ):

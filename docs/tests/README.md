@@ -38,6 +38,7 @@ This directory is no longer just the PII test area. It now covers auth, streamin
 
 The tests reflect the current catalog in `models.py`:
 
+- `gpt-5.5`
 - `gpt-5.4`
 - `grok-4-1-fast-reasoning`
 - `claude-sonnet-4-6`

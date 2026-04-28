@@ -9,5 +9,15 @@
         X-Frame-Options "DENY"
         Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'"
     }
-    reverse_proxy 0.0.0.0:{$AUTODNS_REVERSE_PROXY_PORT}
+    @prompt_stream path /prompt /prompt/jobs/*/stream
+    handle @prompt_stream {
+        reverse_proxy 0.0.0.0:{$AUTODNS_REVERSE_PROXY_PORT} {
+            flush_interval -1
+            read_timeout 10m
+            write_timeout 10m
+        }
+    }
+    handle {
+        reverse_proxy 0.0.0.0:{$AUTODNS_REVERSE_PROXY_PORT}
+    }
 }

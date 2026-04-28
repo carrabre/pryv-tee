@@ -77,7 +77,7 @@ def test_stream_ai_response_logs_openai_provider_status_and_body(monkeypatch):
         list(
             ai_functions.stream_ai_response(
                 "hello",
-                "gpt-5.4",
+                "gpt-5.5",
                 None,
                 None,
                 None,
@@ -92,7 +92,7 @@ def test_stream_ai_response_logs_openai_provider_status_and_body(monkeypatch):
     )
     assert provider_event["level"] == "ERROR"
     assert provider_event["payload"]["request_id"] == "req-openai-provider-error"
-    assert provider_event["payload"]["model_id"] == "gpt-5.4"
+    assert provider_event["payload"]["model_id"] == "gpt-5.5"
     assert provider_event["payload"]["reasoning_effort"] == "xhigh"
     assert provider_event["payload"]["upstream_status"] == 400
     assert provider_event["payload"]["upstream_request_id"] == "openai_req_123"
@@ -173,7 +173,7 @@ def test_stream_ai_response_logs_openai_stream_lifecycle(monkeypatch):
     chunks = list(
         ai_functions.stream_ai_response(
             "hello",
-            "gpt-5.4",
+            "gpt-5.5",
             None,
             None,
             None,
@@ -380,7 +380,7 @@ def test_stream_ai_response_errors_when_create_fallback_fails(monkeypatch):
         list(
             ai_functions.stream_ai_response(
                 "hello",
-                "gpt-5.4",
+                "gpt-5.5",
                 None,
                 None,
                 None,

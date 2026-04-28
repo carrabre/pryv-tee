@@ -17,7 +17,7 @@ from eth_account.messages import encode_defunct
 
 
 DEFAULT_BASE_URL = "http://127.0.0.1:5001"
-DEFAULT_MODEL_ID = "gpt-5.4"
+DEFAULT_MODEL_ID = "gpt-5.5"
 DEFAULT_RUNS = 5
 DEFAULT_TIMEOUT_SECONDS = 90
 DEFAULT_SEED = "pryv-tee-preview-benchmark"

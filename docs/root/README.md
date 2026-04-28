@@ -39,6 +39,7 @@ This README reflects those caveats instead of describing aspirational behavior.
 
 `models.py` is the source of truth. The current server catalog is:
 
+- `gpt-5.5`
 - `gpt-5.4`
 - `grok-4-1-fast-reasoning`
 - `claude-sonnet-4-6`

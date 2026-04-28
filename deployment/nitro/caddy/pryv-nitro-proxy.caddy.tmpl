@@ -16,7 +16,20 @@ __DOMAIN_NAME__ {
     respond @internal 404
 
     handle /mpp/* {
-        reverse_proxy 127.0.0.1:__MPP_GATEWAY_PORT__
+        reverse_proxy 127.0.0.1:__MPP_GATEWAY_PORT__ {
+            flush_interval -1
+            read_timeout 10m
+            write_timeout 10m
+        }
+    }
+
+    @prompt_stream path /prompt /prompt/jobs/*/stream
+    handle @prompt_stream {
+        reverse_proxy 127.0.0.1:__PARENT_PROXY_PORT__ {
+            flush_interval -1
+            read_timeout 10m
+            write_timeout 10m
+        }
     }
 
     handle {

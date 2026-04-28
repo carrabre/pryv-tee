@@ -25,6 +25,11 @@ import resource
 import traceback
 from urllib.parse import quote_plus, urlparse
 
+try:
+    from nacl import bindings as nacl_bindings
+except Exception:  # pragma: no cover - production deps include PyNaCl
+    nacl_bindings = None
+
 from flask import (
     Flask,
     Response,
@@ -434,6 +439,11 @@ _PROMPT_JOB_QUEUE_MAXSIZE = int(os.environ.get("PROMPT_JOB_QUEUE_MAXSIZE", "1024
 PROMPT_JOB_CANCEL_POLL_MS = int(os.environ.get("PROMPT_JOB_CANCEL_POLL_MS", "2000"))
 DEFAULT_PROMPT_JOB_MAX_RUNTIME_MS = 7 * 60 * 1000
 DEFAULT_PROMPT_JOB_PERSIST_SLACK_MS = 15000
+PROMPT_RESULT_ENCRYPTION_VERSION = 1
+PROMPT_RESULT_ENCRYPTION_ALGORITHM = "xchacha20poly1305"
+PROMPT_RESULT_AAD_PREFIX = "pryv/prompt-result/v1"
+XCHACHA20POLY1305_KEY_BYTES = 32
+XCHACHA20POLY1305_NONCE_BYTES = 24
 
 
 def _prompt_job_queue_put_nowait(q: "queue.Queue[bytes] | None", line: str | bytes) -> None:
@@ -557,6 +567,60 @@ def _build_prompt_job_record(
     }
 
 
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def _b64url_decode(value: object) -> bytes:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("missing base64url value")
+    raw = value.strip()
+    raw += "=" * ((4 - (len(raw) % 4)) % 4)
+    return base64.urlsafe_b64decode(raw.encode("ascii"))
+
+
+def _normalize_prompt_result_encryption(value: object) -> bytes | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("resultEncryption must be an object")
+    if value.get("version") != PROMPT_RESULT_ENCRYPTION_VERSION:
+        raise ValueError("unsupported resultEncryption.version")
+    if value.get("algorithm") != PROMPT_RESULT_ENCRYPTION_ALGORITHM:
+        raise ValueError("unsupported resultEncryption.algorithm")
+    key = _b64url_decode(value.get("key"))
+    if len(key) != XCHACHA20POLY1305_KEY_BYTES:
+        raise ValueError("invalid resultEncryption.key length")
+    return key
+
+
+def _encrypt_prompt_result_payload(
+    payload: dict,
+    *,
+    key: bytes,
+    request_id: str,
+    job_id: str,
+) -> dict:
+    if nacl_bindings is None:
+        raise RuntimeError("PyNaCl is required for encrypted prompt results")
+    nonce = secrets.token_bytes(XCHACHA20POLY1305_NONCE_BYTES)
+    aad = f"{PROMPT_RESULT_AAD_PREFIX}|requestId={request_id}|jobId={job_id}".encode("utf-8")
+    plaintext = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ciphertext = nacl_bindings.crypto_aead_xchacha20poly1305_ietf_encrypt(
+        plaintext,
+        aad,
+        nonce,
+        key,
+    )
+    return {
+        "version": PROMPT_RESULT_ENCRYPTION_VERSION,
+        "algorithm": PROMPT_RESULT_ENCRYPTION_ALGORITHM,
+        "nonce": _b64url_encode(nonce),
+        "ciphertext": _b64url_encode(ciphertext),
+        "aad": _b64url_encode(aad),
+    }
+
+
 def _persist_prompt_job_registration(
     job_record: dict,
     *,
@@ -605,6 +669,10 @@ def _persist_prompt_job_registration(
             rec["last_token_at"] = job_record.get("lastTokenAt")
         if isinstance(job_record.get("outputPreview"), str):
             rec["output_preview"] = job_record.get("outputPreview")
+        if "encryptedChatV2" in job_record:
+            rec["encrypted_chat_v2"] = bool(job_record.get("encryptedChatV2"))
+        if isinstance(job_record.get("encryptedResult"), dict):
+            rec["encrypted_result"] = job_record.get("encryptedResult")
         rec["streaming"] = streaming
         rec["stream_disconnected"] = bool(rec.get("stream_disconnected"))
         rec["job_file_id"] = job_file_id or rec.get("job_file_id")
@@ -613,6 +681,66 @@ def _persist_prompt_job_registration(
             _PROMPT_JOBS_BY_REQUEST_ID[request_id] = job_id
 
     return job_file_id
+
+
+def _lookup_existing_prompt_job(
+    *,
+    request_id: str,
+    user_id: str,
+    chat_id: str,
+) -> tuple[dict | None, dict | None]:
+    if not isinstance(request_id, str) or not request_id:
+        return None, None
+
+    mem = None
+    try:
+        with _PROMPT_JOBS_LOCK:
+            existing_job_id = _PROMPT_JOBS_BY_REQUEST_ID.get(request_id)
+            if isinstance(existing_job_id, str) and existing_job_id:
+                mem = _PROMPT_JOBS.get(existing_job_id)
+    except Exception:
+        mem = None
+
+    job = None
+    try:
+        job, _ = get_prompt_job_by_request_id(request_id)
+    except Exception:
+        job = None
+
+    if not isinstance(job, dict) and not isinstance(mem, dict):
+        return None, None
+
+    existing_user_id = (job or {}).get("userId") or (mem or {}).get("user_id")
+    existing_chat_id = (job or {}).get("chatId") or (mem or {}).get("chat_id")
+    if existing_user_id != user_id or existing_chat_id != chat_id:
+        return None, None
+
+    return job if isinstance(job, dict) else None, mem if isinstance(mem, dict) else None
+
+
+def _build_prompt_job_acceptance_payload(
+    *,
+    request_id: str,
+    job_id: str,
+    chat_id: str,
+    assistant_message_id: str | None,
+    pii_parameters: dict | None = None,
+    encrypted_chat_v2: bool = False,
+    duplicate: bool = False,
+) -> dict:
+    payload = {
+        "accepted": True,
+        "status": "accepted",
+        "requestId": request_id,
+        "jobId": job_id,
+        "chatId": chat_id,
+        "assistantMessageId": assistant_message_id,
+        "piiParameters": pii_parameters if isinstance(pii_parameters, dict) else {},
+        "encryptedChatV2": bool(encrypted_chat_v2),
+    }
+    if duplicate:
+        payload["duplicate"] = True
+    return payload
 
 
 def _prompt_stream_poll_timeout_s(
@@ -1606,6 +1734,20 @@ def _persist_assistant_turn_sync_best_effort(
                 )
             except Exception:
                 pass
+            try:
+                _mpp_runtime_log(
+                    "prompt.job.chat_persist.ok",
+                    {
+                        "job_id": job_id,
+                        "request_id": request_id,
+                        "uid_ref": compact_id(user_id),
+                        "chat_ref": compact_id(chat_id),
+                        "message_ref": compact_id(msg_id),
+                        "attempt": attempt,
+                    },
+                )
+            except Exception:
+                pass
             return (True, None)
         except Exception as e:
             last_err = str(e)
@@ -1613,6 +1755,22 @@ def _persist_assistant_turn_sync_best_effort(
                 dbg(
                     "sync_chat_persist_failed",
                     {"request_id": request_id, "job_id": job_id, "user_id": user_id[:16], "chat_id": chat_id[:16], "assistantMessageId": msg_id, "attempt": attempt, "error": last_err},
+                )
+            except Exception:
+                pass
+            try:
+                _mpp_runtime_log(
+                    "prompt.job.chat_persist.failed",
+                    {
+                        "job_id": job_id,
+                        "request_id": request_id,
+                        "uid_ref": compact_id(user_id),
+                        "chat_ref": compact_id(chat_id),
+                        "message_ref": compact_id(msg_id),
+                        "attempt": attempt,
+                        "error": last_err,
+                    },
+                    level="WARN",
                 )
             except Exception:
                 pass
@@ -1716,6 +1874,15 @@ def _normalize_user_id(user_id: str | None) -> str | None:
 def _coerce_encrypted_chat_v2_flag(value: object) -> bool | None:
     if isinstance(value, bool):
         return value
+    return None
+
+
+def _get_json_alias(record: dict | None, *keys: str) -> object:
+    if not isinstance(record, dict):
+        return None
+    for key in keys:
+        if key in record:
+            return record.get(key)
     return None
 
 
@@ -3570,11 +3737,14 @@ def create_app():
         summary_model_id = model_id
         if provider == "xai":
             # Grok currently rejects image inputs. Summarize video frames with a vision-capable model.
-            preferred = os.environ.get("VIDEO_SUMMARY_MODEL_ID", "gpt-5.4")
+            preferred = os.environ.get("VIDEO_SUMMARY_MODEL_ID", "gpt-5.5")
             if preferred in models:
                 summary_model_id = preferred
             else:
-                summary_model_id = "gpt-5.4" if "gpt-5.4" in models else model_id
+                if "gpt-5.5" in models:
+                    summary_model_id = "gpt-5.5"
+                elif "gpt-5.4" in models:
+                    summary_model_id = "gpt-5.4"
         summary_provider = (models.get(summary_model_id) or {}).get("provider")
 
         if summary_provider == "xai":
@@ -3947,9 +4117,13 @@ def create_app():
             },
         )
 
-        encrypted_chat_v2_requested = _coerce_encrypted_chat_v2_flag(json_data.get("encrypted_chat_v2"))
+        encrypted_chat_v2_requested = _coerce_encrypted_chat_v2_flag(
+            _get_json_alias(json_data, "encrypted_chat_v2", "encrypted_chat_v_2", "encryptedChatV2")
+        )
         try:
-            supplied_chat_pii_parameters = _normalize_chat_pii_parameters(json_data.get("chat_pii_parameters"))
+            supplied_chat_pii_parameters = _normalize_chat_pii_parameters(
+                _get_json_alias(json_data, "chat_pii_parameters", "chatPiiParameters")
+            )
         except ValueError as exc:
             return _err(str(exc), "INVALID_CHAT_PII_PARAMETERS", 400)
         encrypted_chat_v2 = bool(encrypted_chat_v2_requested) or is_user_encrypted_chat_v2_enabled(user_id)
@@ -4558,16 +4732,20 @@ def create_app():
             urls = None
 
         # Testing variables
-        no_save = json_data.get("no_save")
+        no_save = _get_json_alias(json_data, "no_save", "noSave")
         no_pii_redaction = json_data.get("no_pii_redaction")
         #
         if not isinstance(no_save, bool):
             no_save = False
         if not isinstance(no_pii_redaction, bool):
             no_pii_redaction = False
-        encrypted_chat_v2_requested = _coerce_encrypted_chat_v2_flag(json_data.get("encrypted_chat_v2"))
+        encrypted_chat_v2_requested = _coerce_encrypted_chat_v2_flag(
+            _get_json_alias(json_data, "encrypted_chat_v2", "encrypted_chat_v_2", "encryptedChatV2")
+        )
         try:
-            supplied_chat_pii_parameters = _normalize_chat_pii_parameters(json_data.get("chat_pii_parameters"))
+            supplied_chat_pii_parameters = _normalize_chat_pii_parameters(
+                _get_json_alias(json_data, "chat_pii_parameters", "chatPiiParameters")
+            )
         except ValueError as exc:
             return log_and_return_error(
                 str(exc),
@@ -4586,6 +4764,46 @@ def create_app():
         job_id = generate_uuid()
         job_record: dict | None = None
         job_file_id: str | None = None
+
+        existing_job, existing_mem = _lookup_existing_prompt_job(
+            request_id=request_id,
+            user_id=user_id,
+            chat_id=chat_id,
+        )
+        if existing_job is not None or existing_mem is not None:
+            existing_job_id = (
+                (existing_job or {}).get("jobId")
+                or (existing_job or {}).get("job_id")
+                or (existing_mem or {}).get("job_id")
+            )
+            if isinstance(existing_job_id, str) and existing_job_id:
+                existing_pii_parameters = (existing_mem or {}).get("pii_parameters")
+                existing_encrypted_chat_v2 = bool(
+                    (existing_job or {}).get("encryptedChatV2")
+                    or (existing_mem or {}).get("encrypted_chat_v2")
+                )
+                existing_payload = _build_prompt_job_acceptance_payload(
+                    request_id=request_id,
+                    job_id=existing_job_id,
+                    chat_id=chat_id,
+                    assistant_message_id=(existing_job or {}).get("assistantMessageId")
+                    or (existing_mem or {}).get("assistant_message_id"),
+                    pii_parameters=existing_pii_parameters,
+                    encrypted_chat_v2=existing_encrypted_chat_v2,
+                    duplicate=True,
+                )
+                encrypted_result = (existing_job or {}).get("encryptedResult") or (
+                    existing_mem or {}
+                ).get("encrypted_result")
+                if isinstance(encrypted_result, dict):
+                    existing_payload["encryptedResult"] = encrypted_result
+                resp = Response(
+                    json.dumps(existing_payload),
+                    status=202,
+                    mimetype="application/json",
+                )
+                resp.headers["Cache-Control"] = "no-store"
+                return resp
 
         if video_upload is not None:
             provider = models.get(model_id, {}).get("provider")
@@ -4772,6 +4990,29 @@ def create_app():
                 status=409,
             )
 
+        try:
+            result_encryption_key = _normalize_prompt_result_encryption(
+                _get_json_alias(json_data, "result_encryption", "resultEncryption")
+            )
+        except ValueError as exc:
+            return log_and_return_error(
+                str(exc),
+                code="INVALID_RESULT_ENCRYPTION",
+                status=400,
+            )
+        if result_encryption_key is not None and not encrypted_chat_v2_enabled:
+            return log_and_return_error(
+                "resultEncryption is only supported for encrypted chat v2.",
+                code="RESULT_ENCRYPTION_REQUIRES_ENCRYPTED_CHAT_V2",
+                status=400,
+            )
+        if wants_async and encrypted_chat_v2_enabled and result_encryption_key is None:
+            return log_and_return_error(
+                "resultEncryption is required for encrypted async prompts.",
+                code="RESULT_ENCRYPTION_REQUIRED_FOR_ASYNC",
+                status=400,
+            )
+
         if encrypted_chat_v2_enabled:
             chat = {"messages": [], "pii_parameters": supplied_chat_pii_parameters or {}}
             old_chat_file_id = None
@@ -4807,13 +5048,22 @@ def create_app():
         # Save user message
         if not no_save:
             t_save_user_msg0 = time.time()
-            chat["messages"].append(_clone_message_for_storage(user_message))
-            old_chat_file_id = save_chat(
-                chat,
-                user_id,
-                chat_id,
-                old_chat_file_id,
+            messages = chat.get("messages")
+            if not isinstance(messages, list):
+                messages = []
+                chat["messages"] = messages
+            already_has_user_message = any(
+                isinstance(message, dict) and message.get("id") == user_message_id
+                for message in messages
             )
+            if not already_has_user_message:
+                messages.append(_clone_message_for_storage(user_message))
+                old_chat_file_id = save_chat(
+                    chat,
+                    user_id,
+                    chat_id,
+                    old_chat_file_id,
+                )
             dbg("/prompt phase", "save_user_msg_ms", int((time.time() - t_save_user_msg0) * 1000))
 
         used_pii_draft = False
@@ -4954,6 +5204,8 @@ def create_app():
             job_record["updatedAt"] = now()
             job_record["finishedAt"] = None
             job_record["error"] = None
+        job_record["encryptedChatV2"] = bool(encrypted_chat_v2_enabled)
+        job_record["hasEncryptedResult"] = bool(result_encryption_key is not None)
         job_file_id = _persist_prompt_job_registration(
             job_record,
             job_id=job_id,
@@ -5186,11 +5438,12 @@ def create_app():
                                 output_bytes_so_far += len(chunk_text.encode("utf-8"))
                             except Exception:
                                 pass
-                            output_text_so_far = (
-                                f"{output_text_so_far} {chunk_text}".strip()
-                                if output_text_so_far
-                                else chunk_text
-                            )
+                            if not encrypted_chat_v2_enabled:
+                                output_text_so_far = (
+                                    f"{output_text_so_far} {chunk_text}".strip()
+                                    if output_text_so_far
+                                    else chunk_text
+                                )
                         output_price_so_far += float(chunk_price)
                         output_chunk_count += 1
                         token_line = (
@@ -5202,7 +5455,8 @@ def create_app():
                         try:
                             with _PROMPT_JOBS_LOCK:
                                 rec = _PROMPT_JOBS.get(job_id) or {}
-                                rec["output_text"] = output_text_so_far
+                                if not encrypted_chat_v2_enabled:
+                                    rec["output_text"] = output_text_so_far
                                 rec["last_token_at"] = now()
                                 _PROMPT_JOBS[job_id] = rec
                         except Exception:
@@ -5261,7 +5515,8 @@ def create_app():
                         rec["cancel_requested"] = True
                         rec["cancel_requested_at"] = rec.get("cancel_requested_at") or now()
                         rec["finished_at"] = now()
-                        rec["output_text"] = output_text_so_far
+                        if not encrypted_chat_v2_enabled:
+                            rec["output_text"] = output_text_so_far
                         _PROMPT_JOBS[job_id] = rec
                 except Exception:
                     pass
@@ -5368,7 +5623,7 @@ def create_app():
                                 pass
                             # Best-effort async retries to eventually persist the message.
                             try:
-                                if async_chat_persist:
+                                if async_chat_persist and not app_ref.config.get("TESTING"):
                                     _ensure_prompt_executors()
                                     PROMPT_POST_EXECUTOR.submit(
                                         _run_with_app_context,
@@ -5396,7 +5651,8 @@ def create_app():
                         rec["status"] = "failed"
                         rec["error"] = error_payload
                         rec["finished_at"] = now()
-                        rec["output_text"] = output_text_so_far
+                        if not encrypted_chat_v2_enabled:
+                            rec["output_text"] = output_text_so_far
                         _PROMPT_JOBS[job_id] = rec
                 except Exception:
                     pass
@@ -5472,6 +5728,56 @@ def create_app():
                 "created_at": now(),
             }
 
+            encrypted_result = None
+            if encrypted_chat_v2_enabled and result_encryption_key is not None:
+                try:
+                    encrypted_result = _encrypt_prompt_result_payload(
+                        {
+                            "assistantMessage": assistant_message,
+                            "piiParameters": pii_parameters,
+                        },
+                        key=result_encryption_key,
+                        request_id=request_id,
+                        job_id=job_id,
+                    )
+                except Exception as e:
+                    stream_error = e
+                    encrypted_result = None
+
+            if stream_error is not None:
+                error_payload = _prompt_error_payload(stream_error)
+                try:
+                    _prompt_job_broadcast(job_id, json.dumps({"error": error_payload}) + "\n")
+                except Exception:
+                    pass
+                try:
+                    with _PROMPT_JOBS_LOCK:
+                        rec = _PROMPT_JOBS.get(job_id) or {}
+                        rec["status"] = "failed"
+                        rec["error"] = error_payload
+                        rec["finished_at"] = now()
+                        _PROMPT_JOBS[job_id] = rec
+                except Exception:
+                    pass
+                try:
+                    job_record["status"] = "failed"
+                    job_record["error"] = error_payload
+                    job_record["finishedAt"] = now()
+                    job_record["updatedAt"] = now()
+                    job_record["outputBytes"] = int(output_bytes_so_far)
+                    job_file_id = save_prompt_job(
+                        job_record,
+                        job_id=job_id,
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        request_id=request_id,
+                        old_file_id=job_file_id,
+                    )
+                except Exception:
+                    pass
+                done_evt.set()
+                return
+
             # Keep GET /chat consistent immediately and emit completion promptly.
             if not no_save:
                 # Make the message visible immediately while persistence happens.
@@ -5483,8 +5789,11 @@ def create_app():
             complete_payload = {
                 "complete": True,
                 "assistantMessageId": assistant_message_id,
-                "assistantMessage": assistant_message,
             }
+            if encrypted_result is not None:
+                complete_payload["encryptedResult"] = encrypted_result
+            else:
+                complete_payload["assistantMessage"] = assistant_message
             if limit_reached_midstream:
                 complete_payload["limitReached"] = True
             # Attach Gemini metadata on final line when present.
@@ -5494,6 +5803,20 @@ def create_app():
                     gm = get_gemini_metadata(request_id)
                     if gm:
                         complete_payload["geminiMetadata"] = gm
+            except Exception:
+                pass
+
+            try:
+                with _PROMPT_JOBS_LOCK:
+                    rec = _PROMPT_JOBS.get(job_id) or {}
+                    rec["status"] = "completed"
+                    rec["finished_at"] = now()
+                    if encrypted_result is not None:
+                        rec["encrypted_result"] = encrypted_result
+                    elif not encrypted_chat_v2_enabled:
+                        rec["assistant_message"] = _clone_message_for_storage(assistant_message)
+                        rec["output_text"] = assistant_message.get("content") or output_text_so_far
+                    _PROMPT_JOBS[job_id] = rec
             except Exception:
                 pass
 
@@ -5519,7 +5842,7 @@ def create_app():
                         pass
                     # Best-effort async retries to eventually persist the message.
                     try:
-                        if async_chat_persist:
+                        if async_chat_persist and not app_ref.config.get("TESTING"):
                             _ensure_prompt_executors()
                             PROMPT_POST_EXECUTOR.submit(
                                 _run_with_app_context,
@@ -5556,22 +5879,17 @@ def create_app():
             except Exception:
                 pass
 
-                try:
-                    with _PROMPT_JOBS_LOCK:
-                        rec = _PROMPT_JOBS.get(job_id) or {}
-                        rec["status"] = "completed"
-                        rec["finished_at"] = now()
-                        rec["output_text"] = assistant_message.get("content") or output_text_so_far
-                        _PROMPT_JOBS[job_id] = rec
-                except Exception:
-                    pass
-
             # Durable job record update (best-effort)
             try:
                 job_record["status"] = "completed"
                 job_record["finishedAt"] = now()
                 job_record["updatedAt"] = now()
                 job_record["outputBytes"] = int(output_bytes_so_far)
+                if encrypted_result is not None:
+                    job_record["encryptedResult"] = encrypted_result
+                elif not encrypted_chat_v2_enabled:
+                    job_record["assistantMessage"] = _clone_message_for_storage(assistant_message)
+                    job_record["outputText"] = assistant_message.get("content") or output_text_so_far
                 if store_output_preview:
                     preview2 = assistant_message.get("content")
                     if isinstance(preview2, str):
@@ -5632,16 +5950,14 @@ def create_app():
         if wants_async:
             resp = Response(
                 json.dumps(
-                    {
-                        "accepted": True,
-                        "status": "accepted",
-                        "requestId": request_id,
-                        "jobId": job_id,
-                        "chatId": chat_id,
-                        "assistantMessageId": assistant_message_id,
-                        "piiParameters": pii_parameters,
-                        "encryptedChatV2": bool(encrypted_chat_v2_enabled),
-                    }
+                    _build_prompt_job_acceptance_payload(
+                        request_id=request_id,
+                        job_id=job_id,
+                        chat_id=chat_id,
+                        assistant_message_id=assistant_message_id,
+                        pii_parameters=pii_parameters,
+                        encrypted_chat_v2=bool(encrypted_chat_v2_enabled),
+                    )
                 ),
                 status=202,
                 mimetype="application/json",
@@ -5995,6 +6311,11 @@ def create_app():
             status = (job or {}).get("status") or (mem or {}).get("status") or "unknown"
             created_at = (job or {}).get("createdAt") or (mem or {}).get("created_at")
             updated_at = (job or {}).get("updatedAt") or (mem or {}).get("finished_at") or (mem or {}).get("started_at") or (mem or {}).get("created_at")
+            encrypted_chat_v2_job = bool(
+                (job or {}).get("encryptedChatV2")
+                or (mem or {}).get("encrypted_chat_v2")
+            )
+            encrypted_result = (job or {}).get("encryptedResult") or (mem or {}).get("encrypted_result")
 
             # Persistence: jobRecord
             job_record_persistence = "pending"
@@ -6008,7 +6329,9 @@ def create_app():
             # Persistence: chatMessage (check actual chat store powering GET /chat).
             chat_message_persistence = "pending"
             chat_check_err = None
-            if isinstance(user_id, str) and isinstance(chat_id, str) and isinstance(assistant_message_id, str):
+            if encrypted_chat_v2_job:
+                chat_message_persistence = "skipped"
+            elif isinstance(user_id, str) and isinstance(chat_id, str) and isinstance(assistant_message_id, str):
                 try:
                     (chat, _) = get_chat(user_id, chat_id)
                     found = False
@@ -6082,7 +6405,21 @@ def create_app():
                     "bytes": int(output_bytes),
                     "preview": preview,
                 },
+                "encryptedChatV2": encrypted_chat_v2_job,
             }
+            if isinstance(encrypted_result, dict):
+                resp["encryptedResult"] = encrypted_result
+            if status == "completed" and chat_message_persistence != "stored":
+                assistant_message = _get_prompt_job_recovery_assistant_message(
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    assistant_message_id=assistant_message_id,
+                    job=job,
+                    mem=mem,
+                    encrypted_chat_v2_job=encrypted_chat_v2_job,
+                )
+                if isinstance(assistant_message, dict):
+                    resp["assistantMessage"] = assistant_message
             if chat_check_err:
                 resp["persistence"]["chatCheckError"] = chat_check_err
             _mpp_runtime_log(
@@ -6278,8 +6615,16 @@ def create_app():
         return job, mem, None
 
     def _get_prompt_job_output_text(job: dict | None, mem: dict | None) -> str:
+        if bool((job or {}).get("encryptedChatV2") or (mem or {}).get("encrypted_chat_v2")):
+            return ""
+        mem_assistant_message = (mem or {}).get("assistant_message")
+        job_assistant_message = (job or {}).get("assistantMessage") or (job or {}).get("assistant_message")
         candidates = [
+            (mem_assistant_message or {}).get("content") if isinstance(mem_assistant_message, dict) else None,
+            (job_assistant_message or {}).get("content") if isinstance(job_assistant_message, dict) else None,
             (mem or {}).get("output_text"),
+            (job or {}).get("outputText"),
+            (job or {}).get("output_text"),
             (job or {}).get("outputPreview"),
             (mem or {}).get("output_preview"),
         ]
@@ -6287,6 +6632,93 @@ def create_app():
             if isinstance(candidate, str) and candidate.strip():
                 return candidate
         return ""
+
+    def _normalize_prompt_job_assistant_message(
+        value: object,
+        assistant_message_id: str | None,
+    ) -> dict | None:
+        if not isinstance(value, dict):
+            return None
+        content = value.get("content")
+        if not isinstance(content, str) or not content.strip():
+            return None
+        message_id = value.get("id")
+        if not isinstance(message_id, str) or not message_id:
+            message_id = assistant_message_id
+        if not isinstance(message_id, str) or not message_id:
+            return None
+
+        message = _clone_message_for_storage(value)
+        message["id"] = message_id
+        message["content"] = content
+        message["role"] = "assistant"
+        if not isinstance(message.get("created_at"), int):
+            message["created_at"] = now()
+        return message
+
+    def _get_prompt_job_recovery_assistant_message(
+        *,
+        user_id: str | None,
+        chat_id: str | None,
+        assistant_message_id: str | None,
+        job: dict | None,
+        mem: dict | None,
+        encrypted_chat_v2_job: bool,
+    ) -> dict | None:
+        if encrypted_chat_v2_job:
+            return None
+
+        if (
+            isinstance(user_id, str)
+            and user_id
+            and isinstance(chat_id, str)
+            and chat_id
+            and isinstance(assistant_message_id, str)
+            and assistant_message_id
+        ):
+            try:
+                chat, _ = get_chat(user_id, chat_id)
+                messages = chat.get("messages") if isinstance(chat, dict) else None
+                if isinstance(messages, list):
+                    for message in messages:
+                        if (
+                            isinstance(message, dict)
+                            and message.get("id") == assistant_message_id
+                            and message.get("role") == "assistant"
+                        ):
+                            normalized = _normalize_prompt_job_assistant_message(
+                                message,
+                                assistant_message_id,
+                            )
+                            if isinstance(normalized, dict):
+                                return normalized
+            except Exception:
+                pass
+
+        for candidate in (
+            (mem or {}).get("assistant_message"),
+            (mem or {}).get("assistantMessage"),
+            (job or {}).get("assistantMessage"),
+            (job or {}).get("assistant_message"),
+        ):
+            normalized = _normalize_prompt_job_assistant_message(candidate, assistant_message_id)
+            if isinstance(normalized, dict):
+                return normalized
+
+        output_text = _get_prompt_job_output_text(job, mem)
+        if (
+            isinstance(output_text, str)
+            and output_text.strip()
+            and isinstance(assistant_message_id, str)
+            and assistant_message_id
+        ):
+            return {
+                "id": assistant_message_id,
+                "content": output_text,
+                "role": "assistant",
+                "created_at": now(),
+            }
+        return None
 
     def _build_prompt_job_terminal_stream_payload(
         *,
@@ -6302,40 +6734,36 @@ def create_app():
         if status not in ("completed", "failed", "canceled"):
             return None
 
-        output_text = _get_prompt_job_output_text(job, mem)
         pii_parameters = (mem or {}).get("pii_parameters")
+        encrypted_chat_v2_job = bool(
+            (job or {}).get("encryptedChatV2")
+            or (mem or {}).get("encrypted_chat_v2")
+        )
+        encrypted_result = (job or {}).get("encryptedResult") or (mem or {}).get("encrypted_result")
 
         if status == "completed":
-            assistant_message = None
-            if (
-                isinstance(user_id, str)
-                and user_id
-                and isinstance(chat_id, str)
-                and chat_id
-                and isinstance(assistant_message_id, str)
-                and assistant_message_id
-            ):
-                try:
-                    chat, _ = get_chat(user_id, chat_id)
-                    messages = chat.get("messages") if isinstance(chat, dict) else None
-                    if isinstance(messages, list):
-                        assistant_message = next(
-                            (
-                                message
-                                for message in messages
-                                if isinstance(message, dict)
-                                and message.get("id") == assistant_message_id
-                                and message.get("role") == "assistant"
-                            ),
-                            None,
-                        )
-                except Exception:
-                    assistant_message = None
+            if encrypted_chat_v2_job and isinstance(encrypted_result, dict):
+                return {
+                    "complete": True,
+                    "requestId": request_id,
+                    "jobId": job_id,
+                    "assistantMessageId": assistant_message_id,
+                    "encryptedResult": encrypted_result,
+                    "piiParameters": pii_parameters if isinstance(pii_parameters, dict) else {},
+                }
 
+            assistant_message = _get_prompt_job_recovery_assistant_message(
+                user_id=user_id,
+                chat_id=chat_id,
+                assistant_message_id=assistant_message_id,
+                job=job,
+                mem=mem,
+                encrypted_chat_v2_job=encrypted_chat_v2_job,
+            )
             if not isinstance(assistant_message, dict):
                 assistant_message = {
                     "id": assistant_message_id,
-                    "content": output_text,
+                    "content": "",
                     "role": "assistant",
                     "created_at": now(),
                 }
@@ -6347,6 +6775,7 @@ def create_app():
                 "assistantMessageId": assistant_message_id,
                 "assistantMessage": assistant_message,
                 "piiParameters": pii_parameters if isinstance(pii_parameters, dict) else {},
+                "encryptedChatV2": encrypted_chat_v2_job,
             }
 
         if status == "canceled":

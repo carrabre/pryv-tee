@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 from copy import deepcopy
 
@@ -27,6 +28,11 @@ class _NoopExecutor:
         return _ImmediateFuture(None)
 
 
+class _FakeNaclBindings:
+    def crypto_aead_xchacha20poly1305_ietf_encrypt(self, *_args, **_kwargs):
+        return b"encrypted-result"
+
+
 def _fixture() -> dict:
     return clone_encrypted_chat_e2e_fixture()
 
@@ -51,6 +57,14 @@ def _fixture_user_id() -> str:
 
 def _fixture_sentinel() -> str:
     return str(_fixture()["expectedPlaintext"]["sentinel"])
+
+
+def _result_encryption_payload() -> dict:
+    return {
+        "version": app_module.PROMPT_RESULT_ENCRYPTION_VERSION,
+        "algorithm": app_module.PROMPT_RESULT_ENCRYPTION_ALGORITHM,
+        "key": base64.urlsafe_b64encode(b"\x11" * 32).decode("ascii").rstrip("="),
+    }
 
 
 @pytest.fixture
@@ -407,6 +421,7 @@ def test_prompt_encrypted_chat_v2_async_accept_includes_pii_parameters_and_stays
     monkeypatch.setattr(app_module, "PROMPT_JOB_EXECUTOR", _ImmediateExecutor())
     monkeypatch.setattr(app_module, "PROMPT_POST_EXECUTOR", _NoopExecutor())
     monkeypatch.setattr(app_module, "_finalize_user_spend_best_effort", lambda *args, **kwargs: None)
+    monkeypatch.setattr(app_module, "nacl_bindings", _FakeNaclBindings())
     monkeypatch.setattr(
         app_module,
         "_anonymize_prompt_with_timeout",
@@ -423,6 +438,7 @@ def test_prompt_encrypted_chat_v2_async_accept_includes_pii_parameters_and_stays
         "modelId": "gpt-5.4",
         "noSave": True,
         "chatPiiParameters": {"<EMAIL_0>": "previous@example.com"},
+        "resultEncryption": _result_encryption_payload(),
         "message": {
             "id": "msg-encrypted-v2-1234567890",
             "content": f"hello {sentinel} ada@example.com",
@@ -452,7 +468,135 @@ def test_prompt_encrypted_chat_v2_async_accept_includes_pii_parameters_and_stays
     assert get_chat_calls == []
     assert save_chat_calls == []
     assert saved_prompt_jobs
+    completed_jobs = [record for record in saved_prompt_jobs if record.get("status") == "completed"]
+    assert completed_jobs
+    assert isinstance(completed_jobs[-1].get("encryptedResult"), dict)
     assert all("outputPreview" not in record for record in saved_prompt_jobs)
+    assert all("assistantMessage" not in record for record in saved_prompt_jobs)
+    assert all("outputText" not in record for record in saved_prompt_jobs)
+    assert sentinel not in json.dumps(saved_prompt_jobs, sort_keys=True)
+
+
+def test_prompt_encrypted_chat_v2_async_rejects_missing_result_encryption(client, monkeypatch):
+    user_record = {
+        "tier": "basic",
+        "period_begin_time": app_module.now(),
+        "usd_spent_in_period": 0.0,
+        "encrypted_chat_v2_enabled": True,
+    }
+    get_chat_calls: list[str] = []
+
+    monkeypatch.setattr(app_module, "get_user", lambda _user_id: (dict(user_record), "user-file"))
+    monkeypatch.setattr(app_module, "get_chat", lambda *_args, **_kwargs: get_chat_calls.append("called") or ({"messages": [], "pii_parameters": {}}, "chat-file"))
+    monkeypatch.setattr(
+        app_module,
+        "check_user_has_active_subscription",
+        lambda _user_id: {"has_subscription": True, "ui_state": "paid"},
+    )
+
+    response = client.post(
+        "/prompt",
+        json={
+            "userId": "user-encrypted-v2-1234567890",
+            "chatId": "chat-encrypted-v2-1234567890",
+            "modelId": "gpt-5.4",
+            "noSave": True,
+            "message": {
+                "id": "msg-encrypted-v2-1234567890",
+                "content": "hello async",
+                "role": "user",
+                "createdAt": app_module.now(),
+            },
+        },
+        headers={"Prefer": "respond-async", "X-Request-Id": "req-encrypted-v2-missing-key"},
+    )
+
+    assert response.status_code == 400
+    assert response.get_json()["code"] == "RESULT_ENCRYPTION_REQUIRED_FOR_ASYNC"
+    assert get_chat_calls == []
+
+
+def test_prompt_accepts_snake_case_encrypted_chat_aliases(client, monkeypatch):
+    user_record = {
+        "tier": "basic",
+        "period_begin_time": app_module.now(),
+        "usd_spent_in_period": 0.0,
+    }
+    sentinel = _fixture_sentinel()
+    get_chat_calls: list[str] = []
+    save_chat_calls: list[str] = []
+    saved_prompt_jobs: list[dict] = []
+
+    monkeypatch.setattr(app_module, "get_user", lambda _user_id: (dict(user_record), "user-file"))
+    monkeypatch.setattr(app_module, "get_chat", lambda *_args, **_kwargs: get_chat_calls.append("called") or ({"messages": [], "pii_parameters": {}}, "chat-file"))
+    monkeypatch.setattr(app_module, "save_chat", lambda *_args, **_kwargs: save_chat_calls.append("called") or "chat-file")
+    monkeypatch.setattr(
+        app_module,
+        "check_user_has_active_subscription",
+        lambda _user_id: {"has_subscription": True, "ui_state": "paid"},
+    )
+    monkeypatch.setattr(app_module, "calculate_price_for_text", lambda *args, **kwargs: 0.0)
+    monkeypatch.setattr(app_module, "count_tokens", lambda text, model_id: max(1, len(str(text).split())))
+    monkeypatch.setattr(
+        app_module,
+        "save_prompt_job",
+        lambda job, *args, **kwargs: saved_prompt_jobs.append(json.loads(json.dumps(job))) or "job-file",
+    )
+    monkeypatch.setattr(app_module, "_ensure_prompt_executors", lambda: None)
+    monkeypatch.setattr(app_module, "PROMPT_FETCH_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "PROMPT_JOB_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "PROMPT_POST_EXECUTOR", _NoopExecutor())
+    monkeypatch.setattr(app_module, "_finalize_user_spend_best_effort", lambda *args, **kwargs: None)
+    monkeypatch.setattr(app_module, "nacl_bindings", _FakeNaclBindings())
+    monkeypatch.setattr(
+        app_module,
+        "_anonymize_prompt_with_timeout",
+        lambda prompt, entities=None: {
+            "clean_prompt": f"{sentinel} <PERSON_2>",
+            "pii_parameters": {"<PERSON_2>": "Ada"},
+        },
+    )
+    monkeypatch.setattr(app_module, "stream_ai_response", lambda *args, **kwargs: iter([[sentinel, "reply"]]))
+
+    response = client.post(
+        "/prompt",
+        json={
+            "userId": "user-encrypted-v2-1234567890",
+            "chatId": "chat-encrypted-v2-1234567890",
+            "modelId": "gpt-5.4",
+            "no_save": True,
+            "encrypted_chat_v2": True,
+            "chat_pii_parameters": {"<EMAIL_0>": "previous@example.com"},
+            "result_encryption": _result_encryption_payload(),
+            "message": {
+                "id": "msg-encrypted-v2-1234567890",
+                "content": f"hello {sentinel} Ada",
+                "role": "user",
+                "createdAt": app_module.now(),
+            },
+        },
+        headers={"Prefer": "respond-async", "X-Request-Id": "req-encrypted-v2-snake"},
+    )
+
+    assert response.status_code == 202
+    body = response.get_json()
+    assert body["accepted"] is True
+    assert body["encryptedChatV2"] is True
+    assert body["piiParameters"] == {
+        "<EMAIL_0>": "previous@example.com",
+        "<PERSON_2>": "Ada",
+    }
+    assert get_chat_calls == []
+    assert save_chat_calls == []
+    assert saved_prompt_jobs
+    assert all(record["encryptedChatV2"] is True for record in saved_prompt_jobs)
+    assert all(record["hasEncryptedResult"] is True for record in saved_prompt_jobs)
+    completed_jobs = [record for record in saved_prompt_jobs if record.get("status") == "completed"]
+    assert completed_jobs
+    assert isinstance(completed_jobs[-1].get("encryptedResult"), dict)
+    assert all("outputPreview" not in record for record in saved_prompt_jobs)
+    assert all("assistantMessage" not in record for record in saved_prompt_jobs)
+    assert all("outputText" not in record for record in saved_prompt_jobs)
     assert sentinel not in json.dumps(saved_prompt_jobs, sort_keys=True)
 
 
