@@ -48,7 +48,6 @@ Parent-side services:
 - [deployment/nitro/systemd/pryv-enclave.service](./systemd/pryv-enclave.service)
 - [deployment/nitro/systemd/pryv-parent-bridge.service](./systemd/pryv-parent-bridge.service)
 - [deployment/nitro/systemd/pryv-egress-proxy.service](./systemd/pryv-egress-proxy.service)
-- [deployment/nitro/systemd/pryv-runtime-log-bridge.service](./systemd/pryv-runtime-log-bridge.service)
 - [deployment/nitro/systemd/pryv-kms-proxy.service](./systemd/pryv-kms-proxy.service)
 
 Runtime assets:

@@ -79,7 +79,6 @@ Optional overrides:
 - `PARENT_PROXY_PORT` default: `5000`
 - `PARENT_EGRESS_PROXY_PORT` default: `3128`
 - `PARENT_CREDENTIALS_VSOCK_PORT` default: `7000`
-- `PARENT_RUNTIME_LOG_VSOCK_PORT` default: `7100`
 - `KMS_PROXY_PORT` default: `8000`
 - `ENCLAVE_CPU_COUNT` default: `4`
 - `ENCLAVE_MEMORY_MIB` default: `4096`

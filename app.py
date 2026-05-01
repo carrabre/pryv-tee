@@ -53,6 +53,12 @@ from ai_functions import (
     stream_ai_response,
     get_gemini_metadata,
 )
+from pii_model_redaction import (
+    anonymize_prompt_with_model,
+    model_pii_taxonomy_metadata,
+    normalize_text_redaction_engine,
+    should_fallback_to_presidio_on_model_error,
+)
 from crypto_functions import salt_wallet_address, verify_signature
 from models import (
     GPT_5_4_REASONING_EFFORTS,
@@ -62,6 +68,7 @@ from models import (
 )
 from api_auth import require_api_key
 from rate_limiter import build_rate_limiter
+from secure_openai_client import resolve_proxy_url_from_env
 from api_key_functions import (
     compute_api_key_index_hash,
     generate_api_key,
@@ -594,6 +601,60 @@ def _normalize_prompt_result_encryption(value: object) -> bytes | None:
     return key
 
 
+PROMPT_PRIVACY_MODE_LEGACY = "legacy_plaintext"
+PROMPT_PRIVACY_MODE_CONFIDENTIAL_COMPUTE = "confidential_compute"
+PROMPT_PRIVACY_MODE_E2EE_PRIVATE_ARCHIVE = "e2ee_private_archive"
+
+_PROMPT_PRIVACY_MODE_ALIASES = {
+    "legacy": PROMPT_PRIVACY_MODE_LEGACY,
+    "legacy_plaintext": PROMPT_PRIVACY_MODE_LEGACY,
+    "plaintext": PROMPT_PRIVACY_MODE_LEGACY,
+    "confidential_compute": PROMPT_PRIVACY_MODE_CONFIDENTIAL_COMPUTE,
+    "confidentialcompute": PROMPT_PRIVACY_MODE_CONFIDENTIAL_COMPUTE,
+    "tee": PROMPT_PRIVACY_MODE_CONFIDENTIAL_COMPUTE,
+    "tee_assisted": PROMPT_PRIVACY_MODE_CONFIDENTIAL_COMPUTE,
+    "teeassisted": PROMPT_PRIVACY_MODE_CONFIDENTIAL_COMPUTE,
+    "ai_generation": PROMPT_PRIVACY_MODE_CONFIDENTIAL_COMPUTE,
+    "aigeneration": PROMPT_PRIVACY_MODE_CONFIDENTIAL_COMPUTE,
+    "e2ee": PROMPT_PRIVACY_MODE_E2EE_PRIVATE_ARCHIVE,
+    "strict_e2ee": PROMPT_PRIVACY_MODE_E2EE_PRIVATE_ARCHIVE,
+    "stricte2ee": PROMPT_PRIVACY_MODE_E2EE_PRIVATE_ARCHIVE,
+    "private_archive": PROMPT_PRIVACY_MODE_E2EE_PRIVATE_ARCHIVE,
+    "privatearchive": PROMPT_PRIVACY_MODE_E2EE_PRIVATE_ARCHIVE,
+    "e2ee_private_archive": PROMPT_PRIVACY_MODE_E2EE_PRIVATE_ARCHIVE,
+    "e2eeprivatearchive": PROMPT_PRIVACY_MODE_E2EE_PRIVATE_ARCHIVE,
+}
+
+
+def _normalize_prompt_privacy_mode(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("privacyMode must be a string")
+    normalized = value.strip().lower().replace("-", "_").replace(" ", "_")
+    normalized = "_".join(part for part in normalized.split("_") if part)
+    if not normalized:
+        return None
+    mode = _PROMPT_PRIVACY_MODE_ALIASES.get(normalized)
+    if mode is None:
+        raise ValueError("unsupported privacyMode")
+    return mode
+
+
+def _get_prompt_privacy_mode(json_data: dict) -> str | None:
+    return _normalize_prompt_privacy_mode(
+        _get_json_alias(
+            json_data,
+            "privacy_mode",
+            "privacyMode",
+            "prompt_privacy_mode",
+            "promptPrivacyMode",
+            "chat_privacy_mode",
+            "chatPrivacyMode",
+        )
+    )
+
+
 def _encrypt_prompt_result_payload(
     payload: dict,
     *,
@@ -671,6 +732,8 @@ def _persist_prompt_job_registration(
             rec["output_preview"] = job_record.get("outputPreview")
         if "encryptedChatV2" in job_record:
             rec["encrypted_chat_v2"] = bool(job_record.get("encryptedChatV2"))
+        if isinstance(job_record.get("privacyMode"), str):
+            rec["privacy_mode"] = job_record.get("privacyMode")
         if isinstance(job_record.get("encryptedResult"), dict):
             rec["encrypted_result"] = job_record.get("encryptedResult")
         rec["streaming"] = streaming
@@ -726,6 +789,7 @@ def _build_prompt_job_acceptance_payload(
     assistant_message_id: str | None,
     pii_parameters: dict | None = None,
     encrypted_chat_v2: bool = False,
+    privacy_mode: str | None = None,
     duplicate: bool = False,
 ) -> dict:
     payload = {
@@ -737,6 +801,12 @@ def _build_prompt_job_acceptance_payload(
         "assistantMessageId": assistant_message_id,
         "piiParameters": pii_parameters if isinstance(pii_parameters, dict) else {},
         "encryptedChatV2": bool(encrypted_chat_v2),
+        "privacyMode": privacy_mode
+        or (
+            PROMPT_PRIVACY_MODE_CONFIDENTIAL_COMPUTE
+            if encrypted_chat_v2
+            else PROMPT_PRIVACY_MODE_LEGACY
+        ),
     }
     if duplicate:
         payload["duplicate"] = True
@@ -869,6 +939,14 @@ _MCP_NONCE_LOCK = threading.Lock()
 _MCP_NONCE_CACHE: dict[str, int] = {}
 _MCP_NONCE_TTL_MS = int(os.environ.get("MCP_INTERNAL_NONCE_TTL_MS", "300000"))
 _MCP_MAX_SKEW_MS = int(os.environ.get("MCP_INTERNAL_MAX_SKEW_MS", "300000"))
+
+
+def resolve_pii_text_redaction_engine(pii_config: dict | None = None) -> str:
+    text_cfg = pii_config.get("text") if isinstance(pii_config, dict) and isinstance(pii_config.get("text"), dict) else {}
+    engine = text_cfg.get("engine") if isinstance(text_cfg, dict) else None
+    if engine is None:
+        engine = os.environ.get("PII_TEXT_REDACTION_ENGINE")
+    return normalize_text_redaction_engine(engine)
 
 
 def _finalize_user_spend_best_effort(
@@ -1061,11 +1139,43 @@ def _preview_runtime_log(
         pass
 
 
-def _anonymize_prompt_with_timeout(prompt: str, entities: list[str] | None = None):
+def _anonymize_prompt_with_timeout(
+    prompt: str,
+    entities: list[str] | None = None,
+    *,
+    redaction_engine: str | None = None,
+    model_score_threshold: float | None = None,
+):
     started_at = time.monotonic()
+    engine = normalize_text_redaction_engine(redaction_engine or os.environ.get("PII_TEXT_REDACTION_ENGINE"))
+
+    def _run_anonymizer():
+        if engine == "model":
+            try:
+                return anonymize_prompt_with_model(
+                    prompt,
+                    entities=entities,
+                    score_threshold=model_score_threshold,
+                )
+            except Exception as exc:
+                if should_fallback_to_presidio_on_model_error():
+                    _mpp_runtime_log(
+                        "pii.redaction.text.model_fallback",
+                        {
+                            "engine": engine,
+                            "entities_count": len(entities or []),
+                            "error": str(exc),
+                        },
+                        level="WARNING",
+                    )
+                    return anonymize_prompt(prompt, entities=entities)
+                raise
+        return anonymize_prompt(prompt, entities=entities)
+
     _mpp_runtime_log(
         "pii.redaction.text.start",
         {
+            "engine": engine,
             "prompt_len": len(prompt) if isinstance(prompt, str) else None,
             "entities_count": len(entities or []),
             "timeout_ms": int(PII_TEXT_REDACTION_TIMEOUT_MS),
@@ -1073,10 +1183,11 @@ def _anonymize_prompt_with_timeout(prompt: str, entities: list[str] | None = Non
     )
     _ensure_prompt_executors()
     if PROMPT_FETCH_EXECUTOR is None:
-        result = anonymize_prompt(prompt, entities=entities)
+        result = _run_anonymizer()
         _mpp_runtime_log(
             "pii.redaction.text.finish",
             {
+                "engine": engine,
                 "elapsed_ms": int((time.monotonic() - started_at) * 1000),
                 "entities_count": len(entities or []),
                 "pii_parameter_count": len((result or {}).get("pii_parameters") or {}),
@@ -1086,7 +1197,7 @@ def _anonymize_prompt_with_timeout(prompt: str, entities: list[str] | None = Non
         )
         return result
 
-    future = PROMPT_FETCH_EXECUTOR.submit(anonymize_prompt, prompt, entities)
+    future = PROMPT_FETCH_EXECUTOR.submit(_run_anonymizer)
     timeout_s = max(0.1, PII_TEXT_REDACTION_TIMEOUT_MS / 1000.0)
     try:
         result = future.result(timeout=timeout_s)
@@ -1094,6 +1205,7 @@ def _anonymize_prompt_with_timeout(prompt: str, entities: list[str] | None = Non
         _mpp_runtime_log(
             "pii.redaction.text.finish",
             {
+                "engine": engine,
                 "elapsed_ms": elapsed_ms,
                 "entities_count": len(entities or []),
                 "pii_parameter_count": len((result or {}).get("pii_parameters") or {}),
@@ -1108,6 +1220,7 @@ def _anonymize_prompt_with_timeout(prompt: str, entities: list[str] | None = Non
         _mpp_runtime_log(
             "pii.redaction.text.timeout",
             {
+                "engine": engine,
                 "elapsed_ms": int((time.monotonic() - started_at) * 1000),
                 "entities_count": len(entities or []),
                 "timeout_ms": int(PII_TEXT_REDACTION_TIMEOUT_MS),
@@ -1124,6 +1237,7 @@ def _anonymize_prompt_with_timeout(prompt: str, entities: list[str] | None = Non
         _mpp_runtime_log(
             "pii.redaction.text.error",
             {
+                "engine": engine,
                 "elapsed_ms": int((time.monotonic() - started_at) * 1000),
                 "entities_count": len(entities or []),
                 "error": str(exc),
@@ -2224,6 +2338,7 @@ def create_app():
     video_max_mb = max(1, int(os.environ.get("VIDEO_MAX_MB", "100")))
     max_request_mb = max(40, video_max_mb + 5)
     app.config["MAX_CONTENT_LENGTH"] = max_request_mb * 1024 * 1024
+    logging.disable(logging.CRITICAL)
     logging.getLogger("werkzeug").disabled = True
     logging.getLogger("gunicorn.access").disabled = True
     logging.getLogger("gunicorn.error").disabled = True
@@ -2884,6 +2999,8 @@ def create_app():
         if not isinstance(pii_config, dict):
             pii_config = {}
 
+        text_redaction_engine = resolve_pii_text_redaction_engine(pii_config)
+
         def _safe_float(v):
             try:
                 return float(v)
@@ -2899,6 +3016,8 @@ def create_app():
         json_mode_cfg = pii_config.get("json_mode") if isinstance(pii_config.get("json_mode"), dict) else {}
         json_mode_enabled = bool(json_mode_cfg.get("enabled")) if "enabled" in json_mode_cfg else (os.environ.get("PII_JSON_MODE", "0") == "1")
         json_mode_score_threshold = _safe_float(json_mode_cfg.get("score_threshold")) if "score_threshold" in json_mode_cfg else None
+        text_cfg = pii_config.get("text") if isinstance(pii_config.get("text"), dict) else {}
+        model_text_score_threshold = _safe_float(text_cfg.get("score_threshold")) if "score_threshold" in text_cfg else None
 
         image_cfg = pii_config.get("image") if isinstance(pii_config.get("image"), dict) else {}
         image_score_threshold = _safe_float(image_cfg.get("score_threshold")) if "score_threshold" in image_cfg else None
@@ -3003,6 +3122,7 @@ def create_app():
                 {
                     "step": "prompt_privacy_begin",
                     "json_mode_enabled": json_mode_enabled,
+                    "text_redaction_engine": text_redaction_engine,
                     "no_pii_redaction": no_pii_redaction,
                 },
             )
@@ -3011,7 +3131,7 @@ def create_app():
 
         text_redaction_started = time.monotonic()
         try:
-            if not no_pii_redaction and not skip_pii_text and json_mode_enabled:
+            if not no_pii_redaction and not skip_pii_text and json_mode_enabled and text_redaction_engine != "model":
                 try:
                     obj = json.loads(user_message_content)
                 except Exception:
@@ -3039,7 +3159,12 @@ def create_app():
                         used_json_presidio = False
 
             if not used_json_presidio and not no_pii_redaction and not skip_pii_text:
-                analysis = _anonymize_prompt_with_timeout(user_message_content, entities=pii_entities)
+                analysis = _anonymize_prompt_with_timeout(
+                    user_message_content,
+                    entities=pii_entities,
+                    redaction_engine=text_redaction_engine,
+                    model_score_threshold=model_text_score_threshold,
+                )
                 clean_prompt = analysis.get("clean_prompt", user_message_content)
                 new_pii_parameters = analysis.get("pii_parameters", {}) or {}
         except Exception as e:
@@ -3097,6 +3222,7 @@ def create_app():
             "pii.preview.text.finish",
             {
                 "elapsed_ms": text_redaction_elapsed_ms,
+                "text_redaction_engine": text_redaction_engine,
                 "skip_pii_text": bool(skip_pii_text),
                 "no_pii_redaction": bool(no_pii_redaction),
                 "used_json_presidio": bool(used_json_presidio),
@@ -4121,12 +4247,42 @@ def create_app():
             _get_json_alias(json_data, "encrypted_chat_v2", "encrypted_chat_v_2", "encryptedChatV2")
         )
         try:
+            prompt_privacy_mode_requested = _get_prompt_privacy_mode(json_data)
+        except ValueError as exc:
+            return _err(str(exc), "INVALID_PROMPT_PRIVACY_MODE", 400)
+        try:
             supplied_chat_pii_parameters = _normalize_chat_pii_parameters(
                 _get_json_alias(json_data, "chat_pii_parameters", "chatPiiParameters")
             )
         except ValueError as exc:
             return _err(str(exc), "INVALID_CHAT_PII_PARAMETERS", 400)
         encrypted_chat_v2 = bool(encrypted_chat_v2_requested) or is_user_encrypted_chat_v2_enabled(user_id)
+        if prompt_privacy_mode_requested == PROMPT_PRIVACY_MODE_E2EE_PRIVATE_ARCHIVE:
+            return _err(
+                "Strict E2EE/private archive mode does not support server-side PII preview.",
+                "E2EE_PREVIEW_UNSUPPORTED",
+                409,
+            )
+        if encrypted_chat_v2 and prompt_privacy_mode_requested is None:
+            return _err(
+                "Encrypted chat v2 preview requests must declare privacyMode=confidential_compute or e2ee_private_archive.",
+                "PROMPT_PRIVACY_MODE_REQUIRED",
+                400,
+            )
+        prompt_privacy_mode = (
+            prompt_privacy_mode_requested
+            or (
+                PROMPT_PRIVACY_MODE_CONFIDENTIAL_COMPUTE
+                if encrypted_chat_v2
+                else PROMPT_PRIVACY_MODE_LEGACY
+            )
+        )
+        if encrypted_chat_v2 and prompt_privacy_mode != PROMPT_PRIVACY_MODE_CONFIDENTIAL_COMPUTE:
+            return _err(
+                "Encrypted chat v2 preview requests that reach the server must use privacyMode=confidential_compute.",
+                "INVALID_PROMPT_PRIVACY_MODE",
+                400,
+            )
 
         # Parse skipPiiRedaction + piiEntities (same as /prompt)
         skip_pii_param = json_data.get("skip_pii_redaction")
@@ -4351,6 +4507,7 @@ def create_app():
             "draft_digest": draft_digest,
             "stateless": bool(encrypted_chat_v2),
             "encrypted_chat_v2": bool(encrypted_chat_v2),
+            "privacy_mode": prompt_privacy_mode,
             "preview": {
                 "provider": built.get("provider"),
                 "model_id": model_id,
@@ -4743,6 +4900,20 @@ def create_app():
             _get_json_alias(json_data, "encrypted_chat_v2", "encrypted_chat_v_2", "encryptedChatV2")
         )
         try:
+            prompt_privacy_mode_requested = _get_prompt_privacy_mode(json_data)
+        except ValueError as exc:
+            return log_and_return_error(
+                str(exc),
+                code="INVALID_PROMPT_PRIVACY_MODE",
+                status=400,
+            )
+        if prompt_privacy_mode_requested == PROMPT_PRIVACY_MODE_E2EE_PRIVATE_ARCHIVE:
+            return log_and_return_error(
+                "Strict E2EE/private archive mode does not support /prompt. Store encrypted envelopes with /v2/chat and /v2/chat-history.",
+                code="E2EE_PROMPT_UNSUPPORTED",
+                status=409,
+            )
+        try:
             supplied_chat_pii_parameters = _normalize_chat_pii_parameters(
                 _get_json_alias(json_data, "chat_pii_parameters", "chatPiiParameters")
             )
@@ -4782,6 +4953,10 @@ def create_app():
                     (existing_job or {}).get("encryptedChatV2")
                     or (existing_mem or {}).get("encrypted_chat_v2")
                 )
+                existing_privacy_mode = (
+                    (existing_job or {}).get("privacyMode")
+                    or (existing_mem or {}).get("privacy_mode")
+                )
                 existing_payload = _build_prompt_job_acceptance_payload(
                     request_id=request_id,
                     job_id=existing_job_id,
@@ -4790,6 +4965,7 @@ def create_app():
                     or (existing_mem or {}).get("assistant_message_id"),
                     pii_parameters=existing_pii_parameters,
                     encrypted_chat_v2=existing_encrypted_chat_v2,
+                    privacy_mode=existing_privacy_mode if isinstance(existing_privacy_mode, str) else None,
                     duplicate=True,
                 )
                 encrypted_result = (existing_job or {}).get("encryptedResult") or (
@@ -4974,6 +5150,26 @@ def create_app():
             (user, old_user_file_id) = get_user(user_id)
 
         encrypted_chat_v2_enabled = bool(encrypted_chat_v2_requested) or bool(user.get("encrypted_chat_v2_enabled"))
+        if encrypted_chat_v2_enabled and prompt_privacy_mode_requested is None:
+            return log_and_return_error(
+                "Encrypted chat v2 prompt requests must declare privacyMode=confidential_compute or e2ee_private_archive.",
+                code="PROMPT_PRIVACY_MODE_REQUIRED",
+                status=400,
+            )
+        prompt_privacy_mode = (
+            prompt_privacy_mode_requested
+            or (
+                PROMPT_PRIVACY_MODE_CONFIDENTIAL_COMPUTE
+                if encrypted_chat_v2_enabled
+                else PROMPT_PRIVACY_MODE_LEGACY
+            )
+        )
+        if encrypted_chat_v2_enabled and prompt_privacy_mode != PROMPT_PRIVACY_MODE_CONFIDENTIAL_COMPUTE:
+            return log_and_return_error(
+                "Encrypted chat v2 AI prompt requests must use privacyMode=confidential_compute, not strict E2EE.",
+                code="INVALID_PROMPT_PRIVACY_MODE",
+                status=400,
+            )
         if encrypted_chat_v2_enabled and not no_save:
             return log_and_return_error(
                 "Encrypted chat v2 requires noSave=true.",
@@ -5205,6 +5401,7 @@ def create_app():
             job_record["finishedAt"] = None
             job_record["error"] = None
         job_record["encryptedChatV2"] = bool(encrypted_chat_v2_enabled)
+        job_record["privacyMode"] = prompt_privacy_mode
         job_record["hasEncryptedResult"] = bool(result_encryption_key is not None)
         job_file_id = _persist_prompt_job_registration(
             job_record,
@@ -5221,6 +5418,7 @@ def create_app():
                 rec = _PROMPT_JOBS.get(job_id) or {}
                 rec["pii_parameters"] = pii_parameters
                 rec["encrypted_chat_v2"] = bool(encrypted_chat_v2_enabled)
+                rec["privacy_mode"] = prompt_privacy_mode
                 _PROMPT_JOBS[job_id] = rec
         except Exception:
             pass
@@ -5245,6 +5443,7 @@ def create_app():
                 "has_pii_draft": isinstance(pii_draft_id, str) and bool(pii_draft_id),
                 "has_video": video_upload is not None,
                 "encrypted_chat_v2": bool(encrypted_chat_v2_enabled),
+                "privacy_mode": prompt_privacy_mode,
                 "client_chat_pii_parameter_count": len((supplied_chat_pii_parameters or {}).keys()),
                 "uid_ref": compact_id(user_id),
                 "chat_ref": compact_id(chat_id),
@@ -5337,6 +5536,7 @@ def create_app():
                     "provider": models.get(model_id, {}).get("provider"),
                     "reasoning_effort": reasoning.get("effort") if isinstance(reasoning, dict) else None,
                     "streaming": (q is not None),
+                    "privacy_mode": prompt_privacy_mode,
                     "content_kind": "list" if isinstance(content_for_model, list) else "text",
                     "content_parts": len(content_for_model) if isinstance(content_for_model, list) else None,
                     "tool_count": len(normalized_tools) if isinstance(normalized_tools, list) else 0,
@@ -5789,6 +5989,7 @@ def create_app():
             complete_payload = {
                 "complete": True,
                 "assistantMessageId": assistant_message_id,
+                "privacyMode": prompt_privacy_mode,
             }
             if encrypted_result is not None:
                 complete_payload["encryptedResult"] = encrypted_result
@@ -5917,6 +6118,7 @@ def create_app():
                     "output_price_usd": round(float(output_price_so_far), 6),
                     "total_price_usd": round(float(total_price), 6),
                     "message_chars": len(clean_message),
+                    "privacy_mode": prompt_privacy_mode,
                     "limit_reached_midstream": bool(limit_reached_midstream),
                     "elapsed_ms": int((time.monotonic() - job_started_mono) * 1000),
                 },
@@ -5957,6 +6159,7 @@ def create_app():
                         assistant_message_id=assistant_message_id,
                         pii_parameters=pii_parameters,
                         encrypted_chat_v2=bool(encrypted_chat_v2_enabled),
+                        privacy_mode=prompt_privacy_mode,
                     )
                 ),
                 status=202,
@@ -5974,6 +6177,7 @@ def create_app():
                         "piiParameters": pii_parameters,
                         "assistantMessageId": assistant_message_id,
                         "requestId": request_id,
+                        "privacyMode": prompt_privacy_mode,
                     }
                 )
                 + "\n"
@@ -7065,6 +7269,87 @@ def create_app():
         resp.headers["Expires"] = "0"
         return resp
 
+    def _encrypted_chat_export_payload(user_id: str, chat_id: str | None = None) -> tuple[dict | None, tuple[dict, int] | None]:
+        history_document, history_file_id = get_encrypted_chat_history_document(user_id)
+        chat_ids: list[str] = []
+        if isinstance(chat_id, str) and chat_id:
+            chat_ids = [chat_id]
+        elif isinstance(history_document, dict):
+            items = history_document.get("items")
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict) and isinstance(item.get("id"), str):
+                        next_chat_id = item["id"]
+                        if next_chat_id not in chat_ids:
+                            chat_ids.append(next_chat_id)
+
+        if not chat_ids and not isinstance(history_document, dict):
+            return None, ({"error": "No encrypted chat export data found"}, 404)
+
+        chats: list[dict] = []
+        missing_chat_ids: list[str] = []
+        for next_chat_id in chat_ids:
+            try:
+                document, file_id = get_encrypted_chat_document(user_id, next_chat_id)
+            except Exception:
+                document, file_id = None, None
+            if isinstance(document, dict):
+                chats.append(
+                    {
+                        "chat_id": next_chat_id,
+                        "file_id": file_id,
+                        "document": document,
+                    }
+                )
+            else:
+                missing_chat_ids.append(next_chat_id)
+
+        if isinstance(chat_id, str) and chat_id and not chats:
+            return None, ({"error": "Encrypted chat not found"}, 404)
+
+        return (
+            {
+                "version": 1,
+                "encrypted": True,
+                "format": "pryv.encrypted_chat_export.v1",
+                "exported_at": now(),
+                "history": {
+                    "file_id": history_file_id,
+                    "document": history_document,
+                }
+                if isinstance(history_document, dict)
+                else None,
+                "chats": chats,
+                "missing_chat_ids": missing_chat_ids,
+            },
+            None,
+        )
+
+    @app.get("/v2/chat-export")
+    @app.get("/v2/chat/export")
+    def export_encrypted_chat_v2():
+        user_id = _normalize_user_id(request.args.get("userId")) or request.args.get("userId")
+        chat_id = request.args.get("chatId")
+
+        if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
+            return {"error": "userId is required"}, 400
+        if chat_id is not None and (not isinstance(chat_id, str) or len(chat_id) < MIN_UUID_LENGTH):
+            return {"error": "chatId is invalid"}, 400
+
+        _, auth_err = _require_user_auth(user_id, expected_action="chat_export")
+        if auth_err is not None:
+            return auth_err
+
+        payload, export_err = _encrypted_chat_export_payload(user_id, chat_id)
+        if export_err is not None:
+            return export_err
+
+        resp = Response(json.dumps(camelize_json(payload)), mimetype="application/json")
+        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private, max-age=0"
+        resp.headers["Pragma"] = "no-cache"
+        resp.headers["Expires"] = "0"
+        return resp
+
     @app.post("/v2/chat-mode/activate")
     @proper_casings
     def activate_encrypted_chat_v2_mode(json_data: dict | None = None):
@@ -7101,6 +7386,11 @@ def create_app():
         _, auth_err = _require_user_auth(user_id, expected_action="chat_read")
         if auth_err is not None:
             return auth_err
+        if is_user_encrypted_chat_v2_enabled(user_id):
+            return {
+                "error": "Encrypted chat v2 users must read chat documents through /v2/chat.",
+                "code": "ENCRYPTED_CHAT_V2_LEGACY_CHAT_READ_DISABLED",
+            }, 409
         
         dbg(f"💬 GET /chat called for user_id={user_id}, chat_id={chat_id}")
         try:
@@ -7291,6 +7581,11 @@ def create_app():
         _, auth_err = _require_user_auth(user_id, expected_action="chat_history_read")
         if auth_err is not None:
             return auth_err
+        if is_user_encrypted_chat_v2_enabled(user_id):
+            return {
+                "error": "Encrypted chat v2 users must read chat history through /v2/chat-history.",
+                "code": "ENCRYPTED_CHAT_V2_LEGACY_HISTORY_READ_DISABLED",
+            }, 409
         
         dbg(f"📚 GET /chat-history called for user_id={user_id}")
         try:
@@ -8287,7 +8582,6 @@ def create_app():
         wallet_address = None
         # wallet_address = json_data.get("walletAddress")
 
-        # Force debug logging to see what's happening
         dbg_stripe(
             f"🛒 Creating checkout session for user: {json_data.get('userId')}, "
             f"wallet: {wallet_address}, price: {json_data.get('priceId')}"
@@ -8641,7 +8935,6 @@ def create_app():
         if session_id:
             continue_url = f"{continue_url}&session_id={quote_plus(session_id)}"
 
-        # Force debug logging regardless of DEBUG setting
         dbg_stripe(f"🎉 SUCCESS PAGE HIT - Session ID: {session_id}")
         dbg_stripe(f"🔍 DEBUG mode: {DEBUG}")
         dbg_stripe(
@@ -9668,9 +9961,71 @@ def create_app():
             "required": False,
             "type": "object",
             "aliases": ["pii_config"],
-            "description": "Optional redaction tuning object. Supports jsonMode, image, pdf, and preview sub-configs.",
+            "description": "Optional redaction tuning object. Supports text, jsonMode, image, pdf, and preview sub-configs.",
         },
     ]
+
+    _AGENT_COMMANDS = {
+        "plan",
+        "write_code",
+        "review_code",
+        "explain_code",
+        "generate_patch",
+        "debug",
+    }
+    _AGENT_MAX_FILE_CHARS = int(os.environ.get("AGENT_COMMAND_MAX_FILE_CHARS", "24000"))
+    _AGENT_MAX_TOTAL_FILE_CHARS = int(os.environ.get("AGENT_COMMAND_MAX_TOTAL_FILE_CHARS", "64000"))
+
+    def _model_proxy_required() -> bool:
+        value = str(os.environ.get("MODEL_PROXY_REQUIRED") or os.environ.get("AGENT_MODEL_PROXY_REQUIRED") or "").strip().lower()
+        if value in ("1", "true", "yes", "on"):
+            return True
+        if value in ("0", "false", "no", "off"):
+            return False
+        return os.environ.get("NITRO_ENCLAVE_MODE") == "1"
+
+    def _model_proxy_status_payload() -> dict:
+        proxy_url, proxy_source = resolve_proxy_url_from_env()
+        return {
+            "configured": bool(proxy_url),
+            "source": proxy_source,
+            "required": _model_proxy_required(),
+            "nitroMode": os.environ.get("NITRO_ENCLAVE_MODE") == "1",
+        }
+
+    def _ensure_model_proxy_ready() -> Response | None:
+        status = _model_proxy_status_payload()
+        if status.get("required") and not status.get("configured"):
+            resp = jsonify(
+                {
+                    "error": {
+                        "message": "Model proxy is required but not configured.",
+                        "type": "proxy_configuration_error",
+                        "code": "model_proxy_required",
+                    },
+                    "proxy": status,
+                }
+            )
+            resp.status_code = 503
+            return resp
+        return None
+
+    def _agent_command_capabilities_payload() -> dict:
+        return {
+            "commands": sorted(_AGENT_COMMANDS),
+            "defaultCommand": "write_code",
+            "redaction": {
+                "enabled": True,
+                "bypassAllowed": os.environ.get("ALLOW_AGENT_NO_PII_REDACTION", "0") == "1",
+                "defaultEntityTypes": _DEFAULT_PII_ENTITY_TYPES,
+                "additionalSupportedEntityTypes": _ADDITIONAL_PII_ENTITY_TYPES,
+            },
+            "output": {
+                "format": "json-preferred",
+                "fields": ["summary", "commands", "files", "patches", "tests", "risks"],
+            },
+            "proxy": _model_proxy_status_payload(),
+        }
 
     def _chat_completion_capabilities_payload(route_path: str) -> dict:
         all_entities = list(dict.fromkeys(_DEFAULT_PII_ENTITY_TYPES + _ADDITIONAL_PII_ENTITY_TYPES))
@@ -9705,12 +10060,17 @@ def create_app():
                 "supported": ["web_search"],
                 "toolCapableModels": tool_capable_models,
             },
+            "agentCommands": _agent_command_capabilities_payload(),
+            "proxy": _model_proxy_status_payload(),
             "pii": {
                 "defaultEntityTypes": _DEFAULT_PII_ENTITY_TYPES,
                 "additionalSupportedEntityTypes": _ADDITIONAL_PII_ENTITY_TYPES,
                 "allSupportedEntityTypes": all_entities,
                 "defaultEntityCount": len(_DEFAULT_PII_ENTITY_TYPES),
                 "totalSupportedEntityCount": len(all_entities),
+                "textRedactionEngines": ["presidio", "model"],
+                "defaultTextRedactionEngine": resolve_pii_text_redaction_engine(),
+                "modelRedaction": model_pii_taxonomy_metadata(),
                 "controls": {
                     "skipPiiRedaction": {
                         "type": "boolean|object",
@@ -9722,7 +10082,7 @@ def create_app():
                     },
                     "piiConfig": {
                         "type": "object",
-                        "sections": ["jsonMode", "image", "pdf", "preview"],
+                        "sections": ["text", "jsonMode", "image", "pdf", "preview"],
                     },
                 },
             },
@@ -10218,6 +10578,222 @@ def create_app():
                 "completionTokens": None,
                 "totalTokens": None,
             },
+        }
+
+    def _coerce_agent_text(value: object, *, max_chars: int | None = None) -> str:
+        if not isinstance(value, str):
+            return ""
+        text = value.strip()
+        if max_chars is not None and max_chars > 0 and len(text) > max_chars:
+            return text[:max_chars] + "\n[truncated]"
+        return text
+
+    def _normalize_agent_command_files(value: object) -> list[dict]:
+        if not isinstance(value, list):
+            return []
+        files: list[dict] = []
+        total_chars = 0
+        for raw in value[:50]:
+            if not isinstance(raw, dict):
+                continue
+            path = _coerce_agent_text(raw.get("path"), max_chars=512)
+            if not path:
+                continue
+            content = _coerce_agent_text(
+                raw.get("content") if raw.get("content") is not None else raw.get("text"),
+                max_chars=_AGENT_MAX_FILE_CHARS,
+            )
+            if total_chars + len(content) > _AGENT_MAX_TOTAL_FILE_CHARS:
+                remaining = max(0, _AGENT_MAX_TOTAL_FILE_CHARS - total_chars)
+                content = content[:remaining] + ("\n[truncated]" if remaining > 0 else "")
+            total_chars += len(content)
+            files.append(
+                {
+                    "path": path,
+                    "language": _coerce_agent_text(raw.get("language"), max_chars=64) or None,
+                    "content": content,
+                }
+            )
+            if total_chars >= _AGENT_MAX_TOTAL_FILE_CHARS:
+                break
+        return files
+
+    def _normalize_agent_command_request(json_data: dict) -> tuple[dict | None, Response | None]:
+        if not isinstance(json_data, dict):
+            return None, _openai_error("Invalid JSON body", "invalid_params", 400)
+        model_id = normalize_model_id(str(json_data.get("model") or json_data.get("modelId") or "").strip())
+        if not model_id or model_id not in models:
+            return None, _openai_error("Invalid model", "invalid_model", 400)
+
+        command = _coerce_agent_text(json_data.get("command"), max_chars=80).lower().replace("-", "_")
+        if not command:
+            command = "write_code"
+        if command not in _AGENT_COMMANDS:
+            return None, _openai_error(
+                "Unsupported agent command",
+                "unsupported_agent_command",
+                400,
+                {"supportedCommands": sorted(_AGENT_COMMANDS)},
+            )
+
+        instruction = _coerce_agent_text(
+            json_data.get("instruction")
+            or json_data.get("prompt")
+            or json_data.get("task")
+            or json_data.get("message"),
+            max_chars=MAX_USER_PROMPT_LENGTH,
+        )
+        if not instruction:
+            return None, _openai_error("instruction is required", "invalid_params", 400)
+
+        repository = _coerce_agent_text(json_data.get("repository") or json_data.get("repo"), max_chars=256)
+        branch = _coerce_agent_text(json_data.get("branch"), max_chars=256)
+        context = _coerce_agent_text(json_data.get("context"), max_chars=MAX_CONTEXT_LENGTH)
+        files = _normalize_agent_command_files(json_data.get("files"))
+        normalized_reasoning, invalid_reasoning = normalize_reasoning_for_request(
+            model_id,
+            _get_any(json_data, "reasoning"),
+        )
+        if invalid_reasoning:
+            return None, _openai_error(
+                "Invalid reasoning.effort",
+                "invalid_params",
+                400,
+                {"supportedEfforts": sorted(GPT_5_4_REASONING_EFFORTS)},
+            )
+
+        pii_entities = _get_any(json_data, "pii_entities", "piiEntities")
+        pii_entities_list = [str(x) for x in pii_entities if isinstance(x, str)] if isinstance(pii_entities, list) else None
+        skip_pii_redaction = _get_any(json_data, "skip_pii_redaction", "skipPiiRedaction")
+        if os.environ.get("ALLOW_AGENT_NO_PII_REDACTION", "0") != "1":
+            skip_pii_redaction = False
+
+        return (
+            {
+                "model_id": model_id,
+                "command": command,
+                "instruction": instruction,
+                "repository": repository,
+                "branch": branch,
+                "context": context,
+                "files": files,
+                "reasoning": normalized_reasoning,
+                "pii_entities_list": pii_entities_list,
+                "skip_pii_redaction": skip_pii_redaction,
+            },
+            None,
+        )
+
+    def _format_agent_command_prompt(normalized: dict) -> str:
+        files = normalized.get("files") if isinstance(normalized.get("files"), list) else []
+        file_blocks = []
+        for item in files:
+            if not isinstance(item, dict):
+                continue
+            header = item.get("path") or "unknown"
+            language = item.get("language")
+            if isinstance(language, str) and language:
+                header = f"{header} ({language})"
+            file_blocks.append(f"### {header}\n```\n{item.get('content') or ''}\n```")
+
+        output_contract = (
+            "Return JSON with these keys when possible: summary, commands, files, patches, tests, risks. "
+            "For code-writing requests, put complete file contents in files[] or unified diffs in patches[]. "
+            "Keep PII placeholders exactly as provided; never invent replacement values."
+        )
+        sections = [
+            "You are running a private Pryv server-side coding-agent command.",
+            f"Command: {normalized['command']}",
+            f"Repository: {normalized.get('repository') or 'unspecified'}",
+            f"Branch: {normalized.get('branch') or 'unspecified'}",
+            f"Instruction:\n{normalized['instruction']}",
+        ]
+        if normalized.get("context"):
+            sections.append(f"Additional context:\n{normalized['context']}")
+        if file_blocks:
+            sections.append("Files:\n" + "\n\n".join(file_blocks))
+        sections.append(output_contract)
+        return "\n\n".join(sections)
+
+    def _parse_agent_structured_output(text: str) -> object | None:
+        if not isinstance(text, str) or not text.strip():
+            return None
+        raw = text.strip()
+        if raw.startswith("```"):
+            raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.IGNORECASE).strip()
+            raw = re.sub(r"\s*```$", "", raw).strip()
+        try:
+            return json.loads(raw)
+        except Exception:
+            return None
+
+    def _execute_agent_command(normalized: dict, *, request_id: str) -> dict:
+        proxy_err = _ensure_model_proxy_ready()
+        if proxy_err is not None:
+            raise RuntimeError("MODEL_PROXY_REQUIRED")
+
+        user_text = _format_agent_command_prompt(normalized)
+        chat_payload = {
+            "model_id": normalized["model_id"],
+            "reasoning": normalized.get("reasoning"),
+            "pii_entities": normalized.get("pii_entities_list"),
+            "pii_config": None,
+            "tools": None,
+            "urls": None,
+            "images": [],
+            "pdfs": [],
+        }
+        skip_value = normalized.get("skip_pii_redaction")
+        skip_pii_text = bool(skip_value) if isinstance(skip_value, bool) else False
+        try:
+            built = _build_redacted_payload_and_content_for_model(
+                json_data=chat_payload,
+                user_message_content=user_text,
+                model_id=normalized["model_id"],
+                chat_pii_parameters={},
+                skip_pii_text=skip_pii_text,
+                skip_pii_pdf=True,
+                skip_pii_image=True,
+                pii_entities=normalized.get("pii_entities_list"),
+                no_pii_redaction=False,
+                collect_debug_meta=False,
+            )
+        except _PromptBuildError as exc:
+            raise exc
+
+        parts: list[str] = []
+        for words in stream_ai_response(
+            built.get("content_for_model", built.get("clean_prompt", user_text)),
+            normalized["model_id"],
+            None,
+            built.get("normalized_tools"),
+            built.get("attachment_ids") if isinstance(built.get("attachment_ids"), list) else None,
+            built.get("urls"),
+            request_id,
+            reasoning=normalized.get("reasoning"),
+        ):
+            chunk_text = " ".join([w for w in words if isinstance(w, str)]).strip()
+            if chunk_text:
+                parts.append(chunk_text)
+
+        assistant_text = " ".join(parts).strip()
+        structured = _parse_agent_structured_output(assistant_text)
+        return {
+            "requestId": request_id,
+            "kind": "agent_command",
+            "command": normalized["command"],
+            "provider": built.get("provider"),
+            "modelId": normalized["model_id"],
+            "reasoning": normalized.get("reasoning"),
+            "assistantText": assistant_text,
+            "structured": structured,
+            "piiParameters": built.get("pii_parameters") or {},
+            "preview": {
+                "cleanPrompt": built.get("clean_prompt", user_text),
+                "contentForModel": built.get("preview_content_for_model", built.get("content_for_model")),
+                "normalizedTools": built.get("normalized_tools"),
+            },
+            "proxy": _model_proxy_status_payload(),
         }
 
     def _load_credit_packs() -> list[dict]:
@@ -11564,6 +12140,10 @@ def create_app():
         if sub_err is not None:
             return sub_err
 
+        proxy_err = _ensure_model_proxy_ready()
+        if proxy_err is not None:
+            return proxy_err
+
         json_data = request.get_json(silent=True) or {}
         normalized, err = _normalize_chat_completion_request(json_data)
         if err is not None:
@@ -11586,6 +12166,64 @@ def create_app():
             execution,
             request_id=request.headers.get("X-Request-Id") or generate_uuid(),
         )
+        resp = jsonify(result)
+        return _attach_rate_headers(resp, info)
+
+    @app.post("/internal/mcp/agent-command")
+    def internal_mcp_agent_command():
+        auth_meta, auth_err = _verify_internal_mcp_request()
+        if auth_err is not None:
+            return auth_err
+        _, sub_err = _require_internal_mcp_subscription(auth_meta["user_id"])
+        if sub_err is not None:
+            return sub_err
+
+        proxy_err = _ensure_model_proxy_ready()
+        if proxy_err is not None:
+            return proxy_err
+
+        json_data = request.get_json(silent=True) or {}
+        normalized, err = _normalize_agent_command_request(json_data)
+        if err is not None:
+            return err
+
+        token_estimate = int(len(_format_agent_command_prompt(normalized)) / 4)
+        info, rl = _mcp_usage_rate_limit_check(
+            user_id=auth_meta["user_id"],
+            tokens_estimate=token_estimate,
+        )
+        if rl is not None:
+            return rl
+
+        request_id = request.headers.get("X-Request-Id") or generate_uuid()
+        _mpp_runtime_log(
+            "mcp.agent_command.ready",
+            {
+                "user_ref": compact_id(auth_meta["user_id"], 12, 4),
+                "command": normalized["command"],
+                "model_id": normalized["model_id"],
+                "file_count": len(normalized.get("files") or []),
+                "pii_entity_count": len(normalized.get("pii_entities_list") or []),
+                "proxy": _model_proxy_status_payload(),
+            },
+        )
+        try:
+            result = _execute_agent_command(normalized, request_id=request_id)
+        except _PromptBuildError as exc:
+            return _openai_error(exc.message, exc.code, exc.status, exc.extra)
+        except Exception as exc:
+            _mpp_runtime_log(
+                "mcp.agent_command.error",
+                {
+                    "user_ref": compact_id(auth_meta["user_id"], 12, 4),
+                    "command": normalized["command"],
+                    "model_id": normalized["model_id"],
+                    "error": str(exc),
+                },
+                level="ERROR",
+            )
+            return _openai_error("Agent command failed", "agent_command_failed", 500)
+
         resp = jsonify(result)
         return _attach_rate_headers(resp, info)
 

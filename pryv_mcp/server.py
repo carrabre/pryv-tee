@@ -350,6 +350,24 @@ class PreviewInput(ChatRunInput):
     pass
 
 
+class AgentCommandInput(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    model: str
+    command: str = "write_code"
+    instruction: str
+    repository: str | None = None
+    branch: str | None = None
+    context: str | None = None
+    files: list[dict[str, Any]] | None = None
+    reasoning: dict[str, Any] | None = None
+    piiEntities: list[str] | None = None
+    skipPiiRedaction: bool | dict[str, bool] | None = None
+
+    def to_internal_payload(self) -> dict[str, Any]:
+        return self.model_dump(exclude_none=True)
+
+
 class AccountStatusInput(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -414,7 +432,7 @@ class PryvFastMCP(FastMCP):
     async def list_tools(self):
         tools = await super().list_tools()
         for tool in tools:
-            if tool.name == "chat.run":
+            if tool.name in {"chat.run", "agent.command"}:
                 tool.execution = ToolExecution(taskSupport="optional")
         return tools
 
@@ -985,6 +1003,26 @@ def build_server(
     async def pii_preview(request: PreviewInput) -> dict[str, Any]:
         token = _current_access_token()
         return await internal_client.preview(user_id=token.user_id, payload=request.to_internal_payload())
+
+    @server.tool(name="agent.command", description="Run a private server-side coding agent command with PII redaction", structured_output=True)
+    async def agent_command(request: AgentCommandInput, ctx: Context) -> dict[str, Any]:
+        token = _current_access_token()
+        payload = request.to_internal_payload()
+        if ctx.request_context.experimental.is_task:
+            async def work(task) -> CallToolResult:
+                await task.update_status("Submitting Pryv agent command")
+                result = await internal_client.agent_command(user_id=token.user_id, payload=payload)
+                return CallToolResult(
+                    content=[TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))],
+                    structuredContent=result,
+                    isError=False,
+                )
+
+            return await ctx.request_context.experimental.run_task(
+                work,
+                model_immediate_response="Pryv agent command started",
+            )
+        return await internal_client.agent_command(user_id=token.user_id, payload=payload)
 
     @server.tool(name="account.status", description="Get Pryv subscription status", structured_output=True)
     async def account_status(liveRefresh: bool = False) -> dict[str, Any]:

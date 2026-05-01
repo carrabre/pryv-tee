@@ -173,6 +173,198 @@ def test_internal_mcp_preview_applies_text_redaction(client, monkeypatch):
     assert calls == [("Email me at test@example.com", ["EMAIL_ADDRESS"])]
 
 
+def test_internal_mcp_agent_command_redacts_before_model_call(client, monkeypatch):
+    calls = []
+    captured = {}
+
+    def fake_anonymize_prompt(prompt, entities=None):
+        calls.append((prompt, entities))
+        return {
+            "clean_prompt": prompt.replace("test@example.com", "<EMAIL_ADDRESS_1>"),
+            "pii_parameters": {"<EMAIL_ADDRESS_1>": "test@example.com"},
+        }
+
+    def fake_stream_ai_response(content_for_model, *_args, **_kwargs):
+        captured["content_for_model"] = content_for_model
+        return iter([
+            ['{"summary":"added code","files":[{"path":"agent.ts","content":"email=<EMAIL_ADDRESS_1>"}]}']
+        ])
+
+    monkeypatch.setattr(app_module, "anonymize_prompt", fake_anonymize_prompt)
+    monkeypatch.setattr(app_module, "stream_ai_response", fake_stream_ai_response)
+
+    model_id = next(iter(app_module.models.keys()))
+    payload = {
+        "model": model_id,
+        "command": "write_code",
+        "instruction": "Write code that sends status email to test@example.com",
+        "files": [
+            {
+                "path": "agent.ts",
+                "content": "const owner = 'test@example.com';",
+            }
+        ],
+        "piiEntities": ["EMAIL_ADDRESS"],
+    }
+    body = json.dumps(payload).encode("utf-8")
+    headers = _sign_headers(
+        path="/internal/mcp/agent-command",
+        body=body,
+        secret="mcp-internal-secret",
+        user_id="e" * 64,
+    )
+
+    response = client.post("/internal/mcp/agent-command", data=body, headers=headers)
+
+    assert response.status_code == 200
+    data = response.get_json()
+    assert data["kind"] == "agent_command"
+    assert data["command"] == "write_code"
+    assert data["piiParameters"] == {"<EMAIL_ADDRESS_1>": "test@example.com"}
+    assert data["structured"]["files"][0]["content"] == "email=<EMAIL_ADDRESS_1>"
+    assert "<EMAIL_ADDRESS_1>" in captured["content_for_model"]
+    assert "test@example.com" not in captured["content_for_model"]
+    assert calls == [
+        (
+            "You are running a private Pryv server-side coding-agent command.\n\n"
+            "Command: write_code\n\n"
+            "Repository: unspecified\n\n"
+            "Branch: unspecified\n\n"
+            "Instruction:\nWrite code that sends status email to test@example.com\n\n"
+            "Files:\n### agent.ts\n```\nconst owner = 'test@example.com';\n```\n\n"
+            "Return JSON with these keys when possible: summary, commands, files, patches, tests, risks. "
+            "For code-writing requests, put complete file contents in files[] or unified diffs in patches[]. "
+            "Keep PII placeholders exactly as provided; never invent replacement values.",
+            ["EMAIL_ADDRESS"],
+        )
+    ]
+
+
+def test_internal_mcp_agent_command_cannot_bypass_redaction_by_default(client, monkeypatch):
+    calls = []
+    captured = {}
+
+    def fake_anonymize_prompt(prompt, entities=None):
+        calls.append((prompt, entities))
+        return {
+            "clean_prompt": prompt.replace("secret@example.com", "<EMAIL_ADDRESS_1>"),
+            "pii_parameters": {"<EMAIL_ADDRESS_1>": "secret@example.com"},
+        }
+
+    def fake_stream_ai_response(content_for_model, *_args, **_kwargs):
+        captured["content_for_model"] = content_for_model
+        return iter([['{"summary":"ok"}']])
+
+    monkeypatch.setattr(app_module, "anonymize_prompt", fake_anonymize_prompt)
+    monkeypatch.setattr(app_module, "stream_ai_response", fake_stream_ai_response)
+    monkeypatch.delenv("ALLOW_AGENT_NO_PII_REDACTION", raising=False)
+
+    model_id = next(iter(app_module.models.keys()))
+    payload = {
+        "model": model_id,
+        "command": "write_code",
+        "instruction": "Use secret@example.com as the owner email",
+        "skipPiiRedaction": True,
+        "piiEntities": ["EMAIL_ADDRESS"],
+    }
+    body = json.dumps(payload).encode("utf-8")
+    headers = _sign_headers(
+        path="/internal/mcp/agent-command",
+        body=body,
+        secret="mcp-internal-secret",
+        user_id="f" * 64,
+    )
+
+    response = client.post("/internal/mcp/agent-command", data=body, headers=headers)
+
+    assert response.status_code == 200
+    data = response.get_json()
+    assert data["piiParameters"] == {"<EMAIL_ADDRESS_1>": "secret@example.com"}
+    assert "<EMAIL_ADDRESS_1>" in captured["content_for_model"]
+    assert "secret@example.com" not in captured["content_for_model"]
+    assert len(calls) == 1
+
+
+def test_internal_mcp_agent_command_requires_configured_proxy_when_policy_requires_it(client, monkeypatch):
+    called = False
+
+    def fake_stream_ai_response(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        return iter([["should not run"]])
+
+    monkeypatch.setattr(app_module, "stream_ai_response", fake_stream_ai_response)
+    monkeypatch.setenv("MODEL_PROXY_REQUIRED", "1")
+    monkeypatch.setenv("NITRO_ENCLAVE_MODE", "0")
+    monkeypatch.setenv("HTTP_PROXY", "")
+    monkeypatch.setenv("HTTPS_PROXY", "")
+    monkeypatch.setenv("http_proxy", "")
+    monkeypatch.setenv("https_proxy", "")
+
+    model_id = next(iter(app_module.models.keys()))
+    payload = {
+        "model": model_id,
+        "command": "write_code",
+        "instruction": "Add a health check",
+    }
+    body = json.dumps(payload).encode("utf-8")
+    headers = _sign_headers(
+        path="/internal/mcp/agent-command",
+        body=body,
+        secret="mcp-internal-secret",
+        user_id="g" * 64,
+    )
+
+    response = client.post("/internal/mcp/agent-command", data=body, headers=headers)
+
+    assert response.status_code == 503
+    data = response.get_json()
+    assert data["error"]["code"] == "model_proxy_required"
+    assert data["proxy"]["required"] is True
+    assert data["proxy"]["configured"] is False
+    assert called is False
+
+
+def test_internal_mcp_chat_requires_configured_proxy_when_policy_requires_it(client, monkeypatch):
+    called = False
+
+    def fake_stream_ai_response(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        return iter([["should not run"]])
+
+    monkeypatch.setattr(app_module, "stream_ai_response", fake_stream_ai_response)
+    monkeypatch.setenv("MODEL_PROXY_REQUIRED", "1")
+    monkeypatch.setenv("NITRO_ENCLAVE_MODE", "0")
+    monkeypatch.setenv("HTTP_PROXY", "")
+    monkeypatch.setenv("HTTPS_PROXY", "")
+    monkeypatch.setenv("http_proxy", "")
+    monkeypatch.setenv("https_proxy", "")
+
+    model_id = next(iter(app_module.models.keys()))
+    payload = {
+        "model": model_id,
+        "stream": False,
+        "messages": [{"role": "user", "content": "hello there"}],
+    }
+    body = json.dumps(payload).encode("utf-8")
+    headers = _sign_headers(
+        path="/internal/mcp/chat",
+        body=body,
+        secret="mcp-internal-secret",
+        user_id="h" * 64,
+    )
+
+    response = client.post("/internal/mcp/chat", data=body, headers=headers)
+
+    assert response.status_code == 503
+    data = response.get_json()
+    assert data["error"]["code"] == "model_proxy_required"
+    assert data["proxy"]["required"] is True
+    assert data["proxy"]["configured"] is False
+    assert called is False
+
+
 def test_internal_mcp_chat_returns_final_structured_payload(client, monkeypatch):
     monkeypatch.setattr(
         app_module,

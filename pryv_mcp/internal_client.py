@@ -111,6 +111,15 @@ class InternalAPIClient:
             timeout_s=300.0,
         )
 
+    async def agent_command(self, *, user_id: str, payload: dict[str, Any]) -> Any:
+        return await self.request_json(
+            user_id=user_id,
+            path="/internal/mcp/agent-command",
+            method="POST",
+            json_body=payload,
+            timeout_s=300.0,
+        )
+
     async def get_account_status(self, *, user_id: str, allow_live_refresh: bool = False) -> Any:
         query = {"refresh": "live"} if allow_live_refresh else None
         return await self.request_json(

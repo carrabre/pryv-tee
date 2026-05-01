@@ -136,6 +136,71 @@ def test_pii_preview_returns_redacted_csv_preview(client):
     assert "415-555-0123" not in csv_part["text"]
 
 
+def test_pii_preview_defaults_to_presidio_text_engine(client, monkeypatch):
+    monkeypatch.setattr(
+        app_module,
+        "anonymize_prompt_with_model",
+        lambda *_args, **_kwargs: pytest.fail("model engine should not run by default"),
+    )
+
+    model_id = next(iter(app_module.models.keys()))
+    payload = _make_payload(model_id)
+    payload.pop("csvs", None)
+
+    response = client.post("/pii/preview", json=payload, headers={"X-Request-Id": "preview-corr-default-engine"})
+
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["preview"]["cleanPrompt"] == "Please redact <EMAIL_ADDRESS_1> and <PHONE_NUMBER_1> in this CSV."
+    assert body["piiParameters"] == {
+        "<EMAIL_ADDRESS_1>": "ada@example.com",
+        "<PHONE_NUMBER_1>": "415-555-0123",
+    }
+
+
+def test_pii_preview_uses_model_text_engine_when_requested(client, monkeypatch):
+    calls = []
+
+    def fake_model_anonymizer(prompt, entities=None, score_threshold=None):
+        calls.append({"prompt": prompt, "entities": entities, "score_threshold": score_threshold})
+        return {
+            "clean_prompt": "Please redact <EMAIL_1> and <PHONE_NUMBER_1> in this CSV.",
+            "pii_parameters": {
+                "<EMAIL_1>": "ada@example.com",
+                "<PHONE_NUMBER_1>": "415-555-0123",
+            },
+        }
+
+    monkeypatch.setattr(
+        app_module,
+        "anonymize_prompt",
+        lambda *_args, **_kwargs: pytest.fail("Presidio path should not run when model is requested"),
+    )
+    monkeypatch.setattr(app_module, "anonymize_prompt_with_model", fake_model_anonymizer)
+
+    model_id = next(iter(app_module.models.keys()))
+    payload = _make_payload(model_id)
+    payload.pop("csvs", None)
+    payload["piiConfig"]["text"] = {"engine": "model", "scoreThreshold": 0.42}
+
+    response = client.post("/pii/preview", json=payload, headers={"X-Request-Id": "preview-corr-model-engine"})
+
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["preview"]["cleanPrompt"] == "Please redact <EMAIL_1> and <PHONE_NUMBER_1> in this CSV."
+    assert body["piiParameters"] == {
+        "<EMAIL_1>": "ada@example.com",
+        "<PHONE_NUMBER_1>": "415-555-0123",
+    }
+    assert calls == [
+        {
+            "prompt": "Please redact ada@example.com and 415-555-0123 in this CSV.",
+            "entities": ["EMAIL_ADDRESS", "PHONE_NUMBER"],
+            "score_threshold": 0.42,
+        }
+    ]
+
+
 def test_pii_preview_hides_csv_body_when_redacted_media_is_disabled(client):
     model_id = next(iter(app_module.models.keys()))
     payload = _make_payload(model_id)
@@ -224,7 +289,7 @@ def test_pii_preview_hides_pdf_body_when_redacted_media_is_disabled(client, monk
     assert pdf_part["base64"]["omitted"] is True
 
 
-def test_pii_preview_emits_runtime_logs_without_stderr_noise(client, capsys):
+def test_pii_preview_does_not_emit_runtime_logs(client, capsys):
     model_id = next(iter(app_module.models.keys()))
 
     response = client.post(
@@ -235,8 +300,7 @@ def test_pii_preview_emits_runtime_logs_without_stderr_noise(client, capsys):
 
     assert response.status_code == 200
     captured = capsys.readouterr()
-    assert '"event":"pii.preview.request_start"' in captured.out
-    assert '"event":"pii.preview.draft_stored"' in captured.out
+    assert captured.out == ""
     assert captured.err == ""
 
 

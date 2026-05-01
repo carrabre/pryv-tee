@@ -21,6 +21,7 @@ This is the curated docs index for the current codebase. Legacy Marlin, minting,
 - `docs/guides/EXPO_REACT_NATIVE_SUBSCRIPTIONS.md`: Expo mobile subscription flow.
 - `docs/guides/APPLE_IAP_SERVER_INTEGRATION.md`: Apple IAP server-side integration notes.
 - `docs/STRIPE_BILLING_FRONTEND.md`: Stripe checkout and portal integration.
+- `docs/ENCRYPTED_CHAT_V2.md`: encrypted chat storage, export, signing, and plaintext exposure notes.
 
 ## Model and redaction behavior
 
@@ -29,6 +30,7 @@ This is the curated docs index for the current codebase. Legacy Marlin, minting,
 - `docs/IMAGE_PII_REDACTION_README.md`: image redaction behavior.
 - `docs/PDF_PII_REDACTION_README.md`: PDF redaction behavior.
 - `docs/OPENAI_INFERENCE_PII_README.md`: OpenAI-path privacy controls and caveats.
+- `docs/PRIVATE_AGENT_SECURITY.md`: private MCP agent command security boundaries and proxy requirements.
 - `docs/guides/WEB_SEARCH_GUIDE.md`: web-search behavior across supported providers.
 
 ## Testing and operations

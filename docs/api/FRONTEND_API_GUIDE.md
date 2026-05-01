@@ -92,6 +92,37 @@ interface PromptRequest {
 - PDFs: PII is redacted using Microsoft Presidio
 - Images: PII is redacted using Presidio Image Redactor
 
+### Optional Model-Backed Text Redaction
+
+The default text redaction path remains Presidio. Frontends can opt into the model-backed text engine with an environment flag that adds `piiConfig.text.engine = "model"` to requests:
+
+```typescript
+const piiTextEngine =
+  process.env.NEXT_PUBLIC_PII_TEXT_REDACTION_ENGINE ??
+  process.env.EXPO_PUBLIC_PII_TEXT_REDACTION_ENGINE;
+
+const piiConfig =
+  piiTextEngine === "model"
+    ? { text: { engine: "model", scoreThreshold: 0.5 } }
+    : undefined;
+
+await fetch("/prompt", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({
+    message,
+    modelId,
+    userId,
+    chatId,
+    ...(piiConfig ? { piiConfig } : {})
+  })
+});
+```
+
+The backend also supports `PII_TEXT_REDACTION_ENGINE=model` for server-wide opt-in. The model engine uses the same placeholder map response shape, so client reinsertion via `piiParameters` does not change.
+
+Default the frontend flag to `presidio` or leave it unset. Roll back by setting `NEXT_PUBLIC_PII_TEXT_REDACTION_ENGINE=presidio` and redeploying the frontend; no request-shape change is needed for the existing Presidio flow.
+
 **Boolean Format:**
 ```typescript
 {
@@ -300,6 +331,7 @@ type FaceConfig = {
 
 type PiiConfig = {
   // Strictness / thresholds
+  text?: { engine?: "presidio" | "model"; scoreThreshold?: number };
   jsonMode?: { enabled?: boolean; scoreThreshold?: number };
   image?: { scoreThreshold?: number; faces?: FaceConfig };
   pdf?: { scoreThreshold?: number; maxPages?: number };

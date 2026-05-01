@@ -293,6 +293,7 @@ async function verifyBackend(baseUrl, fixture, {expectPromptAccepted}) {
         chatId: fixture.documents.chat.chatId,
         modelId: 'gpt-5.5',
         encryptedChatV2: true,
+        privacyMode: 'confidential_compute',
         chatPiiParameters: fixture.expectedPlaintext.piiParameters,
         message: {
           id: fixture.ids.userMessageId,
@@ -327,6 +328,7 @@ async function verifyBackend(baseUrl, fixture, {expectPromptAccepted}) {
         chatId: fixture.documents.chat.chatId,
         modelId: 'gpt-5.5',
         encryptedChatV2: true,
+        privacyMode: 'confidential_compute',
         message: {
           id: crypto.randomUUID(),
           role: 'user',
@@ -343,12 +345,13 @@ async function verifyBackend(baseUrl, fixture, {expectPromptAccepted}) {
     status: promptReject.response.status,
   })
 
+  const promptAcceptHeaders = await buildAuthHeaders(walletA, 'prompt')
   const promptAccept = await requestJson(
     `${baseUrl}/prompt`,
     makeJsonRequestOptions({
       method: 'POST',
       headers: {
-        ...promptHeaders,
+        ...promptAcceptHeaders,
         prefer: 'respond-async',
       },
       body: {
@@ -357,7 +360,13 @@ async function verifyBackend(baseUrl, fixture, {expectPromptAccepted}) {
         modelId: 'gpt-5.5',
         encryptedChatV2: true,
         noSave: true,
+        privacyMode: 'confidential_compute',
         chatPiiParameters: fixture.expectedPlaintext.piiParameters,
+        resultEncryption: {
+          version: 1,
+          algorithm: 'xchacha20poly1305',
+          key: crypto.randomBytes(32).toString('base64url'),
+        },
         message: {
           id: crypto.randomUUID(),
           role: 'user',
@@ -372,6 +381,7 @@ async function verifyBackend(baseUrl, fixture, {expectPromptAccepted}) {
     assert.equal(promptAccept.response.headers.get('cache-control'), 'no-store')
     assert.equal(promptAccept.json?.accepted, true)
     assert.equal(promptAccept.json?.encryptedChatV2, true)
+    assert.equal(promptAccept.json?.privacyMode, 'confidential_compute')
     assert.equal(
       typeof (promptAccept.json?.piiParameters ?? promptAccept.json?.pii_parameters),
       'object',

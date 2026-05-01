@@ -3,21 +3,12 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import json
 import socket
 import threading
-from datetime import datetime, timezone
-
-
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def _log(event: str, payload: dict | None = None, *, level: str = "INFO") -> None:
-    record = {"ts": _now_iso(), "level": level, "event": event}
-    if isinstance(payload, dict) and payload:
-        record["payload"] = payload
-    print(json.dumps(record, ensure_ascii=False, separators=(",", ":")), flush=True)
+    return None
 
 
 def build_parser() -> argparse.ArgumentParser:

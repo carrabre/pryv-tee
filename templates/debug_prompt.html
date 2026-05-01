@@ -145,7 +145,6 @@
             }
             
             showOutput('📤 Sending request...');
-            console.log('Sending data:', data);
             
             try {
                 const response = await fetch('/prompt', {
@@ -156,12 +155,8 @@
                     body: JSON.stringify(data)
                 });
                 
-                console.log('Response status:', response.status);
-                console.log('Response headers:', Object.fromEntries(response.headers.entries()));
-                
                 if (!response.ok) {
                     const errorText = await response.text();
-                    console.error('Error response:', errorText);
                     showOutput(`❌ Error ${response.status}: ${errorText}`, true);
                     return;
                 }
@@ -201,7 +196,6 @@
                 showOutput(streamOutput);
                 
             } catch (error) {
-                console.error('Request failed:', error);
                 showOutput(`❌ Request failed: ${error.message}`, true);
             }
         }

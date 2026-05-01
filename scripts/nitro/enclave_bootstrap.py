@@ -452,7 +452,6 @@ def build_forwarder_specs() -> list[ForwarderSpec]:
     parent_cid = int(os.environ.get("PARENT_VSOCK_CID", "3"))
     app_vsock_port = int(os.environ.get("APP_VSOCK_PORT", str(app_port)))
     egress_proxy_port = int(os.environ.get("PARENT_EGRESS_PROXY_PORT", "3128"))
-    runtime_log_port = int(os.environ.get("PARENT_RUNTIME_LOG_VSOCK_PORT", "7100"))
     kms_proxy_port = int(os.environ.get("KMS_PROXY_PORT", "8000"))
     forwarder = "/app/scripts/nitro/vsock_forwarder.py"
 
@@ -488,24 +487,6 @@ def build_forwarder_specs() -> list[ForwarderSpec]:
             ],
             ready_host="127.0.0.1",
             ready_port=egress_proxy_port,
-        ),
-        ForwarderSpec(
-            name=f"tcp-runtime-log-{runtime_log_port}",
-            command=[
-                sys.executable,
-                forwarder,
-                "listen-tcp",
-                "--tcp-host",
-                "127.0.0.1",
-                "--tcp-port",
-                str(runtime_log_port),
-                "--vsock-cid",
-                str(parent_cid),
-                "--vsock-port",
-                str(runtime_log_port),
-            ],
-            ready_host="127.0.0.1",
-            ready_port=runtime_log_port,
         ),
         ForwarderSpec(
             name=f"tcp-kms-{kms_proxy_port}",

@@ -186,7 +186,6 @@
         try {
             stripe = Stripe(STRIPE_PUBLISHABLE_KEY);
         } catch (error) {
-            console.warn('Stripe not initialized - update STRIPE_PUBLISHABLE_KEY in frontend');
         }
 
         async function apiCall(endpoint, options = {}) {
@@ -368,4 +367,4 @@
         });
     </script>
 </body>
-</html> 
+</html>

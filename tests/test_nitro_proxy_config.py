@@ -71,15 +71,12 @@ def test_build_forwarder_specs_includes_persistent_egress_and_kms(monkeypatch):
     assert [spec.name for spec in specs] == [
         "vsock-app-5000",
         "tcp-egress-3128",
-        "tcp-runtime-log-7100",
         "tcp-kms-8000",
     ]
     assert specs[1].ready_host == "127.0.0.1"
     assert specs[1].ready_port == 3128
     assert specs[2].ready_host == "127.0.0.1"
-    assert specs[2].ready_port == 7100
-    assert specs[3].ready_host == "127.0.0.1"
-    assert specs[3].ready_port == 8000
+    assert specs[2].ready_port == 8000
 
 
 def test_build_forwarder_specs_ignores_log_bridge_env(monkeypatch):
@@ -102,7 +99,6 @@ def test_build_forwarder_specs_ignores_log_bridge_env(monkeypatch):
     assert [spec.name for spec in specs] == [
         "vsock-app-5000",
         "tcp-egress-3128",
-        "tcp-runtime-log-7100",
         "tcp-kms-8000",
     ]
 
