@@ -13,8 +13,8 @@ WorkingDirectory=/opt/pryv/current
 ExecStart=/opt/pryv/current/.mcp-venv/bin/python -m pryv_mcp.asgi
 Restart=always
 RestartSec=3
-StandardOutput=journal
-StandardError=journal
+StandardOutput=null
+StandardError=null
 
 [Install]
 WantedBy=multi-user.target

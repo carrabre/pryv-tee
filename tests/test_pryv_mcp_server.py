@@ -9,6 +9,10 @@ from hashlib import sha256
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import pytest
+
+pytest.importorskip("mcp", reason="MCP sidecar tests require the optional Python 3.11+ mcp dependency")
+
 from pryv_mcp.config import MCPConfig
 from pryv_mcp.shared_web_auth import PRYV_AUTH_COOKIE_NAME
 from pryv_mcp.server import build_server
@@ -98,11 +102,15 @@ def test_build_server_lists_tools_and_resources(tmp_path: Path) -> None:
     resources = asyncio.run(server.list_resources())
 
     tool_names = {tool.name for tool in tools}
-    assert tool_names == {"chat.run", "pii.preview", "account.status"}
+    assert tool_names == {"chat.run", "agent.command", "pii.preview", "account.status"}
 
     chat_tool = next(tool for tool in tools if tool.name == "chat.run")
     assert chat_tool.execution is not None
     assert chat_tool.execution.taskSupport == "optional"
+
+    agent_tool = next(tool for tool in tools if tool.name == "agent.command")
+    assert agent_tool.execution is not None
+    assert agent_tool.execution.taskSupport == "optional"
 
     resource_uris = {str(resource.uri) for resource in resources}
     assert resource_uris == {"pryv://models", "pryv://capabilities"}

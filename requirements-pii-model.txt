@@ -1,0 +1,6 @@
+# Optional dependencies for PII_TEXT_REDACTION_ENGINE=model.
+# Keep these separate so the current Presidio redaction path and deploy image stay unchanged by default.
+gliner>=0.2.22
+torch>=2.2.0
+transformers>=4.40.0
+sentence-transformers>=3.0.0

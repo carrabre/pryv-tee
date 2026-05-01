@@ -105,8 +105,10 @@ def test_remote_deploy_omits_log_bridge_ports_from_enclave_runtime() -> None:
     remote_deploy = (REPO_ROOT / "scripts/nitro/remote_deploy.sh").read_text(encoding="utf-8")
     assert '--arg enclave_log_port "$ENCLAVE_LOG_PORT"' not in remote_deploy
     assert '--arg parent_enclave_log_vsock_port "$PARENT_ENCLAVE_LOG_VSOCK_PORT"' not in remote_deploy
+    assert '--arg parent_runtime_log_vsock_port "$PARENT_RUNTIME_LOG_VSOCK_PORT"' not in remote_deploy
     assert 'ENCLAVE_LOG_PORT: $enclave_log_port' not in remote_deploy
     assert 'PARENT_ENCLAVE_LOG_VSOCK_PORT: $parent_enclave_log_vsock_port' not in remote_deploy
+    assert 'PARENT_RUNTIME_LOG_VSOCK_PORT: $parent_runtime_log_vsock_port' not in remote_deploy
 
 
 

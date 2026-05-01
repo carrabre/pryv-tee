@@ -7,6 +7,7 @@ from copy import deepcopy
 import pytest
 
 import app as app_module
+import pinata as pinata_module
 from encrypted_chat_fixture_data import clone_encrypted_chat_e2e_fixture
 
 
@@ -212,6 +213,94 @@ def test_v2_chat_history_put_and_get_round_trip_does_not_auto_enable_user_flag(c
     assert _fixture_sentinel() not in json.dumps(body["document"], sort_keys=True)
 
 
+def test_v2_chat_export_returns_only_encrypted_documents_after_signed_auth(client, monkeypatch):
+    user_id = _fixture_user_id()
+    chat_id = str(_fixture()["ids"]["chatId"])
+    history_document = _encrypted_chat_history_document(chat_id)
+    chat_document = _encrypted_chat_document(chat_id)
+    auth_calls: list[tuple[str | None, str | None]] = []
+
+    monkeypatch.setattr(
+        app_module,
+        "_require_user_auth",
+        lambda expected_user_id, expected_action=None, parsed_body=None: auth_calls.append(
+            (expected_user_id, expected_action)
+        )
+        or (expected_user_id, None),
+    )
+    monkeypatch.setattr(
+        app_module,
+        "get_encrypted_chat_history_document",
+        lambda _user_id: (history_document, "history-file"),
+    )
+    monkeypatch.setattr(
+        app_module,
+        "get_encrypted_chat_document",
+        lambda _user_id, next_chat_id: (
+            chat_document if next_chat_id == chat_id else None,
+            "chat-file" if next_chat_id == chat_id else None,
+        ),
+    )
+
+    response = client.get(
+        "/v2/chat-export",
+        query_string={"userId": user_id},
+    )
+
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"].startswith("no-store")
+    body = response.get_json()
+    assert body["encrypted"] is True
+    assert body["format"] == "pryv.encrypted_chat_export.v1"
+    assert body["history"]["fileId"] == "history-file"
+    assert body["history"]["document"]["items"][0]["id"] == chat_id
+    assert body["chats"][0]["chatId"] == chat_id
+    assert body["chats"][0]["fileId"] == "chat-file"
+    assert body["chats"][0]["document"]["chatId"] == chat_id
+    assert body["missingChatIds"] == []
+    assert _fixture_sentinel() not in json.dumps(body, sort_keys=True)
+    assert auth_calls == [(user_id, "chat_export")]
+
+
+def test_pinata_encrypted_v2_save_payloads_and_cache_remain_opaque(client, monkeypatch):
+    user_id = _fixture_user_id()
+    chat_id = str(_fixture()["ids"]["chatId"])
+    chat_document = app_module.snakeize_json(_encrypted_chat_document(chat_id))
+    history_document = app_module.snakeize_json(_encrypted_chat_history_document(chat_id))
+    sentinel = _fixture_sentinel()
+    captured_uploads: list[dict] = []
+
+    def _fake_replace_json(json_data, form_data, old_file_id=None):
+        captured_uploads.append(
+            {
+                "json_data": json.loads(json.dumps(json_data)),
+                "form_data": json.loads(json.dumps(form_data)),
+                "old_file_id": old_file_id,
+            }
+        )
+        return f"file-{len(captured_uploads)}"
+
+    monkeypatch.setattr(pinata_module, "replace_json", _fake_replace_json)
+
+    with client.application.app_context():
+        client.application.config["PNT_ENCRYPTED_CHATS_GROUP_ID"] = "enc-chats"
+        client.application.config["PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID"] = "enc-history"
+        pinata_module._invalidate_encrypted_chat_read_caches(user_id, chat_id)
+        pinata_module._encrypted_chat_history_cache.invalidate(f"encrypted_chat_history:{user_id}")
+
+        chat_file_id = pinata_module.save_encrypted_chat_document(chat_document, user_id, chat_id)
+        history_file_id = pinata_module.save_encrypted_chat_history_document(history_document, user_id)
+        cached_document, cached_file_id = pinata_module.get_encrypted_chat_document(user_id, chat_id)
+
+    assert chat_file_id == "file-1"
+    assert history_file_id == "file-2"
+    assert cached_file_id == "file-1"
+    assert cached_document == chat_document
+    assert len(captured_uploads) == 2
+    assert sentinel not in json.dumps(captured_uploads, sort_keys=True)
+    assert sentinel not in json.dumps(cached_document, sort_keys=True)
+
+
 def test_v2_chat_put_rejects_invalid_encryption_envelope(client):
     payload = _encrypted_chat_document()
     payload["encryption"]["wrappedKey"] = "not-base64url***"
@@ -227,6 +316,23 @@ def test_v2_chat_put_rejects_invalid_encryption_envelope(client):
 
     assert response.status_code == 400
     assert "wrapped_key" in response.get_json()["error"]
+
+
+def test_v2_chat_put_rejects_plaintext_looking_fields(client):
+    payload = _encrypted_chat_document()
+    payload["messages"][0]["plaintext"] = _fixture_sentinel()
+
+    response = client.put(
+        "/v2/chat",
+        json={
+            "userId": _fixture_user_id(),
+            "chatId": payload["chatId"],
+            "document": payload,
+        },
+    )
+
+    assert response.status_code == 400
+    assert "must not be present" in response.get_json()["error"]
 
 
 def test_activate_encrypted_chat_v2_mode_sets_user_flag(client, monkeypatch):
@@ -316,7 +422,7 @@ def test_pii_preview_encrypted_chat_v2_is_stateless_and_uses_client_pii_paramete
     monkeypatch.setattr(
         app_module,
         "_anonymize_prompt_with_timeout",
-        lambda prompt, entities=None: {
+        lambda prompt, entities=None, **_kwargs: {
             "clean_prompt": "Hi <PERSON_2>",
             "pii_parameters": {"<PERSON_2>": "Ada"},
         },
@@ -329,6 +435,7 @@ def test_pii_preview_encrypted_chat_v2_is_stateless_and_uses_client_pii_paramete
             "chatId": "chat-encrypted-v2-1234567890",
             "modelId": "gpt-5.4",
             "encryptedChatV2": True,
+            "privacyMode": "confidential_compute",
             "chatPiiParameters": {"<EMAIL_1>": "ada@example.com"},
             "message": {
                 "id": "msg-encrypted-v2-1234567890",
@@ -343,6 +450,7 @@ def test_pii_preview_encrypted_chat_v2_is_stateless_and_uses_client_pii_paramete
     body = response.get_json()
     assert body["stateless"] is True
     assert body["encryptedChatV2"] is True
+    assert body["privacyMode"] == "confidential_compute"
     assert body["draftId"] is None
     assert body["expiresAt"] is None
     assert body["piiParameters"] == {"<EMAIL_1>": "ada@example.com", "<PERSON_2>": "Ada"}
@@ -374,6 +482,7 @@ def test_prompt_encrypted_chat_v2_requires_no_save_and_skips_plaintext_chat_io(c
             "userId": "user-encrypted-v2-1234567890",
             "chatId": "chat-encrypted-v2-1234567890",
             "modelId": "gpt-5.4",
+            "privacyMode": "confidential_compute",
             "message": {
                 "id": "msg-encrypted-v2-1234567890",
                 "content": "hello from test",
@@ -389,6 +498,73 @@ def test_prompt_encrypted_chat_v2_requires_no_save_and_skips_plaintext_chat_io(c
     assert save_chat_calls == []
 
 
+def test_prompt_encrypted_chat_v2_requires_explicit_privacy_mode(client, monkeypatch):
+    user_record = {
+        "tier": "basic",
+        "period_begin_time": app_module.now(),
+        "usd_spent_in_period": 0.0,
+        "encrypted_chat_v2_enabled": True,
+    }
+    get_chat_calls: list[str] = []
+
+    monkeypatch.setattr(app_module, "get_user", lambda _user_id: (dict(user_record), "user-file"))
+    monkeypatch.setattr(app_module, "get_chat", lambda *_args, **_kwargs: get_chat_calls.append("called") or ({"messages": [], "pii_parameters": {}}, "chat-file"))
+
+    response = client.post(
+        "/prompt",
+        json={
+            "userId": "user-encrypted-v2-1234567890",
+            "chatId": "chat-encrypted-v2-1234567890",
+            "modelId": "gpt-5.4",
+            "noSave": True,
+            "message": {
+                "id": "msg-encrypted-v2-privacy-1234567890",
+                "content": "hello privacy mode",
+                "role": "user",
+                "createdAt": app_module.now(),
+            },
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.get_json()["code"] == "PROMPT_PRIVACY_MODE_REQUIRED"
+    assert get_chat_calls == []
+
+
+def test_prompt_e2ee_private_archive_mode_rejects_plaintext_prompt_without_chat_io(client, monkeypatch):
+    get_user_calls: list[str] = []
+    get_chat_calls: list[str] = []
+    save_chat_calls: list[str] = []
+
+    monkeypatch.setattr(app_module, "get_user", lambda _user_id: get_user_calls.append("called") or ({}, None))
+    monkeypatch.setattr(app_module, "get_chat", lambda *_args, **_kwargs: get_chat_calls.append("called") or ({"messages": [], "pii_parameters": {}}, "chat-file"))
+    monkeypatch.setattr(app_module, "save_chat", lambda *_args, **_kwargs: save_chat_calls.append("called") or "chat-file")
+
+    response = client.post(
+        "/prompt",
+        json={
+            "userId": "user-encrypted-v2-1234567890",
+            "chatId": "chat-encrypted-v2-1234567890",
+            "modelId": "gpt-5.4",
+            "encryptedChatV2": True,
+            "noSave": True,
+            "privacyMode": "e2ee_private_archive",
+            "message": {
+                "id": "msg-encrypted-v2-e2ee-1234567890",
+                "content": "strict e2ee prompt must not leave the client",
+                "role": "user",
+                "createdAt": app_module.now(),
+            },
+        },
+    )
+
+    assert response.status_code == 409
+    assert response.get_json()["code"] == "E2EE_PROMPT_UNSUPPORTED"
+    assert get_user_calls == []
+    assert get_chat_calls == []
+    assert save_chat_calls == []
+
+
 def test_prompt_encrypted_chat_v2_async_accept_includes_pii_parameters_and_stays_stateless(client, monkeypatch):
     user_record = {
         "tier": "basic",
@@ -400,6 +576,7 @@ def test_prompt_encrypted_chat_v2_async_accept_includes_pii_parameters_and_stays
     get_chat_calls: list[str] = []
     save_chat_calls: list[str] = []
     saved_prompt_jobs: list[dict] = []
+    runtime_logs: list[dict] = []
 
     monkeypatch.setattr(app_module, "get_user", lambda _user_id: (dict(user_record), "user-file"))
     monkeypatch.setattr(app_module, "get_chat", lambda *_args, **_kwargs: get_chat_calls.append("called") or ({"messages": [], "pii_parameters": {}}, "chat-file"))
@@ -416,6 +593,13 @@ def test_prompt_encrypted_chat_v2_async_accept_includes_pii_parameters_and_stays
         "save_prompt_job",
         lambda job, *args, **kwargs: saved_prompt_jobs.append(json.loads(json.dumps(job))) or "job-file",
     )
+    monkeypatch.setattr(
+        app_module,
+        "_mpp_runtime_log",
+        lambda event, payload=None, **kwargs: runtime_logs.append(
+            {"event": event, "payload": json.loads(json.dumps(payload or {})), **kwargs}
+        ),
+    )
     monkeypatch.setattr(app_module, "_ensure_prompt_executors", lambda: None)
     monkeypatch.setattr(app_module, "PROMPT_FETCH_EXECUTOR", _ImmediateExecutor())
     monkeypatch.setattr(app_module, "PROMPT_JOB_EXECUTOR", _ImmediateExecutor())
@@ -425,7 +609,7 @@ def test_prompt_encrypted_chat_v2_async_accept_includes_pii_parameters_and_stays
     monkeypatch.setattr(
         app_module,
         "_anonymize_prompt_with_timeout",
-        lambda prompt, entities=None: {
+        lambda prompt, entities=None, **_kwargs: {
             "clean_prompt": f"{sentinel} <EMAIL_ADDRESS_2>",
             "pii_parameters": {"<EMAIL_ADDRESS_2>": "ada@example.com"},
         },
@@ -437,6 +621,7 @@ def test_prompt_encrypted_chat_v2_async_accept_includes_pii_parameters_and_stays
         "chatId": "chat-encrypted-v2-1234567890",
         "modelId": "gpt-5.4",
         "noSave": True,
+        "privacyMode": "confidential_compute",
         "chatPiiParameters": {"<EMAIL_0>": "previous@example.com"},
         "resultEncryption": _result_encryption_payload(),
         "message": {
@@ -461,6 +646,7 @@ def test_prompt_encrypted_chat_v2_async_accept_includes_pii_parameters_and_stays
     body = json.loads(response.get_data(as_text=True))
     assert body["accepted"] is True
     assert body["encryptedChatV2"] is True
+    assert body["privacyMode"] == "confidential_compute"
     assert body["piiParameters"] == {
         "<EMAIL_0>": "previous@example.com",
         "<EMAIL_ADDRESS_2>": "ada@example.com",
@@ -475,6 +661,7 @@ def test_prompt_encrypted_chat_v2_async_accept_includes_pii_parameters_and_stays
     assert all("assistantMessage" not in record for record in saved_prompt_jobs)
     assert all("outputText" not in record for record in saved_prompt_jobs)
     assert sentinel not in json.dumps(saved_prompt_jobs, sort_keys=True)
+    assert sentinel not in json.dumps(runtime_logs, sort_keys=True)
 
 
 def test_prompt_encrypted_chat_v2_async_rejects_missing_result_encryption(client, monkeypatch):
@@ -501,6 +688,7 @@ def test_prompt_encrypted_chat_v2_async_rejects_missing_result_encryption(client
             "chatId": "chat-encrypted-v2-1234567890",
             "modelId": "gpt-5.4",
             "noSave": True,
+            "privacyMode": "confidential_compute",
             "message": {
                 "id": "msg-encrypted-v2-1234567890",
                 "content": "hello async",
@@ -551,7 +739,7 @@ def test_prompt_accepts_snake_case_encrypted_chat_aliases(client, monkeypatch):
     monkeypatch.setattr(
         app_module,
         "_anonymize_prompt_with_timeout",
-        lambda prompt, entities=None: {
+        lambda prompt, entities=None, **_kwargs: {
             "clean_prompt": f"{sentinel} <PERSON_2>",
             "pii_parameters": {"<PERSON_2>": "Ada"},
         },
@@ -566,6 +754,7 @@ def test_prompt_accepts_snake_case_encrypted_chat_aliases(client, monkeypatch):
             "modelId": "gpt-5.4",
             "no_save": True,
             "encrypted_chat_v2": True,
+            "privacy_mode": "confidential_compute",
             "chat_pii_parameters": {"<EMAIL_0>": "previous@example.com"},
             "result_encryption": _result_encryption_payload(),
             "message": {
@@ -582,6 +771,7 @@ def test_prompt_accepts_snake_case_encrypted_chat_aliases(client, monkeypatch):
     body = response.get_json()
     assert body["accepted"] is True
     assert body["encryptedChatV2"] is True
+    assert body["privacyMode"] == "confidential_compute"
     assert body["piiParameters"] == {
         "<EMAIL_0>": "previous@example.com",
         "<PERSON_2>": "Ada",
@@ -613,6 +803,55 @@ def test_chat_history_pin_rejected_for_encrypted_chat_v2_users(client, monkeypat
 
     assert response.status_code == 409
     assert response.get_json()["error"] == "Encrypted chat v2 pinning is client-managed."
+
+
+def test_chat_history_unpin_rejected_for_encrypted_chat_v2_users(client, monkeypatch):
+    monkeypatch.setattr(app_module, "is_user_encrypted_chat_v2_enabled", lambda _user_id: True)
+    monkeypatch.setattr(
+        app_module,
+        "set_chat_history_pin_state",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("legacy history write should not be called")),
+    )
+
+    response = client.post(
+        "/chat-history/unpin",
+        json={
+            "userId": "user-encrypted-v2-1234567890",
+            "chatId": "chat-encrypted-v2-1234567890",
+        },
+    )
+
+    assert response.status_code == 409
+    assert response.get_json()["error"] == "Encrypted chat v2 pinning is client-managed."
+
+
+def test_legacy_chat_read_rejected_for_encrypted_chat_v2_users(client, monkeypatch):
+    monkeypatch.setattr(app_module, "is_user_encrypted_chat_v2_enabled", lambda _user_id: True)
+    monkeypatch.setattr(app_module, "get_chat", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("get_chat should not be called")))
+
+    response = client.get(
+        "/chat",
+        query_string={
+            "userId": "user-encrypted-v2-1234567890",
+            "chatId": "chat-encrypted-v2-1234567890",
+        },
+    )
+
+    assert response.status_code == 409
+    assert response.get_json()["code"] == "ENCRYPTED_CHAT_V2_LEGACY_CHAT_READ_DISABLED"
+
+
+def test_legacy_chat_history_read_rejected_for_encrypted_chat_v2_users(client, monkeypatch):
+    monkeypatch.setattr(app_module, "is_user_encrypted_chat_v2_enabled", lambda _user_id: True)
+    monkeypatch.setattr(app_module, "get_chat_history", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("get_chat_history should not be called")))
+
+    response = client.get(
+        "/chat-history",
+        query_string={"userId": "user-encrypted-v2-1234567890"},
+    )
+
+    assert response.status_code == 409
+    assert response.get_json()["code"] == "ENCRYPTED_CHAT_V2_LEGACY_HISTORY_READ_DISABLED"
 
 
 def test_chat_branch_rejected_for_encrypted_chat_v2_users(client, monkeypatch):

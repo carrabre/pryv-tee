@@ -1438,9 +1438,46 @@ def _validate_encrypted_key_envelope(value: Any, *, field_name: str) -> dict:
     return value
 
 
+_ENCRYPTED_DOCUMENT_PLAINTEXT_FIELD_NAMES = {
+    "attachmentbase64",
+    "attachmenttext",
+    "body",
+    "cleanprompt",
+    "contenttext",
+    "context",
+    "message",
+    "messagecontent",
+    "plain",
+    "plaincontent",
+    "plaintext",
+    "prompt",
+    "rawcontent",
+    "summarytext",
+    "text",
+    "titletext",
+}
+
+
+def _normalize_encrypted_document_field_name(value: Any) -> str:
+    return "".join(ch for ch in str(value or "").lower() if ch.isalnum())
+
+
+def _reject_plaintext_looking_encrypted_fields(value: Any, *, field_name: str) -> None:
+    if isinstance(value, dict):
+        for key, child in value.items():
+            normalized_key = _normalize_encrypted_document_field_name(key)
+            if normalized_key in _ENCRYPTED_DOCUMENT_PLAINTEXT_FIELD_NAMES:
+                raise ValueError(f"{field_name}.{key} must not be present in encrypted v2 documents")
+            _reject_plaintext_looking_encrypted_fields(child, field_name=f"{field_name}.{key}")
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            _reject_plaintext_looking_encrypted_fields(child, field_name=f"{field_name}[{index}]")
+
+
 def validate_encrypted_chat_document(document: EncryptedChatDocument, *, expected_chat_id: str | None = None) -> None:
     if not isinstance(document, dict):
         raise ValueError("Encrypted chat document must be an object")
+    _reject_plaintext_looking_encrypted_fields(document, field_name="document")
 
     version = document.get("version")
     if version not in (2, "2", "v2"):
@@ -1482,6 +1519,7 @@ def validate_encrypted_chat_document(document: EncryptedChatDocument, *, expecte
 def validate_encrypted_chat_history_document(document: EncryptedChatHistoryDocument) -> None:
     if not isinstance(document, dict):
         raise ValueError("Encrypted chat history document must be an object")
+    _reject_plaintext_looking_encrypted_fields(document, field_name="document")
 
     version = document.get("version")
     if version not in (2, "2", "v2"):
