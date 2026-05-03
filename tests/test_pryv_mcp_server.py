@@ -95,6 +95,10 @@ def _parse_redirect_params(location: str) -> dict[str, list[str]]:
     return parse_qs(parts.query or parts.fragment)
 
 
+def _pkce_challenge(verifier: str) -> str:
+    return base64.urlsafe_b64encode(sha256(verifier.encode("utf-8")).digest()).decode("utf-8").rstrip("=")
+
+
 def test_build_server_lists_tools_and_resources(tmp_path: Path) -> None:
     server = build_server(config=_config(tmp_path))
 
@@ -136,6 +140,141 @@ def test_streamable_http_accepts_public_mcp_host_header(tmp_path: Path) -> None:
 
     assert response.status_code == 401
     assert response.json()["error"] == "invalid_token"
+
+
+def test_dynamic_registration_defaults_include_offline_access_for_codex_oauth(tmp_path: Path) -> None:
+    server = build_server(config=_config(tmp_path), internal_client=DummyInternalClient())
+    redirect_uri = "http://127.0.0.1:62859/callback"
+    verifier = "codex-login-test-verifier"
+
+    with TestClient(server.streamable_http_app(), base_url="https://mcp.example.com") as client:
+        registration = client.post(
+            "/register",
+            json={
+                "redirect_uris": [redirect_uri],
+                "client_name": "codex-cli",
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+            },
+        )
+        assert registration.status_code == 201
+        client_info = registration.json()
+        assert client_info["scope"] == "pryv:mcp offline_access"
+
+        authorization = client.get(
+            "/authorize",
+            params={
+                "response_type": "code",
+                "client_id": client_info["client_id"],
+                "state": "oauth-state",
+                "code_challenge": _pkce_challenge(verifier),
+                "code_challenge_method": "S256",
+                "redirect_uri": redirect_uri,
+                "scope": "pryv:mcp offline_access",
+            },
+            follow_redirects=False,
+        )
+
+    assert authorization.status_code == 302
+    assert authorization.headers["location"].startswith("https://mcp.example.com/oauth/interaction?request_id=")
+
+
+def test_codex_oauth_flow_issues_refresh_token_and_authorizes_mcp_transport(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    server = build_server(config=config, internal_client=DummyInternalClient({"has_subscription": True, "tier": "pro"}))
+    redirect_uri = "http://127.0.0.1:62859/callback"
+    verifier = "codex-login-test-verifier"
+    wallet_address = "0x1111111111111111111111111111111111111111"
+
+    with TestClient(server.streamable_http_app(), base_url="https://mcp.example.com") as client:
+        registration = client.post(
+            "/register",
+            json={
+                "redirect_uris": [redirect_uri],
+                "client_name": "codex-cli",
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+            },
+        )
+        assert registration.status_code == 201
+        client_info = registration.json()
+
+        authorization = client.get(
+            "/authorize",
+            params={
+                "response_type": "code",
+                "client_id": client_info["client_id"],
+                "state": "oauth-state",
+                "code_challenge": _pkce_challenge(verifier),
+                "code_challenge_method": "S256",
+                "redirect_uri": redirect_uri,
+                "scope": "pryv:mcp offline_access",
+            },
+            follow_redirects=False,
+        )
+        assert authorization.status_code == 302
+        request_id = parse_qs(urlparse(authorization.headers["location"]).query)["request_id"][0]
+
+        cookie = _make_pryv_auth_cookie(wallet_address, config.pryv_auth_shared_secret or "")
+        client.cookies.set(PRYV_AUTH_COOKIE_NAME, cookie)
+        consent_page = client.get(
+            "/oauth/interaction",
+            params={"request_id": request_id},
+            follow_redirects=False,
+        )
+        assert consent_page.status_code == 200
+
+        approved = client.post(
+            "/oauth/interaction",
+            data={
+                "step": "consent",
+                "request_id": request_id,
+                "decision": "approve",
+            },
+            follow_redirects=False,
+        )
+        assert approved.status_code == 302
+        callback_params = _parse_redirect_params(approved.headers["location"])
+        assert callback_params["state"] == ["oauth-state"]
+        code = callback_params["code"][0]
+
+        token_response = client.post(
+            "/token",
+            data={
+                "grant_type": "authorization_code",
+                "client_id": client_info["client_id"],
+                "client_secret": client_info["client_secret"],
+                "code": code,
+                "redirect_uri": redirect_uri,
+                "code_verifier": verifier,
+            },
+        )
+        assert token_response.status_code == 200
+        tokens = token_response.json()
+        assert tokens["token_type"] == "Bearer"
+        assert tokens["scope"] == "pryv:mcp offline_access"
+        assert tokens["access_token"]
+        assert tokens["refresh_token"]
+
+        mcp_response = client.post(
+            "/mcp",
+            headers={
+                "Accept": "application/json, text/event-stream",
+                "Authorization": f"Bearer {tokens['access_token']}",
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest", "version": "1.0"},
+                },
+            },
+        )
+        assert mcp_response.status_code == 200
+        assert mcp_response.json()["result"]["serverInfo"]["name"] == "Pryv MCP"
 
 
 def test_oauth_interaction_redirects_to_pryv_login_without_shared_web_session(tmp_path: Path) -> None:
@@ -183,6 +322,53 @@ def test_oauth_interaction_redirects_to_pryv_login_for_expired_shared_web_sessio
     )
 
 
+def test_oauth_interaction_from_web_without_auth_renders_terminal_error_and_clears_stale_session(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    server = build_server(config=config, internal_client=DummyInternalClient())
+    request_id = "authreq_" + ("8" * 32)
+    _seed_auth_request(server, request_id)
+
+    with TestClient(server.streamable_http_app()) as client:
+        client.cookies.set(config.cookie_name, "bs_missing")
+        response = client.get(
+            "/oauth/interaction",
+            params={"request_id": request_id, "from_web": "1"},
+            follow_redirects=False,
+        )
+
+    assert response.status_code == 200
+    assert "Unable to continue MCP login" in response.text
+    assert "Pryv could not find the short-lived web sign-in cookie" in response.text
+    assert "location" not in response.headers
+    set_cookie = response.headers.get("set-cookie") or ""
+    assert f"{config.cookie_name}=" in set_cookie
+    assert "max-age=0" in set_cookie.lower()
+
+
+def test_oauth_interaction_clears_stale_mcp_session_cookie_on_web_login_redirect(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    server = build_server(config=config, internal_client=DummyInternalClient())
+    request_id = "authreq_" + ("9" * 32)
+    _seed_auth_request(server, request_id)
+
+    with TestClient(server.streamable_http_app()) as client:
+        client.cookies.set(config.cookie_name, "bs_missing")
+        response = client.get(
+            "/oauth/interaction",
+            params={"request_id": request_id},
+            follow_redirects=False,
+        )
+
+    assert response.status_code == 302
+    assert response.headers["location"] == (
+        "https://www.pryv.ai/login"
+        f"?redirect=%2Fmcp%2Fcontinue%3Frequest_id%3D{request_id}"
+    )
+    set_cookie = response.headers.get("set-cookie") or ""
+    assert f"{config.cookie_name}=" in set_cookie
+    assert "max-age=0" in set_cookie.lower()
+
+
 def test_valid_shared_web_session_renders_consent_and_sets_local_mcp_cookie(tmp_path: Path) -> None:
     config = _config(tmp_path)
     internal_client = DummyInternalClient({"has_subscription": True, "tier": "pro"})
@@ -199,7 +385,7 @@ def test_valid_shared_web_session_renders_consent_and_sets_local_mcp_cookie(tmp_
         client.cookies.set(PRYV_AUTH_COOKIE_NAME, cookie)
         response = client.get(
             "/oauth/interaction",
-            params={"request_id": request_id},
+            params={"request_id": request_id, "from_web": "1"},
             follow_redirects=False,
         )
         local_cookie = client.cookies.get(config.cookie_name)
@@ -262,7 +448,7 @@ def test_valid_shared_web_session_without_subscription_redirects_to_account_bill
         client.cookies.set(PRYV_AUTH_COOKIE_NAME, cookie)
         response = client.get(
             "/oauth/interaction",
-            params={"request_id": request_id},
+            params={"request_id": request_id, "from_web": "1"},
             follow_redirects=False,
         )
 
