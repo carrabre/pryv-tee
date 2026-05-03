@@ -106,7 +106,10 @@ class PryvOAuthProvider(
                 "invalid_client_metadata",
                 f"Invalid scopes requested: {', '.join(sorted(invalid_scopes))}",
             )
-        self.store.save_client(client_info.model_dump(mode="json", by_alias=True))
+        payload = client_info.model_dump(mode="json", by_alias=True)
+        if not payload.get("scope"):
+            payload["scope"] = " ".join(self.config.allowed_registration_scopes())
+        self.store.save_client(payload)
 
     async def authorize(
         self,

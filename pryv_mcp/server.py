@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html
 import json
+import logging
 import time
 from typing import Any
 from uuid import uuid4
@@ -39,6 +40,9 @@ from pryv_mcp.shared_web_auth import PRYV_AUTH_COOKIE_NAME, verify_pryv_auth_coo
 from pryv_mcp.token_verifier import PryvTokenVerifier
 
 
+logger = logging.getLogger(__name__)
+
+
 def _now_s() -> int:
     return int(time.time())
 
@@ -46,6 +50,26 @@ def _now_s() -> int:
 def _status_allows_mcp(status: dict[str, Any] | None) -> bool:
     tier = str((status or {}).get("tier") or "free").lower()
     return bool((status or {}).get("has_subscription")) and tier in {"basic", "pro"}
+
+
+def _id_ref(value: str | None) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    if len(value) <= 12:
+        return value
+    return f"{value[:8]}...{value[-6:]}"
+
+
+def _subscription_log_state(status: dict[str, Any] | None) -> str | None:
+    if status is None:
+        return None
+    tier = str(status.get("tier") or "free").lower()
+    state = str(status.get("ui_state") or status.get("status") or "").lower()
+    if _status_allows_mcp(status):
+        return f"active:{tier}"
+    if state:
+        return f"inactive:{tier}:{state}"
+    return f"inactive:{tier}"
 
 
 def _html_page(*, title: str, body: str) -> HTMLResponse:
@@ -539,7 +563,7 @@ def build_server(
             client_registration_options=ClientRegistrationOptions(
                 enabled=True,
                 valid_scopes=config.allowed_registration_scopes(),
-                default_scopes=[config.required_scope],
+                default_scopes=config.allowed_registration_scopes(),
             ),
         ),
     )
@@ -702,29 +726,69 @@ def build_server(
         """
         return _html_page(title="Approve Pryv MCP access", body=body)
 
-    def _browser_session_from_request(request: Request) -> dict[str, Any] | None:
+    def _log_oauth_interaction_decision(
+        *,
+        request_id: str,
+        reason: str,
+        has_mcp_session: bool,
+        has_shared_cookie: bool,
+        shared_cookie_validity: str | None = None,
+        subscription_state: str | None = None,
+        redirect_target: str | None = None,
+    ) -> None:
+        payload = {
+            "request_id_ref": _id_ref(request_id),
+            "route": "/oauth/interaction",
+            "reason": reason,
+            "has_mcp_session": has_mcp_session,
+            "has_shared_cookie": has_shared_cookie,
+            "shared_cookie_validity": shared_cookie_validity,
+            "subscription_state": subscription_state,
+            "redirect_target": redirect_target,
+        }
+        logger.info("mcp.oauth.redirect_decision %s", json.dumps(payload, sort_keys=True))
+
+    def _browser_session_from_request(request: Request) -> tuple[dict[str, Any] | None, str | None]:
         session_id = request.cookies.get(config.cookie_name)
         if not isinstance(session_id, str) or not session_id:
-            return None
+            return None, None
         session = store.get_browser_session(session_id)
         if session is None:
-            return None
+            return None, "missing_mcp_browser_session"
         if int(session.get("expires_at") or 0) <= _now_s():
-            return None
+            store.delete_browser_session(session_id)
+            return None, "expired_mcp_browser_session"
         store.touch_browser_session(
             session_id,
             expires_at=_now_s() + config.browser_session_ttl_sec,
         )
-        return session
+        return session, None
 
-    def _shared_web_wallet_from_request(request: Request) -> str | None:
+    def _shared_web_auth_state_from_request(request: Request) -> dict[str, Any]:
+        raw_cookie_value = request.cookies.get(PRYV_AUTH_COOKIE_NAME)
+        state: dict[str, Any] = {
+            "has_cookie": isinstance(raw_cookie_value, str) and bool(raw_cookie_value),
+            "validity": "missing",
+            "wallet_address": None,
+        }
+        if not state["has_cookie"]:
+            return state
+        if not config.pryv_auth_shared_secret:
+            state["validity"] = "missing_secret"
+            return state
         verified = verify_pryv_auth_cookie(
-            request.cookies.get(PRYV_AUTH_COOKIE_NAME),
+            raw_cookie_value,
             config.pryv_auth_shared_secret,
         )
-        if verified is None or int(verified.expires_at) <= _now_s():
-            return None
-        return verified.wallet_address
+        if verified is None:
+            state["validity"] = "invalid"
+            return state
+        if int(verified.expires_at) <= _now_s():
+            state["validity"] = "expired"
+            return state
+        state["validity"] = "valid"
+        state["wallet_address"] = verified.wallet_address
+        return state
 
     def _create_browser_session(*, user_id: str, wallet_address: str) -> dict[str, Any]:
         browser_session_id = f"bs_{uuid4().hex}"
@@ -746,31 +810,93 @@ def build_server(
         request: Request,
         *,
         request_id: str,
-    ) -> tuple[dict[str, Any] | None, Response | None]:
-        wallet_address = _shared_web_wallet_from_request(request)
+    ) -> tuple[dict[str, Any] | None, Response | None, dict[str, Any]]:
+        shared_auth_state = _shared_web_auth_state_from_request(request)
+        wallet_address = shared_auth_state.get("wallet_address")
         if not wallet_address:
-            return None, None
+            return None, None, shared_auth_state
 
         user_id = salt_wallet_address(wallet_address.lower())
         status = await internal_client.get_account_status(
             user_id=user_id,
             allow_live_refresh=True,
         )
+        shared_auth_state["subscription_state"] = _subscription_log_state(status)
         if not _status_allows_mcp(status):
-            return None, RedirectResponse(
-                config.web_account_subscription_url(request_id),
-                status_code=302,
+            redirect_target = config.web_account_subscription_url(request_id)
+            _log_oauth_interaction_decision(
+                request_id=request_id,
+                reason="subscription_required",
+                has_mcp_session=False,
+                has_shared_cookie=bool(shared_auth_state.get("has_cookie")),
+                shared_cookie_validity=str(shared_auth_state.get("validity") or ""),
+                subscription_state=str(shared_auth_state.get("subscription_state") or ""),
+                redirect_target=redirect_target,
             )
+            return None, RedirectResponse(
+                redirect_target,
+                status_code=302,
+            ), shared_auth_state
 
         return _create_browser_session(
             user_id=user_id,
             wallet_address=wallet_address,
-        ), None
+        ), None, shared_auth_state
 
-    async def _render_unauthenticated_response(request_id: str) -> Response:
+    async def _render_unauthenticated_response(
+        request_id: str,
+        *,
+        shared_auth_state: dict[str, Any] | None = None,
+    ) -> Response:
         if config.shared_web_auth_enabled() and not config.enable_wallet_login_fallback:
-            return RedirectResponse(config.web_login_url(request_id), status_code=302)
+            redirect_target = config.web_login_url(request_id)
+            _log_oauth_interaction_decision(
+                request_id=request_id,
+                reason="web_login_required",
+                has_mcp_session=False,
+                has_shared_cookie=bool((shared_auth_state or {}).get("has_cookie")),
+                shared_cookie_validity=(
+                    str((shared_auth_state or {}).get("validity") or "")
+                    if shared_auth_state is not None
+                    else None
+                ),
+                redirect_target=redirect_target,
+            )
+            return RedirectResponse(redirect_target, status_code=302)
         return await _render_login_page(request_id)
+
+    def _render_web_login_bridge_error(
+        request_id: str,
+        *,
+        stale_session_reason: str | None,
+        shared_auth_state: dict[str, Any] | None,
+    ) -> HTMLResponse:
+        detail = "Pryv could not find the short-lived web sign-in cookie that MCP needs."
+        validity = str((shared_auth_state or {}).get("validity") or "")
+        if validity == "expired":
+            detail = "The short-lived Pryv web sign-in cookie expired before MCP could use it."
+        elif validity == "invalid":
+            detail = "The Pryv web sign-in cookie could not be verified by MCP."
+        elif validity == "missing_secret":
+            detail = "MCP is missing the shared web authentication secret."
+        if stale_session_reason:
+            detail += " A stale MCP browser session was cleared."
+        body = f"""
+        <h1>Unable to continue MCP login</h1>
+        <p>{html.escape(detail)}</p>
+        <p>Please return to your client and start the Pryv MCP login again.</p>
+        <p class="small">Request: <code>{html.escape(_id_ref(request_id) or request_id)}</code></p>
+        """
+        _log_oauth_interaction_decision(
+            request_id=request_id,
+            reason="web_login_returned_without_auth",
+            has_mcp_session=False,
+            has_shared_cookie=bool((shared_auth_state or {}).get("has_cookie")),
+            shared_cookie_validity=validity or None,
+            subscription_state=str((shared_auth_state or {}).get("subscription_state") or "") or None,
+            redirect_target=None,
+        )
+        return _html_page(title="Unable to continue MCP login", body=body)
 
     def _set_browser_cookie(response: Response, session_id: str) -> None:
         response.set_cookie(
@@ -830,17 +956,38 @@ def build_server(
                     title="Authorization expired",
                     body="<h1>Authorization expired</h1><p>Please return to your client and start again.</p>",
                 )
-            browser_session = _browser_session_from_request(request)
+            from_web = str(request.query_params.get("from_web") or "") == "1"
+            browser_session, stale_session_reason = _browser_session_from_request(request)
             should_set_browser_cookie = False
+            shared_auth_state: dict[str, Any] | None = None
             if browser_session is None:
-                browser_session, redirect_response = await _browser_session_from_shared_web_auth(
+                (
+                    browser_session,
+                    redirect_response,
+                    shared_auth_state,
+                ) = await _browser_session_from_shared_web_auth(
                     request,
                     request_id=request_id,
                 )
                 if redirect_response is not None:
+                    if stale_session_reason:
+                        _clear_browser_cookie(redirect_response)
                     return redirect_response
                 if browser_session is None:
-                    return await _render_unauthenticated_response(request_id)
+                    if from_web:
+                        response = _render_web_login_bridge_error(
+                            request_id,
+                            stale_session_reason=stale_session_reason,
+                            shared_auth_state=shared_auth_state,
+                        )
+                    else:
+                        response = await _render_unauthenticated_response(
+                            request_id,
+                            shared_auth_state=shared_auth_state,
+                        )
+                    if stale_session_reason:
+                        _clear_browser_cookie(response)
+                    return response
                 should_set_browser_cookie = True
             response = await _render_consent_page(
                 request_id=request_id,
@@ -850,6 +997,8 @@ def build_server(
             )
             if should_set_browser_cookie:
                 _set_browser_cookie(response, browser_session["session_id"])
+            elif stale_session_reason:
+                _clear_browser_cookie(response)
             return response
 
         form = await request.form()
@@ -882,8 +1031,18 @@ def build_server(
             status = await internal_client.get_account_status(user_id=user_id, allow_live_refresh=True)
             if not _status_allows_mcp(status):
                 if config.shared_web_auth_enabled():
+                    redirect_target = config.web_account_subscription_url(request_id)
+                    _log_oauth_interaction_decision(
+                        request_id=request_id,
+                        reason="subscription_required",
+                        has_mcp_session=False,
+                        has_shared_cookie=False,
+                        shared_cookie_validity=None,
+                        subscription_state=_subscription_log_state(status),
+                        redirect_target=redirect_target,
+                    )
                     return RedirectResponse(
-                        config.web_account_subscription_url(request_id),
+                        redirect_target,
                         status_code=302,
                     )
                 subscription_body = """
@@ -908,21 +1067,42 @@ def build_server(
             return response
 
         if step == "consent":
-            browser_session = _browser_session_from_request(request)
+            browser_session, stale_session_reason = _browser_session_from_request(request)
             if browser_session is None:
-                browser_session, redirect_response = await _browser_session_from_shared_web_auth(
+                (
+                    browser_session,
+                    redirect_response,
+                    shared_auth_state,
+                ) = await _browser_session_from_shared_web_auth(
                     request,
                     request_id=request_id,
                 )
                 if redirect_response is not None:
+                    if stale_session_reason:
+                        _clear_browser_cookie(redirect_response)
                     return redirect_response
                 if browser_session is None:
                     if config.shared_web_auth_enabled() and not config.enable_wallet_login_fallback:
-                        return RedirectResponse(config.web_login_url(request_id), status_code=302)
-                    return await _render_login_page(
+                        redirect_target = config.web_login_url(request_id)
+                        _log_oauth_interaction_decision(
+                            request_id=request_id,
+                            reason="consent_session_expired",
+                            has_mcp_session=False,
+                            has_shared_cookie=bool(shared_auth_state.get("has_cookie")),
+                            shared_cookie_validity=str(shared_auth_state.get("validity") or ""),
+                            redirect_target=redirect_target,
+                        )
+                        response = RedirectResponse(redirect_target, status_code=302)
+                        if stale_session_reason:
+                            _clear_browser_cookie(response)
+                        return response
+                    response = await _render_login_page(
                         request_id,
                         "Your browser session expired. Please sign in again.",
                     )
+                    if stale_session_reason:
+                        _clear_browser_cookie(response)
+                    return response
             decision = str(form.get("decision") or "")
             if decision != "approve":
                 redirect_target = construct_redirect_uri(
@@ -939,8 +1119,18 @@ def build_server(
             )
             if not _status_allows_mcp(status):
                 if config.shared_web_auth_enabled():
+                    redirect_target = config.web_account_subscription_url(request_id)
+                    _log_oauth_interaction_decision(
+                        request_id=request_id,
+                        reason="subscription_required",
+                        has_mcp_session=True,
+                        has_shared_cookie=False,
+                        shared_cookie_validity=None,
+                        subscription_state=_subscription_log_state(status),
+                        redirect_target=redirect_target,
+                    )
                     return RedirectResponse(
-                        config.web_account_subscription_url(request_id),
+                        redirect_target,
                         status_code=302,
                     )
                 return await _render_consent_page(
