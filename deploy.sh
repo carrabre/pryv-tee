@@ -94,6 +94,17 @@ require_tool() {
   command -v "$tool_name" >/dev/null 2>&1 || die "Missing required tool: ${tool_name}"
 }
 
+load_operator_env_from_local_dotenv() {
+  local dotenv_path="${PRYV_DOTENV_PATH:-${REPO_ROOT}/.env}"
+  if [[ ! -f "$dotenv_path" ]]; then
+    return
+  fi
+  set -a
+  # shellcheck disable=SC1090
+  source "$dotenv_path"
+  set +a
+}
+
 require_file() {
   local file_path=$1
   [[ -f "$file_path" ]] || die "Required file does not exist: ${file_path}"
@@ -125,7 +136,7 @@ ensure_generated_deploy_secrets() {
 
 overlay_env_from_local_dotenv() {
   local secret_json_path=$1
-  local dotenv_path="${REPO_ROOT}/.env"
+  local dotenv_path="${PRYV_DOTENV_PATH:-${REPO_ROOT}/.env}"
   ensure_generated_deploy_secrets
   (
     if [[ -f "$dotenv_path" ]]; then
@@ -322,7 +333,7 @@ create_source_snapshot() {
 }
 
 write_deploy_env() {
-  local dotenv_path="${REPO_ROOT}/.env"
+  local dotenv_path="${PRYV_DOTENV_PATH:-${REPO_ROOT}/.env}"
   ensure_generated_deploy_secrets
 
   (
@@ -385,7 +396,7 @@ EOF
 }
 
 upload_release_bundle() {
-  local dotenv_path="${REPO_ROOT}/.env"
+  local dotenv_path="${PRYV_DOTENV_PATH:-${REPO_ROOT}/.env}"
   log "Uploading source bundle and deployment materials to ${EC2_HOST}"
   ssh "${SSH_ARGS[@]}" "$SSH_TARGET" "mkdir -p '$REMOTE_STAGING_DIR' '$REMOTE_STAGING_DIR/src'"
   local upload_args=(
@@ -444,6 +455,7 @@ run_live_health_check() {
 }
 
 main() {
+  load_operator_env_from_local_dotenv
   validate_inputs
   ensure_generated_deploy_secrets
   prepare_ssh_args

@@ -50,6 +50,7 @@ def test_local_dotenv_is_propagated_into_secret_bundle_and_deploy_env(tmp_path: 
     env = os.environ.copy()
     env["REPO_ROOT"] = str(REPO_ROOT)
     env["TMP_DIR"] = str(tmp_path)
+    env["PRYV_DOTENV_PATH"] = str(tmp_path / "missing.env")
 
     subprocess.run(
         [
@@ -89,7 +90,99 @@ write_deploy_env
     assert 'MPP_DEBUG_LOGS="' not in deploy_env_text
 
 
+def test_local_dotenv_propagates_apple_iap_runtime_config(tmp_path: Path) -> None:
+    helper_path = tmp_path / "deploy-helpers.sh"
+    helper_path.write_text(_deploy_sh_without_main(), encoding="utf-8")
+
+    dotenv_path = tmp_path / "apple.env"
+    dotenv_path.write_text(
+        "\n".join(
+            [
+                "APPLE_IAP_ENABLED=true",
+                "APPLE_ENV_DEFAULT=Production",
+                "APPLE_NOTIFICATIONS_PRODUCTION_ENABLED=true",
+                "APPLE_IAP_ENABLE_ONLINE_CHECKS=true",
+                "APPLE_IAP_ALLOW_RETRYABLE_SANDBOX_FALLBACK=false",
+                "APPLE_ISSUER_ID=test-issuer",
+                "APPLE_KEY_ID=test-key",
+                "APPLE_BUNDLE_ID=com.pryv.xyz",
+                "APPLE_APP_ID=123456789",
+                "APPLE_IAP_PRIVATE_KEY=test-private-key",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    bundle_path = tmp_path / "secret-bundle.json"
+    bundle_path.write_text(
+        json.dumps(
+            {
+                "env": {
+                    "PNT_GATEWAY_HOST": "x",
+                    "PNT_JWT": "x",
+                    "OPENAI_API_KEY": "x",
+                    "XAI_API_KEY": "x",
+                    "CLAUDE_API_KEY": "x",
+                    "GOOGLE_API_KEY": "x",
+                    "STRIPE_SECRET_KEY": "x",
+                    "STRIPE_WEBHOOK_SECRET": "x",
+                    "STRIPE_PRICE_ID_BASIC": "x",
+                    "STRIPE_PRICE_ID_PRO": "x",
+                    "PLAN_MAX_USD_SPENT_FREE": "1",
+                    "PLAN_MAX_USD_SPENT_BASIC": "2",
+                    "PLAN_MAX_USD_SPENT_PRO": "3",
+                    "WALLET_HASH_SALT": "x",
+                    "PII_APPROVAL_HMAC_SECRET": "x",
+                    "API_KEY_INDEX_PEPPER": "x",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["REPO_ROOT"] = str(REPO_ROOT)
+    env["TMP_DIR"] = str(tmp_path)
+    env["PRYV_DOTENV_PATH"] = str(dotenv_path)
+
+    subprocess.run(
+        [
+            "bash",
+            "-lc",
+            f"""
+set -Eeuo pipefail
+source {helper_path}
+trap - EXIT
+REPO_ROOT="{REPO_ROOT}"
+TMP_DIR="{tmp_path}"
+overlay_env_from_local_dotenv "{bundle_path}"
+""",
+        ],
+        check=True,
+        cwd=REPO_ROOT,
+        env=env,
+    )
+
+    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+    bundle_env = bundle["env"]
+    assert bundle_env["APPLE_IAP_ENABLED"] == "true"
+    assert bundle_env["APPLE_ENV_DEFAULT"] == "Production"
+    assert bundle_env["APPLE_NOTIFICATIONS_PRODUCTION_ENABLED"] == "true"
+    assert bundle_env["APPLE_IAP_ENABLE_ONLINE_CHECKS"] == "true"
+    assert bundle_env["APPLE_IAP_ALLOW_RETRYABLE_SANDBOX_FALLBACK"] == "false"
+    assert bundle_env["APPLE_ISSUER_ID"] == "test-issuer"
+    assert bundle_env["APPLE_KEY_ID"] == "test-key"
+    assert bundle_env["APPLE_BUNDLE_ID"] == "com.pryv.xyz"
+    assert bundle_env["APPLE_APP_ID"] == "123456789"
+    assert bundle_env["APPLE_IAP_PRIVATE_KEY"] == "test-private-key"
+
+
 def test_remote_deploy_sources_uploaded_local_dotenv() -> None:
+    deploy_sh = (REPO_ROOT / "deploy.sh").read_text(encoding="utf-8")
+    assert "load_operator_env_from_local_dotenv" in deploy_sh
+    assert "load_operator_env_from_local_dotenv\n  validate_inputs" in deploy_sh
+
     remote_deploy = (REPO_ROOT / "scripts/nitro/remote_deploy.sh").read_text(encoding="utf-8")
     assert 'LOCAL_DOTENV_REMOTE_PATH="${STAGING_DIR}/local-dotenv.env"' in remote_deploy
     assert 'source "${STAGING_DIR}/local-dotenv.env"' in remote_deploy

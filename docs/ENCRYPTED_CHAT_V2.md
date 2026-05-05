@@ -115,3 +115,5 @@ node scripts/test_encrypted_chat_e2e.mjs --skipBackend
 node scripts/test_encrypted_chat_e2e.mjs --baseUrl http://127.0.0.1:5002 --expectPromptAccepted
 python scripts/audit_encrypted_chat_clients.py --strict
 ```
+
+See `docs/CROSS_DEVICE_CHAT_HISTORY.md` for the desktop/mobile sync contract and live same-wallet verification checklist.

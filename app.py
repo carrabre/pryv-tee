@@ -5239,7 +5239,11 @@ def create_app():
                 "ui_state": subscription_status.get("ui_state") or "free",
             }, 402
 
-        limit = plans[user["tier"]]["max_usd_spent"]
+        effective_tier = subscription_status.get("tier") or user.get("tier") or "free"
+        if effective_tier not in plans:
+            effective_tier = user.get("tier") if user.get("tier") in plans else "free"
+        user["tier"] = effective_tier
+        limit = plans[effective_tier]["max_usd_spent"]
 
         # Save user message
         if not no_save:
