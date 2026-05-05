@@ -109,6 +109,7 @@ APPLE_ROOT_CERT_DIR = _env_str(
     "APPLE_ROOT_CERT_DIR",
     default="/run/secrets/apple/root_certs",
 )
+_BUNDLED_APPLE_ROOT_CERT_DIR = Path(__file__).resolve().parent / "apple-secrets" / "root_certs"
 
 APPLE_ENV_DEFAULT = _env_str("APPLE_ENV_DEFAULT", default="Production")
 
@@ -377,20 +378,37 @@ def _load_private_key_bytes() -> bytes:
     raise ValueError("Apple private key not configured")
 
 
+def _resolve_apple_root_cert_dir() -> Path | None:
+    candidates: list[Path] = []
+    if APPLE_ROOT_CERT_DIR:
+        candidates.append(Path(APPLE_ROOT_CERT_DIR))
+    candidates.append(_BUNDLED_APPLE_ROOT_CERT_DIR)
+
+    seen: set[str] = set()
+    for candidate in candidates:
+        marker = str(candidate)
+        if marker in seen:
+            continue
+        seen.add(marker)
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
 def load_root_certificates() -> list[bytes]:
     global _APPLE_ROOT_CERTS_CACHE
     with _APPLE_RUNTIME_LOCK:
         if _APPLE_ROOT_CERTS_CACHE is not None:
             return list(_APPLE_ROOT_CERTS_CACHE)
-        cert_dir = Path(APPLE_ROOT_CERT_DIR)
+        cert_dir = _resolve_apple_root_cert_dir()
         certs: list[bytes] = []
-        if cert_dir.is_dir():
+        if cert_dir is not None:
             for path in sorted(cert_dir.iterdir()):
                 if path.suffix.lower() not in {".cer", ".crt", ".der", ".pem"}:
                     continue
                 certs.append(path.read_bytes())
         if not certs:
-            raise ValueError(f"No Apple root certificates found in {APPLE_ROOT_CERT_DIR}")
+            raise ValueError("No Apple root certificates found in configured or bundled locations")
         _APPLE_ROOT_CERTS_CACHE = certs
         return list(certs)
 
@@ -482,7 +500,7 @@ def _apple_iap_path_issues() -> list[str]:
         and not APPLE_IAP_PRIVATE_KEY
     ):
         issues.append(f"Apple private key path not found: {APPLE_IAP_PRIVATE_KEY_PATH}")
-    if APPLE_ROOT_CERT_DIR and not Path(APPLE_ROOT_CERT_DIR).is_dir():
+    if APPLE_ROOT_CERT_DIR and _resolve_apple_root_cert_dir() is None:
         issues.append(f"Apple root certificate directory not found: {APPLE_ROOT_CERT_DIR}")
     return issues
 
@@ -818,6 +836,30 @@ def _validated_product_id(
     return product_id
 
 
+def _coerce_apple_timestamp_ms(value: Any) -> int | None:
+    if value is None:
+        return None
+    if hasattr(value, "timestamp") and callable(value.timestamp):
+        return int(value.timestamp() * 1000)
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return None
+    try:
+        timestamp = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+    magnitude = abs(timestamp)
+    if magnitude >= 10_000_000_000_000_000:
+        return timestamp // 1_000_000
+    if magnitude >= 10_000_000_000_000:
+        return timestamp // 1_000
+    if 0 < magnitude < 10_000_000_000:
+        return timestamp * 1000
+    return timestamp
+
+
 def build_entitlement_from_decoded(
     *,
     transaction: Any = None,
@@ -857,19 +899,19 @@ def build_entitlement_from_decoded(
         fallback_product_id=fallback_product_id,
     )
     tier = _product_tier(product_id)
-    current_period_start_ms = int(
+    current_period_start_ms = _coerce_apple_timestamp_ms(
         getattr(transaction, "purchaseDate", None)
         or getattr(renewal, "recentSubscriptionStartDate", None)
         or 0
-    )
-    expires_at_ms = int(
+    ) or 0
+    expires_at_ms = _coerce_apple_timestamp_ms(
         getattr(transaction, "expiresDate", None)
         or getattr(renewal, "renewalDate", None)
         or 0
-    )
+    ) or 0
     grace_period_expires_at_ms_raw = getattr(renewal, "gracePeriodExpiresDate", None)
-    grace_period_expires_at_ms = (
-        int(grace_period_expires_at_ms_raw) if grace_period_expires_at_ms_raw else None
+    grace_period_expires_at_ms = _coerce_apple_timestamp_ms(
+        grace_period_expires_at_ms_raw
     )
     normalized_status, apple_status = _status_from_components(
         status=status,
@@ -909,11 +951,12 @@ def build_entitlement_from_decoded(
         else None,
         app_account_token=str(app_account_token) if app_account_token else None,
         apple_status=apple_status,
-        last_seen_at_ms=int(
+        last_seen_at_ms=_coerce_apple_timestamp_ms(
             getattr(transaction, "signedDate", None)
             or getattr(renewal, "signedDate", None)
             or now()
-        ),
+        )
+        or now(),
         raw_signed_transaction=raw_signed_transaction,
         raw_signed_renewal_info=raw_signed_renewal_info,
         raw_signed_notification=raw_signed_notification,

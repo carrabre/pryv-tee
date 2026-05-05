@@ -25,6 +25,13 @@ def _read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def _read_optional_text(path: Path) -> str:
+    try:
+        return _read_text(path) if path.exists() else ""
+    except OSError:
+        return ""
+
+
 def _add_check(results: list[AuditCheck], repo: str, status: str, title: str, detail: str, path: Path | None = None):
     results.append(
         AuditCheck(
@@ -35,6 +42,100 @@ def _add_check(results: list[AuditCheck], repo: str, status: str, title: str, de
             path=str(path) if path is not None else None,
         )
     )
+
+
+def _parse_env_files(repo_path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for name in (".env", ".env.local", ".env.example"):
+        path = repo_path / name
+        if not path.exists():
+            continue
+        for raw_line in _read_optional_text(path).splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key and value and key not in values:
+                values[key] = value
+    return values
+
+
+def _normalize_url(value: str | None) -> str | None:
+    if not value:
+        return None
+    normalized = value.strip().rstrip("/")
+    return normalized or None
+
+
+def _redact_value(value: str | None) -> str:
+    if not value:
+        return "unset"
+    normalized = value.strip()
+    if len(normalized) <= 10:
+        return "***"
+    return f"{normalized[:4]}...{normalized[-4:]}"
+
+
+def _audit_tee_repo(repo_path: Path, results: list[AuditCheck]) -> None:
+    app_path = repo_path / "app.py"
+    pinata_path = repo_path / "pinata.py"
+    e2e_path = repo_path / "scripts" / "test_encrypted_chat_e2e.mjs"
+
+    app_text = _read_optional_text(app_path)
+    pinata_text = _read_optional_text(pinata_path)
+    e2e_text = _read_optional_text(e2e_path)
+
+    if not app_text:
+        _add_check(results, "tee", "fail", "Backend App Missing", "Cannot verify TEE chat-history routes without app.py.", app_path)
+        return
+
+    if '@app.get("/user-hash")' in app_text and "user_hash" in app_text and "salt_wallet_address" in app_text:
+        _add_check(results, "tee", "pass", "User Hash Endpoint", "The TEE derives stable wallet-backed user hashes through /user-hash.", app_path)
+    else:
+        _add_check(results, "tee", "fail", "User Hash Endpoint", "Could not confirm the TEE /user-hash wallet-to-userHash bootstrap.", app_path)
+
+    if "_require_user_auth" in app_text and "salt_wallet_address(wallet_address.lower())" in app_text and "wallet_user_id != normalized_expected" in app_text and '"USER_MISMATCH"' in app_text:
+        _add_check(results, "tee", "pass", "Wallet/UserHash Authorization", "Wallet auth is checked against the expected hashed user id.", app_path)
+    else:
+        _add_check(results, "tee", "fail", "Wallet/UserHash Authorization", "Could not confirm wallet auth rejects mismatched userHash access.", app_path)
+
+    route_action_pairs = [
+        ('@app.put("/v2/chat")', '"chat_write"'),
+        ('@app.get("/v2/chat")', '"chat_read"'),
+        ('@app.put("/v2/chat-history")', '"chat_history_write"'),
+        ('@app.get("/v2/chat-history")', '"chat_history_read"'),
+        ('@app.get("/v2/chat-export")', '"chat_export"'),
+        ('@app.post("/v2/chat-mode/activate")', '"chat_history_write"'),
+    ]
+    missing_route_actions = [
+        route for route, action in route_action_pairs if route not in app_text or action not in app_text
+    ]
+    if not missing_route_actions:
+        _add_check(results, "tee", "pass", "Encrypted V2 Route Auth", "All encrypted-v2 storage/export/mode routes and wallet-auth actions are present.", app_path)
+    else:
+        _add_check(results, "tee", "fail", "Encrypted V2 Route Auth", f"Missing expected route/action wiring: {', '.join(missing_route_actions)}.", app_path)
+
+    if "ENCRYPTED_CHAT_REQUIRES_NO_SAVE" in app_text and "PROMPT_PRIVACY_MODE_REQUIRED" in app_text and "confidential_compute" in app_text:
+        _add_check(results, "tee", "pass", "Encrypted Prompt Contract", "Encrypted-v2 prompt requests require explicit confidential_compute mode and noSave.", app_path)
+    else:
+        _add_check(results, "tee", "fail", "Encrypted Prompt Contract", "Could not confirm encrypted-v2 prompt privacy/noSave enforcement.", app_path)
+
+    if "ENCRYPTED_CHAT_V2_LEGACY_CHAT_READ_DISABLED" in app_text and "ENCRYPTED_CHAT_V2_LEGACY_HISTORY_READ_DISABLED" in app_text:
+        _add_check(results, "tee", "pass", "Legacy Read Guard", "Legacy chat/history reads are disabled once encrypted chat v2 is active.", app_path)
+    else:
+        _add_check(results, "tee", "fail", "Legacy Read Guard", "Could not confirm legacy chat/history reads are blocked for encrypted-v2 users.", app_path)
+
+    if "PNT_ENCRYPTED_CHATS_GROUP_ID" in pinata_text and "PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID" in pinata_text and "encrypted_chat_v2" in pinata_text:
+        _add_check(results, "tee", "pass", "Encrypted Pinata Groups", "Encrypted chat and history documents are stored in dedicated encrypted-v2 Pinata groups.", pinata_path)
+    else:
+        _add_check(results, "tee", "fail", "Encrypted Pinata Groups", "Could not confirm dedicated encrypted-v2 Pinata storage groups.", pinata_path)
+
+    if "wrongWalletGet" in e2e_text and "--skipBackend" in e2e_text and "/v2/chat-history" in e2e_text:
+        _add_check(results, "tee", "pass", "Backend E2E Contract Script", "The E2E script covers fixture crypto, v2 storage, prompt contract, and wrong-wallet reads.", e2e_path)
+    else:
+        _add_check(results, "tee", "warn", "Backend E2E Contract Script", "The encrypted-chat E2E script was not found or does not cover the full cross-device contract.", e2e_path)
 
 
 def _audit_app_repo(repo_path: Path, results: list[AuditCheck]) -> None:
@@ -239,6 +340,76 @@ def _audit_chat_ui_repo(repo_path: Path, results: list[AuditCheck]) -> None:
         _add_check(results, "chat-ui", "fail", "Wallet Secret Export", "No web chat UI private-key export helper was found.", private_key_export_path)
 
 
+def _audit_chat_ui_mobile_workspace(repo_path: Path, results: list[AuditCheck]) -> None:
+    mobile_path = repo_path / "mobile"
+    webview_path = mobile_path / "app" / "index.tsx"
+    starter_tab_path = mobile_path / "app" / "(tabs)" / "index.tsx"
+
+    if not mobile_path.exists():
+        _add_check(results, "chat-ui-mobile", "warn", "Mobile Workspace Missing", "No chat-ui/mobile workspace found to classify.", mobile_path)
+        return
+
+    webview_text = _read_optional_text(webview_path)
+    starter_text = _read_optional_text(starter_tab_path)
+
+    if "WebView" in webview_text and "/login" in webview_text:
+        _add_check(results, "chat-ui-mobile", "pass", "WebView Companion", "The chat-ui mobile entrypoint wraps the web app login/chat surface.", webview_path)
+    else:
+        _add_check(results, "chat-ui-mobile", "warn", "WebView Companion", "Could not confirm the chat-ui mobile entrypoint is a web-app companion.", webview_path)
+
+    if "mobile-local" in starter_text:
+        status = "pass" if "noSave: true" in starter_text else "warn"
+        detail = (
+            "The starter tab still uses a local dev user id, but noSave=true prevents it from writing account history."
+            if status == "pass"
+            else "The starter tab uses mobile-local and may write non-account history; keep production sync in pryv-app."
+        )
+        _add_check(results, "chat-ui-mobile", status, "Starter Tab Is Dev-Only", detail, starter_tab_path)
+    else:
+        _add_check(results, "chat-ui-mobile", "pass", "Starter Tab Is Dev-Only", "No hardcoded mobile-local starter prompt was detected.", starter_tab_path)
+
+
+def _audit_environment_parity(app_repo: Path, chat_ui_repo: Path, results: list[AuditCheck]) -> None:
+    app_env = _parse_env_files(app_repo)
+    chat_ui_env = _parse_env_files(chat_ui_repo)
+
+    mobile_tee_url = _normalize_url(app_env.get("EXPO_PUBLIC_TEE_ENCLAVE_URL"))
+    web_tee_url = _normalize_url(
+        chat_ui_env.get("TEE_ENCLAVE_URL")
+        or chat_ui_env.get("NEXT_PUBLIC_TEE_ENCLAVE_URL")
+        or chat_ui_env.get("NEXT_PUBLIC_TEE_ENDPOINT")
+    )
+    if mobile_tee_url and web_tee_url:
+        if mobile_tee_url == web_tee_url:
+            _add_check(results, "env", "pass", "TEE URL Parity", f"Mobile and web env files target the same TEE backend ({web_tee_url}).")
+        else:
+            _add_check(results, "env", "fail", "TEE URL Parity", f"Mobile TEE URL ({mobile_tee_url}) differs from web TEE URL ({web_tee_url}).")
+    else:
+        _add_check(
+            results,
+            "env",
+            "warn",
+            "TEE URL Parity",
+            f"Could not compare both TEE URLs from checked-in env files; mobile={mobile_tee_url or 'unset'}, web={web_tee_url or 'unset'}. Confirm deployed envs match.",
+        )
+
+    mobile_thirdweb = app_env.get("EXPO_PUBLIC_THIRDWEB_CLIENT_ID")
+    web_thirdweb = chat_ui_env.get("NEXT_PUBLIC_THIRDWEB_CLIENT_ID")
+    if mobile_thirdweb and web_thirdweb:
+        if mobile_thirdweb == web_thirdweb:
+            _add_check(results, "env", "pass", "Thirdweb Client ID Parity", f"Mobile and web env files use the same Thirdweb client ID ({_redact_value(web_thirdweb)}).")
+        else:
+            _add_check(results, "env", "fail", "Thirdweb Client ID Parity", f"Mobile Thirdweb client ID ({_redact_value(mobile_thirdweb)}) differs from web ({_redact_value(web_thirdweb)}).")
+    else:
+        _add_check(
+            results,
+            "env",
+            "warn",
+            "Thirdweb Client ID Parity",
+            f"Could not compare both Thirdweb client IDs from checked-in env files; mobile={_redact_value(mobile_thirdweb)}, web={_redact_value(web_thirdweb)}. Confirm deployed envs match.",
+        )
+
+
 def _audit_api_repo(repo_path: Path, results: list[AuditCheck]) -> None:
     use_chat_path = repo_path / "hooks" / "use-chat.tsx"
     ipfs_chat_path = repo_path / "components" / "chat" / "ipfs-chat.tsx"
@@ -284,18 +455,26 @@ def _audit_api_repo(repo_path: Path, results: list[AuditCheck]) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Audit adjacent client repos for encrypted-chat-v2 wiring.")
+    parser = argparse.ArgumentParser(description="Audit cross-device encrypted chat history wiring across Pryv repos.")
+    parser.add_argument("--tee-repo", default=str(ROOT))
     parser.add_argument("--app-repo", default=str(DEFAULT_APP_REPO))
     parser.add_argument("--chat-ui-repo", default=str(DEFAULT_CHAT_UI_REPO))
     parser.add_argument("--api-repo", default=str(DEFAULT_API_REPO))
+    parser.add_argument("--skip-api", action="store_true", help="Skip the legacy adjacent pryv-API frontend audit.")
     parser.add_argument("--strict", action="store_true", help="Exit 1 when any fail-level finding is present.")
     args = parser.parse_args()
 
     results: list[AuditCheck] = []
 
+    tee_repo = Path(args.tee_repo).resolve()
     app_repo = Path(args.app_repo).resolve()
     chat_ui_repo = Path(args.chat_ui_repo).resolve()
     api_repo = Path(args.api_repo).resolve()
+
+    if tee_repo.exists():
+        _audit_tee_repo(tee_repo, results)
+    else:
+        _add_check(results, "tee", "fail", "Repo Missing", "The TEE repo could not be found.", tee_repo)
 
     if app_repo.exists():
         _audit_app_repo(app_repo, results)
@@ -304,10 +483,16 @@ def main() -> int:
 
     if chat_ui_repo.exists():
         _audit_chat_ui_repo(chat_ui_repo, results)
+        _audit_chat_ui_mobile_workspace(chat_ui_repo, results)
     else:
         _add_check(results, "chat-ui", "fail", "Repo Missing", "The adjacent web chat-ui repo could not be found.", chat_ui_repo)
 
-    if api_repo.exists():
+    if app_repo.exists() and chat_ui_repo.exists():
+        _audit_environment_parity(app_repo, chat_ui_repo, results)
+
+    if args.skip_api:
+        _add_check(results, "api", "warn", "API Frontend Audit Skipped", "Skipped adjacent pryv-API audit because --skip-api was set.", api_repo)
+    elif api_repo.exists():
         _audit_api_repo(api_repo, results)
     else:
         _add_check(results, "api", "fail", "Repo Missing", "The adjacent API frontend repo could not be found.", api_repo)

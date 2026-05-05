@@ -22,6 +22,7 @@ This is the curated docs index for the current codebase. Legacy Marlin, minting,
 - `docs/guides/APPLE_IAP_SERVER_INTEGRATION.md`: Apple IAP server-side integration notes.
 - `docs/STRIPE_BILLING_FRONTEND.md`: Stripe checkout and portal integration.
 - `docs/ENCRYPTED_CHAT_V2.md`: encrypted chat storage, export, signing, and plaintext exposure notes.
+- `docs/CROSS_DEVICE_CHAT_HISTORY.md`: desktop/mobile chat-history sync contract and verification steps.
 
 ## Model and redaction behavior
 

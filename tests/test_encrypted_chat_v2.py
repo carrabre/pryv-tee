@@ -262,6 +262,92 @@ def test_v2_chat_export_returns_only_encrypted_documents_after_signed_auth(clien
     assert auth_calls == [(user_id, "chat_export")]
 
 
+def test_v2_storage_routes_require_route_specific_wallet_actions(client, monkeypatch):
+    user_id = _fixture_user_id()
+    chat_id = str(_fixture()["ids"]["chatId"])
+    chat_document = _encrypted_chat_document(chat_id)
+    history_document = _encrypted_chat_history_document(chat_id)
+    auth_calls: list[tuple[str | None, str | None]] = []
+
+    monkeypatch.setattr(
+        app_module,
+        "_require_user_auth",
+        lambda expected_user_id, expected_action=None, parsed_body=None: auth_calls.append(
+            (expected_user_id, expected_action)
+        )
+        or (expected_user_id, None),
+    )
+    monkeypatch.setattr(
+        app_module,
+        "get_encrypted_chat_document",
+        lambda _user_id, next_chat_id: (
+            chat_document if next_chat_id == chat_id else None,
+            "chat-file" if next_chat_id == chat_id else None,
+        ),
+    )
+    monkeypatch.setattr(
+        app_module,
+        "save_encrypted_chat_document",
+        lambda *_args, **_kwargs: "chat-file",
+    )
+    monkeypatch.setattr(
+        app_module,
+        "get_encrypted_chat_history_document",
+        lambda _user_id: (history_document, "history-file"),
+    )
+    monkeypatch.setattr(
+        app_module,
+        "save_encrypted_chat_history_document",
+        lambda *_args, **_kwargs: "history-file",
+    )
+    monkeypatch.setattr(
+        app_module,
+        "set_user_encrypted_chat_v2_enabled",
+        lambda next_user_id, enabled=True, enabled_at=None: {
+            "encrypted_chat_v2_enabled": enabled,
+            "encrypted_chat_v2_enabled_at": 1760000000000,
+        },
+    )
+
+    assert client.put(
+        "/v2/chat",
+        json={
+            "userId": user_id,
+            "chatId": chat_id,
+            "document": chat_document,
+        },
+    ).status_code == 200
+    assert client.get(
+        "/v2/chat",
+        query_string={"userId": user_id, "chatId": chat_id},
+    ).status_code == 200
+    assert client.put(
+        "/v2/chat-history",
+        json={
+            "userId": user_id,
+            "document": history_document,
+        },
+    ).status_code == 200
+    assert client.get(
+        "/v2/chat-history",
+        query_string={"userId": user_id},
+    ).status_code == 200
+    assert client.post(
+        "/v2/chat-mode/activate",
+        json={
+            "userId": user_id,
+        },
+    ).status_code == 200
+
+    assert auth_calls == [
+        (user_id, "chat_write"),
+        (user_id, "chat_read"),
+        (user_id, "chat_history_write"),
+        (user_id, "chat_history_read"),
+        (user_id, "chat_history_write"),
+    ]
+
+
 def test_pinata_encrypted_v2_save_payloads_and_cache_remain_opaque(client, monkeypatch):
     user_id = _fixture_user_id()
     chat_id = str(_fixture()["ids"]["chatId"])

@@ -46,6 +46,71 @@ def _fake_signed_transaction_payload(
     }
 
 
+def test_build_entitlement_normalizes_apple_timestamp_units():
+    transaction = type(
+        "Transaction",
+        (),
+        {
+            "environment": "Production",
+            "productId": "pryv.pro",
+            "transactionId": "tx_123",
+            "originalTransactionId": "orig_123",
+            "purchaseDate": 1760000000000000,
+            "expiresDate": "1762600000000000",
+            "signedDate": 1760000005000000,
+            "appAccountToken": "token-123",
+        },
+    )()
+    renewal = type(
+        "Renewal",
+        (),
+        {
+            "gracePeriodExpiresDate": 1763000000,
+        },
+    )()
+
+    entitlement = apple_iap_module.build_entitlement_from_decoded(
+        transaction=transaction,
+        renewal=renewal,
+    )
+
+    assert entitlement.current_period_start_ms == 1760000000000
+    assert entitlement.expires_at_ms == 1762600000000
+    assert entitlement.current_period_end_ms == 1762600000000
+    assert entitlement.last_seen_at_ms == 1760000005000
+    assert entitlement.grace_period_expires_at_ms == 1763000000000
+
+
+def test_apple_iap_configuration_uses_bundled_root_cert_fallback(tmp_path, monkeypatch):
+    bundled_cert_dir = tmp_path / "root_certs"
+    bundled_cert_dir.mkdir()
+    (bundled_cert_dir / "AppleRootCA-G3.cer").write_bytes(b"test-cert")
+
+    monkeypatch.setattr(apple_iap_module, "DEBUG", False)
+    monkeypatch.setattr(apple_iap_module, "APPLE_IAP_ENABLED", True)
+    monkeypatch.setattr(apple_iap_module, "APPLE_BUNDLE_ID", "com.pryv.xyz")
+    monkeypatch.setattr(apple_iap_module, "APPLE_KEY_ID", "key-id")
+    monkeypatch.setattr(apple_iap_module, "APPLE_ISSUER_ID", "issuer-id")
+    monkeypatch.setattr(apple_iap_module, "APPLE_IAP_PRIVATE_KEY", "private-key")
+    monkeypatch.setattr(apple_iap_module, "APPLE_IAP_PRIVATE_KEY_PATH", "")
+    monkeypatch.setattr(apple_iap_module, "APPLE_APP_ID", 123456789)
+    monkeypatch.setattr(apple_iap_module, "APPLE_ENV_DEFAULT", "Production")
+    monkeypatch.setattr(
+        apple_iap_module,
+        "APPLE_ROOT_CERT_DIR",
+        str(tmp_path / "missing_root_certs"),
+    )
+    monkeypatch.setattr(
+        apple_iap_module,
+        "_BUNDLED_APPLE_ROOT_CERT_DIR",
+        bundled_cert_dir,
+    )
+    monkeypatch.setattr(apple_iap_module, "_APPLE_ROOT_CERTS_CACHE", None)
+
+    assert apple_iap_module.validate_apple_iap_configuration() == []
+    assert apple_iap_module.load_root_certificates() == [b"test-cert"]
+
+
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setenv("PNT_GATEWAY_HOST", "http://pinata.local")

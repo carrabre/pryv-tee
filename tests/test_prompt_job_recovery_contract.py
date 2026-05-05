@@ -159,6 +159,81 @@ def test_prompt_respond_async_header_returns_202_and_persists_user_message(clien
     assert saved_chat_snapshots[0]["chat"]["messages"][0]["content"] == "hello from test"
 
 
+def test_prompt_uses_verified_subscription_tier_for_spend_limit(client, monkeypatch):
+    saved_chat_snapshots = []
+    chat_record = {"messages": []}
+    user_record = {
+        "tier": "free",
+        "period_begin_time": app_module.now(),
+        "usd_spent_in_period": 0.0,
+    }
+
+    monkeypatch.setattr(
+        app_module,
+        "_require_user_auth",
+        lambda expected_user_id, expected_action=None, parsed_body=None: (expected_user_id, None),
+    )
+    monkeypatch.setattr(app_module, "get_user", lambda user_id: (user_record, "user-file"))
+    monkeypatch.setattr(app_module, "get_chat", lambda user_id, chat_id: (chat_record, "chat-file"))
+    monkeypatch.setattr(
+        app_module,
+        "save_chat",
+        lambda chat, user_id, chat_id, old_chat_file_id: saved_chat_snapshots.append(
+            {
+                "chat": {
+                    "messages": list(chat.get("messages", [])),
+                },
+                "user_id": user_id,
+                "chat_id": chat_id,
+            }
+        )
+        or "chat-file",
+    )
+    monkeypatch.setattr(
+        app_module,
+        "check_user_has_active_subscription",
+        lambda user_id: {
+            "has_subscription": True,
+            "ui_state": "paid",
+            "tier": "basic",
+        },
+    )
+    monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.1)
+    monkeypatch.setattr(app_module, "save_prompt_job", lambda *args, **kwargs: "job-file")
+    monkeypatch.setattr(app_module, "_ensure_prompt_executors", lambda: None)
+    monkeypatch.setattr(app_module, "PROMPT_FETCH_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "PROMPT_JOB_EXECUTOR", _NoopExecutor())
+    monkeypatch.setattr(app_module, "_PROMPT_JOBS", {})
+    monkeypatch.setattr(app_module, "_PROMPT_JOBS_BY_REQUEST_ID", {})
+
+    model_id = next(iter(app_module.models.keys()))
+    response = client.post(
+        "/prompt",
+        json={
+            "userId": "user-paid-stale-tier-1234567890",
+            "chatId": "chat-paid-stale-tier-1234567890",
+            "modelId": model_id,
+            "message": {
+                "id": "msg-paid-stale-tier-1234567890",
+                "content": "hello from stale tier test",
+                "role": "user",
+                "createdAt": app_module.now(),
+            },
+        },
+        headers={
+            "Prefer": "respond-async",
+            "X-Request-Id": "req-paid-stale-tier",
+        },
+    )
+
+    assert response.status_code == 202
+    body = response.get_json()
+    assert body["accepted"] is True
+    assert "limit_reached" not in body
+    assert user_record["tier"] == "basic"
+    assert saved_chat_snapshots
+
+
 def test_completed_async_job_exposes_assistant_message_when_chat_persistence_pending(
     client, monkeypatch
 ):

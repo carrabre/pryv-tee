@@ -185,6 +185,13 @@ def _normalize_user_hash(user_id: str) -> str:
     return user_id
 
 
+def _subscription_status_has_entitlement(provider: str, status: str | None) -> bool:
+    normalized_status = str(status or "").lower()
+    if provider == "apple":
+        return normalized_status in {"active", "grace_period", "billing_retry"}
+    return normalized_status in {"active", "trialing"}
+
+
 def _sync_user_tier_with_subscription(user_id: str, subscription_result: dict):
     """Keep the user document tier aligned with the latest subscription entitlement."""
     try:
@@ -328,6 +335,44 @@ def _coerce_optional_bool(value: Any) -> bool | None:
         if normalized in {"0", "false", "no", "off"}:
             return False
     return None
+
+
+def _coerce_epoch_ms(value: Any) -> int | None:
+    """Normalize provider epoch timestamps to milliseconds.
+
+    Stripe subscription objects use seconds. Apple JWS payloads are expected in
+    milliseconds, but historical records and some decoded values have appeared
+    as microseconds. Keep the storage layer tolerant so one provider-specific
+    unit assumption cannot corrupt another provider's record.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return None
+    try:
+        epoch = int(value)
+    except (TypeError, ValueError):
+        return None
+
+    magnitude = abs(epoch)
+    if magnitude >= 10_000_000_000_000_000:
+        return epoch // 1_000_000
+    if magnitude >= 10_000_000_000_000:
+        return epoch // 1_000
+    if magnitude < 10_000_000_000:
+        return epoch * 1000
+    return epoch
+
+
+def _normalize_subscription_epoch_fields(record: dict, field_names: tuple[str, ...]) -> None:
+    for field_name in field_names:
+        if field_name not in record or record.get(field_name) is None:
+            continue
+        normalized = _coerce_epoch_ms(record.get(field_name))
+        if normalized is not None:
+            record[field_name] = normalized
 
 
 def _apply_apple_subscription_flags(record: dict) -> None:
@@ -2665,10 +2710,9 @@ def save_user_subscription(
                 event_id = raw_id
             else:
                 event_id = None  # allow backfill writes to proceed
-            # Stripe sends seconds; our stored uses ms
             cpe = webhook_data.get("current_period_end")
-            # If seconds, convert to ms for the key so it de-dupes correctly against stored ms
-            current_period_end = (cpe * 1000) if (isinstance(cpe, int) and cpe < 10_000_000_000) else cpe
+            # Convert to ms for the key so it de-dupes correctly against stored ms.
+            current_period_end = _coerce_epoch_ms(cpe)
     except Exception:
         pass
     idem_key = _make_event_key(subscription_id, status, current_period_end, event_id)
@@ -2731,7 +2775,7 @@ def save_user_subscription(
                 # For Apple, use the plan_id passed as parameter
                 extracted_plan_id = plan_id
 
-            # Prefer top-level period fields from Stripe subscription object (seconds)
+            # Prefer top-level period fields from provider payloads.
             has_cps = "current_period_start" in webhook_data
             has_cpe = "current_period_end" in webhook_data
             current_period_start: int | None = webhook_data.get("current_period_start")
@@ -2757,17 +2801,13 @@ def save_user_subscription(
 
             # Transform times to milliseconds (only if present)
             if has_cps:
-                current_period_start = (
-                    current_period_start * 1000 if current_period_start is not None else None
-                )
+                current_period_start = _coerce_epoch_ms(current_period_start)
             if has_cpe:
-                current_period_end = (
-                    current_period_end * 1000 if current_period_end is not None else None
-                )
+                current_period_end = _coerce_epoch_ms(current_period_end)
             if has_ca:
-                cancel_at = cancel_at * 1000 if cancel_at is not None else None
+                cancel_at = _coerce_epoch_ms(cancel_at)
             if has_canceled:
-                canceled_at = canceled_at * 1000 if canceled_at is not None else None
+                canceled_at = _coerce_epoch_ms(canceled_at)
 
             dbg("current_period_start", current_period_start if has_cps else "<unchanged>")
             dbg("current_period_end", current_period_end if has_cpe else "<unchanged>")
@@ -2805,8 +2845,8 @@ def save_user_subscription(
                 # Use the Stripe event timestamp if provided, convert to ms
                 event_created = webhook_data.get("event_created")
                 plan_changed_at_ms = None
-                if isinstance(event_created, int):
-                    plan_changed_at_ms = event_created * 1000
+                if event_created is not None:
+                    plan_changed_at_ms = _coerce_epoch_ms(event_created)
                 else:
                     plan_changed_at_ms = now_ms
 
@@ -2851,15 +2891,15 @@ def save_user_subscription(
                     "latest_transaction_id": webhook_data.get("latest_transaction_id") or subscription_id,
                     "subscription_group_identifier": webhook_data.get("subscription_group_identifier"),
                     "apple_status": webhook_data.get("apple_status"),
-                    "expires_at": webhook_data.get("expires_at"),
-                    "grace_period_expires_at": webhook_data.get("grace_period_expires_at"),
+                    "expires_at": _coerce_epoch_ms(webhook_data.get("expires_at")),
+                    "grace_period_expires_at": _coerce_epoch_ms(webhook_data.get("grace_period_expires_at")),
                     "auto_renew_status": webhook_data.get("auto_renew_status"),
-                    "last_seen_at": webhook_data.get("last_seen_at"),
+                    "last_seen_at": _coerce_epoch_ms(webhook_data.get("last_seen_at")),
                     "raw_last_transaction_jws": webhook_data.get("raw_last_transaction_jws") or webhook_data.get("last_signed_transaction"),
                     "raw_last_notification_jws": webhook_data.get("raw_last_notification_jws"),
                     "last_notification_uuid": webhook_data.get("last_notification_uuid"),
                     "last_notification_type": webhook_data.get("last_notification_type") or webhook_data.get("recent_notification_type"),
-                    "last_reconciled_at": webhook_data.get("last_reconciled_at"),
+                    "last_reconciled_at": _coerce_epoch_ms(webhook_data.get("last_reconciled_at")),
                 }
                 for field_name, field_value in apple_top_level_fields.items():
                     if field_value is not None:
@@ -2929,7 +2969,9 @@ def save_user_subscription(
             if current_plan:
                 effective_tier = current_plan["tier"]
             
-            if effective_tier:
+            has_entitlement = _subscription_status_has_entitlement(provider, status)
+
+            if effective_tier and has_entitlement:
                 # Update tier only; preserve monthly usage so prior consumption counts post-upgrade
                 user["tier"] = effective_tier
                 # Preserve existing period start; if missing, initialize from period start when available
@@ -2944,8 +2986,27 @@ def save_user_subscription(
                 )
 
                 save_user(user, user_hash, old_user_file_id)
+            elif not has_entitlement and user.get("tier") != "free":
+                defaults = create_new_user()
+                user.update(
+                    {
+                        "tier": "free",
+                        "usd_spent_in_period": defaults["usd_spent_in_period"],
+                        "period_begin_time": defaults["period_begin_time"],
+                        "spent_on_model": defaults["spent_on_model"],
+                        "requests_by_model": defaults["requests_by_model"],
+                    }
+                )
+                dbg_stripe(
+                    "Saving updated user (inactive subscription, resetting tier)",
+                    {
+                        "status": status,
+                        "provider": provider,
+                    },
+                )
+                save_user(user, user_hash, old_user_file_id)
             else:
-                if extracted_plan_id:
+                if extracted_plan_id and not effective_tier:
                     dbg_stripe(f"[ERROR] Did not find plan with plan_id: {extracted_plan_id}")
 
         # Fallback: if critical timeline fields are missing, fetch fresh from Stripe once
@@ -2968,11 +3029,26 @@ def save_user_subscription(
                             if fresh_plan:
                                 subscription_record["tier"] = fresh_plan["tier"]
                         if not subscription_record.get("current_period_start") and fresh.get("current_period_start"):
-                            subscription_record["current_period_start"] = int(fresh["current_period_start"]) * 1000
+                            subscription_record["current_period_start"] = _coerce_epoch_ms(fresh["current_period_start"])
                         if not subscription_record.get("current_period_end") and fresh.get("current_period_end"):
-                            subscription_record["current_period_end"] = int(fresh["current_period_end"]) * 1000
+                            subscription_record["current_period_end"] = _coerce_epoch_ms(fresh["current_period_end"])
             except Exception as _:
                 pass
+
+        _normalize_subscription_epoch_fields(
+            subscription_record,
+            (
+                "current_period_start",
+                "current_period_end",
+                "cancel_at",
+                "canceled_at",
+                "plan_changed_at",
+                "expires_at",
+                "grace_period_expires_at",
+                "last_seen_at",
+                "last_reconciled_at",
+            ),
+        )
 
         # If no meaningful changes vs existing_data, skip write
         try:
@@ -3565,10 +3641,7 @@ def check_user_has_active_subscription(user_id: str, *, allow_live_refresh: bool
 
     # Check if status indicates active subscription
     status = user_subscription.get("status")
-    if provider == "apple":
-        is_active = status in ["active", "grace_period", "billing_retry"]
-    else:
-        is_active = status in ["active", "trialing"]
+    is_active = _subscription_status_has_entitlement(provider, status)
 
     # Derive tier and UI state
     plan_id = user_subscription.get("plan_id")
