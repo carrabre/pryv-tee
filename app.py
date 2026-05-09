@@ -2945,6 +2945,84 @@ def create_app():
             self.status = status
             self.extra = extra or {}
 
+    def _redact_csv_preview_parts(
+        csvs,
+        *,
+        pii_entities: list[str] | None,
+        merge_placeholder_mapping,
+        no_pii_redaction: bool,
+        skip_pii_csv: bool,
+        csv_max_rows_preview: int | None = None,
+        csv_max_columns_preview: int | None = None,
+    ) -> list[dict]:
+        if csvs is not None:
+            if not isinstance(csvs, list):
+                raise _PromptBuildError("csvs must be an array", code="CSVS_NOT_ARRAY", status=400)
+            if len(csvs) > 5:
+                raise _PromptBuildError("too many csvs", code="TOO_MANY_CSVS", status=400, extra={"max": 5})
+
+        csv_preview_parts = []
+        for csv_index, item in enumerate(csvs or []):
+            if not isinstance(item, dict):
+                raise _PromptBuildError("invalid csv item", code="INVALID_CSV_ITEM", status=400)
+            text_value = item.get("text")
+            if not isinstance(text_value, str):
+                raise _PromptBuildError("invalid csv item", code="INVALID_CSV_ITEM", status=400)
+            try:
+                parsed_rows = list(csv.reader(io.StringIO(text_value)))
+            except Exception as e:
+                raise _PromptBuildError(
+                    f"CSV preview failed: {str(e)}",
+                    code="CSV_PREVIEW_FAILED",
+                    status=400,
+                    extra={"csvIndex": csv_index},
+                )
+
+            row_count = item.get("row_count") if isinstance(item.get("row_count"), int) else len(parsed_rows)
+            column_count = item.get("column_count") if isinstance(item.get("column_count"), int) else max((len(row) for row in parsed_rows), default=0)
+            preview_rows = parsed_rows
+            if isinstance(csv_max_rows_preview, int) and csv_max_rows_preview > 0:
+                preview_rows = preview_rows[:csv_max_rows_preview]
+            if isinstance(csv_max_columns_preview, int) and csv_max_columns_preview > 0:
+                preview_rows = [row[:csv_max_columns_preview] for row in preview_rows]
+
+            if no_pii_redaction or skip_pii_csv:
+                redacted_rows = preview_rows
+            else:
+                redacted_rows = []
+                for row in preview_rows:
+                    redacted_row = []
+                    for cell in row:
+                        cell_text = cell if isinstance(cell, str) else str(cell or "")
+                        if not cell_text:
+                            redacted_row.append(cell_text)
+                            continue
+                        cell_analysis = _anonymize_prompt_with_timeout(
+                            cell_text,
+                            entities=pii_entities,
+                        )
+                        redacted_cell = cell_analysis.get("clean_prompt", cell_text)
+                        redacted_cell = merge_placeholder_mapping(
+                            redacted_cell,
+                            cell_analysis.get("pii_parameters", {}) or {},
+                        )
+                        redacted_row.append(redacted_cell)
+                    redacted_rows.append(redacted_row)
+
+            out = io.StringIO()
+            writer = csv.writer(out, lineterminator="\n")
+            writer.writerows(redacted_rows)
+            csv_preview_parts.append(
+                {
+                    "type": "input_csv",
+                    "text": out.getvalue().rstrip("\n"),
+                    "file_name": item.get("file_name") or item.get("fileName"),
+                    "row_count": row_count,
+                    "column_count": column_count,
+                }
+            )
+        return csv_preview_parts
+
     def _build_redacted_payload_and_content_for_model(
         *,
         json_data: dict,
@@ -2959,6 +3037,7 @@ def create_app():
         no_pii_redaction: bool,
         collect_debug_meta: bool = False,
         correlation_id: str | None = None,
+        fail_closed_text_redaction: bool = False,
     ) -> dict:
         """Shared core for /prompt and /pii/preview.
 
@@ -3171,6 +3250,13 @@ def create_app():
             if isinstance(e, _PromptBuildError):
                 raise
             dbg("anonymize_prompt failed", e)
+            if fail_closed_text_redaction:
+                raise _PromptBuildError(
+                    "PII text redaction failed",
+                    code="PII_TEXT_REDACTION_FAILED",
+                    status=500,
+                    extra={"error": str(e)},
+                ) from e
             clean_prompt = user_message_content
             new_pii_parameters = {}
 
@@ -3699,71 +3785,15 @@ def create_app():
             preview_content_for_model.extend(pdf_preview_parts)
 
         if csvs is not None:
-            if not isinstance(csvs, list):
-                raise _PromptBuildError("csvs must be an array", code="CSVS_NOT_ARRAY", status=400)
-            if len(csvs) > 5:
-                raise _PromptBuildError("too many csvs", code="TOO_MANY_CSVS", status=400, extra={"max": 5})
-
-            csv_preview_parts = []
-            for csv_index, item in enumerate(csvs):
-                if not isinstance(item, dict):
-                    raise _PromptBuildError("invalid csv item", code="INVALID_CSV_ITEM", status=400)
-                text_value = item.get("text")
-                if not isinstance(text_value, str):
-                    raise _PromptBuildError("invalid csv item", code="INVALID_CSV_ITEM", status=400)
-                try:
-                    parsed_rows = list(csv.reader(io.StringIO(text_value)))
-                except Exception as e:
-                    raise _PromptBuildError(
-                        f"CSV preview failed: {str(e)}",
-                        code="CSV_PREVIEW_FAILED",
-                        status=400,
-                        extra={"csvIndex": csv_index},
-                    )
-
-                row_count = item.get("row_count") if isinstance(item.get("row_count"), int) else len(parsed_rows)
-                column_count = item.get("column_count") if isinstance(item.get("column_count"), int) else max((len(row) for row in parsed_rows), default=0)
-                preview_rows = parsed_rows
-                if isinstance(csv_max_rows_preview, int) and csv_max_rows_preview > 0:
-                    preview_rows = preview_rows[:csv_max_rows_preview]
-                if isinstance(csv_max_columns_preview, int) and csv_max_columns_preview > 0:
-                    preview_rows = [row[:csv_max_columns_preview] for row in preview_rows]
-
-                if no_pii_redaction or skip_pii_csv:
-                    redacted_rows = preview_rows
-                else:
-                    redacted_rows = []
-                    for row in preview_rows:
-                        redacted_row = []
-                        for cell in row:
-                            cell_text = cell if isinstance(cell, str) else str(cell or "")
-                            if not cell_text:
-                                redacted_row.append(cell_text)
-                                continue
-                            cell_analysis = _anonymize_prompt_with_timeout(
-                                cell_text,
-                                entities=pii_entities,
-                            )
-                            redacted_cell = cell_analysis.get("clean_prompt", cell_text)
-                            redacted_cell = _merge_placeholder_mapping(
-                                redacted_cell,
-                                cell_analysis.get("pii_parameters", {}) or {},
-                            )
-                            redacted_row.append(redacted_cell)
-                        redacted_rows.append(redacted_row)
-
-                out = io.StringIO()
-                writer = csv.writer(out, lineterminator="\n")
-                writer.writerows(redacted_rows)
-                csv_preview_parts.append(
-                    {
-                        "type": "input_csv",
-                        "text": out.getvalue().rstrip("\n"),
-                        "file_name": item.get("file_name") or item.get("fileName"),
-                        "row_count": row_count,
-                        "column_count": column_count,
-                    }
-                )
+            csv_preview_parts = _redact_csv_preview_parts(
+                csvs,
+                pii_entities=pii_entities,
+                merge_placeholder_mapping=_merge_placeholder_mapping,
+                no_pii_redaction=no_pii_redaction,
+                skip_pii_csv=skip_pii_csv,
+                csv_max_rows_preview=csv_max_rows_preview,
+                csv_max_columns_preview=csv_max_columns_preview,
+            )
 
             if csv_preview_parts:
                 if not isinstance(preview_content_for_model, list):
@@ -11280,6 +11310,142 @@ def create_app():
                         )
         return images
 
+    def _redaction_carrier_model_id() -> str:
+        if "gpt-5.5" in models:
+            return "gpt-5.5"
+        for model_id, model in models.items():
+            if model.get("provider") in ("openai", "xai", "anthropic", "google"):
+                return model_id
+        return next(iter(models))
+
+    def _normalize_pii_redact_request(json_data: dict) -> tuple[dict | None, Response | None]:
+        if not isinstance(json_data, dict):
+            return None, _openai_error("Invalid JSON body", "invalid_params", 400)
+
+        body = snakeize_json(json_data)
+        if "skip_pii_redaction" in body or "no_pii_redaction" in body:
+            return None, _openai_error(
+                "skipPiiRedaction and noPiiRedaction are unsupported on /v1/pii/redact",
+                "redaction_bypass_unsupported",
+                400,
+            )
+
+        text_supplied = "text" in body
+        text = body.get("text") if text_supplied else ""
+        if text_supplied and not isinstance(text, str):
+            return None, _openai_error("text must be a string", "invalid_params", 400)
+        if isinstance(text, str) and len(text) > MAX_USER_PROMPT_LENGTH:
+            return None, _openai_error("text too long", "invalid_params", 400, {"max": MAX_USER_PROMPT_LENGTH})
+
+        images = body.get("images")
+        pdfs = body.get("pdfs")
+        csvs = body.get("csvs")
+        if images is not None and not isinstance(images, list):
+            return None, _openai_error("images must be an array", "invalid_params", 400)
+        if pdfs is not None and not isinstance(pdfs, list):
+            return None, _openai_error("pdfs must be an array", "invalid_params", 400)
+        if csvs is not None and not isinstance(csvs, list):
+            return None, _openai_error("csvs must be an array", "invalid_params", 400)
+
+        has_text = isinstance(text, str) and bool(text.strip())
+        has_media = any(isinstance(value, list) and len(value) > 0 for value in (images, pdfs, csvs))
+        if not has_text and not has_media:
+            return None, _openai_error("At least one of text, images, pdfs, or csvs is required", "invalid_params", 400)
+
+        if isinstance(images, list) and images and os.environ.get("PII_IMAGE_REDACTION", "1") == "0":
+            return None, _openai_error("Image redaction is disabled", "image_redaction_disabled", 503)
+
+        pii_entities = body.get("pii_entities")
+        if pii_entities is not None and not isinstance(pii_entities, list):
+            return None, _openai_error("piiEntities must be an array", "invalid_params", 400)
+        pii_entities_list = None
+        if isinstance(pii_entities, list):
+            pii_entities_list = [str(entity) for entity in pii_entities if isinstance(entity, str) and entity.strip()]
+
+        pii_config = body.get("pii_config")
+        if pii_config is not None and not isinstance(pii_config, dict):
+            return None, _openai_error("piiConfig must be an object", "invalid_params", 400)
+
+        include_pii_parameters = bool(body.get("include_pii_parameters", False))
+        if "include_pii_parameters" in body and not isinstance(body.get("include_pii_parameters"), bool):
+            return None, _openai_error("includePiiParameters must be a boolean", "invalid_params", 400)
+
+        csv_chars = 0
+        if isinstance(csvs, list):
+            for item in csvs:
+                if isinstance(item, dict) and isinstance(item.get("text"), str):
+                    csv_chars += len(item["text"])
+        token_estimate = int(len(text or "") / 4) + int(csv_chars / 4)
+        token_estimate += (len(images or []) * 256) if isinstance(images, list) else 0
+        token_estimate += (len(pdfs or []) * 512) if isinstance(pdfs, list) else 0
+        token_estimate += (len(csvs or []) * 64) if isinstance(csvs, list) else 0
+        token_estimate += 64
+
+        return (
+            {
+                "text": text or "",
+                "text_supplied": text_supplied,
+                "images": images,
+                "pdfs": pdfs,
+                "csvs": csvs,
+                "pii_entities": pii_entities_list,
+                "pii_config": pii_config if isinstance(pii_config, dict) else None,
+                "include_pii_parameters": include_pii_parameters,
+                "token_estimate": token_estimate,
+                "model_id": _redaction_carrier_model_id(),
+            },
+            None,
+        )
+
+    def _extract_pii_redact_artifacts(execution: dict, normalized: dict) -> dict:
+        content = execution.get("preview_content_for_model", execution.get("content_for_model"))
+        parts = content if isinstance(content, list) else []
+        source_images = normalized.get("images") if isinstance(normalized.get("images"), list) else []
+
+        images: list[dict] = []
+        pdfs: list[dict] = []
+        csv_outputs: list[dict] = []
+
+        image_index = 0
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            part_type = part.get("type")
+            if part_type == "input_image":
+                source = source_images[image_index] if image_index < len(source_images) and isinstance(source_images[image_index], dict) else {}
+                item = {
+                    "url": part.get("image_url"),
+                    "detail": part.get("detail") or source.get("detail") or "auto",
+                }
+                file_name = source.get("file_name") or source.get("fileName")
+                if file_name:
+                    item["fileName"] = file_name
+                images.append(item)
+                image_index += 1
+            elif part_type == "input_pdf":
+                item = {"base64": part.get("base64")}
+                file_name = part.get("file_name") or part.get("fileName")
+                if file_name:
+                    item["fileName"] = file_name
+                pdfs.append(item)
+            elif part_type == "input_csv":
+                item = {
+                    "text": part.get("text"),
+                    "rowCount": part.get("row_count"),
+                    "columnCount": part.get("column_count"),
+                }
+                file_name = part.get("file_name") or part.get("fileName")
+                if file_name:
+                    item["fileName"] = file_name
+                csv_outputs.append(item)
+
+        return {
+            "text": execution.get("clean_prompt") if normalized.get("text_supplied") else None,
+            "images": images,
+            "pdfs": pdfs,
+            "csvs": csv_outputs,
+        }
+
     @app.post("/v1/chat/completions")
     @require_api_key
     def v1_chat_completions():
@@ -11652,6 +11818,91 @@ def create_app():
             "normalizedTools": built.get("normalized_tools"),
         }
         resp = jsonify({"preview": preview, "piiParameters": built.get("pii_parameters") or {}})
+        return _attach_rate_headers(resp, info)
+
+    @app.post("/v1/pii/redact")
+    @require_api_key
+    def v1_pii_redact():
+        json_data = request.get_json(silent=True) or {}
+        normalized, err = _normalize_pii_redact_request(json_data)
+        if err is not None:
+            return err
+
+        info, rl = _rate_limit_check(int(normalized["token_estimate"]))
+        if rl is not None:
+            return rl
+
+        model_id = normalized["model_id"]
+        internal_payload = {
+            "model_id": model_id,
+            "images": normalized.get("images"),
+            "pdfs": normalized.get("pdfs"),
+            "csvs": normalized.get("csvs"),
+            "pii_entities": normalized.get("pii_entities"),
+            "pii_config": normalized.get("pii_config"),
+        }
+        try:
+            built = _build_redacted_payload_and_content_for_model(
+                json_data=internal_payload,
+                user_message_content=normalized.get("text") or "",
+                model_id=model_id,
+                chat_pii_parameters={},
+                skip_pii_text=False,
+                skip_pii_pdf=False,
+                skip_pii_image=False,
+                skip_pii_csv=False,
+                pii_entities=normalized.get("pii_entities"),
+                no_pii_redaction=False,
+                collect_debug_meta=False,
+                fail_closed_text_redaction=True,
+            )
+        except _PromptBuildError as e:
+            return _openai_error(e.message, e.code, e.status, e.extra)
+
+        ctx = getattr(request, "api_key_ctx", None) or {}
+        account_user_id = ctx.get("user_id")
+        if not isinstance(account_user_id, str) or not account_user_id:
+            return _openai_error("Missing account context", "internal_error", 500)
+
+        request_id = request.headers.get("X-Request-Id") or generate_uuid()
+        amount_microusd = 50_000
+        try:
+            apply_api_balance_delta(
+                user_id=account_user_id,
+                delta_microusd=-amount_microusd,
+                reason="redact",
+                request_id=request_id,
+                key_id=ctx.get("key_id"),
+                model_id=None,
+            )
+        except Exception as e:
+            if str(e) == "INSUFFICIENT_CREDITS":
+                return (
+                    jsonify(
+                        {
+                            "error": {
+                                "message": "Insufficient credits",
+                                "type": "billing_error",
+                                "code": "insufficient_credits",
+                            }
+                        }
+                    ),
+                    402,
+                )
+            return _openai_error("Billing error", "billing_error", 500, {"detail": str(e)})
+
+        payload = {
+            "id": "piiredact-" + generate_uuid(),
+            "object": "pii.redaction",
+            "created": int(time.time()),
+            "requestId": request_id,
+            "redacted": _extract_pii_redact_artifacts(built, normalized),
+            "usage": {"amountMicrousd": amount_microusd},
+        }
+        if bool(normalized.get("include_pii_parameters")):
+            payload["piiParameters"] = built.get("pii_parameters") or {}
+
+        resp = jsonify(payload)
         return _attach_rate_headers(resp, info)
 
     @app.get("/internal/mpp/models")

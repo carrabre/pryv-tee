@@ -8,8 +8,8 @@ The backend does apply server-side text, image, and PDF redaction by default bef
 
 But the current repo security review still flags important gaps:
 
-- text redaction can fail open on exception
-- bypass flags are still accepted from callers
+- text redaction can fail open on shared chat/preview exception paths
+- bypass flags are still accepted from callers on shared chat/preview routes
 - chats and `pii_parameters` are persisted to Pinata as plaintext JSON
 
 So the correct statement is "default privacy controls exist" rather than "PII can never reach OpenAI."
@@ -20,6 +20,8 @@ So the correct statement is "default privacy controls exist" rather than "PII ca
 - `POST /pii/preview`
 - `POST /v1/chat/completions`
 - `POST /v1/pii/preview`
+
+`POST /v1/pii/redact` is intentionally excluded from this provider-dispatch list: it redacts inline artifacts only and does not call OpenAI or any other model provider.
 
 ## What is sanitized before provider dispatch
 
@@ -57,11 +59,11 @@ OpenAI calls use the hardened HTTP client wrappers in `secure_openai_client.py` 
 
 ### Text fail-open
 
-If the text anonymization path throws, current code can still fall back to the raw prompt in some exception paths.
+If the text anonymization path throws, shared chat/preview code can still fall back to the raw prompt in some exception paths. The public redact-only route fails closed instead.
 
 ### Caller-controlled bypass
 
-`skipPiiRedaction` and `noPiiRedaction` are still accepted by current code and are not yet fully restricted to trusted-only flows.
+`skipPiiRedaction` and `noPiiRedaction` are still accepted by shared chat/preview code and are not yet fully restricted to trusted-only flows. The public redact-only route rejects both flags.
 
 ### Persistence
 

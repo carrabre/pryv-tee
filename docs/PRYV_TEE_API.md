@@ -1,7 +1,7 @@
 # Pryv TEE API Documentation
 - Base URL(s): Same origin as the deployed service (for example, https://api.example.com)
 - API Version: Internal/UI API (non-versioned)
-- Last updated: 2026-01-26
+- Last updated: 2026-05-09
 - Contact/Owner (if provided): Not specified in input
 - Notes / Conventions:
   - Date formats: Unix epoch milliseconds for most timestamps (for example, createdAt/created_at and timeUntilReset). Stripe payloads may use seconds; not specified in input.
@@ -36,6 +36,8 @@
 - [OPTIONS /pii/preview](#options-piipreview)
 - [OPTIONS /pii/approve](#options-piiapprove)
 - [POST /pii/preview](#post-piipreview)
+- [v1](#v1)
+- [POST /v1/pii/redact](#post-v1piiredact)
 - [POST /pii/approve](#post-piiapprove)
 - [prompt](#prompt)
 - [OPTIONS /prompt](#options-prompt)
@@ -304,12 +306,13 @@
 ```
 
 ### ImageInput
-- Description: Image input object for /prompt and /pii/preview (camelCase).
+- Description: Image input object for /prompt, /pii/preview, and /v1/pii/redact (camelCase; public redact also accepts snake_case).
 - Fields table:
   name | type | required | description | constraints
   ---|---|---|---|---
   url | string | required | Image URL or data URL | must be https:// or data:; data size <= 1,500,000 bytes; https URL length <= 8192
   detail | string | optional | Detail level hint | one of: low, high, auto
+  fileName | string | optional | Original filename | Public redact returns this as metadata when supplied
 - Example JSON:
 ```json
 {
@@ -319,17 +322,36 @@
 ```
 
 ### PdfInput
-- Description: PDF input object for /prompt and /pii/preview (camelCase).
+- Description: PDF input object for /prompt, /pii/preview, and /v1/pii/redact (camelCase; public redact also accepts snake_case).
 - Fields table:
   name | type | required | description | constraints
   ---|---|---|---|---
-  base64 | string | required | Base64-encoded PDF bytes | Max 3 PDFs; combined <= 35 MB; Anthropic per file <= 32 MB and <= 100 pages; Gemini per file <= 15 MB
+  base64 | string | required | Base64-encoded PDF bytes | `base_64` alias is accepted on /v1/pii/redact; max 3 PDFs; combined <= 35 MB; Anthropic per file <= 32 MB and <= 100 pages; Gemini per file <= 15 MB
   fileName | string | optional | Original filename | Not specified in input
 - Example JSON:
 ```json
 {
   "base64": "JVBERi0xLjcKJc...",
   "fileName": "document.pdf"
+}
+```
+
+### CsvInput
+- Description: CSV input object for /pii/preview and /v1/pii/redact.
+- Fields table:
+  name | type | required | description | constraints
+  ---|---|---|---|---
+  text | string | required | Inline CSV text | Parsed with Python csv reader
+  fileName | string | optional | Original filename | Public redact returns this as metadata when supplied
+  rowCount | number | optional | Caller-provided row count metadata | Defaults to parsed row count
+  columnCount | number | optional | Caller-provided column count metadata | Defaults to parsed max column count
+- Example JSON:
+```json
+{
+  "fileName": "contacts.csv",
+  "text": "name,email\nAda,ada@example.com",
+  "rowCount": 2,
+  "columnCount": 2
 }
 ```
 
@@ -482,6 +504,61 @@
     "normalizedTools": [{"type": "web_search"}]
   },
   "piiParameters": {"<EMAIL_ADDRESS_1>": "john@example.com"}
+}
+```
+
+### PiiRedactRequest
+- Description: Public redact-only request body for POST /v1/pii/redact. Accepts camelCase and snake_case.
+- Fields table:
+  name | type | required | description | constraints
+  ---|---|---|---|---
+  text | string | optional | Text to redact | At least one of text, images, pdfs, or csvs is required
+  images | array | optional | Image inputs | Items are ImageInput; max 5
+  pdfs | array | optional | PDF inputs | Items are PdfInput; `base64` and `base_64` accepted
+  csvs | array | optional | CSV inputs | Items are CsvInput; max 5
+  piiEntities | array | optional | PII entity types to redact | String list
+  piiConfig | PiiConfig | optional | Redaction configuration | Supports text, jsonMode, image, pdf, and csv sections
+  includePiiParameters | boolean | optional | Return placeholder-to-original map | Default false
+- Rejected fields:
+  - `skipPiiRedaction`
+  - `noPiiRedaction`
+- Example JSON:
+```json
+{
+  "text": "Email ada@example.com",
+  "csvs": [{"fileName": "contacts.csv", "text": "name,email\nAda,ada@example.com"}],
+  "piiEntities": ["EMAIL_ADDRESS"],
+  "includePiiParameters": true
+}
+```
+
+### PiiRedactResponse
+- Description: Response from POST /v1/pii/redact.
+- Fields table:
+  name | type | required | description | constraints
+  ---|---|---|---|---
+  object | string | required | Object type | Always `pii.redaction`
+  id | string | required | Server-generated redaction id | Prefix `piiredact-`
+  requestId | string | required | Correlation id | Uses X-Request-Id when supplied
+  created | number | required | Unix epoch seconds | Not specified in input
+  redacted | object | required | Inline redacted artifacts | Has text, images, pdfs, csvs
+  piiParameters | object | optional | Placeholder map | Only present when includePiiParameters is true
+  usage | object | required | Fixed operation charge | `{ "amountMicrousd": 50000 }`
+- Example JSON:
+```json
+{
+  "object": "pii.redaction",
+  "id": "piiredact-5d7a6a3f-6e6b-4d9b-8d31-7c1e2f7b4a99",
+  "requestId": "redact_req_1",
+  "created": 1778352000,
+  "redacted": {
+    "text": "Email <EMAIL_ADDRESS_1>",
+    "images": [],
+    "pdfs": [],
+    "csvs": []
+  },
+  "piiParameters": {"<EMAIL_ADDRESS_1>": "ada@example.com"},
+  "usage": {"amountMicrousd": 50000}
 }
 ```
 
@@ -1666,6 +1743,130 @@ curl -i -X POST https://<host>/pii/preview \
 **Changelog / Notes**
 - Drafts are stored in-memory per process; /pii/preview -> /pii/approve -> /prompt must hit the same instance.
 - For large media, set `piiConfig.preview.includeRedactedMedia=true` only when you truly need redacted bytes in the preview.
+
+### v1
+
+#### POST /v1/pii/redact
+**Summary:** Public redact-only API.
+**Description:** Redacts text, images, PDFs, and CSVs without calling a model provider, storing a draft, or requiring chat-shaped messages.
+**Auth required:** Yes (API key)
+**Scopes/Permissions:** Authorization: Bearer `<api_key>`
+**Rate limit:** Public API key rate limits apply before redaction. Token estimate uses text and CSV content plus media overhead.
+
+**Request**
+- **Path parameters**
+  - None
+- **Query parameters**
+  - None
+- **Header parameters**
+  - Authorization: Bearer `<api_key>` (required)
+  - Content-Type: application/json
+  - X-Request-Id: optional correlation id
+- **Cookie parameters** (if any)
+  - None
+- **Request body**
+  - Content-Type(s): application/json
+  - Schema: PiiRedactRequest
+  - Field table:
+    name | type | required | description | constraints
+    ---|---|---|---|---
+    body | PiiRedactRequest | required | Redact-only payload | At least one of text, images, pdfs, or csvs
+  - Example JSON body:
+```json
+{
+  "text": "Email ada@example.com",
+  "images": [{"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg...", "detail": "low", "fileName": "receipt.png"}],
+  "pdfs": [{"base64": "JVBERi0xLjcKJc...", "fileName": "statement.pdf"}],
+  "csvs": [{"fileName": "contacts.csv", "text": "name,email\nAda,ada@example.com"}],
+  "piiEntities": ["EMAIL_ADDRESS"],
+  "includePiiParameters": false
+}
+```
+
+**Responses**
+- **200** - Redaction created
+  - Content-Type(s): application/json
+  - Schema: PiiRedactResponse
+  - Example response body:
+```json
+{
+  "object": "pii.redaction",
+  "id": "piiredact-5d7a6a3f-6e6b-4d9b-8d31-7c1e2f7b4a99",
+  "requestId": "redact_req_1",
+  "created": 1778352000,
+  "redacted": {
+    "text": "Email <EMAIL_ADDRESS_1>",
+    "images": [],
+    "pdfs": [],
+    "csvs": [
+      {
+        "fileName": "contacts.csv",
+        "text": "name,email\nAda,<EMAIL_ADDRESS_1>",
+        "rowCount": 2,
+        "columnCount": 2
+      }
+    ]
+  },
+  "usage": {"amountMicrousd": 50000}
+}
+```
+- **400** - Validation error or forbidden bypass flag
+  - Content-Type(s): application/json
+  - Schema: OpenAI-style error envelope
+  - Example response body:
+```json
+{"error":{"message":"skipPiiRedaction and noPiiRedaction are unsupported on /v1/pii/redact","type":"invalid_request_error","code":"redaction_bypass_unsupported"}}
+```
+- **402** - Insufficient credits
+  - Content-Type(s): application/json
+  - Schema: OpenAI-style error envelope
+  - Example response body:
+```json
+{"error":{"message":"Insufficient credits","type":"billing_error","code":"insufficient_credits"}}
+```
+- **429** - Rate limit exceeded
+  - Content-Type(s): application/json
+  - Schema: OpenAI-style error envelope
+  - Example response body:
+```json
+{"error":{"message":"Rate limit exceeded","type":"rate_limit_error","code":"rate_limit_exceeded"}}
+```
+- **500/503** - Redaction failure
+  - Content-Type(s): application/json
+  - Schema: OpenAI-style error envelope
+  - Example response body:
+```json
+{"error":{"message":"PII text redaction failed","type":"invalid_request_error","code":"PII_TEXT_REDACTION_FAILED"}}
+```
+
+**Errors**
+- invalid_params
+- redaction_bypass_unsupported
+- image_redaction_disabled
+- PII_REDACTION_TIMEOUT
+- PII_TEXT_REDACTION_FAILED
+- IMAGE_REDACTION_FAILED
+- METADATA_SCRUB_FAILED
+- PDF_REDACTION_FAILED
+- CSV_PREVIEW_FAILED
+- insufficient_credits
+- rate_limit_exceeded
+
+**Examples**
+- cURL example:
+```bash
+curl -i -X POST https://<host>/v1/pii/redact \
+  -H "Authorization: Bearer $PRYV_API_KEY" \
+  -H "Content-Type: application/json" \
+  -H "X-Request-Id: redact_req_1" \
+  -d '{"text":"Email ada@example.com","includePiiParameters":true}'
+```
+
+**Changelog / Notes**
+- This endpoint is public API only. There is no `/pii/redact`, MCP, or MPP mirror route.
+- Billing is fixed at `50,000` microusd and debited after successful redaction with reason `redact`.
+- `piiParameters` is returned only when `includePiiParameters` is true.
+- `skipPiiRedaction` and `noPiiRedaction` are always rejected.
 
 #### POST /pii/approve
 **Summary:** Approve a PII preview draft.

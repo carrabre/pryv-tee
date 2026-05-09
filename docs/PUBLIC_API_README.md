@@ -36,6 +36,7 @@ Legacy callers can still send `model: "gpt-5.4-pro"`, which the server normalize
 
 - `POST /v1/chat/completions`
 - `POST /v1/pii/preview`
+- `POST /v1/pii/redact`
 
 ### Key management and billing
 
@@ -100,6 +101,10 @@ The current estimator is text-based and uses `calculate_price_for_text(...)`, so
 ### PII preview billing
 
 `POST /v1/pii/preview` is billed as a fixed paid preview operation.
+
+### PII redact billing
+
+`POST /v1/pii/redact` is billed as the same fixed `50,000` microusd operation after redaction succeeds.
 
 ### Credit purchase
 
@@ -174,6 +179,42 @@ This endpoint reuses the same redaction/build pipeline but does not call the pro
 
 Use it when you want a paid preview gate before inference.
 
+## `POST /v1/pii/redact`
+
+This endpoint performs public API-key-authenticated redaction only. It does not call a model provider, store a draft, or require an OpenAI chat `messages` payload.
+
+Request body fields may be camelCase or snake_case:
+
+- `text`: optional string
+- `images`: optional array of `{ url, detail?, fileName? }`
+- `pdfs`: optional array of `{ base64 | base_64, fileName? }`
+- `csvs`: optional array of `{ text, fileName?, rowCount?, columnCount? }`
+- `piiEntities`: optional string array
+- `piiConfig`: optional redaction tuning object
+- `includePiiParameters`: optional boolean, default `false`
+
+At least one of `text`, `images`, `pdfs`, or `csvs` is required. `skipPiiRedaction` and `noPiiRedaction` are rejected because this route is always redaction-on.
+
+The response object is `pii.redaction` and includes inline redacted artifacts:
+
+```json
+{
+  "object": "pii.redaction",
+  "id": "piiredact-...",
+  "requestId": "...",
+  "created": 1778352000,
+  "redacted": {
+    "text": "Email <EMAIL_ADDRESS_1>",
+    "images": [],
+    "pdfs": [],
+    "csvs": []
+  },
+  "usage": { "amountMicrousd": 50000 }
+}
+```
+
+`piiParameters` is returned only when `includePiiParameters` is `true`.
+
 ## Separation from app routes
 
 The app routes:
@@ -197,9 +238,9 @@ Keep the public API mentally separate:
 
 ## Security note
 
-The public API uses the same shared redaction builder as the app routes. The repo security review still calls out two important caveats:
+The public chat and preview APIs use the same shared redaction builder as the app routes. The repo security review still calls out two important caveats for those shared flows:
 
 - bypass flags are currently accepted from callers
 - text redaction still has a fail-open exception path
 
-Do not describe this API as a perfect zero-leak boundary until those issues are fixed in code.
+`POST /v1/pii/redact` is stricter: bypass flags are rejected and text redaction errors fail closed with an error response. Do not describe any API as a perfect zero-leak boundary; redaction is a best-effort privacy control.

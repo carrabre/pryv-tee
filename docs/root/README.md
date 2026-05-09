@@ -17,7 +17,7 @@ The runtime has moved beyond "chat proxy" scope. Current high-signal features ar
 - `POST /prompt` supports NDJSON streaming, async accept via `Prefer: respond-async`, job polling via `GET /jobs` and `GET /jobs/<job_id>`, and cancellation with `POST /prompt/cancel`.
 - `POST /prompt` also accepts `multipart/form-data` for video uploads; the server samples frames, summarizes them with a vision-capable model, and injects that summary into the request context.
 - `POST /pii/preview` and `POST /pii/approve` implement a draft-and-approval workflow before sending content upstream.
-- Public API endpoints under `/v1/*` and `/api/v1/*` provide OpenAI-compatible chat completions, billed PII preview, API key management, and prepaid credits.
+- Public API endpoints under `/v1/*` and `/api/v1/*` provide OpenAI-compatible chat completions, billed PII preview, redact-only PII processing, API key management, and prepaid credits.
 - Minting and rewards are disabled in current runtime code. `GET /mint/simulate` and `GET /mint/award-status/<wallet_address>` return `410`.
 
 ## Security review first
@@ -26,8 +26,8 @@ Read `docs/root/TEE_SERVER_SECURITY_REVIEW_2026-03-05.md` before making strong p
 
 Repo-visible caveats called out there:
 
-- text redaction can fail open on exception paths
-- public callers can still send `skipPiiRedaction` or `noPiiRedaction`
+- text redaction can fail open on shared chat/preview exception paths
+- public chat/preview callers can still send `skipPiiRedaction` or `noPiiRedaction`; `/v1/pii/redact` rejects those bypass flags
 - chats are persisted to Pinata as plaintext JSON
 - `GET /prompt/metadata` is not authenticated in current code
 - `GET /api/mobile/subscription-status` is not authenticated in current code
@@ -96,6 +96,7 @@ with `reasoning.effort = "high"`.
 - `GET /v1/models/<model_id>`
 - `POST /v1/chat/completions`
 - `POST /v1/pii/preview`
+- `POST /v1/pii/redact`
 - `GET /api/v1/billing/credit-packs`
 - `POST /api/v1/billing/checkout`
 - `GET /api/v1/billing/success`
