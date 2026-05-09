@@ -19,7 +19,7 @@ Reference guide for Responses API-style features. This doc includes planned work
 
 ### Current State (as of 2026-01-26)
 - Implemented streaming for `/prompt` (NDJSON: start, chunk `w`, error, complete)
-- Public API uses `/v1/chat/completions` and `/v1/pii/preview`
+- Public API uses `/v1/chat/completions`, `/v1/pii/preview`, and `/v1/pii/redact`
 - PII protection, cost tracking, and multi-model support are active
 - Tool call/file search streaming events are not emitted by the backend today
 

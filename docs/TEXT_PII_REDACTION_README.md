@@ -6,6 +6,7 @@ Text redaction is on by default in the shared payload builder used by:
 - `POST /pii/preview`
 - `POST /v1/chat/completions`
 - `POST /v1/pii/preview`
+- `POST /v1/pii/redact`
 
 ## Current behavior
 
@@ -161,6 +162,21 @@ curl -sS https://<host>/v1/chat/completions \
   }'
 ```
 
+Public redact-only API:
+
+```bash
+curl -sS https://<host>/v1/pii/redact \
+  -H "Authorization: Bearer $PRYV_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "text": "Email ada@example.com",
+    "piiConfig": {"text": {"engine": "model", "scoreThreshold": 0.5}},
+    "includePiiParameters": true
+  }'
+```
+
+`/v1/pii/redact` returns redacted text/media inline and charges the same fixed `50,000` microusd fee as `/v1/pii/preview` after successful redaction. It does not call a model provider, create PII drafts, or accept `skipPiiRedaction` / `noPiiRedaction`.
+
 Preview first, then approve/send, when a UI needs to show users what will be redacted:
 
 ```bash
@@ -234,16 +250,16 @@ This is useful for prompts that embed structured payloads.
 - `noPiiRedaction`
 - `piiConfig`
 
-These flags still exist in current code, but they should not be treated as safe for arbitrary callers.
+`skipPiiRedaction` and `noPiiRedaction` still exist in current shared chat and preview code, but they should not be treated as safe for arbitrary callers. `/v1/pii/redact` rejects both bypass flags and always runs redaction.
 
 ## Known caveats
 
 The current security review calls out two important gaps:
 
-- text redaction can fail open on some exception paths
-- bypass flags are still accepted from callers on both app and public API routes
+- text redaction can fail open on some shared chat/preview exception paths
+- bypass flags are still accepted from callers on shared chat/preview routes
 
-That means this feature is best described as a default privacy control, not a perfect hard guarantee.
+The public redact-only route is stricter for those two cases: text redaction errors fail closed and bypass flags are rejected. Redaction is still best described as a default privacy control, not a perfect hard guarantee.
 
 ## Persistence note
 

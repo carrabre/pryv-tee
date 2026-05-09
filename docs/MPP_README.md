@@ -524,6 +524,7 @@ After purchase, you can call:
 - `GET /v1/models`
 - `POST /v1/chat/completions`
 - `POST /v1/pii/preview`
+- `POST /v1/pii/redact`
 
 with:
 
