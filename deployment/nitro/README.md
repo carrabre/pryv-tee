@@ -79,7 +79,7 @@ That is the smallest instance type that gives enough headroom for:
 - EIF build
 - Caddy
 - the parent bridge and proxies
-- a `4 vCPU / 4096 MiB` enclave
+- a `4 vCPU / 5908 MiB` enclave
 
 Do not use `t3.*`. `t3` is not a Nitro Enclaves parent family.
 
@@ -165,7 +165,7 @@ Useful overrides:
 - `PARENT_CREDENTIALS_VSOCK_PORT` default: `7000`
 - `KMS_PROXY_PORT` default: `8000`
 - `ENCLAVE_CPU_COUNT` default: `4`
-- `ENCLAVE_MEMORY_MIB` default: `4096`
+- `ENCLAVE_MEMORY_MIB` default: `5908`
 - `SKIP_LIVE_HEALTHCHECK` default: `0`
 - `LIVE_HEALTHCHECK_URL` default: `https://$DOMAIN_NAME/health/presidio`
 

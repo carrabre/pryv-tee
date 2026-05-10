@@ -81,7 +81,7 @@ Optional overrides:
 - `PARENT_CREDENTIALS_VSOCK_PORT` default: `7000`
 - `KMS_PROXY_PORT` default: `8000`
 - `ENCLAVE_CPU_COUNT` default: `4`
-- `ENCLAVE_MEMORY_MIB` default: `4096`
+- `ENCLAVE_MEMORY_MIB` default: `5908`
 - `SKIP_LIVE_HEALTHCHECK` default: `0`
 - `LIVE_HEALTHCHECK_URL` default: `https://$DOMAIN_NAME/health/presidio`
 
