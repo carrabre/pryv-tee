@@ -2,7 +2,7 @@
     acme_ca https://acme-v02.api.letsencrypt.org/directory
 }
 
-    api.pryv.ai, dev.pryv.ai, test.pryv.ai {
+    api.pryv.ai, dev.pryv.ai, test.pryv.ai, api-sandbox.pryv.ai {
     header {
         Strict-Transport-Security "max-age=31536000; includeSubDomains"
         X-Content-Type-Options "nosniff"
@@ -13,8 +13,6 @@
     handle @prompt_stream {
         reverse_proxy 0.0.0.0:{$AUTODNS_REVERSE_PROXY_PORT} {
             flush_interval -1
-            read_timeout 10m
-            write_timeout 10m
         }
     }
     handle {

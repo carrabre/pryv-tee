@@ -2402,7 +2402,15 @@ def create_app():
         app,
         origins=allowed_cors_origins,
         methods=["GET", "POST", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type", "Authorization", "X-Request-Id", "Cache-Control", "Prefer"],
+        allow_headers=[
+            "Content-Type",
+            "Authorization",
+            "X-Request-Id",
+            "Cache-Control",
+            "Prefer",
+            "X-Pryv-Storage-Environment",
+            "X-Pryv-Environment",
+        ],
         expose_headers=["X-Accel-Buffering", "Cache-Control", "X-Error-Code", "X-Error-Details"],
         supports_credentials=False,
         send_wildcard=False,
@@ -2540,7 +2548,7 @@ def create_app():
             if request.method == "OPTIONS":
                 requested_headers = request.headers.get(
                     "Access-Control-Request-Headers",
-                    "Content-Type, Authorization, X-Request-Id, Cache-Control, Prefer",
+                    "Content-Type, Authorization, X-Request-Id, Cache-Control, Prefer, X-Pryv-Storage-Environment, X-Pryv-Environment",
                 )
                 response.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
                 response.headers["Access-Control-Allow-Headers"] = requested_headers
@@ -2556,9 +2564,9 @@ def create_app():
 
     # Log loaded Stripe signing secret(s) and verification mode (presence only)
     try:
-        from pinata import STRIPE_WEBHOOK_SECRET
+        from pinata import get_active_stripe_webhook_secret
 
-        secret_env = STRIPE_WEBHOOK_SECRET or ""
+        secret_env = get_active_stripe_webhook_secret() or ""
         parts = [p.strip() for p in secret_env.split(",") if p and p.strip()]
         enforce_verification = not DEBUG
         dbg_stripe(
@@ -7828,13 +7836,14 @@ def create_app():
     def get_price_details():
         """Get detailed Stripe price info (amount, currency, interval) for configured plans."""
         try:
-            from pinata import STRIPE_API_BASE, stripe_httpx
+            from pinata import STRIPE_API_BASE, get_active_stripe_httpx
 
             prices = get_available_price_ids()
             details: dict[str, dict] = {}
+            stripe_client = get_active_stripe_httpx()
 
             for tier, price_id in prices.items():
-                resp = stripe_httpx.get(f"{STRIPE_API_BASE}/prices/{price_id}")
+                resp = stripe_client.get(f"{STRIPE_API_BASE}/prices/{price_id}")
                 if resp.status_code != 200:
                     return {
                         "error": "Failed to fetch price details",
@@ -8608,7 +8617,7 @@ def create_app():
     @app.post("/stripe/create-checkout-session")
     def create_checkout_session():
         """Create a Stripe checkout session securely on the server"""
-        from pinata import STRIPE_API_BASE, stripe_httpx
+        from pinata import STRIPE_API_BASE, get_active_stripe_httpx
 
         json_data = request.get_json(silent=True) or {}
         
@@ -8690,7 +8699,7 @@ def create_app():
 
             dbg_stripe(f"📤 Sending request to Stripe (success: {success_url[:50]}...)")
 
-            response = stripe_httpx.post(
+            response = get_active_stripe_httpx().post(
                 f"{STRIPE_API_BASE}/checkout/sessions", data=session_data
             )
 
@@ -8880,13 +8889,13 @@ def create_app():
         try:
             from pinata import (
                 STRIPE_API_BASE,
+                get_active_stripe_httpx,
                 get_subscription_from_stripe,
                 save_user_subscription,
-                stripe_httpx,
             )
 
             dbg_stripe(f"📤 Fetching checkout session for auto-store: {session_id}")
-            response = stripe_httpx.get(
+            response = get_active_stripe_httpx().get(
                 f"{STRIPE_API_BASE}/checkout/sessions/{session_id}"
             )
             dbg_stripe(f"📥 Session fetch status: {response.status_code}")
@@ -9059,10 +9068,11 @@ def create_app():
         except Exception:
             pass
         try:
-            from pinata import STRIPE_WEBHOOK_SECRET
+            from pinata import get_active_stripe_webhook_secret
 
-            secret_present = bool(STRIPE_WEBHOOK_SECRET)
-            parts = [p.strip() for p in (STRIPE_WEBHOOK_SECRET or "").split(",") if p and p.strip()]
+            webhook_secret = get_active_stripe_webhook_secret() or ""
+            secret_present = bool(webhook_secret)
+            parts = [p.strip() for p in webhook_secret.split(",") if p and p.strip()]
             enforce_verification = os.environ.get("STRIPE_VERIFY_WEBHOOKS", "1") == "1"
             dbg_stripe(
                 "🔐 Webhook verification context",
@@ -9127,14 +9137,14 @@ def create_app():
                             metadata = (subscription_details or {}).get("metadata") or {}
                             if not metadata.get("user_id") and user_id:
                                 try:
-                                    from pinata import STRIPE_API_BASE, stripe_httpx
+                                    from pinata import STRIPE_API_BASE, get_active_stripe_httpx
 
                                     update_data = {"metadata[user_id]": user_id, "expand[]": "metadata"}
                                     # Rewards disabled: do not persist wallet_address for minting.
                                     # if wallet_address:
                                     #     update_data["metadata[wallet_address]"] = wallet_address
                                     
-                                    stripe_httpx.post(
+                                    get_active_stripe_httpx().post(
                                         f"{STRIPE_API_BASE}/subscriptions/{subscription_id}",
                                         data=update_data,
                                     )
@@ -9637,7 +9647,7 @@ def create_app():
           - subscriptionId: string (optional, to bypass IPFS lookup)
           - returnUrl: string (optional, where Stripe will return after managing billing)
         """
-        from pinata import STRIPE_API_BASE, stripe_httpx
+        from pinata import STRIPE_API_BASE, get_active_stripe_httpx
 
         json_data = request.get_json(silent=True) or {}
         user_id = json_data.get("userId")
@@ -9710,7 +9720,7 @@ def create_app():
                 }
                 if configuration_id:
                     data["configuration"] = configuration_id
-                return stripe_httpx.post(
+                return get_active_stripe_httpx().post(
                     f"{STRIPE_API_BASE}/billing_portal/sessions", data=data
                 )
 
@@ -9720,7 +9730,7 @@ def create_app():
             # If missing configuration, ensure one exists then retry
             if resp.status_code == 400 and "default configuration" in resp.text.lower():
                 # Try to find an existing configuration
-                list_res = stripe_httpx.get(
+                list_res = get_active_stripe_httpx().get(
                     f"{STRIPE_API_BASE}/billing_portal/configurations",
                     params={"limit": "1"},
                 )
@@ -9732,7 +9742,7 @@ def create_app():
 
                 # Create a minimal configuration if none found
                 if not configuration_id:
-                    create_res = stripe_httpx.post(
+                    create_res = get_active_stripe_httpx().post(
                         f"{STRIPE_API_BASE}/billing_portal/configurations",
                         data={
                             # Enable safe minimal features
@@ -10884,7 +10894,7 @@ def create_app():
 
     @app.post("/api/v1/billing/checkout")
     def api_v1_billing_checkout():
-        from pinata import STRIPE_API_BASE, stripe_httpx
+        from pinata import STRIPE_API_BASE, get_active_stripe_httpx
 
         user_id, err = _wallet_auth_from_request(expected_action="checkout")
         if err is not None:
@@ -10968,7 +10978,7 @@ def create_app():
             # Pack purchase via fixed Stripe price id
             session_data["line_items[0][price]"] = pack["stripe_price_id"]
 
-        resp = stripe_httpx.post(f"{STRIPE_API_BASE}/checkout/sessions", data=session_data)
+        resp = get_active_stripe_httpx().post(f"{STRIPE_API_BASE}/checkout/sessions", data=session_data)
         if resp.status_code != 200:
             return {"error": "Failed to create checkout session", "details": resp.text}, 400
         sess = resp.json()

@@ -50,6 +50,12 @@ plans: dict[UserTier, Plan] = {
 }
 
 
+_SANDBOX_STRIPE_PRICE_ENV_BY_TIER: dict[UserTier, tuple[str, ...]] = {
+    "basic": ("STRIPE_SANDBOX_PRICE_ID_BASIC", "STRIPE_TEST_PRICE_ID_BASIC"),
+    "pro": ("STRIPE_SANDBOX_PRICE_ID_PRO", "STRIPE_TEST_PRICE_ID_PRO"),
+}
+
+
 # Apple In-App Purchase product ID to tier mapping
 # These match the active product IDs configured in App Store Connect.
 APPLE_PRODUCT_TIER_MAP: dict[str, UserTier] = {
@@ -60,7 +66,17 @@ APPLE_PRODUCT_TIER_MAP: dict[str, UserTier] = {
 
 def get_plan_by_id(plan_id: str):
     """Get plan by Stripe price ID."""
-    return next((plan for plan in plans.values() if plan["plan_id"] == plan_id), None)
+    for plan in plans.values():
+        if plan["plan_id"] == plan_id:
+            return plan
+
+    for tier, env_names in _SANDBOX_STRIPE_PRICE_ENV_BY_TIER.items():
+        if any(os.environ.get(env_name) == plan_id for env_name in env_names):
+            sandbox_plan = dict(plans[tier])
+            sandbox_plan["plan_id"] = plan_id
+            return sandbox_plan
+
+    return None
 
 
 def get_tier_by_apple_product(product_id: str) -> UserTier:

@@ -9,7 +9,7 @@ import functools
 import random
 import copy
 
-from flask import current_app
+from flask import current_app, has_request_context, request
 import time
 
 from ai_functions import generate_title
@@ -140,16 +140,85 @@ def _deep_copy_json(value: any):
             return value
 
 
+def _is_truthy(value: str | None) -> bool:
+    return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _sandbox_storage_enabled() -> bool:
+    return _is_truthy(os.environ.get("PNT_SANDBOX_STORAGE_ENABLED"))
+
+
+def _configured_sandbox_hosts() -> set[str]:
+    raw_hosts = os.environ.get(
+        "PNT_SANDBOX_HOSTS",
+        "dev.pryv.ai,test.pryv.ai,api-sandbox.pryv.ai",
+    )
+    return {
+        host.strip().lower()
+        for host in raw_hosts.split(",")
+        if host.strip()
+    }
+
+
+def active_pinata_storage_environment() -> str:
+    if not _sandbox_storage_enabled() or not has_request_context():
+        return "production"
+
+    requested_environment = (
+        request.headers.get("X-Pryv-Storage-Environment")
+        or request.headers.get("X-Pryv-Environment")
+        or request.args.get("storageEnvironment")
+    )
+    if str(requested_environment or "").strip().lower() in {"sandbox", "test", "staging"}:
+        return "sandbox"
+
+    host = (request.host or "").split(":", 1)[0].strip().lower()
+    if host in _configured_sandbox_hosts() or host.startswith("api-sandbox."):
+        return "sandbox"
+
+    return "production"
+
+
+def _cache_scope() -> str:
+    return active_pinata_storage_environment()
+
+
+def _scoped_cache_key(prefix: str, *parts: object) -> str:
+    return ":".join([prefix, _cache_scope(), *(str(part) for part in parts)])
+
+
+def _sandbox_config_key(config_key: str) -> str:
+    return f"PNT_SANDBOX_{config_key.removeprefix('PNT_')}"
+
+
+def _sandbox_group_name(group_name: str) -> str:
+    prefix = os.environ.get("PNT_SANDBOX_GROUP_PREFIX", "sandbox_").strip()
+    return f"{prefix}{group_name}" if prefix else f"sandbox_{group_name}"
+
+
+def get_pinata_group_id(config_key: str) -> str | None:
+    if active_pinata_storage_environment() != "sandbox":
+        return current_app.config.get(config_key)
+
+    sandbox_key = _sandbox_config_key(config_key)
+    group_id = current_app.config.get(sandbox_key)
+    if group_id:
+        return group_id
+
+    setup_pinata()
+    return current_app.config.get(sandbox_key)
+
+
 def _chat_file_cache_key(user_id: str, chat_id: str) -> str:
-    return f"chat_file:{user_id}:{chat_id}"
+    return _scoped_cache_key("chat_file", user_id, chat_id)
 
 
 def _chat_payload_cache_key(user_id: str, chat_id: str) -> str:
-    return f"chat_payload:{user_id}:{chat_id}"
+    return _scoped_cache_key("chat_payload", user_id, chat_id)
 
 
 def _chat_inflight_key(user_id: str, chat_id: str) -> str:
-    return f"chat_inflight:{user_id}:{chat_id}"
+    return _scoped_cache_key("chat_inflight", user_id, chat_id)
 
 
 def _invalidate_chat_read_caches(user_id: str, chat_id: str):
@@ -158,11 +227,11 @@ def _invalidate_chat_read_caches(user_id: str, chat_id: str):
 
 
 def _encrypted_chat_file_cache_key(user_id: str, chat_id: str) -> str:
-    return f"encrypted_chat_file:{user_id}:{chat_id}"
+    return _scoped_cache_key("encrypted_chat_file", user_id, chat_id)
 
 
 def _encrypted_chat_payload_cache_key(user_id: str, chat_id: str) -> str:
-    return f"encrypted_chat_payload:{user_id}:{chat_id}"
+    return _scoped_cache_key("encrypted_chat_payload", user_id, chat_id)
 
 
 def _invalidate_encrypted_chat_read_caches(user_id: str, chat_id: str):
@@ -408,6 +477,18 @@ STRIPE_SECRET_KEY = os.environ.get("STRIPE_SECRET_KEY")
 STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET")
 STRIPE_PRICE_ID_BASIC = os.environ.get("STRIPE_PRICE_ID_BASIC")
 STRIPE_PRICE_ID_PRO = os.environ.get("STRIPE_PRICE_ID_PRO")
+STRIPE_SANDBOX_SECRET_KEY = os.environ.get("STRIPE_SANDBOX_SECRET_KEY") or os.environ.get(
+    "STRIPE_TEST_SECRET_KEY"
+)
+STRIPE_SANDBOX_WEBHOOK_SECRET = os.environ.get("STRIPE_SANDBOX_WEBHOOK_SECRET") or os.environ.get(
+    "STRIPE_TEST_WEBHOOK_SECRET"
+)
+STRIPE_SANDBOX_PRICE_ID_BASIC = os.environ.get("STRIPE_SANDBOX_PRICE_ID_BASIC") or os.environ.get(
+    "STRIPE_TEST_PRICE_ID_BASIC"
+)
+STRIPE_SANDBOX_PRICE_ID_PRO = os.environ.get("STRIPE_SANDBOX_PRICE_ID_PRO") or os.environ.get(
+    "STRIPE_TEST_PRICE_ID_PRO"
+)
 
 # Validate Stripe configuration
 if not STRIPE_SECRET_KEY:
@@ -437,41 +518,91 @@ if PNT_JWT:
 else:
     dbg("PNT_JWT not set - Pinata features will be limited")
 
-# Separate Stripe HTTP client
-stripe_httpx = SecureHTTPXClient(
-    timeout=30.0,
-    verify=True,
-    follow_redirects=False,
-    http2=False,
-    retries=3,
-    backoff_factor=0.25,
-)
-
-if STRIPE_SECRET_KEY:
-    stripe_httpx.headers.update(
-        {
-            "Authorization": f"Bearer {STRIPE_SECRET_KEY}",
-            "Content-Type": "application/x-www-form-urlencoded",
-        }
+def _build_stripe_httpx(secret_key: str | None) -> SecureHTTPXClient:
+    client = SecureHTTPXClient(
+        timeout=30.0,
+        verify=True,
+        follow_redirects=False,
+        http2=False,
+        retries=3,
+        backoff_factor=0.25,
     )
+    if secret_key:
+        client.headers.update(
+            {
+                "Authorization": f"Bearer {secret_key}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            }
+        )
+    return client
+
+
+# Separate Stripe HTTP clients. Sandbox hosts never fall back to the live key.
+stripe_httpx = _build_stripe_httpx(STRIPE_SECRET_KEY)
+stripe_sandbox_httpx = _build_stripe_httpx(STRIPE_SANDBOX_SECRET_KEY)
+
+
+def _using_sandbox_integrations() -> bool:
+    return active_pinata_storage_environment() == "sandbox"
+
+
+def get_active_stripe_secret_key() -> str | None:
+    if _using_sandbox_integrations():
+        return STRIPE_SANDBOX_SECRET_KEY
+    return STRIPE_SECRET_KEY
+
+
+def get_active_stripe_webhook_secret() -> str | None:
+    if _using_sandbox_integrations():
+        return STRIPE_SANDBOX_WEBHOOK_SECRET
+    return STRIPE_WEBHOOK_SECRET
+
+
+def get_active_stripe_httpx() -> SecureHTTPXClient:
+    if _using_sandbox_integrations():
+        if not STRIPE_SANDBOX_SECRET_KEY:
+            raise RuntimeError("Stripe sandbox is not configured. Set STRIPE_SANDBOX_SECRET_KEY.")
+        return stripe_sandbox_httpx
+    return stripe_httpx
+
+
+def get_active_stripe_environment() -> str:
+    return "sandbox" if _using_sandbox_integrations() else "production"
+
+
+PINATA_GROUP_SPECS = {
+    "PNT_CHATS_GROUP_ID": ["chat_msgs", "chats"],
+    "PNT_CHAT_HISTORIES_GROUP_ID": "chat_histories",
+    "PNT_ENCRYPTED_CHATS_GROUP_ID": "chat_encrypted_v2",
+    "PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID": "chat_histories_encrypted_v2",
+    "PNT_PROMPT_JOBS_GROUP_ID": "prompt_jobs",
+    "PNT_USER_SUBSCRIPTIONS_GROUP_ID": "user_subscriptions",
+    "PNT_APPLE_IAP_EVENTS_GROUP_ID": "apple_iap_events",
+    "PNT_USERS": "users",
+    "PNT_ERROR_LOGS": "error_logs",
+    # Public API surface (API keys + prepaid billing)
+    "PNT_API_KEYS_GROUP_ID": "api_keys",
+    "PNT_API_BILLING_GROUP_ID": "api_billing",
+    "PNT_API_KEY_USAGE_GROUP_ID": "api_key_usage",
+}
+
+
+def _pinata_group_targets() -> dict[str, str | list[str]]:
+    targets: dict[str, str | list[str]] = dict(PINATA_GROUP_SPECS)
+    if not _sandbox_storage_enabled():
+        return targets
+
+    for config_key, group_name_spec in PINATA_GROUP_SPECS.items():
+        sandbox_config_key = _sandbox_config_key(config_key)
+        if isinstance(group_name_spec, str):
+            targets[sandbox_config_key] = _sandbox_group_name(group_name_spec)
+        else:
+            targets[sandbox_config_key] = [_sandbox_group_name(name) for name in group_name_spec]
+    return targets
 
 
 def setup_pinata():
-    groups_to_ensure = {
-        "PNT_CHATS_GROUP_ID": ["chat_msgs", "chats"],
-        "PNT_CHAT_HISTORIES_GROUP_ID": "chat_histories",
-        "PNT_ENCRYPTED_CHATS_GROUP_ID": "chat_encrypted_v2",
-        "PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID": "chat_histories_encrypted_v2",
-        "PNT_PROMPT_JOBS_GROUP_ID": "prompt_jobs",
-        "PNT_USER_SUBSCRIPTIONS_GROUP_ID": "user_subscriptions",
-        "PNT_APPLE_IAP_EVENTS_GROUP_ID": "apple_iap_events",
-        "PNT_USERS": "users",
-        "PNT_ERROR_LOGS": "error_logs",
-        # Public API surface (API keys + prepaid billing)
-        "PNT_API_KEYS_GROUP_ID": "api_keys",
-        "PNT_API_BILLING_GROUP_ID": "api_billing",
-        "PNT_API_KEY_USAGE_GROUP_ID": "api_key_usage",
-    }
+    groups_to_ensure = _pinata_group_targets()
 
     try:
         # Get existing groups
@@ -539,12 +670,12 @@ def setup_pinata():
 
 def _ensure_groups_initialized(required: list[str], label: str) -> bool:
     try:
-        missing = [k for k in required if not current_app.config.get(k)]
+        missing = [k for k in required if not get_pinata_group_id(k)]
         if not missing:
             return True
         dbg(f"{label} groups missing: {missing}; attempting setup")
         setup_pinata()
-        missing_after = [k for k in required if not current_app.config.get(k)]
+        missing_after = [k for k in required if not get_pinata_group_id(k)]
         return len(missing_after) == 0
     except Exception as e:
         dbg(f"{label} group initialization failed", e)
@@ -625,20 +756,20 @@ def get_api_account_file(user_id: str, bypass_cache: bool = False):
     validate_user_id(user_id)
     user_id = _normalize_user_hash(user_id)
 
-    cache_key = f"api_account:{user_id}"
+    cache_key = _scoped_cache_key("api_account", user_id)
     if not bypass_cache:
         cached = _api_account_cache.get(cache_key)
         if cached is not None:
             return cached if cached != "__NONE__" else None
 
-    if not current_app.config.get("PNT_API_BILLING_GROUP_ID"):
+    if not get_pinata_group_id("PNT_API_BILLING_GROUP_ID"):
         if not ensure_public_api_billing_groups_initialized():
             return None
 
     res = pinata_httpx.get(
         f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
         params={
-            "group": current_app.config["PNT_API_BILLING_GROUP_ID"],
+            "group": get_pinata_group_id("PNT_API_BILLING_GROUP_ID"),
             "keyvalues[user_id]": user_id,
             "keyvalues[type]": "api_account",
             "order": "DESC",
@@ -682,7 +813,7 @@ def save_api_account(account: ApiAccount, user_id: str, old_file_id: str | None 
     user_id = _normalize_user_hash(user_id)
     validate_microusd(account.get("balance_microusd", 0))  # type: ignore[arg-type]
 
-    if not current_app.config.get("PNT_API_BILLING_GROUP_ID"):
+    if not get_pinata_group_id("PNT_API_BILLING_GROUP_ID"):
         if not ensure_public_api_billing_groups_initialized():
             raise RuntimeError("Pinata public API groups not configured")
 
@@ -690,13 +821,13 @@ def save_api_account(account: ApiAccount, user_id: str, old_file_id: str | None 
         json_data=account,
         form_data={
             "network": PNT_NETWORK,
-            "group_id": current_app.config["PNT_API_BILLING_GROUP_ID"],
+            "group_id": get_pinata_group_id("PNT_API_BILLING_GROUP_ID"),
             "keyvalues": json.dumps({"user_id": user_id, "type": "api_account"}),
             "name": PNT_API_ACCOUNT_FILE_NAME,
         },
         old_file_id=old_file_id,
     )
-    _api_account_cache.invalidate(f"api_account:{user_id}")
+    _api_account_cache.invalidate(_scoped_cache_key("api_account", user_id))
     return result
 
 
@@ -704,20 +835,20 @@ def get_api_ledger_file(user_id: str, year_month: str, bypass_cache: bool = Fals
     validate_user_id(user_id)
     user_id = _normalize_user_hash(user_id)
 
-    cache_key = f"api_ledger:{user_id}:{year_month}"
+    cache_key = _scoped_cache_key("api_ledger", user_id, year_month)
     if not bypass_cache:
         cached = _api_ledger_cache.get(cache_key)
         if cached is not None:
             return cached if cached != "__NONE__" else None
 
-    if not current_app.config.get("PNT_API_BILLING_GROUP_ID"):
+    if not get_pinata_group_id("PNT_API_BILLING_GROUP_ID"):
         if not ensure_public_api_billing_groups_initialized():
             return None
 
     res = pinata_httpx.get(
         f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
         params={
-            "group": current_app.config["PNT_API_BILLING_GROUP_ID"],
+            "group": get_pinata_group_id("PNT_API_BILLING_GROUP_ID"),
             "keyvalues[user_id]": user_id,
             "keyvalues[type]": "api_ledger",
             "keyvalues[ym]": year_month,
@@ -754,7 +885,7 @@ def save_api_ledger(entries: list[CreditLedgerEntry], user_id: str, year_month: 
     validate_user_id(user_id)
     user_id = _normalize_user_hash(user_id)
 
-    if not current_app.config.get("PNT_API_BILLING_GROUP_ID"):
+    if not get_pinata_group_id("PNT_API_BILLING_GROUP_ID"):
         if not ensure_public_api_billing_groups_initialized():
             raise RuntimeError("Pinata public API groups not configured")
 
@@ -763,13 +894,13 @@ def save_api_ledger(entries: list[CreditLedgerEntry], user_id: str, year_month: 
         json_data=entries,
         form_data={
             "network": PNT_NETWORK,
-            "group_id": current_app.config["PNT_API_BILLING_GROUP_ID"],
+            "group_id": get_pinata_group_id("PNT_API_BILLING_GROUP_ID"),
             "keyvalues": json.dumps({"user_id": user_id, "type": "api_ledger", "ym": year_month}),
             "name": name,
         },
         old_file_id=old_file_id,
     )
-    _api_ledger_cache.invalidate(f"api_ledger:{user_id}:{year_month}")
+    _api_ledger_cache.invalidate(_scoped_cache_key("api_ledger", user_id, year_month))
     return result
 
 
@@ -777,20 +908,20 @@ def get_direct_paid_usage_file(principal_id: str, year_month: str, bypass_cache:
     validate_user_id(principal_id)
     principal_id = _normalize_user_hash(principal_id)
 
-    cache_key = f"mpp_usage:{principal_id}:{year_month}"
+    cache_key = _scoped_cache_key("mpp_usage", principal_id, year_month)
     if not bypass_cache:
         cached = _mpp_usage_cache.get(cache_key)
         if cached is not None:
             return cached if cached != "__NONE__" else None
 
-    if not current_app.config.get("PNT_API_BILLING_GROUP_ID"):
+    if not get_pinata_group_id("PNT_API_BILLING_GROUP_ID"):
         if not ensure_public_api_billing_groups_initialized():
             return None
 
     res = pinata_httpx.get(
         f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
         params={
-            "group": current_app.config["PNT_API_BILLING_GROUP_ID"],
+            "group": get_pinata_group_id("PNT_API_BILLING_GROUP_ID"),
             "keyvalues[principal_id]": principal_id,
             "keyvalues[type]": "mpp_usage",
             "keyvalues[ym]": year_month,
@@ -832,7 +963,7 @@ def save_direct_paid_usage_events(
     validate_user_id(principal_id)
     principal_id = _normalize_user_hash(principal_id)
 
-    if not current_app.config.get("PNT_API_BILLING_GROUP_ID"):
+    if not get_pinata_group_id("PNT_API_BILLING_GROUP_ID"):
         if not ensure_public_api_billing_groups_initialized():
             raise RuntimeError("Pinata public API groups not configured")
 
@@ -841,13 +972,13 @@ def save_direct_paid_usage_events(
         json_data=entries,
         form_data={
             "network": PNT_NETWORK,
-            "group_id": current_app.config["PNT_API_BILLING_GROUP_ID"],
+            "group_id": get_pinata_group_id("PNT_API_BILLING_GROUP_ID"),
             "keyvalues": json.dumps({"principal_id": principal_id, "type": "mpp_usage", "ym": year_month}),
             "name": name,
         },
         old_file_id=old_file_id,
     )
-    _mpp_usage_cache.invalidate(f"mpp_usage:{principal_id}:{year_month}")
+    _mpp_usage_cache.invalidate(_scoped_cache_key("mpp_usage", principal_id, year_month))
     return result
 
 
@@ -899,7 +1030,7 @@ def append_direct_paid_usage_event(
         }
         entries.append(event)
         save_direct_paid_usage_events(entries, principal_id, ym, file_id)
-        _mpp_usage_cache.invalidate(f"mpp_usage:{principal_id}:{ym}")
+        _mpp_usage_cache.invalidate(_scoped_cache_key("mpp_usage", principal_id, ym))
         return event
 
 
@@ -976,8 +1107,8 @@ def apply_api_balance_delta(
         save_api_ledger(entries, user_id, ym, ledger_file_id)
 
         # Invalidate caches (balance might be read separately)
-        _api_account_cache.invalidate(f"api_account:{user_id}")
-        _api_ledger_cache.invalidate(f"api_ledger:{user_id}:{ym}")
+        _api_account_cache.invalidate(_scoped_cache_key("api_account", user_id))
+        _api_ledger_cache.invalidate(_scoped_cache_key("api_ledger", user_id, ym))
 
         return (account, entry)
 
@@ -991,20 +1122,20 @@ def get_api_key_file_by_index_hash(key_index_hash: str, bypass_cache: bool = Fal
     if not isinstance(key_index_hash, str) or len(key_index_hash) < 10:
         raise ValueError("Invalid key_index_hash")
 
-    cache_key = f"api_key:{key_index_hash}"
+    cache_key = _scoped_cache_key("api_key", key_index_hash)
     if not bypass_cache:
         cached = _api_keys_cache.get(cache_key)
         if cached is not None:
             return cached if cached != "__NONE__" else None
 
-    if not current_app.config.get("PNT_API_KEYS_GROUP_ID"):
+    if not get_pinata_group_id("PNT_API_KEYS_GROUP_ID"):
         if not ensure_public_api_key_groups_initialized():
             return None
 
     res = pinata_httpx.get(
         f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
         params={
-            "group": current_app.config["PNT_API_KEYS_GROUP_ID"],
+            "group": get_pinata_group_id("PNT_API_KEYS_GROUP_ID"),
             "keyvalues[type]": "api_key",
             "keyvalues[key_index_hash]": key_index_hash,
             "order": "DESC",
@@ -1039,7 +1170,7 @@ def save_api_key(api_key: ApiKey, old_file_id: str | None = None):
 
     user_id = _normalize_user_hash(user_id)
 
-    if not current_app.config.get("PNT_API_KEYS_GROUP_ID"):
+    if not get_pinata_group_id("PNT_API_KEYS_GROUP_ID"):
         if not ensure_public_api_key_groups_initialized():
             raise RuntimeError("Pinata public API groups not configured")
 
@@ -1047,7 +1178,7 @@ def save_api_key(api_key: ApiKey, old_file_id: str | None = None):
         json_data=api_key,
         form_data={
             "network": PNT_NETWORK,
-            "group_id": current_app.config["PNT_API_KEYS_GROUP_ID"],
+            "group_id": get_pinata_group_id("PNT_API_KEYS_GROUP_ID"),
             "keyvalues": json.dumps(
                 {
                     "type": "api_key",
@@ -1065,7 +1196,7 @@ def save_api_key(api_key: ApiKey, old_file_id: str | None = None):
     try:
         kih = api_key.get("key_index_hash")
         if isinstance(kih, str) and kih:
-            _api_keys_cache.invalidate(f"api_key:{kih}")
+            _api_keys_cache.invalidate(_scoped_cache_key("api_key", kih))
     except Exception:
         pass
     return result
@@ -1075,14 +1206,14 @@ def get_api_keys_by_user(user_id: str) -> list[ApiKey]:
     validate_user_id(user_id)
     user_id = _normalize_user_hash(user_id)
 
-    if not current_app.config.get("PNT_API_KEYS_GROUP_ID"):
+    if not get_pinata_group_id("PNT_API_KEYS_GROUP_ID"):
         if not ensure_public_api_key_groups_initialized():
             return []
 
     res = pinata_httpx.get(
         f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
         params={
-            "group": current_app.config["PNT_API_KEYS_GROUP_ID"],
+            "group": get_pinata_group_id("PNT_API_KEYS_GROUP_ID"),
             "keyvalues[type]": "api_key",
             "keyvalues[user_id]": user_id,
             "order": "DESC",
@@ -1113,14 +1244,14 @@ def get_api_key_file_by_key_id(user_id: str, key_id: str):
     if not isinstance(key_id, str) or len(key_id) < 6:
         raise ValueError("Invalid key_id")
 
-    if not current_app.config.get("PNT_API_KEYS_GROUP_ID"):
+    if not get_pinata_group_id("PNT_API_KEYS_GROUP_ID"):
         if not ensure_public_api_key_groups_initialized():
             return None
 
     res = pinata_httpx.get(
         f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
         params={
-            "group": current_app.config["PNT_API_KEYS_GROUP_ID"],
+            "group": get_pinata_group_id("PNT_API_KEYS_GROUP_ID"),
             "keyvalues[type]": "api_key",
             "keyvalues[user_id]": user_id,
             "keyvalues[key_id]": key_id,
@@ -1189,7 +1320,7 @@ def save_chat(chat: Chat, user_id: str, chat_id: str, old_file_id: str = None):
         ):
             raise ValueError("Invalid chat structure.")
 
-    if not current_app.config.get("PNT_CHATS_GROUP_ID"):
+    if not get_pinata_group_id("PNT_CHATS_GROUP_ID"):
         if not ensure_chat_groups_initialized():
             dbg("Pinata not configured; skipping save_chat")
             return old_file_id
@@ -1201,7 +1332,7 @@ def save_chat(chat: Chat, user_id: str, chat_id: str, old_file_id: str = None):
         json_data=chat,
         form_data={
             "network": PNT_NETWORK,
-            "group_id": current_app.config["PNT_CHATS_GROUP_ID"],
+            "group_id": get_pinata_group_id("PNT_CHATS_GROUP_ID"),
             "keyvalues": json.dumps({"user_id": user_id, "chat_id": chat_id}),
             "name": PNT_CHAT_FILE_NAME,
         },
@@ -1238,7 +1369,7 @@ def get_chat_file(user_id: str, chat_id: str, bypass_cache: bool = False):
         if cached is not None:
             return cached if cached != "__NONE__" else None
 
-    if not current_app.config.get("PNT_CHATS_GROUP_ID"):
+    if not get_pinata_group_id("PNT_CHATS_GROUP_ID"):
         if not ensure_chat_groups_initialized():
             dbg("Pinata not configured; returning no chat file from get_chat_file")
             return None
@@ -1246,7 +1377,7 @@ def get_chat_file(user_id: str, chat_id: str, bypass_cache: bool = False):
     res = pinata_httpx.get(
         f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
         params={
-            "group": current_app.config["PNT_CHATS_GROUP_ID"],
+            "group": get_pinata_group_id("PNT_CHATS_GROUP_ID"),
             "keyvalues[user_id]": user_id,
             "keyvalues[chat_id]": chat_id,
             "order": "DESC",
@@ -1286,7 +1417,7 @@ def get_chat(user_id: str, chat_id: str) -> tuple[Chat, str | None]:
     dbg(f"💬 get_chat: Looking up chat for user_id={user_id}, chat_id={chat_id}")
 
     # Ensure Pinata group configuration is present before making the request
-    if not current_app.config.get("PNT_CHATS_GROUP_ID"):
+    if not get_pinata_group_id("PNT_CHATS_GROUP_ID"):
         if not ensure_chat_groups_initialized():
             dbg("Pinata not configured; returning empty chat from get_chat")
             return ({"messages": [], "pii_parameters": {}}, None)
@@ -1601,7 +1732,7 @@ def save_encrypted_chat_document(
     validate_encrypted_chat_document(document, expected_chat_id=chat_id)
     user_id = _normalize_user_hash(user_id)
 
-    if not current_app.config.get("PNT_ENCRYPTED_CHATS_GROUP_ID"):
+    if not get_pinata_group_id("PNT_ENCRYPTED_CHATS_GROUP_ID"):
         if not ensure_encrypted_chat_groups_initialized():
             dbg("Pinata not configured; skipping save_encrypted_chat_document")
             return old_file_id
@@ -1610,7 +1741,7 @@ def save_encrypted_chat_document(
         json_data=document,
         form_data={
             "network": PNT_NETWORK,
-            "group_id": current_app.config["PNT_ENCRYPTED_CHATS_GROUP_ID"],
+            "group_id": get_pinata_group_id("PNT_ENCRYPTED_CHATS_GROUP_ID"),
             "keyvalues": json.dumps(
                 {
                     "type": "encrypted_chat_v2",
@@ -1645,14 +1776,14 @@ def get_encrypted_chat_file(user_id: str, chat_id: str, bypass_cache: bool = Fal
         if cached is not None:
             return cached if cached != "__NONE__" else None
 
-    if not current_app.config.get("PNT_ENCRYPTED_CHATS_GROUP_ID"):
+    if not get_pinata_group_id("PNT_ENCRYPTED_CHATS_GROUP_ID"):
         if not ensure_encrypted_chat_groups_initialized():
             return None
 
     res = pinata_httpx.get(
         f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
         params={
-            "group": current_app.config["PNT_ENCRYPTED_CHATS_GROUP_ID"],
+            "group": get_pinata_group_id("PNT_ENCRYPTED_CHATS_GROUP_ID"),
             "keyvalues[type]": "encrypted_chat_v2",
             "keyvalues[user_id]": user_id,
             "keyvalues[chat_id]": chat_id,
@@ -1706,7 +1837,7 @@ def delete_encrypted_chat_document(user_id: str, chat_id: str) -> None:
     validate_chat_id(chat_id)
     user_id = _normalize_user_hash(user_id)
 
-    if not current_app.config.get("PNT_ENCRYPTED_CHATS_GROUP_ID"):
+    if not get_pinata_group_id("PNT_ENCRYPTED_CHATS_GROUP_ID"):
         if not ensure_encrypted_chat_groups_initialized():
             _invalidate_encrypted_chat_read_caches(user_id, chat_id)
             return
@@ -1714,7 +1845,7 @@ def delete_encrypted_chat_document(user_id: str, chat_id: str) -> None:
     get_res = pinata_httpx.get(
         f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
         params={
-            "group": current_app.config["PNT_ENCRYPTED_CHATS_GROUP_ID"],
+            "group": get_pinata_group_id("PNT_ENCRYPTED_CHATS_GROUP_ID"),
             "keyvalues[user_id]": user_id,
             "keyvalues[chat_id]": chat_id,
             "order": "DESC",
@@ -1742,7 +1873,7 @@ def save_encrypted_chat_history_document(
     validate_encrypted_chat_history_document(document)
     user_id = _normalize_user_hash(user_id)
 
-    if not current_app.config.get("PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID"):
+    if not get_pinata_group_id("PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID"):
         if not ensure_encrypted_chat_groups_initialized():
             dbg("Pinata not configured; skipping save_encrypted_chat_history_document")
             return old_file_id
@@ -1751,7 +1882,7 @@ def save_encrypted_chat_history_document(
         json_data=document,
         form_data={
             "network": PNT_NETWORK,
-            "group_id": current_app.config["PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID"],
+            "group_id": get_pinata_group_id("PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID"),
             "keyvalues": json.dumps(
                 {
                     "type": "encrypted_chat_history_v2",
@@ -1762,7 +1893,7 @@ def save_encrypted_chat_history_document(
         },
         old_file_id=old_file_id,
     )
-    _encrypted_chat_history_cache.invalidate(f"encrypted_chat_history:{user_id}")
+    _encrypted_chat_history_cache.invalidate(_scoped_cache_key("encrypted_chat_history", user_id))
     return result_file_id
 
 
@@ -1770,20 +1901,20 @@ def get_encrypted_chat_history_file(user_id: str, bypass_cache: bool = False):
     validate_user_id(user_id)
     user_id = _normalize_user_hash(user_id)
 
-    cache_key = f"encrypted_chat_history:{user_id}"
+    cache_key = _scoped_cache_key("encrypted_chat_history", user_id)
     if not bypass_cache:
         cached = _encrypted_chat_history_cache.get(cache_key)
         if cached is not None:
             return cached if cached != "__NONE__" else None
 
-    if not current_app.config.get("PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID"):
+    if not get_pinata_group_id("PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID"):
         if not ensure_encrypted_chat_groups_initialized():
             return None
 
     res = pinata_httpx.get(
         f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
         params={
-            "group": current_app.config["PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID"],
+            "group": get_pinata_group_id("PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID"),
             "keyvalues[type]": "encrypted_chat_history_v2",
             "keyvalues[user_id]": user_id,
             "order": "DESC",
@@ -1817,13 +1948,13 @@ def delete_encrypted_chat_history_document(user_id: str) -> None:
 
     file = get_encrypted_chat_history_file(user_id, bypass_cache=True)
     if file is None:
-        _encrypted_chat_history_cache.invalidate(f"encrypted_chat_history:{user_id}")
+        _encrypted_chat_history_cache.invalidate(_scoped_cache_key("encrypted_chat_history", user_id))
         return
 
     file_id = file.get("id")
     if isinstance(file_id, str) and file_id:
         pinata_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file_id}")
-    _encrypted_chat_history_cache.invalidate(f"encrypted_chat_history:{user_id}")
+    _encrypted_chat_history_cache.invalidate(_scoped_cache_key("encrypted_chat_history", user_id))
 
 
 def delete_chat(user_id: str, chat_id: str, *, include_encrypted: bool = True):
@@ -1835,7 +1966,7 @@ def delete_chat(user_id: str, chat_id: str, *, include_encrypted: bool = True):
     ):
         raise ValueError("Invalid parameters.")
 
-    if not current_app.config.get("PNT_CHATS_GROUP_ID"):
+    if not get_pinata_group_id("PNT_CHATS_GROUP_ID"):
         if not ensure_pinata_groups_initialized():
             dbg("Pinata not configured; skipping delete_chat")
             _invalidate_chat_read_caches(user_id, chat_id)
@@ -1847,7 +1978,7 @@ def delete_chat(user_id: str, chat_id: str, *, include_encrypted: bool = True):
     get_res = pinata_httpx.get(
         f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
         params={
-            "group": current_app.config["PNT_CHATS_GROUP_ID"],
+            "group": get_pinata_group_id("PNT_CHATS_GROUP_ID"),
             "keyvalues[chat_id]": chat_id,
             "keyvalues[user_id]": user_id,
             "order": "DESC",
@@ -1879,13 +2010,13 @@ def delete_all_chats(user_id: str, *, include_encrypted: bool = True) -> int:
     if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
         raise ValueError("Invalid parameters.")
 
-    if not current_app.config.get("PNT_CHATS_GROUP_ID"):
+    if not get_pinata_group_id("PNT_CHATS_GROUP_ID"):
         if not ensure_pinata_groups_initialized():
             dbg("Pinata not configured; skipping delete_all_chats")
             _chat_file_cache.invalidate_prefix(f"chat_file:{user_id}:")
             _chat_payload_cache.invalidate_prefix(f"chat_payload:{user_id}:")
             if include_encrypted and (
-                current_app.config.get("PNT_ENCRYPTED_CHATS_GROUP_ID")
+                get_pinata_group_id("PNT_ENCRYPTED_CHATS_GROUP_ID")
                 or ensure_encrypted_chat_groups_initialized()
             ):
                 _encrypted_chat_file_cache.invalidate_prefix(f"encrypted_chat_file:{user_id}:")
@@ -1895,7 +2026,7 @@ def delete_all_chats(user_id: str, *, include_encrypted: bool = True) -> int:
     get_res = pinata_httpx.get(
         f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
         params={
-            "group": current_app.config["PNT_CHATS_GROUP_ID"],
+            "group": get_pinata_group_id("PNT_CHATS_GROUP_ID"),
             "keyvalues[user_id]": user_id,
             "limit": 999,
             "order": "DESC",
@@ -1941,12 +2072,12 @@ def delete_all_chats(user_id: str, *, include_encrypted: bool = True) -> int:
 
     encrypted_deleted = 0
     if include_encrypted and (
-        current_app.config.get("PNT_ENCRYPTED_CHATS_GROUP_ID") or ensure_encrypted_chat_groups_initialized()
+        get_pinata_group_id("PNT_ENCRYPTED_CHATS_GROUP_ID") or ensure_encrypted_chat_groups_initialized()
     ):
         get_res = pinata_httpx.get(
             f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
             params={
-                "group": current_app.config["PNT_ENCRYPTED_CHATS_GROUP_ID"],
+                "group": get_pinata_group_id("PNT_ENCRYPTED_CHATS_GROUP_ID"),
                 "keyvalues[user_id]": user_id,
                 "limit": 999,
                 "order": "DESC",
@@ -2071,7 +2202,7 @@ def update_chat_history(
     ):
         raise ValueError("Invalid parameters.")
 
-    if not current_app.config.get("PNT_CHAT_HISTORIES_GROUP_ID"):
+    if not get_pinata_group_id("PNT_CHAT_HISTORIES_GROUP_ID"):
         if not ensure_chat_history_groups_initialized():
             dbg("Pinata not configured; skipping update_chat_history")
             return
@@ -2090,7 +2221,7 @@ def update_chat_history(
 
     form_data = {
         "network": PNT_NETWORK,
-        "group_id": current_app.config["PNT_CHAT_HISTORIES_GROUP_ID"],
+        "group_id": get_pinata_group_id("PNT_CHAT_HISTORIES_GROUP_ID"),
         "keyvalues": json.dumps({"user_id": user_id}),
         "name": PNT_CHAT_HISTORY_FILE_NAME,
     }
@@ -2115,7 +2246,7 @@ def update_chat_history(
                 [chat_history_item],
                 form_data=form_data,
             )
-            _chat_history_cache.invalidate(f"chat_history:{user_id}")
+            _chat_history_cache.invalidate(_scoped_cache_key("chat_history", user_id))
             dbg(
                 "✨ update_chat_history: Created new chat history for "
                 f"user_id={user_id} with 1 chat, status={save_res.status_code}"
@@ -2155,7 +2286,7 @@ def update_chat_history(
             old_file_id=file["id"],
         )
         # Invalidate chat history cache after update
-        _chat_history_cache.invalidate(f"chat_history:{user_id}")
+        _chat_history_cache.invalidate(_scoped_cache_key("chat_history", user_id))
         if action == "updated":
             dbg(
                 "🔄 update_chat_history: Updated existing chat in history for "
@@ -2175,14 +2306,14 @@ def set_chat_history_pin_state(user_id: str, chat_id: str, *, is_pinned: bool):
     if not isinstance(is_pinned, bool):
         raise ValueError("is_pinned must be a boolean.")
 
-    if not current_app.config.get("PNT_CHAT_HISTORIES_GROUP_ID"):
+    if not get_pinata_group_id("PNT_CHAT_HISTORIES_GROUP_ID"):
         if not ensure_chat_history_groups_initialized():
             dbg("Pinata not configured; skipping set_chat_history_pin_state")
             raise ChatHistoryNotFoundError("Chat history not found.")
 
     form_data = {
         "network": PNT_NETWORK,
-        "group_id": current_app.config["PNT_CHAT_HISTORIES_GROUP_ID"],
+        "group_id": get_pinata_group_id("PNT_CHAT_HISTORIES_GROUP_ID"),
         "keyvalues": json.dumps({"user_id": user_id}),
         "name": PNT_CHAT_HISTORY_FILE_NAME,
     }
@@ -2219,7 +2350,7 @@ def set_chat_history_pin_state(user_id: str, chat_id: str, *, is_pinned: bool):
             form_data=form_data,
             old_file_id=file["id"],
         )
-        _chat_history_cache.invalidate(f"chat_history:{user_id}")
+        _chat_history_cache.invalidate(_scoped_cache_key("chat_history", user_id))
 
         pinned_count_after = sum(1 for item in sorted_history if item.get("is_pinned"))
         return {
@@ -2255,7 +2386,7 @@ def get_chat_history_file(user_id: str, bypass_cache: bool = False):
     validate_user_id(user_id)
     
     # Check cache first
-    cache_key = f"chat_history:{user_id}"
+    cache_key = _scoped_cache_key("chat_history", user_id)
     if not bypass_cache:
         cached = _chat_history_cache.get(cache_key)
         if cached is not None:
@@ -2264,7 +2395,7 @@ def get_chat_history_file(user_id: str, bypass_cache: bool = False):
     
     dbg(f"📁 get_chat_history_file: Querying IPFS for user_id={user_id}")
 
-    if not current_app.config.get("PNT_CHAT_HISTORIES_GROUP_ID"):
+    if not get_pinata_group_id("PNT_CHAT_HISTORIES_GROUP_ID"):
         if not ensure_chat_history_groups_initialized():
             dbg("Pinata not configured; returning no chat history file from get_chat_history_file")
             return None
@@ -2273,7 +2404,7 @@ def get_chat_history_file(user_id: str, bypass_cache: bool = False):
         res = pinata_httpx.get(
             f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
             params={
-                "group": current_app.config["PNT_CHAT_HISTORIES_GROUP_ID"],
+                "group": get_pinata_group_id("PNT_CHAT_HISTORIES_GROUP_ID"),
                 "keyvalues[user_id]": user_id,
                 "order": "DESC",
             },
@@ -2326,7 +2457,7 @@ def remove_from_chat_history(user_id: str, chat_id: str):
             _sort_chat_history(filtered_history),
             form_data={
                 "network": PNT_NETWORK,
-                "group_id": current_app.config["PNT_CHAT_HISTORIES_GROUP_ID"],
+                "group_id": get_pinata_group_id("PNT_CHAT_HISTORIES_GROUP_ID"),
                 "keyvalues": json.dumps({"user_id": user_id}),
                 "name": PNT_CHAT_HISTORY_FILE_NAME,
             },
@@ -2334,7 +2465,7 @@ def remove_from_chat_history(user_id: str, chat_id: str):
         )
 
         # Invalidate chat history cache after removal
-        _chat_history_cache.invalidate(f"chat_history:{user_id}")
+        _chat_history_cache.invalidate(_scoped_cache_key("chat_history", user_id))
 
 
 def delete_chat_history(user_id: str, *, include_encrypted: bool = True):
@@ -2346,7 +2477,7 @@ def delete_chat_history(user_id: str, *, include_encrypted: bool = True):
     file = get_chat_history_file(user_id, bypass_cache=True)
 
     if file is None:
-        _chat_history_cache.invalidate(f"chat_history:{user_id}")
+        _chat_history_cache.invalidate(_scoped_cache_key("chat_history", user_id))
         if include_encrypted:
             delete_encrypted_chat_history_document(user_id)
         return deleted_chat_files
@@ -2358,7 +2489,7 @@ def delete_chat_history(user_id: str, *, include_encrypted: bool = True):
     dbg("Delete chat history", delete_res.status_code)
     
     # Invalidate chat history cache after deletion
-    _chat_history_cache.invalidate(f"chat_history:{user_id}")
+    _chat_history_cache.invalidate(_scoped_cache_key("chat_history", user_id))
     if include_encrypted:
         delete_encrypted_chat_history_document(user_id)
     return deleted_chat_files
@@ -2378,7 +2509,7 @@ def find_user_id_by_subscription_id(subscription_id: str) -> Optional[str]:
             f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
             params={
                 "limit": 999,
-                "group": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
+                "group": get_pinata_group_id("PNT_USER_SUBSCRIPTIONS_GROUP_ID"),
                 "order": "DESC",
             },
         )
@@ -2412,7 +2543,7 @@ def find_user_id_by_original_transaction_id(original_transaction_id: str) -> Opt
             f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
             params={
                 "limit": 999,
-                "group": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
+                "group": get_pinata_group_id("PNT_USER_SUBSCRIPTIONS_GROUP_ID"),
                 "order": "DESC",
             },
         )
@@ -2448,7 +2579,7 @@ def find_user_id_by_app_account_token(app_account_token: str) -> Optional[str]:
             f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
             params={
                 "limit": 1,
-                "group": current_app.config["PNT_USERS"],
+                "group": get_pinata_group_id("PNT_USERS"),
                 "keyvalues[apple_app_account_token]": app_account_token,
                 "order": "DESC",
             },
@@ -2471,7 +2602,7 @@ def find_user_id_by_app_account_token(app_account_token: str) -> Optional[str]:
             f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
             params={
                 "limit": 999,
-                "group": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
+                "group": get_pinata_group_id("PNT_USER_SUBSCRIPTIONS_GROUP_ID"),
                 "order": "DESC",
             },
         )
@@ -2516,7 +2647,7 @@ def _apple_iap_event_keyvalues(event: dict) -> dict[str, str]:
 
 
 def _list_apple_iap_event_files() -> list[dict]:
-    if not current_app.config.get("PNT_APPLE_IAP_EVENTS_GROUP_ID"):
+    if not get_pinata_group_id("PNT_APPLE_IAP_EVENTS_GROUP_ID"):
         if not ensure_pinata_groups_initialized():
             return []
     try:
@@ -2524,7 +2655,7 @@ def _list_apple_iap_event_files() -> list[dict]:
             f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
             params={
                 "limit": 999,
-                "group": current_app.config["PNT_APPLE_IAP_EVENTS_GROUP_ID"],
+                "group": get_pinata_group_id("PNT_APPLE_IAP_EVENTS_GROUP_ID"),
                 "order": "DESC",
             },
         )
@@ -2560,7 +2691,7 @@ def find_apple_iap_event_by_notification_uuid(notification_uuid: str) -> Optiona
 def save_apple_iap_event(event: dict) -> dict:
     if not isinstance(event, dict):
         raise ValueError("Apple IAP event payload must be a dict")
-    if not current_app.config.get("PNT_APPLE_IAP_EVENTS_GROUP_ID"):
+    if not get_pinata_group_id("PNT_APPLE_IAP_EVENTS_GROUP_ID"):
         if not ensure_pinata_groups_initialized():
             raise ValueError("Pinata not configured for Apple IAP events")
 
@@ -2584,7 +2715,7 @@ def save_apple_iap_event(event: dict) -> dict:
                 event_record,
                 form_data={
                     "network": PNT_NETWORK,
-                    "group_id": current_app.config["PNT_APPLE_IAP_EVENTS_GROUP_ID"],
+                    "group_id": get_pinata_group_id("PNT_APPLE_IAP_EVENTS_GROUP_ID"),
                     "keyvalues": json.dumps(_apple_iap_event_keyvalues(event_record)),
                     "name": PNT_APPLE_IAP_EVENT_FILE_NAME,
                 },
@@ -2597,7 +2728,7 @@ def save_apple_iap_event(event: dict) -> dict:
         event_record,
         form_data={
             "network": PNT_NETWORK,
-            "group_id": current_app.config["PNT_APPLE_IAP_EVENTS_GROUP_ID"],
+            "group_id": get_pinata_group_id("PNT_APPLE_IAP_EVENTS_GROUP_ID"),
             "keyvalues": json.dumps(_apple_iap_event_keyvalues(event_record)),
             "name": PNT_APPLE_IAP_EVENT_FILE_NAME,
         },
@@ -3015,7 +3146,7 @@ def save_user_subscription(
             try:
                 need_periods = not subscription_record.get("current_period_end") or not subscription_record.get("current_period_start")
                 need_tier = not subscription_record.get("plan_id") and not subscription_record.get("tier")
-                if (need_periods or need_tier) and STRIPE_SECRET_KEY:
+                if (need_periods or need_tier) and get_active_stripe_secret_key():
                     fresh = get_subscription_from_stripe(subscription_id)
                     if isinstance(fresh, dict):
                         # Re-run minimal merge with fresh data without clobbering existing
@@ -3119,7 +3250,7 @@ def save_user_subscription(
                     subscription_record,
                     form_data={
                         "network": PNT_NETWORK,
-                        "group_id": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
+                        "group_id": get_pinata_group_id("PNT_USER_SUBSCRIPTIONS_GROUP_ID"),
                         "keyvalues": json.dumps(subscription_keyvalues),
                         "name": PNT_STRIPE_SUB_FILE_NAME,
                     },
@@ -3133,7 +3264,7 @@ def save_user_subscription(
                     subscription_record,
                     form_data={
                         "network": PNT_NETWORK,
-                        "group_id": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
+                        "group_id": get_pinata_group_id("PNT_USER_SUBSCRIPTIONS_GROUP_ID"),
                         "keyvalues": json.dumps(subscription_keyvalues),
                         "name": PNT_STRIPE_SUB_FILE_NAME,
                     },
@@ -3153,7 +3284,7 @@ def save_user_subscription(
                 dbg_stripe(f"⚠️ Failed to clean up old subscription files: {e}")
 
             # Invalidate cache after successful save
-            _subscription_cache.invalidate(f"subscription:{user_id}")
+            _subscription_cache.invalidate(_scoped_cache_key("subscription", user_id))
             dbg_stripe(f"✅ Subscription saved and cache invalidated for user: {user_id[:16]}...")
             
         except Exception as e:
@@ -3248,12 +3379,12 @@ def get_user_subscription_file(user_id: str, bypass_cache: bool = False):
         {
             "uid_ref": compact_id(user_id),
             "bypass_cache": bool(bypass_cache),
-            "group_present": bool(current_app.config.get("PNT_USER_SUBSCRIPTIONS_GROUP_ID")),
+            "group_present": bool(get_pinata_group_id("PNT_USER_SUBSCRIPTIONS_GROUP_ID")),
         },
     )
 
     # Check cache first
-    cache_key = f"subscription:{user_id}"
+    cache_key = _scoped_cache_key("subscription", user_id)
     if not bypass_cache:
         cached = _subscription_cache.get(cache_key)
         if cached is not None:
@@ -3272,7 +3403,7 @@ def get_user_subscription_file(user_id: str, bypass_cache: bool = False):
         res = pinata_httpx.get(
             f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
             params={
-                "group": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
+                "group": get_pinata_group_id("PNT_USER_SUBSCRIPTIONS_GROUP_ID"),
                 "keyvalues[user_id]": user_id,
                 "order": "DESC",
             },
@@ -3356,9 +3487,12 @@ def get_subscription_from_stripe(subscription_id: str):
 
     runtime_log(
         "subscription.stripe.fetch.start",
-        {"sub_ref": compact_id(subscription_id, 10, 4)},
+        {
+            "sub_ref": compact_id(subscription_id, 10, 4),
+            "stripe_env": get_active_stripe_environment(),
+        },
     )
-    response = stripe_httpx.get(f"{STRIPE_API_BASE}/subscriptions/{subscription_id}")
+    response = get_active_stripe_httpx().get(f"{STRIPE_API_BASE}/subscriptions/{subscription_id}")
 
     if response.status_code == 200:
         runtime_log(
@@ -3502,7 +3636,7 @@ def check_user_has_active_subscription(user_id: str, *, allow_live_refresh: bool
                     is_stale = True
                     dbg_stripe(f"🔄 Apple subscription data is stale (>6h old)")
 
-            if provider == "stripe" and need_periods and subscription_id and STRIPE_SECRET_KEY:
+            if provider == "stripe" and need_periods and subscription_id and get_active_stripe_secret_key():
                 runtime_log(
                     "subscription.check.refresh",
                     {
@@ -3765,6 +3899,13 @@ def get_available_price_ids():
     """Get the configured price IDs."""
     prices = {}
 
+    if _using_sandbox_integrations():
+        if STRIPE_SANDBOX_PRICE_ID_BASIC:
+            prices["basic"] = STRIPE_SANDBOX_PRICE_ID_BASIC
+        if STRIPE_SANDBOX_PRICE_ID_PRO:
+            prices["pro"] = STRIPE_SANDBOX_PRICE_ID_PRO
+        return prices
+
     for plan in plans.values():
         if plan["plan_id"]:
             prices[plan["tier"]] = plan["plan_id"]
@@ -3820,7 +3961,7 @@ def purge_all_user_subscriptions() -> dict:
             f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
             params={
                 "limit": 999,
-                "group": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
+                "group": get_pinata_group_id("PNT_USER_SUBSCRIPTIONS_GROUP_ID"),
                 "order": "DESC",
             },
         )
@@ -3852,7 +3993,7 @@ def purge_all_user_subscriptions() -> dict:
             f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
             params={
                 "limit": 999,
-                "group": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
+                "group": get_pinata_group_id("PNT_USER_SUBSCRIPTIONS_GROUP_ID"),
                 "order": "DESC",
             },
         )
@@ -3888,7 +4029,7 @@ def verify_webhook_signature(payload: bytes | str, signature: str) -> bool:
     - Returns False (rather than raising) when misconfigured, so callers can
       handle uniformly and log appropriately.
     """
-    webhook_secret_env = STRIPE_WEBHOOK_SECRET
+    webhook_secret_env = get_active_stripe_webhook_secret()
     if not webhook_secret_env:
         dbg_stripe("⚠️ STRIPE_WEBHOOK_SECRET not configured; verification will fail")
         return False
@@ -4020,12 +4161,12 @@ def get_user_file(user_id: str, bypass_cache: bool = False):
         {
             "uid_ref": compact_id(user_id),
             "bypass_cache": bool(bypass_cache),
-            "group_present": bool(current_app.config.get("PNT_USERS")),
+            "group_present": bool(get_pinata_group_id("PNT_USERS")),
         },
     )
 
     # Check cache first
-    cache_key = f"user:{user_id}"
+    cache_key = _scoped_cache_key("user", user_id)
     if not bypass_cache:
         cached = _user_cache.get(cache_key)
         if cached is not None:
@@ -4044,7 +4185,7 @@ def get_user_file(user_id: str, bypass_cache: bool = False):
         res = pinata_httpx.get(
             f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
             params={
-                "group": current_app.config["PNT_USERS"],
+                "group": get_pinata_group_id("PNT_USERS"),
                 "keyvalues[user_id]": user_id,
                 "order": "DESC",
             },
@@ -4123,7 +4264,7 @@ def save_user(user: User, user_id: str, old_file_id: str = None):
     validate_user(user)
     validate_user_id(user_id)
 
-    if not current_app.config.get("PNT_USERS"):
+    if not get_pinata_group_id("PNT_USERS"):
         if not ensure_pinata_groups_initialized():
             dbg("Pinata not configured; skipping save_user")
             return old_file_id
@@ -4139,7 +4280,7 @@ def save_user(user: User, user_id: str, old_file_id: str = None):
         json_data=user,
         form_data={
             "network": PNT_NETWORK,
-            "group_id": current_app.config["PNT_USERS"],
+            "group_id": get_pinata_group_id("PNT_USERS"),
             "keyvalues": json.dumps(keyvalues),
             "name": PNT_USER_FILE_NAME,
         },
@@ -4147,7 +4288,7 @@ def save_user(user: User, user_id: str, old_file_id: str = None):
     )
     
     # Invalidate user cache after successful save
-    _user_cache.invalidate(f"user:{user_id}")
+    _user_cache.invalidate(_scoped_cache_key("user", user_id))
     
     return result
 
@@ -4240,7 +4381,7 @@ def delete_user(user_id: str):
     dbg("Delete user", delete_res.status_code)
     
     # Invalidate user cache after deletion
-    _user_cache.invalidate(f"user:{user_id}")
+    _user_cache.invalidate(_scoped_cache_key("user", user_id))
 
 
 def delete_user_account(user_id: str) -> dict:
@@ -4388,13 +4529,13 @@ def delete_user_account(user_id: str) -> dict:
     
     # Step 4: Invalidate all caches
     try:
-        _chat_history_cache.invalidate(f"chat_history:{user_id}")
-        _subscription_cache.invalidate(f"subscription:{user_id}")
-        _user_cache.invalidate(f"user:{user_id}")
+        _chat_history_cache.invalidate(_scoped_cache_key("chat_history", user_id))
+        _subscription_cache.invalidate(_scoped_cache_key("subscription", user_id))
+        _user_cache.invalidate(_scoped_cache_key("user", user_id))
         # Also invalidate by prefix in case there are other cached entries
-        _chat_history_cache.invalidate_prefix(f"chat_history:{user_id}")
-        _subscription_cache.invalidate_prefix(f"subscription:{user_id}")
-        _user_cache.invalidate_prefix(f"user:{user_id}")
+        _chat_history_cache.invalidate_prefix(_scoped_cache_key("chat_history", user_id))
+        _subscription_cache.invalidate_prefix(_scoped_cache_key("subscription", user_id))
+        _user_cache.invalidate_prefix(_scoped_cache_key("user", user_id))
         dbg(f"✅ Invalidated all caches for user_id={user_id[:16]}...")
     except Exception as e:
         error_msg = f"Error invalidating caches: {e}"
@@ -4425,7 +4566,7 @@ def elog_on_pinata(
     safe_data = sanitize_for_logging(data | {"endpoint": endpoint})
     safe_keyvalues = sanitize_for_logging(keyvalues | {"endpoint": endpoint})
     try:
-        group_id = current_app.config.get("PNT_ERROR_LOGS")
+        group_id = get_pinata_group_id("PNT_ERROR_LOGS")
         if not group_id:
             dbg("Skipping elog_on_pinata: PNT_ERROR_LOGS not set", safe_data)
             return
@@ -4451,20 +4592,20 @@ def get_prompt_job_file(job_id: str, bypass_cache: bool = False):
     if not isinstance(job_id, str) or len(job_id) < MIN_UUID_LENGTH:
         raise ValueError("Invalid job_id")
 
-    cache_key = f"prompt_job:{job_id}"
+    cache_key = _scoped_cache_key("prompt_job", job_id)
     if not bypass_cache:
         cached = _prompt_job_cache.get(cache_key)
         if cached is not None:
             return cached if cached != "__NONE__" else None
 
-    if not current_app.config.get("PNT_PROMPT_JOBS_GROUP_ID"):
+    if not get_pinata_group_id("PNT_PROMPT_JOBS_GROUP_ID"):
         if not ensure_pinata_groups_initialized():
             return None
 
     res = pinata_httpx.get(
         f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
         params={
-            "group": current_app.config["PNT_PROMPT_JOBS_GROUP_ID"],
+            "group": get_pinata_group_id("PNT_PROMPT_JOBS_GROUP_ID"),
             "keyvalues[type]": "prompt_job",
             "keyvalues[job_id]": job_id,
             "order": "DESC",
@@ -4496,20 +4637,20 @@ def get_prompt_job_file_by_request_id(request_id: str, bypass_cache: bool = Fals
     if not isinstance(request_id, str) or len(request_id) < 8:
         raise ValueError("Invalid request_id")
 
-    cache_key = f"prompt_job_by_request:{request_id}"
+    cache_key = _scoped_cache_key("prompt_job_by_request", request_id)
     if not bypass_cache:
         cached = _prompt_job_cache.get(cache_key)
         if cached is not None:
             return cached if cached != "__NONE__" else None
 
-    if not current_app.config.get("PNT_PROMPT_JOBS_GROUP_ID"):
+    if not get_pinata_group_id("PNT_PROMPT_JOBS_GROUP_ID"):
         if not ensure_pinata_groups_initialized():
             return None
 
     res = pinata_httpx.get(
         f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
         params={
-            "group": current_app.config["PNT_PROMPT_JOBS_GROUP_ID"],
+            "group": get_pinata_group_id("PNT_PROMPT_JOBS_GROUP_ID"),
             "keyvalues[type]": "prompt_job",
             "keyvalues[request_id]": request_id,
             "order": "DESC",
@@ -4558,7 +4699,7 @@ def save_prompt_job(
     validate_chat_id(chat_id)
     user_id = _normalize_user_hash(user_id)
 
-    if not current_app.config.get("PNT_PROMPT_JOBS_GROUP_ID"):
+    if not get_pinata_group_id("PNT_PROMPT_JOBS_GROUP_ID"):
         if not ensure_pinata_groups_initialized():
             return old_file_id
 
@@ -4577,13 +4718,13 @@ def save_prompt_job(
             json_data=job,
             form_data={
                 "network": PNT_NETWORK,
-                "group_id": current_app.config["PNT_PROMPT_JOBS_GROUP_ID"],
+                "group_id": get_pinata_group_id("PNT_PROMPT_JOBS_GROUP_ID"),
                 "keyvalues": json.dumps(kv),
                 "name": name,
             },
             old_file_id=old_file_id,
         )
-        _prompt_job_cache.invalidate(f"prompt_job:{job_id}")
+        _prompt_job_cache.invalidate(_scoped_cache_key("prompt_job", job_id))
         return result
     except Exception as e:
         dbg("save_prompt_job_failed", {"job_id": job_id, "error": str(e)})
@@ -4721,7 +4862,7 @@ def remove_older_subscription_files(user_id: str, keep_file_id: str | None = Non
         res = pinata_httpx.get(
             f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
             params={
-                "group": current_app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"],
+                "group": get_pinata_group_id("PNT_USER_SUBSCRIPTIONS_GROUP_ID"),
                 "keyvalues[user_id]": user_id,
                 "order": "DESC",
             },

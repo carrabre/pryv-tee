@@ -9,6 +9,7 @@ SSH_USER="${SSH_USER:-ec2-user}"
 SSH_PORT="${SSH_PORT:-}"
 SSH_IDENTITY_FILE="${SSH_IDENTITY_FILE:-}"
 DOMAIN_NAME="${DOMAIN_NAME:-api.pryv.ai}"
+SANDBOX_DOMAIN_NAMES="${SANDBOX_DOMAIN_NAMES:-dev.pryv.ai, test.pryv.ai, api-sandbox.pryv.ai}"
 ENCLAVE_NAME="${ENCLAVE_NAME:-pryv-tee-prod}"
 ENCLAVE_SECRET_ID="${ENCLAVE_SECRET_ID:-}"
 ENCLAVE_CONFIG_KMS_KEY_ARN="${ENCLAVE_CONFIG_KMS_KEY_ARN:-}"
@@ -162,6 +163,8 @@ from scripts.nitro.secret_bundle import (
     APPLE_REQUIRED_ENV_VARS,
     MPP_ENCLAVE_ENV_VARS,
     REQUIRED_ENV_VARS,
+    SANDBOX_STORAGE_ENV_VARS,
+    STRIPE_SANDBOX_ENV_VARS,
 )
 
 with open(bundle_path, "r", encoding="utf-8") as fh:
@@ -176,6 +179,8 @@ managed_keys.update(REQUIRED_ENV_VARS)
 managed_keys.update(APPLE_REQUIRED_ENV_VARS)
 managed_keys.update(MPP_ENCLAVE_ENV_VARS)
 managed_keys.update(MCP_ENCLAVE_ENV_VARS)
+managed_keys.update(SANDBOX_STORAGE_ENV_VARS)
+managed_keys.update(STRIPE_SANDBOX_ENV_VARS)
 managed_keys.update(
     {
         "APPLE_IAP_ENABLED",
@@ -348,6 +353,7 @@ write_deploy_env() {
   cat > "${TMP_DIR}/deploy.env" <<EOF
 AWS_REGION="${AWS_REGION}"
 DOMAIN_NAME="${DOMAIN_NAME}"
+SANDBOX_DOMAIN_NAMES="${SANDBOX_DOMAIN_NAMES}"
 ENCLAVE_NAME="${ENCLAVE_NAME}"
 REMOTE_BASE_DIR="${REMOTE_BASE_DIR}"
 REMOTE_RELEASE_NAME="${REMOTE_RELEASE_NAME}"

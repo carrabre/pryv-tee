@@ -178,6 +178,92 @@ overlay_env_from_local_dotenv "{bundle_path}"
     assert bundle_env["APPLE_IAP_PRIVATE_KEY"] == "test-private-key"
 
 
+def test_local_dotenv_propagates_sandbox_runtime_config(tmp_path: Path) -> None:
+    helper_path = tmp_path / "deploy-helpers.sh"
+    helper_path.write_text(_deploy_sh_without_main(), encoding="utf-8")
+
+    dotenv_path = tmp_path / "sandbox.env"
+    dotenv_path.write_text(
+        "\n".join(
+            [
+                "PNT_SANDBOX_STORAGE_ENABLED=true",
+                "PNT_SANDBOX_GROUP_PREFIX=sandbox_",
+                "PNT_SANDBOX_HOSTS=dev.pryv.ai,test.pryv.ai,api-sandbox.pryv.ai",
+                "STRIPE_SANDBOX_SECRET_KEY=sk_test_123",
+                "STRIPE_SANDBOX_WEBHOOK_SECRET=whsec_test_123",
+                "STRIPE_SANDBOX_PRICE_ID_BASIC=price_test_basic",
+                "STRIPE_SANDBOX_PRICE_ID_PRO=price_test_pro",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    bundle_path = tmp_path / "secret-bundle.json"
+    bundle_path.write_text(
+        json.dumps(
+            {
+                "env": {
+                    "PNT_GATEWAY_HOST": "x",
+                    "PNT_JWT": "x",
+                    "OPENAI_API_KEY": "x",
+                    "XAI_API_KEY": "x",
+                    "CLAUDE_API_KEY": "x",
+                    "GOOGLE_API_KEY": "x",
+                    "STRIPE_SECRET_KEY": "x",
+                    "STRIPE_WEBHOOK_SECRET": "x",
+                    "STRIPE_PRICE_ID_BASIC": "x",
+                    "STRIPE_PRICE_ID_PRO": "x",
+                    "PLAN_MAX_USD_SPENT_FREE": "1",
+                    "PLAN_MAX_USD_SPENT_BASIC": "2",
+                    "PLAN_MAX_USD_SPENT_PRO": "3",
+                    "WALLET_HASH_SALT": "x",
+                    "PII_APPROVAL_HMAC_SECRET": "x",
+                    "API_KEY_INDEX_PEPPER": "x",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["REPO_ROOT"] = str(REPO_ROOT)
+    env["TMP_DIR"] = str(tmp_path)
+    env["PRYV_DOTENV_PATH"] = str(dotenv_path)
+
+    subprocess.run(
+        [
+            "bash",
+            "-lc",
+            f"""
+set -Eeuo pipefail
+source {helper_path}
+trap - EXIT
+REPO_ROOT="{REPO_ROOT}"
+TMP_DIR="{tmp_path}"
+overlay_env_from_local_dotenv "{bundle_path}"
+write_deploy_env
+""",
+        ],
+        check=True,
+        cwd=REPO_ROOT,
+        env=env,
+    )
+
+    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+    bundle_env = bundle["env"]
+    assert bundle_env["PNT_SANDBOX_STORAGE_ENABLED"] == "true"
+    assert bundle_env["PNT_SANDBOX_GROUP_PREFIX"] == "sandbox_"
+    assert bundle_env["PNT_SANDBOX_HOSTS"] == "dev.pryv.ai,test.pryv.ai,api-sandbox.pryv.ai"
+    assert bundle_env["STRIPE_SANDBOX_SECRET_KEY"] == "sk_test_123"
+    assert bundle_env["STRIPE_SANDBOX_WEBHOOK_SECRET"] == "whsec_test_123"
+    assert bundle_env["STRIPE_SANDBOX_PRICE_ID_BASIC"] == "price_test_basic"
+    assert bundle_env["STRIPE_SANDBOX_PRICE_ID_PRO"] == "price_test_pro"
+
+    deploy_env_text = (tmp_path / "deploy.env").read_text(encoding="utf-8")
+    assert 'SANDBOX_DOMAIN_NAMES="dev.pryv.ai, test.pryv.ai, api-sandbox.pryv.ai"' in deploy_env_text
+
+
 def test_remote_deploy_sources_uploaded_local_dotenv() -> None:
     deploy_sh = (REPO_ROOT / "deploy.sh").read_text(encoding="utf-8")
     assert "load_operator_env_from_local_dotenv" in deploy_sh
