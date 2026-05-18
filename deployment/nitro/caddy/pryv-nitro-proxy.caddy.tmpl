@@ -1,4 +1,4 @@
-__DOMAIN_NAME__ {
+__PUBLIC_DOMAIN_NAMES__ {
     tls {
         issuer acme {
             dir https://acme-v02.api.letsencrypt.org/directory
@@ -27,8 +27,6 @@ __DOMAIN_NAME__ {
     handle @prompt_stream {
         reverse_proxy 127.0.0.1:__PARENT_PROXY_PORT__ {
             flush_interval -1
-            read_timeout 10m
-            write_timeout 10m
         }
     }
 

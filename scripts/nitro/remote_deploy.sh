@@ -153,6 +153,7 @@ write_nitro_env_file() {
   cat > "$NITRO_ENV_FILE" <<EOF
 AWS_REGION="${AWS_REGION}"
 DOMAIN_NAME="${DOMAIN_NAME}"
+SANDBOX_DOMAIN_NAMES="${SANDBOX_DOMAIN_NAMES:-}"
 ENCLAVE_NAME="${ENCLAVE_NAME}"
 ENCLAVE_CID="${ENCLAVE_CID}"
 ENCLAVE_CPU_COUNT="${ENCLAVE_CPU_COUNT}"
@@ -559,7 +560,7 @@ PY
 }
 
 configure_caddy_if_needed() {
-  local caddyfile managed_dir managed_snippet_path snippet_rendered
+  local caddyfile managed_dir managed_snippet_path snippet_rendered public_domain_names sandbox_domain_names
   if ! command -v caddy >/dev/null 2>&1; then
     echo "Caddy is not installed; skipping Caddy integration."
     return
@@ -573,7 +574,29 @@ configure_caddy_if_needed() {
     return
   fi
 
+  public_domain_names="$DOMAIN_NAME"
+  if [[ -n "${SANDBOX_DOMAIN_NAMES:-}" ]]; then
+    sandbox_domain_names="$(printf '%s' "$SANDBOX_DOMAIN_NAMES" | sed 's/, */, /g')"
+    public_domain_names="${DOMAIN_NAME}, ${sandbox_domain_names}"
+  fi
+
+  caddyfile_has_public_domains() {
+    local raw_host host
+    local -a raw_hosts
+    IFS=',' read -ra raw_hosts <<< "$public_domain_names"
+    for raw_host in "${raw_hosts[@]}"; do
+      host="$(printf '%s' "$raw_host" | xargs)"
+      if [[ -n "$host" ]]; then
+        if ! grep -Fq "$host" "$caddyfile"; then
+          return 1
+        fi
+      fi
+    done
+    return 0
+  }
+
   snippet_rendered="$(sed \
+    -e "s|__PUBLIC_DOMAIN_NAMES__|${public_domain_names}|g" \
     -e "s|__DOMAIN_NAME__|${DOMAIN_NAME}|g" \
     -e "s|__MCP_DOMAIN_NAME__|${MCP_DOMAIN_NAME}|g" \
     -e "s|__PARENT_PROXY_PORT__|${PARENT_PROXY_PORT}|g" \
@@ -582,7 +605,7 @@ configure_caddy_if_needed() {
     "${RELEASE_DIR}/deployment/nitro/caddy/pryv-nitro-proxy.caddy.tmpl")"
 
   if grep -Fq "$DOMAIN_NAME" "$caddyfile"; then
-    if grep -Fq "127.0.0.1:${PARENT_PROXY_PORT}" "$caddyfile" && grep -Fq "127.0.0.1:${MPP_GATEWAY_PORT:-3001}" "$caddyfile" && grep -Fq "${MCP_DOMAIN_NAME}" "$caddyfile" && grep -Fq "127.0.0.1:${MCP_PORT:-3002}" "$caddyfile"; then
+    if caddyfile_has_public_domains && grep -Fq "127.0.0.1:${PARENT_PROXY_PORT}" "$caddyfile" && grep -Fq "127.0.0.1:${MPP_GATEWAY_PORT:-3001}" "$caddyfile" && grep -Fq "${MCP_DOMAIN_NAME}" "$caddyfile" && grep -Fq "127.0.0.1:${MCP_PORT:-3002}" "$caddyfile"; then
       return
     fi
     if grep -Fq "reverse_proxy 127.0.0.1:${PARENT_PROXY_PORT}" "$caddyfile" && ! grep -Fq "import /etc/caddy/conf.d/*.caddy" "$caddyfile"; then
