@@ -601,17 +601,43 @@ def _pinata_group_targets() -> dict[str, str | list[str]]:
     return targets
 
 
-def setup_pinata():
-    groups_to_ensure = _pinata_group_targets()
+def _list_pinata_groups() -> list[dict] | None:
+    groups: list[dict] = []
+    page_token: str | None = None
+    seen_tokens: set[str] = set()
 
-    try:
-        # Get existing groups
-        res = pinata_httpx.get(f"{PNT_BASE_URL}/groups/{PNT_NETWORK}")
-
+    while True:
+        params = {"pageToken": page_token} if page_token else None
+        res = pinata_httpx.get(f"{PNT_BASE_URL}/groups/{PNT_NETWORK}", params=params)
         if res.status_code != 200:
             dbg(
                 "Failed to fetch Pinata groups. Are PNT_BASE_URL and PNT_NETWORK properly set?"
             )
+            return None
+
+        data = res.json().get("data") or {}
+        page_groups = data.get("groups")
+        if isinstance(page_groups, list):
+            groups.extend(group for group in page_groups if isinstance(group, dict))
+
+        next_page_token = data.get("next_page_token")
+        if not isinstance(next_page_token, str) or not next_page_token:
+            break
+        if next_page_token in seen_tokens:
+            dbg("Pinata groups pagination returned a repeated page token; stopping early.")
+            break
+        seen_tokens.add(next_page_token)
+        page_token = next_page_token
+
+    return groups
+
+
+def setup_pinata():
+    groups_to_ensure = _pinata_group_targets()
+
+    try:
+        groups = _list_pinata_groups()
+        if groups is None:
             return
     except Exception as e:
         dbg(f"Failed to connect to Pinata: {e}")
@@ -619,9 +645,6 @@ def setup_pinata():
         return
 
     try:
-        data = res.json()["data"]
-        groups = data["groups"]
-
         for var, group_name_spec in groups_to_ensure.items():
             group_names = (
                 [group_name_spec]
@@ -1400,7 +1423,14 @@ def get_chat_file(user_id: str, chat_id: str, bypass_cache: bool = False):
             f"⚠️ Found more than 1 file for single chat ({len(files)} files); user_id={user_id}, chat_id={chat_id}"
         )
 
-    file = files[0]
+    file = next(
+        (
+            candidate
+            for candidate in files
+            if isinstance(candidate, dict) and candidate.get("name") == PNT_CHAT_FILE_NAME
+        ),
+        files[0],
+    )
     _chat_file_cache.set(cache_key, file)
     return file
 
@@ -2422,17 +2452,64 @@ def get_chat_history_file(user_id: str, bypass_cache: bool = False):
     dbg(f"📁 get_chat_history_file: Found {len(files)} files for user_id={user_id}")
 
     if len(files) == 0:
-        _chat_history_cache.set(cache_key, "__NONE__")
-        return None
+        legacy_group_file = _get_chat_history_file_from_legacy_chat_group(user_id)
+        if legacy_group_file is None:
+            _chat_history_cache.set(cache_key, "__NONE__")
+            return None
+        _chat_history_cache.set(cache_key, legacy_group_file)
+        return legacy_group_file
 
     if len(files) > 1:
         dbg(
             f"⚠️ There should not be more than one file for chat history, found {len(files)} for user_id={user_id}"
         )
 
-    file = files[0]
+    file = next(
+        (
+            candidate
+            for candidate in files
+            if isinstance(candidate, dict) and candidate.get("name") == PNT_CHAT_HISTORY_FILE_NAME
+        ),
+        files[0],
+    )
     _chat_history_cache.set(cache_key, file)
     return file
+
+
+def _get_chat_history_file_from_legacy_chat_group(user_id: str):
+    if not get_pinata_group_id("PNT_CHATS_GROUP_ID"):
+        if not ensure_chat_groups_initialized():
+            return None
+
+    try:
+        res = pinata_httpx.get(
+            f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
+            params={
+                "group": get_pinata_group_id("PNT_CHATS_GROUP_ID"),
+                "keyvalues[user_id]": user_id,
+                "limit": 999,
+                "order": "DESC",
+            },
+        )
+    except Exception as e:
+        dbg(f"❌ legacy chat group history lookup transport error for user_id={user_id}: {e}")
+        return None
+
+    files, error = safe_pinata_response(res, f"legacy_chat_group_history({user_id})")
+    if error or not files:
+        return None
+
+    history_file = next(
+        (
+            candidate
+            for candidate in files
+            if isinstance(candidate, dict) and candidate.get("name") == PNT_CHAT_HISTORY_FILE_NAME
+        ),
+        None,
+    )
+    if history_file is not None:
+        dbg(f"📚 get_chat_history_file: Recovered legacy-group history file for user_id={user_id}")
+    return history_file
 
 
 def remove_from_chat_history(user_id: str, chat_id: str):
