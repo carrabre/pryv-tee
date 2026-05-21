@@ -299,6 +299,49 @@ def test_private_prompt_forwards_reasoning_only_for_gpt_models(client, monkeypat
     assert captured["reasoning"] is None
 
 
+@pytest.mark.parametrize("model_id", ["gpt-5.5", "gpt-5.4"])
+def test_private_prompt_treats_none_reasoning_as_no_reasoning(client, monkeypatch, model_id):
+    captured = {}
+
+    class _ImmediateFuture:
+        def result(self):
+            return None
+
+    class _ImmediateExecutor:
+        def submit(self, fn, *args, **kwargs):
+            fn(*args, **kwargs)
+            return _ImmediateFuture()
+
+    def fake_stream_ai_response(
+        content_for_model,
+        model_id,
+        context,
+        tools,
+        attachments,
+        urls,
+        request_id,
+        reasoning=None,
+        owner_user_id=None,
+    ):
+        captured["model_id"] = model_id
+        captured["reasoning"] = reasoning
+        return iter([["done"]])
+
+    monkeypatch.setattr(app_module, "PROMPT_JOB_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "stream_ai_response", fake_stream_ai_response)
+
+    response = client.post(
+        "/prompt",
+        json=_prompt_payload(model_id, reasoning={"effort": "none"}),
+        buffered=True,
+    )
+
+    assert response.status_code == 200
+    response.get_data(as_text=True)
+    assert captured["model_id"] == model_id
+    assert captured["reasoning"] is None
+
+
 def test_public_chat_completions_normalizes_legacy_gpt54_pro_and_validates_reasoning(
     client,
     monkeypatch,

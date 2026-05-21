@@ -150,4 +150,6 @@ def normalize_reasoning_for_request(
     effort = reasoning.get("effort")
     if not isinstance(effort, str) or effort not in GPT_5_4_REASONING_EFFORTS:
         return None, True
+    if effort == "none":
+        return None, False
     return {"effort": cast(Gpt54ReasoningEffort, effort)}, False
