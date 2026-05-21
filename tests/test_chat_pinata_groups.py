@@ -88,8 +88,8 @@ def test_setup_pinata_reuses_legacy_chat_msgs_group(monkeypatch):
     calls = []
 
     class _FakeClient:
-        def get(self, url):
-            calls.append(("get", url))
+        def get(self, url, params=None):
+            calls.append(("get", url, params))
             return _FakeResponse(
                 200,
                 {
@@ -123,3 +123,134 @@ def test_setup_pinata_reuses_legacy_chat_msgs_group(monkeypatch):
         for payload in [call[2]]
     ]
     assert "chats" not in created_group_names
+
+
+def test_setup_pinata_reads_paginated_groups(monkeypatch):
+    calls = []
+
+    class _FakeClient:
+        def get(self, url, params=None):
+            calls.append(("get", params))
+            if params and params.get("pageToken") == "next-page":
+                return _FakeResponse(
+                    200,
+                    {
+                        "data": {
+                            "groups": [
+                                {"name": "chat_histories", "id": "grp_histories"},
+                                {"name": "chats", "id": "grp_chats"},
+                            ]
+                        }
+                    },
+                )
+            return _FakeResponse(
+                200,
+                {
+                    "data": {
+                        "groups": [
+                            {"name": "sandbox_chat_histories", "id": "grp_sandbox_histories"},
+                        ],
+                        "next_page_token": "next-page",
+                    }
+                },
+            )
+
+        def post(self, url, json=None):
+            calls.append(("post", json))
+            group_name = (json or {}).get("name", "unknown")
+            return _FakeResponse(201, {"data": {"id": f"grp_{group_name}"}})
+
+    monkeypatch.setattr(pinata, "pinata_httpx", _FakeClient())
+
+    app = Flask(__name__)
+    with app.app_context():
+        pinata.setup_pinata()
+
+        assert current_app.config["PNT_CHAT_HISTORIES_GROUP_ID"] == "grp_histories"
+        assert current_app.config["PNT_CHATS_GROUP_ID"] == "grp_chats"
+
+    assert ("get", None) in calls
+    assert ("get", {"pageToken": "next-page"}) in calls
+
+
+def test_get_chat_file_prefers_chat_json_over_prompt_job(monkeypatch):
+    class _FakeClient:
+        def get(self, url, params=None):
+            return _FakeResponse(
+                200,
+                {
+                    "data": {
+                        "files": [
+                            {
+                                "id": "file_prompt_job",
+                                "name": "prompt-job-123.json",
+                                "cid": "cid_prompt_job",
+                                "keyvalues": {
+                                    "user_id": "user_123456",
+                                    "chat_id": "chat_123456",
+                                },
+                            },
+                            {
+                                "id": "file_chat",
+                                "name": pinata.PNT_CHAT_FILE_NAME,
+                                "cid": "cid_chat",
+                                "keyvalues": {
+                                    "user_id": "user_123456",
+                                    "chat_id": "chat_123456",
+                                },
+                            },
+                        ]
+                    }
+                },
+            )
+
+    monkeypatch.setattr(pinata, "pinata_httpx", _FakeClient())
+
+    app = Flask(__name__)
+    with app.app_context():
+        current_app.config["PNT_CHATS_GROUP_ID"] = "grp_chats"
+        result = pinata.get_chat_file("user_123456", "chat_123456", bypass_cache=True)
+
+    assert result["id"] == "file_chat"
+
+
+def test_get_chat_history_file_falls_back_to_legacy_chat_group(monkeypatch):
+    calls = []
+
+    class _FakeClient:
+        def get(self, url, params=None):
+            calls.append(params or {})
+            if (params or {}).get("group") == "grp_histories":
+                return _FakeResponse(200, {"data": {"files": []}})
+            return _FakeResponse(
+                200,
+                {
+                    "data": {
+                        "files": [
+                            {
+                                "id": "file_chat",
+                                "name": pinata.PNT_CHAT_FILE_NAME,
+                                "cid": "cid_chat",
+                                "keyvalues": {"user_id": "user_123456"},
+                            },
+                            {
+                                "id": "file_history",
+                                "name": pinata.PNT_CHAT_HISTORY_FILE_NAME,
+                                "cid": "cid_history",
+                                "keyvalues": {"user_id": "user_123456"},
+                            },
+                        ]
+                    }
+                },
+            )
+
+    monkeypatch.setattr(pinata, "pinata_httpx", _FakeClient())
+
+    app = Flask(__name__)
+    with app.app_context():
+        current_app.config["PNT_CHAT_HISTORIES_GROUP_ID"] = "grp_histories"
+        current_app.config["PNT_CHATS_GROUP_ID"] = "grp_chats"
+        result = pinata.get_chat_history_file("user_123456", bypass_cache=True)
+
+    assert result["id"] == "file_history"
+    assert [call["group"] for call in calls] == ["grp_histories", "grp_chats"]
