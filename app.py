@@ -7428,7 +7428,12 @@ def create_app():
         _, auth_err = _require_user_auth(user_id, expected_action="chat_read")
         if auth_err is not None:
             return auth_err
-        if is_user_encrypted_chat_v2_enabled(user_id):
+        allow_legacy_migration = str(
+            request.args.get("legacyMigration")
+            or request.args.get("allowLegacyMigration")
+            or ""
+        ).strip().lower() in {"1", "true", "yes"}
+        if is_user_encrypted_chat_v2_enabled(user_id) and not allow_legacy_migration:
             return {
                 "error": "Encrypted chat v2 users must read chat documents through /v2/chat.",
                 "code": "ENCRYPTED_CHAT_V2_LEGACY_CHAT_READ_DISABLED",
@@ -7623,7 +7628,12 @@ def create_app():
         _, auth_err = _require_user_auth(user_id, expected_action="chat_history_read")
         if auth_err is not None:
             return auth_err
-        if is_user_encrypted_chat_v2_enabled(user_id):
+        allow_legacy_migration = str(
+            request.args.get("legacyMigration")
+            or request.args.get("allowLegacyMigration")
+            or ""
+        ).strip().lower() in {"1", "true", "yes"}
+        if is_user_encrypted_chat_v2_enabled(user_id) and not allow_legacy_migration:
             return {
                 "error": "Encrypted chat v2 users must read chat history through /v2/chat-history.",
                 "code": "ENCRYPTED_CHAT_V2_LEGACY_HISTORY_READ_DISABLED",
