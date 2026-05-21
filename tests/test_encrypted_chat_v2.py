@@ -927,6 +927,30 @@ def test_legacy_chat_read_rejected_for_encrypted_chat_v2_users(client, monkeypat
     assert response.get_json()["code"] == "ENCRYPTED_CHAT_V2_LEGACY_CHAT_READ_DISABLED"
 
 
+def test_legacy_chat_read_allowed_for_encrypted_chat_v2_migration(client, monkeypatch):
+    monkeypatch.setattr(app_module, "is_user_encrypted_chat_v2_enabled", lambda _user_id: True)
+    monkeypatch.setattr(
+        app_module,
+        "get_chat",
+        lambda _user_id, _chat_id: (
+            {"id": "chat-encrypted-v2-1234567890", "messages": []},
+            "legacy-file",
+        ),
+    )
+
+    response = client.get(
+        "/chat",
+        query_string={
+            "userId": "user-encrypted-v2-1234567890",
+            "chatId": "chat-encrypted-v2-1234567890",
+            "legacyMigration": "1",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["id"] == "chat-encrypted-v2-1234567890"
+
+
 def test_legacy_chat_history_read_rejected_for_encrypted_chat_v2_users(client, monkeypatch):
     monkeypatch.setattr(app_module, "is_user_encrypted_chat_v2_enabled", lambda _user_id: True)
     monkeypatch.setattr(app_module, "get_chat_history", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("get_chat_history should not be called")))
@@ -938,6 +962,33 @@ def test_legacy_chat_history_read_rejected_for_encrypted_chat_v2_users(client, m
 
     assert response.status_code == 409
     assert response.get_json()["code"] == "ENCRYPTED_CHAT_V2_LEGACY_HISTORY_READ_DISABLED"
+
+
+def test_legacy_chat_history_read_allowed_for_encrypted_chat_v2_migration(client, monkeypatch):
+    monkeypatch.setattr(app_module, "is_user_encrypted_chat_v2_enabled", lambda _user_id: True)
+    monkeypatch.setattr(
+        app_module,
+        "get_chat_history",
+        lambda _user_id: [
+            {
+                "id": "chat-encrypted-v2-1234567890",
+                "title": "Legacy chat",
+                "created_at": 1,
+                "updated_at": 2,
+            }
+        ],
+    )
+
+    response = client.get(
+        "/chat-history",
+        query_string={
+            "userId": "user-encrypted-v2-1234567890",
+            "legacyMigration": "1",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()[0]["id"] == "chat-encrypted-v2-1234567890"
 
 
 def test_chat_branch_rejected_for_encrypted_chat_v2_users(client, monkeypatch):
