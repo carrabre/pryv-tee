@@ -281,6 +281,14 @@ def _apple_subscription_environment(record: dict | None) -> str | None:
     )
 
 
+def _default_apple_subscription_environment() -> str | None:
+    try:
+        from apple_iap import APPLE_ENV_DEFAULT
+    except Exception:
+        return None
+    return _normalize_apple_environment_name(APPLE_ENV_DEFAULT)
+
+
 def _sync_user_tier_with_subscription(user_id: str, subscription_result: dict):
     """Keep the user document tier aligned with the latest subscription entitlement."""
     try:
@@ -3667,7 +3675,10 @@ def check_user_has_active_subscription(
     # Normalize wallet inputs to stored hash format to keep lookups consistent
     raw_user_id = user_id
     user_id = _normalize_user_hash(user_id)
-    requested_apple_environment = _normalize_apple_environment_name(apple_environment)
+    requested_apple_environment = (
+        _normalize_apple_environment_name(apple_environment)
+        or _default_apple_subscription_environment()
+    )
     runtime_log(
         "subscription.check.start",
         {
