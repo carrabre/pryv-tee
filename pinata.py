@@ -261,6 +261,26 @@ def _subscription_status_has_entitlement(provider: str, status: str | None) -> b
     return normalized_status in {"active", "trialing"}
 
 
+def _normalize_apple_environment_name(value: object) -> str | None:
+    normalized = str(value or "").strip().lower()
+    if normalized == "sandbox":
+        return "Sandbox"
+    if normalized == "production":
+        return "Production"
+    return None
+
+
+def _apple_subscription_environment(record: dict | None) -> str | None:
+    if not isinstance(record, dict):
+        return None
+    apple_metadata = record.get("apple")
+    if not isinstance(apple_metadata, dict):
+        apple_metadata = {}
+    return _normalize_apple_environment_name(
+        record.get("environment") or apple_metadata.get("environment")
+    )
+
+
 def _sync_user_tier_with_subscription(user_id: str, subscription_result: dict):
     """Keep the user document tier aligned with the latest subscription entitlement."""
     try:
@@ -2941,6 +2961,45 @@ def save_user_subscription(
             get_json_from_cid(existing_file["cid"]) if existing_file else None
         )
 
+        if provider == "apple" and isinstance(existing_data, dict):
+            existing_provider = existing_data.get("provider") or "stripe"
+            existing_environment = _apple_subscription_environment(existing_data)
+            incoming_environment = _normalize_apple_environment_name(
+                webhook_data.get("environment") if isinstance(webhook_data, dict) else None
+            )
+            if (
+                existing_provider == "apple"
+                and existing_environment
+                and incoming_environment
+                and existing_environment != incoming_environment
+            ):
+                existing_has_entitlement = _subscription_status_has_entitlement(
+                    "apple",
+                    existing_data.get("status"),
+                )
+                incoming_has_entitlement = _subscription_status_has_entitlement(
+                    "apple",
+                    status,
+                )
+                if existing_has_entitlement and (
+                    not incoming_has_entitlement
+                    or (existing_environment == "Production" and incoming_environment == "Sandbox")
+                ):
+                    runtime_log(
+                        "subscription.save.apple_environment_skip",
+                        {
+                            "uid_ref": compact_id(user_id),
+                            "existing_environment": existing_environment,
+                            "incoming_environment": incoming_environment,
+                            "existing_status": existing_data.get("status"),
+                            "incoming_status": status,
+                            "existing_sub_ref": compact_id(existing_data.get("subscription_id"), 10, 4),
+                            "incoming_sub_ref": compact_id(subscription_id, 10, 4),
+                        },
+                        level="WARNING",
+                    )
+                    return existing_data
+
         # Start from previous data to avoid zeroing-out fields when webhook omits them
         subscription_record = dict(existing_data or {})
         subscription_record.update(
@@ -3593,7 +3652,12 @@ def get_subscription_from_stripe(subscription_id: str):
         response.raise_for_status()
 
 
-def check_user_has_active_subscription(user_id: str, *, allow_live_refresh: bool = True):
+def check_user_has_active_subscription(
+    user_id: str,
+    *,
+    allow_live_refresh: bool = True,
+    apple_environment: str | None = None,
+):
     """Check if user has an active subscription.
     
     Supports both Stripe and Apple subscriptions. Returns provider-specific
@@ -3603,12 +3667,14 @@ def check_user_has_active_subscription(user_id: str, *, allow_live_refresh: bool
     # Normalize wallet inputs to stored hash format to keep lookups consistent
     raw_user_id = user_id
     user_id = _normalize_user_hash(user_id)
+    requested_apple_environment = _normalize_apple_environment_name(apple_environment)
     runtime_log(
         "subscription.check.start",
         {
             "uid_ref": compact_id(user_id),
             "raw_uid_ref": compact_id(raw_user_id),
             "allow_live_refresh": allow_live_refresh,
+            "apple_environment": requested_apple_environment,
         },
     )
 
@@ -3635,6 +3701,40 @@ def check_user_has_active_subscription(user_id: str, *, allow_live_refresh: bool
     # Determine provider (default to stripe for backwards compatibility)
     provider = user_subscription.get("provider") or "stripe"
     dbg_stripe(f"📱 Provider: {provider}")
+    stored_apple_environment = (
+        _apple_subscription_environment(user_subscription)
+        if provider == "apple"
+        else None
+    )
+    if (
+        provider == "apple"
+        and requested_apple_environment
+        and stored_apple_environment
+        and stored_apple_environment != requested_apple_environment
+    ):
+        runtime_log(
+            "subscription.check.apple_environment_mismatch",
+            {
+                "uid_ref": compact_id(user_id),
+                "requested_environment": requested_apple_environment,
+                "stored_environment": stored_apple_environment,
+                "stored_status": user_subscription.get("status"),
+                "stored_tier": user_subscription.get("tier"),
+                "sub_ref": compact_id(user_subscription.get("subscription_id"), 10, 4),
+            },
+            level="WARNING",
+        )
+        return {
+            "has_subscription": False,
+            "status": None,
+            "tier": "free",
+            "ui_state": "free",
+            "provider": None,
+            "apple_environment_mismatch": True,
+            "requested_apple_environment": requested_apple_environment,
+            "stored_apple_environment": stored_apple_environment,
+        }
+
     runtime_log(
         "subscription.check.record",
         {
@@ -3652,6 +3752,8 @@ def check_user_has_active_subscription(user_id: str, *, allow_live_refresh: bool
             "will_auto_renew": user_subscription.get("will_auto_renew"),
             "auto_renew_status": user_subscription.get("auto_renew_status"),
             "allow_live_refresh": allow_live_refresh,
+            "apple_environment": stored_apple_environment,
+            "requested_apple_environment": requested_apple_environment,
         },
     )
 
@@ -3808,6 +3910,7 @@ def check_user_has_active_subscription(user_id: str, *, allow_live_refresh: bool
                                     "provider": provider,
                                     "status": entitlement.status,
                                     "tier": entitlement.tier,
+                                    "apple_environment": entitlement.environment,
                                     "sub_ref": compact_id(entitlement.subscription_id, 10, 4),
                                     "original_tx_ref": compact_id(entitlement.original_transaction_id, 10, 4),
                                 },
@@ -3847,6 +3950,7 @@ def check_user_has_active_subscription(user_id: str, *, allow_live_refresh: bool
                 "uid_ref": compact_id(user_id),
                 "provider": provider,
                 "allow_live_refresh": allow_live_refresh,
+                "requested_apple_environment": requested_apple_environment,
             },
         )
 
@@ -3963,6 +4067,8 @@ def check_user_has_active_subscription(user_id: str, *, allow_live_refresh: bool
             "will_auto_renew": result.get("will_auto_renew"),
             "auto_renew_status": result.get("auto_renew_status"),
             "allow_live_refresh": allow_live_refresh,
+            "apple_environment": stored_apple_environment,
+            "requested_apple_environment": requested_apple_environment,
         },
     )
 

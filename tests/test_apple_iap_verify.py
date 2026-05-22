@@ -111,6 +111,23 @@ def test_apple_iap_configuration_uses_bundled_root_cert_fallback(tmp_path, monke
     assert apple_iap_module.load_root_certificates() == [b"test-cert"]
 
 
+def test_inline_private_key_loader_handles_double_escaped_newlines(monkeypatch):
+    monkeypatch.setattr(apple_iap_module, "APPLE_IAP_PRIVATE_KEY_PATH", "")
+    monkeypatch.setattr(
+        apple_iap_module,
+        "APPLE_IAP_PRIVATE_KEY",
+        "-----BEGIN PRIVATE KEY-----\\\\nabc123\\\\n-----END PRIVATE KEY-----\\\\n",
+    )
+
+    loaded_key = apple_iap_module._load_private_key_bytes().decode("utf-8")
+
+    assert loaded_key == (
+        "-----BEGIN PRIVATE KEY-----\n"
+        "abc123\n"
+        "-----END PRIVATE KEY-----\n"
+    )
+
+
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setenv("PNT_GATEWAY_HOST", "http://pinata.local")

@@ -7970,12 +7970,18 @@ def create_app():
         dbg_stripe(f"🔍 Subscription status check for: {user_id}")
         refresh_mode = str(request.args.get("refresh") or "").strip().lower()
         allow_live_refresh = refresh_mode == "live"
+        apple_environment = (
+            request.args.get("appleEnvironment")
+            or request.args.get("apple_environment")
+            or request.args.get("environment")
+        )
 
         try:
             status_lookup_started = time.perf_counter()
             status = check_user_has_active_subscription(
                 user_id,
                 allow_live_refresh=allow_live_refresh,
+                apple_environment=apple_environment,
             )
             status_lookup_ms = int((time.perf_counter() - status_lookup_started) * 1000)
             try:
@@ -8011,6 +8017,7 @@ def create_app():
                     "ui_state": status.get("ui_state"),
                     "sub_ref": compact_id(status.get("subscription_id"), 10, 4),
                     "refresh_mode": "live" if allow_live_refresh else "cached",
+                    "apple_environment": apple_environment,
                     "cancel_at_period_end": status.get("cancel_at_period_end"),
                     "cancel_at": status.get("cancel_at"),
                     "current_period_end": status.get("current_period_end"),
@@ -8033,6 +8040,7 @@ def create_app():
                         "status": status.get("status"),
                         "tier": status.get("tier"),
                         "refresh_mode": "live" if allow_live_refresh else "cached",
+                        "apple_environment": apple_environment,
                         "cancel_at_period_end": status.get("cancel_at_period_end"),
                         "cancel_at": status.get("cancel_at"),
                         "current_period_end": status.get("current_period_end"),
@@ -8056,6 +8064,7 @@ def create_app():
                     "uid_ref": compact_id(user_id),
                     "error": str(e),
                     "refresh_mode": "live" if allow_live_refresh else "cached",
+                    "apple_environment": apple_environment,
                     "elapsed_ms": int((time.perf_counter() - request_started) * 1000),
                 },
                 level="ERROR",
@@ -8753,6 +8762,11 @@ def create_app():
     def mobile_subscription_status():
         """Mobile-friendly subscription status check (accepts walletAddress)"""
         wallet_address = request.args.get("walletAddress")
+        apple_environment = (
+            request.args.get("appleEnvironment")
+            or request.args.get("apple_environment")
+            or request.args.get("environment")
+        )
         
         if not wallet_address:
             return {"error": "walletAddress is required."}, 400
@@ -8764,7 +8778,10 @@ def create_app():
         dbg_stripe(f"🔍 Mobile subscription status check for wallet: {wallet_address} -> user_id: {user_id[:16]}...")
         
         try:
-            status = check_user_has_active_subscription(user_id)
+            status = check_user_has_active_subscription(
+                user_id,
+                apple_environment=apple_environment,
+            )
             dbg_stripe(f"✅ Mobile status result: {status}")
             return status, 200
         except Exception as e:

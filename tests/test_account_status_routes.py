@@ -52,9 +52,15 @@ def test_subscription_status_route_uses_cached_fast_path(client, monkeypatch):
         lambda expected_user_id, expected_action=None: (expected_user_id, None),
     )
 
-    def fake_check_user_has_active_subscription(received_user_id, *, allow_live_refresh=True):
+    def fake_check_user_has_active_subscription(
+        received_user_id,
+        *,
+        allow_live_refresh=True,
+        apple_environment=None,
+    ):
         seen["user_id"] = received_user_id
         seen["allow_live_refresh"] = allow_live_refresh
+        seen["apple_environment"] = apple_environment
         return {
             "has_subscription": True,
             "status": "active",
@@ -77,6 +83,7 @@ def test_subscription_status_route_uses_cached_fast_path(client, monkeypatch):
     assert seen == {
         "user_id": user_id,
         "allow_live_refresh": False,
+        "apple_environment": None,
     }
 
 
@@ -90,9 +97,15 @@ def test_subscription_status_route_allows_live_refresh_when_requested(client, mo
         lambda expected_user_id, expected_action=None: (expected_user_id, None),
     )
 
-    def fake_check_user_has_active_subscription(received_user_id, *, allow_live_refresh=True):
+    def fake_check_user_has_active_subscription(
+        received_user_id,
+        *,
+        allow_live_refresh=True,
+        apple_environment=None,
+    ):
         seen["user_id"] = received_user_id
         seen["allow_live_refresh"] = allow_live_refresh
+        seen["apple_environment"] = apple_environment
         return {
             "has_subscription": True,
             "status": "active",
@@ -108,13 +121,16 @@ def test_subscription_status_route_allows_live_refresh_when_requested(client, mo
         fake_check_user_has_active_subscription,
     )
 
-    response = client.get(f"/subscription-status?userId={user_id}&refresh=live")
+    response = client.get(
+        f"/subscription-status?userId={user_id}&refresh=live&appleEnvironment=Production"
+    )
 
     assert response.status_code == 200
     assert response.get_json()["has_subscription"] is True
     assert seen == {
         "user_id": user_id,
         "allow_live_refresh": True,
+        "apple_environment": "Production",
     }
 
 
@@ -131,7 +147,7 @@ def test_subscription_status_route_includes_apple_iap_context_on_cached_reads(
     monkeypatch.setattr(
         app_module,
         "check_user_has_active_subscription",
-        lambda _user_id, allow_live_refresh=True: {
+        lambda _user_id, allow_live_refresh=True, apple_environment=None: {
             "has_subscription": False,
             "status": None,
             "subscription_id": None,
@@ -187,6 +203,42 @@ def test_cached_subscription_path_skips_live_stripe_refresh(monkeypatch):
     assert result["status"] == "active"
     assert result["provider"] == "stripe"
     assert result["tier"] == "pro"
+
+
+def test_cached_apple_subscription_ignores_other_store_environment(monkeypatch):
+    user_id = "f" * 64
+
+    monkeypatch.setattr(
+        pinata,
+        "get_user_subscription",
+        lambda _user_id: {
+            "provider": "apple",
+            "status": "expired",
+            "subscription_id": "tx_sandbox_123",
+            "original_transaction_id": "orig_sandbox_123",
+            "plan_id": "pryv.pro",
+            "tier": "pro",
+            "environment": "Sandbox",
+            "expires_at": 1_775_071_245_000,
+        },
+    )
+
+    result = pinata.check_user_has_active_subscription(
+        user_id,
+        allow_live_refresh=True,
+        apple_environment="Production",
+    )
+
+    assert result == {
+        "has_subscription": False,
+        "status": None,
+        "tier": "free",
+        "ui_state": "free",
+        "provider": None,
+        "apple_environment_mismatch": True,
+        "requested_apple_environment": "Production",
+        "stored_apple_environment": "Sandbox",
+    }
 
 
 def test_cached_apple_subscription_derives_cancellation_state_from_auto_renew_status(
