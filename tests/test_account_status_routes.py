@@ -208,6 +208,7 @@ def test_cached_subscription_path_skips_live_stripe_refresh(monkeypatch):
 def test_cached_apple_subscription_ignores_other_store_environment(monkeypatch):
     user_id = "f" * 64
 
+    monkeypatch.setattr(apple_iap, "APPLE_ENV_DEFAULT", "Production")
     monkeypatch.setattr(
         pinata,
         "get_user_subscription",
@@ -226,7 +227,6 @@ def test_cached_apple_subscription_ignores_other_store_environment(monkeypatch):
     result = pinata.check_user_has_active_subscription(
         user_id,
         allow_live_refresh=True,
-        apple_environment="Production",
     )
 
     assert result == {
