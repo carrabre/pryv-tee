@@ -190,3 +190,40 @@ def test_save_user_subscription_resets_user_tier_for_expired_apple_entitlement(
     assert result["tier"] == "pro"
     assert saved["record"]["tier"] == "pro"
     assert saved["users"][-1]["tier"] == "free"
+
+
+def test_save_user_subscription_does_not_overwrite_active_production_apple_with_expired_sandbox(
+    monkeypatch,
+):
+    user_id = "9" * 64
+    existing_data = {
+        "provider": "apple",
+        "subscription_id": "tx_prod_123",
+        "status": "active",
+        "environment": "Production",
+        "plan_id": "pryv.pro",
+        "tier": "pro",
+        "current_period_end": 1_800_000_000_000,
+        "expires_at": 1_800_000_000_000,
+    }
+    saved = _mock_subscription_storage(monkeypatch, user_id, existing_data)
+
+    with _app_with_subscription_group().app_context():
+        result = pinata.save_user_subscription(
+            user_id=user_id,
+            subscription_id="tx_sandbox_123",
+            status="expired",
+            provider="apple",
+            original_transaction_id="orig_sandbox_123",
+            tier="pro",
+            plan_id="pryv.pro",
+            webhook_data={
+                "environment": "Sandbox",
+                "current_period_end": 1_775_071_245_000,
+                "expires_at": 1_775_071_245_000,
+            },
+        )
+
+    assert result == existing_data
+    assert "record" not in saved
+    assert "users" not in saved

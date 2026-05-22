@@ -374,7 +374,19 @@ def _load_private_key_bytes() -> bytes:
         if private_key_path.exists():
             return private_key_path.read_bytes()
     if APPLE_IAP_PRIVATE_KEY:
-        return APPLE_IAP_PRIVATE_KEY.replace("\\n", "\n").encode("utf-8")
+        private_key = APPLE_IAP_PRIVATE_KEY
+        for _ in range(4):
+            normalized_key = (
+                private_key.replace("\\r\\n", "\n")
+                .replace("\\n", "\n")
+                .replace("\\\n", "\n")
+                .replace("\r\n", "\n")
+                .replace("\r", "\n")
+            )
+            if normalized_key == private_key:
+                break
+            private_key = normalized_key
+        return private_key.encode("utf-8")
     raise ValueError("Apple private key not configured")
 
 
