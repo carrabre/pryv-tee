@@ -463,6 +463,17 @@ def _coerce_epoch_ms(value: Any) -> int | None:
     return epoch
 
 
+def _subscription_record_period_end(record: dict | None) -> int | None:
+    if not isinstance(record, dict):
+        return None
+    candidates = []
+    for field_name in ("expires_at", "current_period_end", "cancel_at"):
+        normalized = _coerce_epoch_ms(record.get(field_name))
+        if normalized is not None:
+            candidates.append(normalized)
+    return max(candidates) if candidates else None
+
+
 def _normalize_subscription_epoch_fields(record: dict, field_names: tuple[str, ...]) -> None:
     for field_name in field_names:
         if field_name not in record or record.get(field_name) is None:
@@ -3008,6 +3019,41 @@ def save_user_subscription(
                     )
                     return existing_data
 
+            if existing_provider == "apple":
+                existing_has_entitlement = _subscription_status_has_entitlement(
+                    "apple",
+                    existing_data.get("status"),
+                )
+                incoming_has_entitlement = _subscription_status_has_entitlement(
+                    "apple",
+                    status,
+                )
+                existing_period_end = _subscription_record_period_end(existing_data)
+                incoming_period_end = _subscription_record_period_end(
+                    webhook_data if isinstance(webhook_data, dict) else None
+                )
+                if existing_has_entitlement and not incoming_has_entitlement and (
+                    incoming_period_end is None
+                    or existing_period_end is None
+                    or incoming_period_end <= existing_period_end
+                ):
+                    runtime_log(
+                        "subscription.save.apple_stale_inactive_skip",
+                        {
+                            "uid_ref": compact_id(user_id),
+                            "existing_environment": existing_environment,
+                            "incoming_environment": incoming_environment,
+                            "existing_status": existing_data.get("status"),
+                            "incoming_status": status,
+                            "existing_period_end": existing_period_end,
+                            "incoming_period_end": incoming_period_end,
+                            "existing_sub_ref": compact_id(existing_data.get("subscription_id"), 10, 4),
+                            "incoming_sub_ref": compact_id(subscription_id, 10, 4),
+                        },
+                        level="WARNING",
+                    )
+                    return existing_data
+
         # Start from previous data to avoid zeroing-out fields when webhook omits them
         subscription_record = dict(existing_data or {})
         subscription_record.update(
@@ -3817,7 +3863,12 @@ def check_user_has_active_subscription(
 
             # Check if Apple subscription data is stale (>6 hours old)
             is_stale = False
+            is_inactive_apple_record = False
             if provider == "apple":
+                is_inactive_apple_record = not _subscription_status_has_entitlement(
+                    provider,
+                    user_subscription.get("status"),
+                )
                 current_period_end = user_subscription.get("current_period_end")
                 updated_at = user_subscription.get("updated_at")
                 now_ms = now()
@@ -3847,13 +3898,19 @@ def check_user_has_active_subscription(
                 )
                 # Reload to reflect updated fields
                 user_subscription = get_user_subscription(user_id) or user_subscription
-            elif provider == "apple" and (need_periods or is_stale):
+            elif provider == "apple" and (need_periods or is_stale or is_inactive_apple_record):
                 runtime_log(
                     "subscription.check.refresh",
                     {
                         "uid_ref": compact_id(user_id),
                         "provider": provider,
-                        "reason": "missing_period_bounds" if need_periods else "stale_record",
+                        "reason": (
+                            "missing_period_bounds"
+                            if need_periods
+                            else "inactive_record"
+                            if is_inactive_apple_record
+                            else "stale_record"
+                        ),
                         "sub_ref": compact_id(subscription_id, 10, 4),
                         "original_tx_ref": compact_id(user_subscription.get("original_transaction_id"), 10, 4),
                     },
