@@ -893,6 +893,11 @@ def test_apple_verify_route_rejects_existing_app_account_token_mismatch(client, 
         "get_user_apple_app_account_token",
         lambda _user_id: "server-token",
     )
+    monkeypatch.setattr(
+        pinata,
+        "find_user_id_by_app_account_token",
+        lambda _token: "f" * 64,
+    )
 
     saved_subscriptions = []
     monkeypatch.setattr(
@@ -957,3 +962,126 @@ def test_apple_verify_route_rejects_existing_app_account_token_mismatch(client, 
         "expectedAppAccountToken": "server-token",
     }
     assert saved_subscriptions == []
+
+
+def test_apple_verify_route_rebinds_unclaimed_app_account_token(client, monkeypatch):
+    monkeypatch.setattr(apple_iap_module, "APPLE_IAP_ENABLED", True)
+    monkeypatch.setattr(
+        app_module,
+        "_require_user_auth",
+        lambda expected_user_id, expected_action=None: (expected_user_id or "hashed-user", None),
+    )
+    monkeypatch.setattr(pinata, "get_user_subscription", lambda _user_id: None)
+    monkeypatch.setattr(
+        pinata,
+        "get_user_apple_app_account_token",
+        lambda _user_id: "server-token",
+    )
+    monkeypatch.setattr(
+        pinata,
+        "find_user_id_by_app_account_token",
+        lambda _token: None,
+    )
+    rebound_tokens = []
+    monkeypatch.setattr(
+        pinata,
+        "set_user_apple_app_account_token",
+        lambda user_id, token: rebound_tokens.append((user_id, token)) or token,
+    )
+
+    saved_subscriptions = []
+    monkeypatch.setattr(
+        app_module,
+        "save_user_subscription",
+        lambda **kwargs: saved_subscriptions.append(kwargs),
+    )
+    monkeypatch.setattr(
+        apple_iap_module,
+        "subscription_update_from_entitlement",
+        lambda entitlement, notification_type=None, **_kwargs: {
+            "notification_type": notification_type,
+            "status": entitlement.status,
+        },
+    )
+    monkeypatch.setattr(
+        apple_iap_module,
+        "replay_pending_apple_events",
+        lambda **_kwargs: 0,
+    )
+    monkeypatch.setattr(
+        app_module,
+        "check_user_has_active_subscription",
+        lambda _user_id: {
+            "has_subscription": True,
+            "provider": "apple",
+            "status": "active",
+            "tier": "pro",
+            "subscription_id": "tx_123",
+        },
+    )
+    monkeypatch.setattr(
+        apple_iap_module,
+        "get_subscription_status_for_user_context",
+        lambda _user_id: {
+            "appAccountToken": "purchase-token",
+            "productIds": ["pryv.basic", "pryv.pro"],
+        },
+    )
+
+    entitlement = apple_iap_module.AppleEntitlement(
+        provider="apple",
+        subscription_id="tx_123",
+        latest_transaction_id="tx_123",
+        original_transaction_id="orig_123",
+        product_id="pryv.pro",
+        tier="pro",
+        status="active",
+        normalized_status="active",
+        current_period_start_ms=1760000000000,
+        current_period_end_ms=1762600000000,
+        expires_at_ms=1762600000000,
+        grace_period_expires_at_ms=None,
+        auto_renew_status=True,
+        environment="Sandbox",
+        subscription_group_identifier=None,
+        app_account_token="purchase-token",
+        apple_status="ACTIVE",
+        last_seen_at_ms=1760000005000,
+        raw_signed_transaction="a.b.c",
+        raw_signed_renewal_info="",
+        raw_signed_notification="",
+    )
+    diagnostics = apple_iap_module.AppleVerificationDiagnostics(
+        environment="Sandbox",
+        verifier_mode="official",
+        online_checks_enabled=False,
+        used_fallback=False,
+        bundle_id_configured=True,
+        bundle_id_present=True,
+        bundle_id_matched=True,
+    )
+    monkeypatch.setattr(
+        apple_iap_module,
+        "normalize_from_signed_transaction_with_diagnostics",
+        lambda *_args, **_kwargs: (entitlement, diagnostics),
+    )
+
+    response = client.post(
+        "/apple-iap/verify",
+        json={
+            "userId": "hashed-user",
+            "walletAddress": "0x1111111111111111111111111111111111111111",
+            "signedTransaction": "a.b.c",
+            "productId": "pryv.pro",
+            "environment": "Sandbox",
+            "appAccountToken": "server-token",
+        },
+    )
+
+    assert response.status_code == 200
+    assert rebound_tokens == [("hashed-user", "purchase-token")]
+    assert saved_subscriptions[0]["webhook_data"]["app_account_token"] == "purchase-token"
+    assert response.get_json()["appleIapContext"] == {
+        "appAccountToken": "purchase-token",
+        "productIds": ["pryv.basic", "pryv.pro"],
+    }
