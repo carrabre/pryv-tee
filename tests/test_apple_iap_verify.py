@@ -1,4 +1,6 @@
 import enum
+import ssl
+from pathlib import Path
 
 import pytest
 
@@ -84,7 +86,13 @@ def test_build_entitlement_normalizes_apple_timestamp_units():
 def test_apple_iap_configuration_uses_bundled_root_cert_fallback(tmp_path, monkeypatch):
     bundled_cert_dir = tmp_path / "root_certs"
     bundled_cert_dir.mkdir()
-    (bundled_cert_dir / "AppleRootCA-G3.cer").write_bytes(b"test-cert")
+    source_cert = (
+        Path(apple_iap_module.__file__).resolve().parent
+        / "apple-secrets"
+        / "root_certs"
+        / "AppleRootCA-G3.cer"
+    ).read_bytes()
+    (bundled_cert_dir / "AppleRootCA-G3.cer").write_bytes(source_cert)
 
     monkeypatch.setattr(apple_iap_module, "DEBUG", False)
     monkeypatch.setattr(apple_iap_module, "APPLE_IAP_ENABLED", True)
@@ -108,7 +116,35 @@ def test_apple_iap_configuration_uses_bundled_root_cert_fallback(tmp_path, monke
     monkeypatch.setattr(apple_iap_module, "_APPLE_ROOT_CERTS_CACHE", None)
 
     assert apple_iap_module.validate_apple_iap_configuration() == []
-    assert apple_iap_module.load_root_certificates() == [b"test-cert"]
+    assert apple_iap_module.load_root_certificates() == [source_cert]
+
+
+def test_root_certificate_loader_normalizes_pem_and_skips_invalid_files(
+    tmp_path,
+    monkeypatch,
+):
+    source_cert = (
+        Path(apple_iap_module.__file__).resolve().parent
+        / "apple-secrets"
+        / "root_certs"
+        / "AppleRootCA-G3.cer"
+    ).read_bytes()
+    cert_dir = tmp_path / "root_certs"
+    cert_dir.mkdir()
+    (cert_dir / "AppleRootCA-G3.pem").write_bytes(
+        ssl.DER_cert_to_PEM_cert(source_cert).encode("ascii")
+    )
+    (cert_dir / "not-a-cert.cer").write_text("not a cert", encoding="utf-8")
+
+    monkeypatch.setattr(apple_iap_module, "APPLE_ROOT_CERT_DIR", str(cert_dir))
+    monkeypatch.setattr(
+        apple_iap_module,
+        "_BUNDLED_APPLE_ROOT_CERT_DIR",
+        tmp_path / "missing_bundled_root_certs",
+    )
+    monkeypatch.setattr(apple_iap_module, "_APPLE_ROOT_CERTS_CACHE", None)
+
+    assert apple_iap_module.load_root_certificates() == [source_cert]
 
 
 def test_inline_private_key_loader_handles_double_escaped_newlines(monkeypatch):
@@ -126,6 +162,40 @@ def test_inline_private_key_loader_handles_double_escaped_newlines(monkeypatch):
         "abc123\n"
         "-----END PRIVATE KEY-----\n"
     )
+
+
+def test_sandbox_verifier_disables_online_checks_even_when_global_flag_is_enabled(
+    monkeypatch,
+):
+    calls: list[tuple[str, bool]] = []
+
+    class FakeVerifier:
+        def __init__(
+            self,
+            *,
+            root_certificates,
+            enable_online_checks,
+            environment,
+            bundle_id,
+            app_apple_id,
+        ):
+            calls.append((str(environment), enable_online_checks))
+
+    monkeypatch.setattr(apple_iap_module, "_OFFICIAL_APPLE_LIBRARY_AVAILABLE", True)
+    monkeypatch.setattr(apple_iap_module, "SignedDataVerifier", FakeVerifier)
+    monkeypatch.setattr(apple_iap_module, "APPLE_IAP_ENABLE_ONLINE_CHECKS", True)
+    monkeypatch.setattr(apple_iap_module, "APPLE_BUNDLE_ID", "com.pryv.xyz")
+    monkeypatch.setattr(apple_iap_module, "APPLE_APP_ID", 123456789)
+    monkeypatch.setattr(apple_iap_module, "load_root_certificates", lambda: [b"cert"])
+    monkeypatch.setattr(apple_iap_module, "_APPLE_VERIFIERS", {})
+
+    apple_iap_module._get_verifier("Sandbox")
+    apple_iap_module._get_verifier("Production")
+
+    assert calls == [
+        ("Environment.SANDBOX", False),
+        ("Environment.PRODUCTION", True),
+    ]
 
 
 @pytest.fixture
@@ -363,6 +433,36 @@ def test_local_testing_verification_is_rejected_with_structured_error(monkeypatc
         "Xcode/local StoreKit transactions are not supported by this backend. "
         "Use a real Apple Sandbox or TestFlight purchase instead."
     )
+
+
+def test_local_testing_payload_is_rejected_before_official_sandbox_verification(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        apple_iap_module,
+        "decode_jws_payload_unsafe",
+        lambda _signed: _fake_signed_transaction_payload(environment="Xcode"),
+    )
+    monkeypatch.setattr(
+        apple_iap_module,
+        "_decode_official_signed_transaction",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("local StoreKit payload should not hit official verifier")
+        ),
+    )
+
+    with pytest.raises(apple_iap_module.AppleVerificationError) as exc_info:
+        apple_iap_module.normalize_from_signed_transaction_with_diagnostics(
+            "a.b.c",
+            "pryv.pro",
+            "Sandbox",
+        )
+
+    assert exc_info.value.code == "APPLE_LOCAL_TESTING_UNSUPPORTED"
+    assert exc_info.value.environment == "Xcode"
+    assert exc_info.value.diagnostics is not None
+    assert exc_info.value.diagnostics.requested_environment == "Sandbox"
+    assert exc_info.value.diagnostics.detected_environment == "Xcode"
 
 
 def test_apple_verify_route_returns_structured_retryable_failure(client, monkeypatch):
