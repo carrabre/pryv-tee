@@ -8111,6 +8111,7 @@ def create_app():
             APPLE_ENV_DEFAULT,
             APPLE_IAP_ALLOW_RETRYABLE_SANDBOX_FALLBACK,
             APPLE_IAP_ENABLE_ONLINE_CHECKS,
+            APPLE_ACTIVE_STATUSES,
             AppleVerificationError,
             dbg_apple,
             get_subscription_status_for_user_context,
@@ -8123,6 +8124,7 @@ def create_app():
             get_or_create_user_apple_app_account_token,
             set_user_apple_app_account_token,
             get_user_subscription,
+            find_user_id_by_app_account_token,
         )
 
         if not APPLE_IAP_ENABLED:
@@ -8210,6 +8212,7 @@ def create_app():
             f"product={product_id or '<verified>'}, env={environment}"
         )
 
+        existing_subscription = None
         try:
             existing_subscription = get_user_subscription(user_id)
             if existing_subscription:
@@ -8280,6 +8283,100 @@ def create_app():
                     )
                 else:
                     stable_app_account_token = get_or_create_user_apple_app_account_token(user_id)
+
+            if entitlement.app_account_token and entitlement.app_account_token != stable_app_account_token:
+                token_owner_user_id = find_user_id_by_app_account_token(
+                    entitlement.app_account_token
+                )
+                try:
+                    token_owner_user_id = (
+                        _normalize_user_id(token_owner_user_id)
+                        if token_owner_user_id
+                        else None
+                    )
+                except Exception:
+                    token_owner_user_id = None
+
+                existing_provider = (
+                    str(existing_subscription.get("provider") or "").lower()
+                    if isinstance(existing_subscription, dict)
+                    else ""
+                )
+                existing_status = (
+                    str(existing_subscription.get("status") or "").lower()
+                    if isinstance(existing_subscription, dict)
+                    else ""
+                )
+                existing_apple_data = (
+                    existing_subscription.get("apple")
+                    if isinstance(existing_subscription, dict)
+                    and isinstance(existing_subscription.get("apple"), dict)
+                    else {}
+                )
+                existing_original_transaction_id = (
+                    existing_subscription.get("original_transaction_id")
+                    if isinstance(existing_subscription, dict)
+                    else None
+                ) or existing_apple_data.get("original_transaction_id")
+                has_active_apple_entitlement = (
+                    existing_provider == "apple"
+                    and existing_status in APPLE_ACTIVE_STATUSES
+                )
+                same_existing_apple_subscription = (
+                    has_active_apple_entitlement
+                    and existing_original_transaction_id
+                    and str(existing_original_transaction_id)
+                    == entitlement.original_transaction_id
+                )
+                can_rebind_app_account_token = (
+                    token_owner_user_id in {None, user_id}
+                    and (
+                        not existing_subscription
+                        or same_existing_apple_subscription
+                        or (
+                            existing_provider in {"", "apple"}
+                            and existing_status not in APPLE_ACTIVE_STATUSES
+                        )
+                    )
+                )
+                if can_rebind_app_account_token:
+                    runtime_log(
+                        "apple.verify.app_account_token_rebind",
+                        {
+                            "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                            "uid_ref": compact_id(user_id),
+                            "previous_token_ref": compact_id(stable_app_account_token, 10, 4),
+                            "transaction_token_ref": compact_id(entitlement.app_account_token, 10, 4),
+                            "token_owner_ref": compact_id(token_owner_user_id, 10, 4),
+                            "existing_provider": existing_provider or None,
+                            "existing_status": existing_status or None,
+                            "same_existing_apple_subscription": bool(same_existing_apple_subscription),
+                        },
+                        level="WARNING",
+                    )
+                    stable_app_account_token = set_user_apple_app_account_token(
+                        user_id,
+                        entitlement.app_account_token,
+                    )
+                else:
+                    runtime_log(
+                        "apple.verify.reject",
+                        {
+                            "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                            "reason": "APP_ACCOUNT_TOKEN_MISMATCH",
+                            "uid_ref": compact_id(user_id),
+                            "expected_token_ref": compact_id(stable_app_account_token, 10, 4),
+                            "received_token_ref": compact_id(entitlement.app_account_token, 10, 4),
+                            "token_owner_ref": compact_id(token_owner_user_id, 10, 4),
+                            "existing_provider": existing_provider or None,
+                            "existing_status": existing_status or None,
+                        },
+                        level="WARNING",
+                    )
+                    return {
+                        "error": "Apple transaction appAccountToken mismatch. Refresh Apple IAP context and retry.",
+                        "expectedAppAccountToken": stable_app_account_token,
+                    }, 409
 
             if entitlement.app_account_token and entitlement.app_account_token != stable_app_account_token:
                 runtime_log(
