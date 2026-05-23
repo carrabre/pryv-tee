@@ -1,4 +1,5 @@
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -285,6 +286,145 @@ def test_cached_apple_subscription_derives_cancellation_state_from_auto_renew_st
     assert result["will_auto_renew"] is False
     assert result["auto_renew_status"] is False
     assert result["ui_state"] == "cancelled_ending_soon"
+
+
+def test_save_apple_subscription_preserves_active_record_from_stale_inactive_replay(
+    monkeypatch,
+):
+    user_id = "a" * 64
+    active_record = {
+        "provider": "apple",
+        "status": "active",
+        "subscription_id": "tx_pro_current",
+        "original_transaction_id": "orig_current",
+        "plan_id": "pryv.pro",
+        "tier": "pro",
+        "environment": "Sandbox",
+        "current_period_end": 1_900_000_000_000,
+        "expires_at": 1_900_000_000_000,
+    }
+
+    monkeypatch.setattr(
+        pinata,
+        "get_user_subscription_file",
+        lambda _user_id: {"cid": "cid-active", "id": "file-active"},
+    )
+    monkeypatch.setattr(pinata, "get_json_from_cid", lambda _cid: active_record)
+    monkeypatch.setattr(
+        pinata,
+        "get_user",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("stale inactive replay should be skipped before user writes")
+        ),
+    )
+
+    result = pinata.save_user_subscription(
+        user_id=user_id,
+        subscription_id="tx_basic_old",
+        status="expired",
+        webhook_data={
+            "environment": "Sandbox",
+            "current_period_end": 1_800_000_000_000,
+            "expires_at": 1_800_000_000_000,
+        },
+        provider="apple",
+        original_transaction_id="orig_basic_old",
+        tier="basic",
+        plan_id="pryv.basic",
+    )
+
+    assert result == active_record
+
+
+def test_live_apple_refresh_rechecks_inactive_cached_record(monkeypatch):
+    user_id = "b" * 64
+    expired_record = {
+        "provider": "apple",
+        "status": "expired",
+        "subscription_id": "tx_basic_old",
+        "original_transaction_id": "2000000000",
+        "plan_id": "pryv.basic",
+        "tier": "basic",
+        "environment": "Sandbox",
+        "apple": {"environment": "Sandbox"},
+        "current_period_start": 1_700_000_000_000,
+        "current_period_end": 1_800_000_000_000,
+        "expires_at": 1_800_000_000_000,
+        "updated_at": 1_800_000_000_000,
+    }
+    active_record = {
+        "provider": "apple",
+        "status": "active",
+        "subscription_id": "tx_pro_current",
+        "original_transaction_id": "2000000000",
+        "plan_id": "pryv.pro",
+        "tier": "pro",
+        "environment": "Sandbox",
+        "apple": {"environment": "Sandbox"},
+        "current_period_start": 1_850_000_000_000,
+        "current_period_end": 1_950_000_000_000,
+        "expires_at": 1_950_000_000_000,
+        "updated_at": 1_850_000_000_000,
+        "auto_renew_status": True,
+    }
+    state = {"record": expired_record, "refreshed": False}
+
+    monkeypatch.setattr(pinata, "get_user_subscription", lambda _user_id: state["record"])
+    monkeypatch.setattr(
+        pinata,
+        "get_plan_by_id",
+        lambda plan_id: {"tier": "pro"} if plan_id == "pryv.pro" else {"tier": "basic"},
+    )
+    monkeypatch.setattr(pinata, "_sync_user_tier_with_subscription", lambda *_args, **_kwargs: None)
+
+    def fake_fetch_latest_apple_entitlement(original_transaction_id, environment):
+        state["refreshed"] = True
+        assert original_transaction_id == "2000000000"
+        assert environment == "Sandbox"
+        return SimpleNamespace(
+            subscription_id="tx_pro_current",
+            status="active",
+            tier="pro",
+            product_id="pryv.pro",
+            original_transaction_id="2000000000",
+            environment="Sandbox",
+            app_account_token="app-account-token",
+        )
+
+    def fake_save_user_subscription(**kwargs):
+        assert kwargs["provider"] == "apple"
+        assert kwargs["status"] == "active"
+        state["record"] = active_record
+        return active_record
+
+    monkeypatch.setattr(
+        apple_iap,
+        "fetch_latest_apple_entitlement",
+        fake_fetch_latest_apple_entitlement,
+    )
+    monkeypatch.setattr(
+        apple_iap,
+        "subscription_update_from_entitlement",
+        lambda *_args, **_kwargs: {
+            "environment": "Sandbox",
+            "current_period_start": active_record["current_period_start"],
+            "current_period_end": active_record["current_period_end"],
+            "expires_at": active_record["expires_at"],
+            "auto_renew_status": True,
+        },
+    )
+    monkeypatch.setattr(pinata, "save_user_subscription", fake_save_user_subscription)
+
+    result = pinata.check_user_has_active_subscription(
+        user_id,
+        allow_live_refresh=True,
+        apple_environment="Sandbox",
+    )
+
+    assert state["refreshed"] is True
+    assert result["has_subscription"] is True
+    assert result["provider"] == "apple"
+    assert result["tier"] == "pro"
 
 
 def test_verify_wallet_auth_message_rejects_expired_timestamp(monkeypatch):
