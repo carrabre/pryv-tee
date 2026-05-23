@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any, Optional
 
 import attr
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
 
 from plans import APPLE_PRODUCT_TIER_MAP
 from utils import DEBUG, now
@@ -407,6 +409,19 @@ def _resolve_apple_root_cert_dir() -> Path | None:
     return None
 
 
+def _normalize_root_certificate_bytes(path: Path, raw: bytes) -> bytes | None:
+    try:
+        stripped = raw.lstrip()
+        if stripped.startswith(b"-----BEGIN CERTIFICATE-----"):
+            cert = x509.load_pem_x509_certificate(raw)
+        else:
+            cert = x509.load_der_x509_certificate(raw)
+        return cert.public_bytes(serialization.Encoding.DER)
+    except Exception as exc:
+        dbg_apple("Skipping invalid Apple root certificate", str(path), str(exc))
+        return None
+
+
 def load_root_certificates() -> list[bytes]:
     global _APPLE_ROOT_CERTS_CACHE
     with _APPLE_RUNTIME_LOCK:
@@ -418,11 +433,19 @@ def load_root_certificates() -> list[bytes]:
             for path in sorted(cert_dir.iterdir()):
                 if path.suffix.lower() not in {".cer", ".crt", ".der", ".pem"}:
                     continue
-                certs.append(path.read_bytes())
+                normalized = _normalize_root_certificate_bytes(path, path.read_bytes())
+                if normalized is not None:
+                    certs.append(normalized)
         if not certs:
             raise ValueError("No Apple root certificates found in configured or bundled locations")
         _APPLE_ROOT_CERTS_CACHE = certs
         return list(certs)
+
+
+def _online_checks_enabled_for_environment(environment: Any) -> bool:
+    # Sandbox transactions are often replayed from a historical signedDate, and
+    # enclave egress makes OCSP checks a poor fit for local sandbox debugging.
+    return bool(APPLE_IAP_ENABLE_ONLINE_CHECKS) and _normalize_environment_name(environment) == "Production"
 
 
 def _require_official_library() -> None:
@@ -449,7 +472,7 @@ def _get_verifier(environment: Any) -> SignedDataVerifier:
         app_apple_id = APPLE_APP_ID if environment_name == "Production" else None
         verifier = SignedDataVerifier(
             root_certificates=load_root_certificates(),
-            enable_online_checks=APPLE_IAP_ENABLE_ONLINE_CHECKS,
+            enable_online_checks=_online_checks_enabled_for_environment(environment_name),
             environment=env_enum,
             bundle_id=APPLE_BUNDLE_ID,
             app_apple_id=app_apple_id,
@@ -609,7 +632,7 @@ def _make_verification_diagnostics(environment: str) -> AppleVerificationDiagnos
         verifier_mode=(
             "official" if _environment_supports_official_verification(environment) else "unsafe_local"
         ),
-        online_checks_enabled=APPLE_IAP_ENABLE_ONLINE_CHECKS,
+        online_checks_enabled=_online_checks_enabled_for_environment(environment),
         used_fallback=False,
         bundle_id_configured=bool(APPLE_BUNDLE_ID),
         requested_environment=environment,
@@ -646,6 +669,10 @@ def _extract_environment_hint_from_signed_transaction(
         return "Sandbox"
     if normalized == "production":
         return "Production"
+    if normalized == "xcode":
+        return "Xcode"
+    if normalized in {"localtesting", "local_testing"}:
+        return "LocalTesting"
     return None
 
 
@@ -690,6 +717,8 @@ def _get_environment_retry_target(
     )
     if hinted_environment:
         diagnostics.detected_environment = hinted_environment
+        if not _environment_supports_official_verification(hinted_environment):
+            return None
         if hinted_environment != normalized_requested_environment:
             return hinted_environment
         return None
@@ -997,6 +1026,18 @@ def normalize_from_signed_transaction_with_diagnostics(
         raise ValueError("signedTransaction is required")
     environment_name = _normalize_environment_name(environment)
     diagnostics = _make_verification_diagnostics(environment_name)
+    detected_environment = _extract_environment_hint_from_signed_transaction(
+        signed_transaction
+    )
+    diagnostics.detected_environment = detected_environment
+    if detected_environment in {"Xcode", "LocalTesting"}:
+        raise AppleVerificationError(
+            APPLE_LOCAL_TESTING_UNSUPPORTED_MESSAGE,
+            code="APPLE_LOCAL_TESTING_UNSUPPORTED",
+            retryable=False,
+            environment=detected_environment,
+            diagnostics=diagnostics,
+        )
     if _environment_supports_official_verification(environment_name):
         try:
             transaction = _decode_official_signed_transaction(
@@ -1004,9 +1045,6 @@ def normalize_from_signed_transaction_with_diagnostics(
                 environment=environment_name,
             )
             diagnostics.environment = environment_name
-            detected_environment = _extract_environment_hint_from_signed_transaction(
-                signed_transaction
-            )
             diagnostics.detected_environment = detected_environment or environment_name
             _record_bundle_id_validation(diagnostics, getattr(transaction, "bundleId", None))
             return (
