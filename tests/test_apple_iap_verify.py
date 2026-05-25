@@ -48,6 +48,41 @@ def _fake_signed_transaction_payload(
     }
 
 
+def _apple_entitlement(
+    *,
+    status: str = "active",
+    environment: str = "Sandbox",
+    product_id: str = "pryv.pro",
+    tier: str = "pro",
+    subscription_id: str = "tx_123",
+    original_transaction_id: str = "orig_123",
+) -> apple_iap_module.AppleEntitlement:
+    active = status in {"active", "grace_period"}
+    return apple_iap_module.AppleEntitlement(
+        provider="apple",
+        subscription_id=subscription_id,
+        latest_transaction_id=subscription_id,
+        original_transaction_id=original_transaction_id,
+        product_id=product_id,
+        tier=tier,
+        status=status,
+        normalized_status=status,
+        current_period_start_ms=1760000000000,
+        current_period_end_ms=1762600000000,
+        expires_at_ms=1762600000000,
+        grace_period_expires_at_ms=None,
+        auto_renew_status=active,
+        environment=environment,
+        subscription_group_identifier=None,
+        app_account_token="token-123",
+        apple_status=status.upper(),
+        last_seen_at_ms=1760000005000,
+        raw_signed_transaction="a.b.c",
+        raw_signed_renewal_info="",
+        raw_signed_notification="",
+    )
+
+
 def test_build_entitlement_normalizes_apple_timestamp_units():
     transaction = type(
         "Transaction",
@@ -571,6 +606,122 @@ def test_apple_verify_route_returns_structured_local_testing_error(client, monke
         "retryable": False,
         "environment": "LocalTesting",
     }
+
+
+def test_apple_verify_route_rejects_sandbox_transaction_on_production_host(
+    client, monkeypatch
+):
+    monkeypatch.setattr(apple_iap_module, "APPLE_IAP_ENABLED", True)
+    monkeypatch.delenv("APPLE_IAP_ALLOW_SANDBOX_ON_PRODUCTION_BACKEND", raising=False)
+    monkeypatch.setattr(
+        app_module,
+        "_require_user_auth",
+        lambda expected_user_id, expected_action=None: (expected_user_id or "hashed-user", None),
+    )
+    monkeypatch.setattr(pinata, "get_user_subscription", lambda _user_id: None)
+    monkeypatch.setattr(
+        pinata,
+        "get_user_apple_app_account_token",
+        lambda _user_id: "token-123",
+    )
+    monkeypatch.setattr(
+        apple_iap_module,
+        "fetch_latest_apple_entitlement",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        apple_iap_module,
+        "normalize_from_signed_transaction_with_diagnostics",
+        lambda *_args, **_kwargs: (
+            _apple_entitlement(status="active", environment="Sandbox"),
+            apple_iap_module.AppleVerificationDiagnostics(
+                environment="Sandbox",
+                verifier_mode="official",
+                online_checks_enabled=False,
+                used_fallback=False,
+                bundle_id_configured=True,
+            ),
+        ),
+    )
+    saved_subscriptions = []
+    monkeypatch.setattr(
+        app_module,
+        "save_user_subscription",
+        lambda **kwargs: saved_subscriptions.append(kwargs),
+    )
+
+    response = client.post(
+        "/apple-iap/verify",
+        base_url="https://api.pryv.ai",
+        json={
+            "userId": "hashed-user",
+            "walletAddress": "0x1111111111111111111111111111111111111111",
+            "signedTransaction": "a.b.c",
+            "productId": "pryv.pro",
+            "environment": "Sandbox",
+        },
+    )
+
+    assert response.status_code == 409
+    assert response.get_json()["code"] == "APPLE_SANDBOX_TRANSACTION_ON_PRODUCTION_BACKEND"
+    assert saved_subscriptions == []
+
+
+def test_apple_verify_route_does_not_create_subscription_from_inactive_entitlement(
+    client, monkeypatch
+):
+    monkeypatch.setattr(apple_iap_module, "APPLE_IAP_ENABLED", True)
+    monkeypatch.setattr(
+        app_module,
+        "_require_user_auth",
+        lambda expected_user_id, expected_action=None: (expected_user_id or "hashed-user", None),
+    )
+    monkeypatch.setattr(pinata, "get_user_subscription", lambda _user_id: None)
+    monkeypatch.setattr(
+        pinata,
+        "get_user_apple_app_account_token",
+        lambda _user_id: "token-123",
+    )
+    monkeypatch.setattr(
+        apple_iap_module,
+        "fetch_latest_apple_entitlement",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        apple_iap_module,
+        "normalize_from_signed_transaction_with_diagnostics",
+        lambda *_args, **_kwargs: (
+            _apple_entitlement(status="expired", environment="Production"),
+            apple_iap_module.AppleVerificationDiagnostics(
+                environment="Production",
+                verifier_mode="official",
+                online_checks_enabled=False,
+                used_fallback=False,
+                bundle_id_configured=True,
+            ),
+        ),
+    )
+    saved_subscriptions = []
+    monkeypatch.setattr(
+        app_module,
+        "save_user_subscription",
+        lambda **kwargs: saved_subscriptions.append(kwargs),
+    )
+
+    response = client.post(
+        "/apple-iap/verify",
+        json={
+            "userId": "hashed-user",
+            "walletAddress": "0x1111111111111111111111111111111111111111",
+            "signedTransaction": "a.b.c",
+            "productId": "pryv.pro",
+            "environment": "Production",
+        },
+    )
+
+    assert response.status_code == 409
+    assert response.get_json()["code"] == "APPLE_INACTIVE_ENTITLEMENT_NOT_SAVED"
+    assert saved_subscriptions == []
 
 
 def test_apple_verify_route_returns_environment_mismatch_metadata(client, monkeypatch):

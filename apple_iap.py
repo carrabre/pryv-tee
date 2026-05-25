@@ -1186,6 +1186,15 @@ def _entitlement_rank(entitlement: AppleEntitlement) -> tuple[int, int, int]:
     )
 
 
+def select_best_entitlement(
+    *entitlements: AppleEntitlement | None,
+) -> AppleEntitlement | None:
+    candidates = [entitlement for entitlement in entitlements if entitlement is not None]
+    if not candidates:
+        return None
+    return max(candidates, key=_entitlement_rank)
+
+
 def fetch_latest_apple_entitlement(
     original_transaction_id: str,
     environment: str = "Production",

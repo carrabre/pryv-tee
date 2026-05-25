@@ -8114,9 +8114,11 @@ def create_app():
             APPLE_ACTIVE_STATUSES,
             AppleVerificationError,
             dbg_apple,
+            fetch_latest_apple_entitlement,
             get_subscription_status_for_user_context,
             normalize_from_signed_transaction_with_diagnostics,
             replay_pending_apple_events,
+            select_best_entitlement,
             subscription_update_from_entitlement,
         )
         from pinata import (
@@ -8248,6 +8250,130 @@ def create_app():
                 product_id,
                 environment,
             )
+            try:
+                latest_entitlement = fetch_latest_apple_entitlement(
+                    entitlement.original_transaction_id,
+                    entitlement.environment,
+                )
+                selected_entitlement = select_best_entitlement(
+                    entitlement,
+                    latest_entitlement,
+                )
+                if selected_entitlement is not None and selected_entitlement is not entitlement:
+                    runtime_log(
+                        "apple.verify.latest_entitlement_selected",
+                        {
+                            "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                            "uid_ref": compact_id(user_id),
+                            "client_status": entitlement.status,
+                            "client_tier": entitlement.tier,
+                            "client_period_end": entitlement.current_period_end_ms,
+                            "latest_status": latest_entitlement.status if latest_entitlement else None,
+                            "latest_tier": latest_entitlement.tier if latest_entitlement else None,
+                            "latest_period_end": latest_entitlement.current_period_end_ms if latest_entitlement else None,
+                            "original_tx_ref": compact_id(entitlement.original_transaction_id, 10, 4),
+                            "environment": entitlement.environment,
+                        },
+                    )
+                    entitlement = selected_entitlement
+            except Exception as latest_exc:
+                runtime_log(
+                    "apple.verify.latest_entitlement.error",
+                    {
+                        "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                        "uid_ref": compact_id(user_id),
+                        "original_tx_ref": compact_id(entitlement.original_transaction_id, 10, 4),
+                        "environment": entitlement.environment,
+                        "error": str(latest_exc),
+                    },
+                    level="WARNING",
+                )
+            entitlement_environment = str(entitlement.environment or environment or "").strip()
+            request_host = (request.host or "").split(":", 1)[0].strip().lower()
+            allow_sandbox_on_production_backend = str(
+                os.environ.get("APPLE_IAP_ALLOW_SANDBOX_ON_PRODUCTION_BACKEND") or ""
+            ).strip().lower() in {"1", "true", "yes", "on"}
+            if (
+                request_host == "api.pryv.ai"
+                and entitlement_environment.lower() != "production"
+                and not allow_sandbox_on_production_backend
+            ):
+                runtime_log(
+                    "apple.verify.reject",
+                    {
+                        "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                        "reason": "SANDBOX_TRANSACTION_ON_PRODUCTION_BACKEND",
+                        "uid_ref": compact_id(user_id),
+                        "environment": entitlement_environment,
+                        "status": entitlement.status,
+                        "tier": entitlement.tier,
+                        "original_tx_ref": compact_id(entitlement.original_transaction_id, 10, 4),
+                    },
+                    level="WARNING",
+                )
+                return {
+                    "error": "This Apple transaction came from Sandbox/TestFlight and cannot update production billing. Install the App Store production build and tap Restore or Refresh again.",
+                    "code": "APPLE_SANDBOX_TRANSACTION_ON_PRODUCTION_BACKEND",
+                    "retryable": False,
+                    "environment": entitlement_environment,
+                }, 409
+
+            entitlement_is_active = entitlement.status in APPLE_ACTIVE_STATUSES
+            existing_apple_data_for_entitlement = (
+                existing_subscription.get("apple")
+                if isinstance(existing_subscription, dict)
+                and isinstance(existing_subscription.get("apple"), dict)
+                else {}
+            )
+            existing_original_transaction_id_for_entitlement = (
+                existing_subscription.get("original_transaction_id")
+                if isinstance(existing_subscription, dict)
+                else None
+            ) or existing_apple_data_for_entitlement.get("original_transaction_id")
+            existing_subscription_id_for_entitlement = (
+                existing_subscription.get("subscription_id")
+                if isinstance(existing_subscription, dict)
+                else None
+            )
+            same_existing_apple_entitlement = (
+                isinstance(existing_subscription, dict)
+                and str(existing_subscription.get("provider") or "").lower() == "apple"
+                and (
+                    (
+                        existing_original_transaction_id_for_entitlement
+                        and str(existing_original_transaction_id_for_entitlement)
+                        == entitlement.original_transaction_id
+                    )
+                    or (
+                        existing_subscription_id_for_entitlement
+                        and str(existing_subscription_id_for_entitlement)
+                        == entitlement.subscription_id
+                    )
+                )
+            )
+            if not entitlement_is_active and not same_existing_apple_entitlement:
+                runtime_log(
+                    "apple.verify.reject",
+                    {
+                        "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                        "reason": "INACTIVE_ENTITLEMENT_WITHOUT_EXISTING_SUBSCRIPTION",
+                        "uid_ref": compact_id(user_id),
+                        "environment": entitlement_environment,
+                        "status": entitlement.status,
+                        "tier": entitlement.tier,
+                        "original_tx_ref": compact_id(entitlement.original_transaction_id, 10, 4),
+                        "sub_ref": compact_id(entitlement.subscription_id, 10, 4),
+                    },
+                    level="WARNING",
+                )
+                return {
+                    "error": "Apple did not return an active subscription for this account. Open Manage on Apple to confirm the subscription, then restore from the production App Store build.",
+                    "code": "APPLE_INACTIVE_ENTITLEMENT_NOT_SAVED",
+                    "retryable": False,
+                    "environment": entitlement_environment,
+                    "status": entitlement.status,
+                }, 409
+
             requested_app_account_token = (
                 requested_app_account_token.strip()
                 if isinstance(requested_app_account_token, str)
