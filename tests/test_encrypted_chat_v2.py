@@ -558,7 +558,7 @@ def test_prompt_encrypted_chat_v2_requires_no_save_and_skips_plaintext_chat_io(c
     monkeypatch.setattr(
         app_module,
         "check_user_has_active_subscription",
-        lambda _user_id: {"has_subscription": True, "ui_state": "paid"},
+        lambda _user_id, allow_live_refresh=True: {"has_subscription": True, "ui_state": "paid"},
     )
     monkeypatch.setattr(app_module, "calculate_price_for_text", lambda *args, **kwargs: 0.0)
 
@@ -670,7 +670,7 @@ def test_prompt_encrypted_chat_v2_async_accept_includes_pii_parameters_and_stays
     monkeypatch.setattr(
         app_module,
         "check_user_has_active_subscription",
-        lambda _user_id: {"has_subscription": True, "ui_state": "paid"},
+        lambda _user_id, allow_live_refresh=True: {"has_subscription": True, "ui_state": "paid"},
     )
     monkeypatch.setattr(app_module, "calculate_price_for_text", lambda *args, **kwargs: 0.0)
     monkeypatch.setattr(app_module, "count_tokens", lambda text, model_id: max(1, len(str(text).split())))
@@ -764,7 +764,7 @@ def test_prompt_encrypted_chat_v2_async_rejects_missing_result_encryption(client
     monkeypatch.setattr(
         app_module,
         "check_user_has_active_subscription",
-        lambda _user_id: {"has_subscription": True, "ui_state": "paid"},
+        lambda _user_id, allow_live_refresh=True: {"has_subscription": True, "ui_state": "paid"},
     )
 
     response = client.post(
@@ -807,7 +807,7 @@ def test_prompt_accepts_snake_case_encrypted_chat_aliases(client, monkeypatch):
     monkeypatch.setattr(
         app_module,
         "check_user_has_active_subscription",
-        lambda _user_id: {"has_subscription": True, "ui_state": "paid"},
+        lambda _user_id, allow_live_refresh=True: {"has_subscription": True, "ui_state": "paid"},
     )
     monkeypatch.setattr(app_module, "calculate_price_for_text", lambda *args, **kwargs: 0.0)
     monkeypatch.setattr(app_module, "count_tokens", lambda text, model_id: max(1, len(str(text).split())))

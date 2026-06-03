@@ -2019,7 +2019,9 @@ def _normalize_chat_pii_parameters(value: object) -> dict[str, str] | None:
 def _persist_account_diagnostic(event: str, payload: dict | None = None, *, level: str = "INFO") -> None:
     runtime_log(event, payload, level=level)
 
-    if os.environ.get("PINATA_ACCOUNT_DIAGNOSTIC_LOGS_ENABLED", "1") != "1":
+    # Pinata diagnostic writes are optional forensic records. Keep them off by
+    # default so account/status refreshes do not wait on storage writes.
+    if os.environ.get("PINATA_ACCOUNT_DIAGNOSTIC_LOGS_ENABLED", "0") != "1":
         return
 
     try:
@@ -5261,7 +5263,10 @@ def create_app():
 
         # Hard paywall: require an active subscription for the app prompt flow.
         try:
-            subscription_status = check_user_has_active_subscription(user_id)
+            subscription_status = check_user_has_active_subscription(
+                user_id,
+                allow_live_refresh=False,
+            )
         except Exception:
             return log_and_return_error(
                 "Unable to verify subscription status.",
@@ -9003,6 +9008,7 @@ def create_app():
         try:
             status = check_user_has_active_subscription(
                 user_id,
+                allow_live_refresh=False,
                 apple_environment=apple_environment,
             )
             dbg_stripe(f"✅ Mobile status result: {status}")

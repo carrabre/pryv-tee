@@ -88,6 +88,23 @@ def test_subscription_status_route_uses_cached_fast_path(client, monkeypatch):
     }
 
 
+def test_subscription_status_diagnostics_skip_pinata_by_default(client, monkeypatch):
+    calls = []
+
+    monkeypatch.delenv("PINATA_ACCOUNT_DIAGNOSTIC_LOGS_ENABLED", raising=False)
+    monkeypatch.setattr(
+        app_module,
+        "elog_on_pinata",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+
+    response = client.get("/subscription-status")
+
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "userId is required."
+    assert calls == []
+
+
 def test_subscription_status_route_allows_live_refresh_when_requested(client, monkeypatch):
     seen = {}
     user_id = "d" * 64
@@ -173,6 +190,49 @@ def test_subscription_status_route_includes_apple_iap_context_on_cached_reads(
     assert response.get_json()["appleIapContext"] == {
       "appAccountToken": "token-123",
       "productIds": ["pryv.basic", "pryv.pro"],
+    }
+
+
+def test_mobile_subscription_status_uses_cached_fast_path(client, monkeypatch):
+    seen = {}
+    user_id = "e" * 64
+
+    monkeypatch.setattr(app_module, "salt_wallet_address", lambda _wallet: user_id)
+
+    def fake_check_user_has_active_subscription(
+        received_user_id,
+        *,
+        allow_live_refresh=True,
+        apple_environment=None,
+    ):
+        seen["user_id"] = received_user_id
+        seen["allow_live_refresh"] = allow_live_refresh
+        seen["apple_environment"] = apple_environment
+        return {
+            "has_subscription": True,
+            "status": "active",
+            "subscription_id": "sub_mobile_123",
+            "tier": "basic",
+            "ui_state": "subscribed_basic",
+            "provider": "stripe",
+        }
+
+    monkeypatch.setattr(
+        app_module,
+        "check_user_has_active_subscription",
+        fake_check_user_has_active_subscription,
+    )
+
+    response = client.get(
+        "/api/mobile/subscription-status?walletAddress=0xABC&appleEnvironment=Sandbox"
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["has_subscription"] is True
+    assert seen == {
+        "user_id": user_id,
+        "allow_live_refresh": False,
+        "apple_environment": "Sandbox",
     }
 
 

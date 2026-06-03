@@ -87,7 +87,7 @@ def flask_app(monkeypatch, tmp_path):
     monkeypatch.setattr(
         app_module,
         "check_user_has_active_subscription",
-        lambda user_id: {"has_subscription": True},
+        lambda user_id, allow_live_refresh=True: {"has_subscription": True},
     )
     monkeypatch.setattr(app_module, "save_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(app_module, "save_user", lambda *args, **kwargs: None)

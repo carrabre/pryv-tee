@@ -119,7 +119,7 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setattr(
         app_module,
         "check_user_has_active_subscription",
-        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+        lambda user_id, allow_live_refresh=True: {"has_subscription": True, "ui_state": "paid"},
     )
     monkeypatch.setattr(app_module, "save_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(app_module, "save_user", lambda *args, **kwargs: None)
