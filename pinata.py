@@ -2012,6 +2012,59 @@ def get_encrypted_chat_history_document(user_id: str) -> tuple[EncryptedChatHist
     return document, file.get("id")
 
 
+class ArchiveInventoryError(ValueError):
+    """A complete inventory of the indexed V2 ciphertext could not be read."""
+
+
+def get_indexed_encrypted_chat_export(user_id: str) -> dict:
+    """Collect immutable CID references, then check the live index again before returning."""
+    def reference(file):
+        if not isinstance(file, dict) or not all(
+            isinstance(file.get(key), str) and file[key] for key in ("id", "cid")
+        ):
+            raise ArchiveInventoryError("An indexed archive object is unavailable.")
+        return {"file_id": file["id"], "cid": file["cid"]}
+
+    def history_reference():
+        return reference(get_encrypted_chat_history_file(user_id, bypass_cache=True))
+
+    def chat_reference(chat_id):
+        return reference(get_encrypted_chat_file(user_id, chat_id, bypass_cache=True))
+
+    history_ref = history_reference()
+    history = get_json_from_cid(history_ref["cid"])
+    try:
+        validate_encrypted_chat_history_document(history)
+    except ValueError as exc:
+        raise ArchiveInventoryError("Invalid encrypted history.") from exc
+    chat_ids = [item["id"] for item in history["items"]]
+    if len(chat_ids) != len(set(chat_ids)):
+        raise ArchiveInventoryError("Duplicate chat ID in encrypted history.")
+
+    references = {chat_id: chat_reference(chat_id) for chat_id in chat_ids}
+    chats = []
+    for chat_id, ref in references.items():
+        document = get_json_from_cid(ref["cid"])
+        try:
+            validate_encrypted_chat_document(document, expected_chat_id=chat_id)
+        except ValueError as exc:
+            raise ArchiveInventoryError("Invalid encrypted chat.") from exc
+        chats.append({"chat_id": chat_id, **ref, "document": document})
+
+    chat_changed = any(chat_reference(chat_id) != ref for chat_id, ref in references.items())
+    if chat_changed or history_reference() != history_ref:
+        raise ArchiveInventoryError("Archive changed during export.")
+    return {
+        "format": "pryv.indexed_encrypted_chat_export.v1",
+        "user_id": user_id,
+        "version": 1,
+        "encrypted": True,
+        "history": {**history_ref, "document": history},
+        "chats": chats,
+        "missing_chat_ids": [],
+    }
+
+
 def delete_encrypted_chat_history_document(user_id: str) -> None:
     validate_user_id(user_id)
     user_id = _normalize_user_hash(user_id)

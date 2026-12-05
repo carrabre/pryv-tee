@@ -39,6 +39,32 @@ jobs:
       - name: Run tests
         run: python -m pytest -q
 
+  enclave-tls:
+    name: Nitro TLS interoperability
+    runs-on: ubuntu-latest
+    container: python:3.12-trixie
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+      - name: Install release TLS dependencies
+        run: |
+          apt-get update && apt-get install -y jq
+          grep -Ei '^(gunicorn|cryptography)==' requirements-enclave.txt > /tmp/tls-requirements.txt
+          python -m pip install -r /tmp/tls-requirements.txt
+      - name: Check dual release signatures and downgrade rejection
+        run: bash scripts/pqtls/test_manifest_signatures.sh
+      - name: Check negotiation and peer identity
+        working-directory: scripts/pqtls
+        run: |
+          go test -v ./...
+          go build -trimpath -o /tmp/tlscheck .
+      - name: Exercise Gunicorn through the enclave startup configuration
+        run: PYTHONPATH="$GITHUB_WORKSPACE" python scripts/pqtls/image_smoke.py
+
   gateway:
     name: MPP gateway
     runs-on: ubuntu-latest
@@ -55,5 +81,9 @@ jobs:
           cache-dependency-path: mpp-gateway/package-lock.json
       - run: npm ci
       - run: npm audit --omit=dev --audit-level=high
+      - name: Verify V2 and offline V3 recovery
+        run: |
+          node ../scripts/test_encrypted_chat_e2e.mjs --skipBackend
+          node --test ../scripts/test_archive_v3.mjs
       - run: node --check src/server.mjs
       - run: node --check scripts/session-smoke.mjs

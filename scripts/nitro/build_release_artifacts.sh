@@ -16,6 +16,7 @@ LIBNSM_SO_PATH="${LIBNSM_SO_PATH:-}"
 EIF_SIGNING_CERT_PATH="${EIF_SIGNING_CERT_PATH:-}"
 EIF_SIGNING_KMS_KEY_ARN="${EIF_SIGNING_KMS_KEY_ARN:-}"
 EIF_BUILD_ROLE_ARN="${EIF_BUILD_ROLE_ARN:-}"
+PQ_MANIFEST_SIGNING_KMS_KEY_ARN="${PQ_MANIFEST_SIGNING_KMS_KEY_ARN:-}"
 ENCLAVE_CONFIG_KMS_KEY_ARN="${ENCLAVE_CONFIG_KMS_KEY_ARN:-}"
 TLS_SPKI_PIN_SHA256="${TLS_SPKI_PIN_SHA256:-}"
 RELEASE_SECURITY_EPOCH="${RELEASE_SECURITY_EPOCH:-}"
@@ -24,6 +25,7 @@ BUILD_IDENTITY="${BUILD_IDENTITY:-${GITHUB_WORKFLOW_REF:-}}"
 SOURCE_REPOSITORY="${SOURCE_REPOSITORY:-$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null || true)}"
 DOMAIN_NAME="${DOMAIN_NAME:-}"
 APP_PORT="${APP_PORT:-5000}"
+NITRO_TLS_PROFILE="${NITRO_TLS_PROFILE:-compatibility}"
 PARENT_EGRESS_PROXY_PORT="${PARENT_EGRESS_PROXY_PORT:-3128}"
 PARENT_CREDENTIALS_VSOCK_PORT="${PARENT_CREDENTIALS_VSOCK_PORT:-7000}"
 PARENT_SECRET_BUNDLE_VSOCK_PORT="${PARENT_SECRET_BUNDLE_VSOCK_PORT:-7001}"
@@ -55,7 +57,7 @@ trap cleanup EXIT
 [[ "${PRYV_TRUSTED_BUILDER:-0}" == "1" ]] || die "Set PRYV_TRUSTED_BUILDER=1 only in the isolated release builder."
 [[ "${PRYV_DEPLOY_PARENT:-0}" != "1" ]] || die "Release builds are forbidden on the deploy parent."
 
-for tool_name in aws docker file git jq nitro-cli openssl python3 sha384sum syft; do
+for tool_name in aws docker file git go jq nitro-cli openssl python3 sha384sum syft; do
   require_tool "$tool_name"
 done
 for variable_name in \
@@ -75,6 +77,7 @@ for variable_name in \
   require_value "$variable_name"
 done
 
+[[ "$NITRO_TLS_PROFILE" =~ ^(compatibility|strict)$ ]] || die "Unsupported NITRO_TLS_PROFILE."
 [[ "$PYTHON_BASE_IMAGE" =~ @sha256:[0-9a-f]{64}$ ]] || die "PYTHON_BASE_IMAGE must be pinned by sha256 digest."
 [[ "$RELEASE_SECURITY_EPOCH" =~ ^[0-9a-f]{32}$ ]] || die "RELEASE_SECURITY_EPOCH must be 32 lowercase hexadecimal characters."
 [[ "$EIF_BUILD_ROLE_ARN" =~ ^arn:(aws|aws-us-gov|aws-cn):iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+$ ]] || die "EIF_BUILD_ROLE_ARN must be an IAM role ARN."
@@ -108,6 +111,14 @@ SIGNING_KEY_METADATA="$(aws kms describe-key --region "$AWS_REGION" --key-id "$E
 [[ "$(jq -r '.KeyMetadata.Origin' <<<"$SIGNING_KEY_METADATA")" != "EXTERNAL" ]] || die "EIF signing key must be non-exportable AWS KMS/HSM material."
 [[ "$(jq -r '.KeyMetadata.Enabled' <<<"$SIGNING_KEY_METADATA")" == "true" ]] || die "EIF signing key is disabled."
 
+if [[ -n "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" ]]; then
+  pq_metadata="$(aws kms describe-key --region "$AWS_REGION" --key-id "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" --output json)"
+  jq -e --arg arn "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" '
+    .KeyMetadata | .Arn == $arn and .Enabled and .KeyUsage == "SIGN_VERIFY" and
+      .KeySpec == "ML_DSA_65" and .Origin == "AWS_KMS"
+  ' <<<"$pq_metadata" >/dev/null || die "Expected an enabled KMS-generated ML-DSA-65 signing key ARN."
+fi
+
 RECIPIENT_KEY_METADATA="$(aws kms describe-key --region "$AWS_REGION" --key-id "$ENCLAVE_CONFIG_KMS_KEY_ARN" --output json)"
 [[ "$(jq -r '.KeyMetadata.KeyUsage' <<<"$RECIPIENT_KEY_METADATA")" == "ENCRYPT_DECRYPT" ]] || die "Recipient key must have ENCRYPT_DECRYPT usage."
 [[ "$(jq -r '.KeyMetadata.KeySpec' <<<"$RECIPIENT_KEY_METADATA")" == "SYMMETRIC_DEFAULT" ]] || die "Recipient key must be symmetric."
@@ -133,6 +144,7 @@ jq -n \
   --arg parent_secret_bundle_vsock_port "$PARENT_SECRET_BUNDLE_VSOCK_PORT" \
   --arg kms_proxy_port "$KMS_PROXY_PORT" \
   --arg source_commit "$SOURCE_COMMIT" \
+  --arg tls_profile "$NITRO_TLS_PROFILE" \
   --arg tls_pin "$TLS_SPKI_PIN_SHA256" \
   --arg release_security_epoch "$RELEASE_SECURITY_EPOCH" \
   '{env: {
@@ -147,6 +159,7 @@ jq -n \
     PARENT_VSOCK_CID: "3",
     NITRO_REQUIRE_ATTESTED_KMS: "1",
     NITRO_REQUIRE_ENCLAVE_TLS: "1",
+    NITRO_TLS_PROFILE: $tls_profile,
     PRYV_BUILD_COMMIT: $source_commit,
     PRYV_RELEASE_SECURITY_EPOCH: $release_security_epoch,
     EXPECTED_TLS_SPKI_SHA256: $tls_pin
@@ -164,12 +177,23 @@ docker build \
   -t "$IMAGE_TAG" \
   "$CONTEXT_DIR"
 
+log "Checking fresh hybrid TLS and fallback policy in the built image"
+(cd "$REPO_ROOT/scripts/pqtls" && CGO_ENABLED=0 go build -trimpath -o "$BUILD_TMP_DIR/tlscheck" .)
+docker run --rm --network none \
+  -v "$BUILD_TMP_DIR/tlscheck:/tmp/tlscheck:ro" \
+  -v "$REPO_ROOT/scripts/pqtls/image_smoke.py:/tmp/image_smoke.py:ro" \
+  --entrypoint python3 "$IMAGE_TAG" /tmp/image_smoke.py
+TLS_RUNTIME="$(docker run --rm --network none --entrypoint python3 "$IMAGE_TAG" \
+  -c 'import json, platform, ssl; print(json.dumps({"python": platform.python_version(), "openssl": ssl.OPENSSL_VERSION}))')"
+IMAGE_ID="$(docker image inspect --format '{{.Id}}' "$IMAGE_TAG")"
+
 EIF_PATH="${ARTIFACT_OUTPUT_DIR}/${EIF_OUTPUT_NAME}"
 DESCRIBE_PATH="${ARTIFACT_OUTPUT_DIR}/describe-eif.json"
 SBOM_PATH="${ARTIFACT_OUTPUT_DIR}/sbom.cdx.json"
 MANIFEST_PATH="${ARTIFACT_OUTPUT_DIR}/release-manifest.json"
 SIGNATURE_PATH="${ARTIFACT_OUTPUT_DIR}/release-manifest.sig"
-rm -f "$EIF_PATH" "$DESCRIBE_PATH" "$SBOM_PATH" "$MANIFEST_PATH" "$SIGNATURE_PATH"
+PQ_SIGNATURE_PATH="${ARTIFACT_OUTPUT_DIR}/release-manifest.mldsa.sig"
+rm -f "$EIF_PATH" "$DESCRIBE_PATH" "$SBOM_PATH" "$MANIFEST_PATH" "$SIGNATURE_PATH" "$PQ_SIGNATURE_PATH"
 
 log "Generating SBOM and EIF"
 syft "$IMAGE_TAG" -o cyclonedx-json="$SBOM_PATH"
@@ -203,11 +227,14 @@ jq -n \
   --arg identity "$BUILD_IDENTITY" \
   --arg workflow "$BUILD_WORKFLOW_URI" \
   --arg build_timestamp "$BUILD_TIMESTAMP" \
+  --argjson tls_runtime "$TLS_RUNTIME" \
+  --arg image_id "$IMAGE_ID" \
   --arg base_image "$PYTHON_BASE_IMAGE" \
   --arg sbom_sha384 "$SBOM_SHA384" \
   --arg kmstool_sha384 "$KMSTOOL_SHA384" \
   --arg libnsm_sha384 "$LIBNSM_SHA384" \
   --arg recipient_key_arn "$ENCLAVE_CONFIG_KMS_KEY_ARN" \
+  --arg pq_key_arn "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" \
   --arg signing_key_arn "$EIF_SIGNING_KMS_KEY_ARN" \
   --arg build_role_arn "$EIF_BUILD_ROLE_ARN" \
   --arg signing_certificate_sha384 "$CERT_SHA384" \
@@ -215,10 +242,11 @@ jq -n \
   --arg pcr1 "$(jq -r '.Measurements.PCR1' "$DESCRIBE_PATH" | tr '[:upper:]' '[:lower:]')" \
   --arg pcr2 "$(jq -r '.Measurements.PCR2' "$DESCRIBE_PATH" | tr '[:upper:]' '[:lower:]')" \
   --arg pcr8 "$(jq -r '.Measurements.PCR8' "$DESCRIBE_PATH" | tr '[:upper:]' '[:lower:]')" \
+  --arg tls_profile "$NITRO_TLS_PROFILE" \
   --arg tls_pin "$TLS_SPKI_PIN_SHA256" \
   --arg release_security_epoch "$RELEASE_SECURITY_EPOCH" \
   '{
-    schemaVersion: 1,
+    schemaVersion: 2,
     release: {securityEpoch: $release_security_epoch},
     artifact: {fileName: $file_name, sha384: $sha384, sizeBytes: $size_bytes},
     source: {repository: $repository, commit: $commit, dirty: false},
@@ -227,6 +255,8 @@ jq -n \
       workflow: $workflow,
       buildTimestamp: $build_timestamp,
       baseImage: $base_image,
+      imageId: $image_id,
+      tlsRuntime: $tls_runtime,
       sbomSha384: $sbom_sha384,
       kmstoolSha384: $kmstool_sha384,
       libnsmSha384: $libnsm_sha384
@@ -239,29 +269,17 @@ jq -n \
       signingCertificateSha384: $signing_certificate_sha384
     },
     measurements: {PCR0: $pcr0, PCR1: $pcr1, PCR2: $pcr2, PCR8: $pcr8},
-    transport: {termination: "enclave", tlsSpkiSha256: $tls_pin}
-  }' > "$MANIFEST_PATH"
+    transport: {termination: "enclave", tlsSpkiSha256: $tls_pin, profile: $tls_profile, preferredGroup: "X25519MLKEM768"}
+  } | if $pq_key_arn == "" then . else
+    .kms.pqManifestSigner = {keyArn: $pq_key_arn, keySpec: "ML_DSA_65", algorithm: "ML_DSA_SHAKE_256"} end' > "$MANIFEST_PATH"
 
 [[ "$(stat -c %s "$MANIFEST_PATH")" -le 4096 ]] || die "Release manifest is too large for KMS RAW signing."
-log "Signing the release manifest with the non-exportable KMS key"
-aws kms sign \
-  --region "$AWS_REGION" \
-  --key-id "$EIF_SIGNING_KMS_KEY_ARN" \
-  --message "fileb://${MANIFEST_PATH}" \
-  --message-type RAW \
-  --signing-algorithm ECDSA_SHA_384 \
-  --query Signature \
-  --output text | openssl base64 -d -A > "$SIGNATURE_PATH"
-
-aws kms verify \
-  --region "$AWS_REGION" \
-  --key-id "$EIF_SIGNING_KMS_KEY_ARN" \
-  --message "fileb://${MANIFEST_PATH}" \
-  --message-type RAW \
-  --signature "fileb://${SIGNATURE_PATH}" \
-  --signing-algorithm ECDSA_SHA_384 \
-  --query SignatureValid \
-  --output text | grep -qx 'True' || die "KMS rejected the generated manifest signature."
+source "$REPO_ROOT/scripts/nitro/manifest_signatures.sh"
+log "Signing and verifying the release manifest"
+sign_manifest "$EIF_SIGNING_KMS_KEY_ARN" ECDSA_SHA_384 "$SIGNATURE_PATH" "$MANIFEST_PATH" "$BUILD_TMP_DIR/signer.der"
+if [[ -n "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" ]]; then
+  sign_manifest "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" ML_DSA_SHAKE_256 "$PQ_SIGNATURE_PATH" "$MANIFEST_PATH" "$BUILD_TMP_DIR/signer.der"
+fi
 
 python3 "$REPO_ROOT/scripts/nitro/verify_release_artifact.py" \
   --manifest "$MANIFEST_PATH" \

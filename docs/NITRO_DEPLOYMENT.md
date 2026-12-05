@@ -81,12 +81,13 @@ Distribute that pin independently to every trusted client or gateway before send
 
 ## 3. Build in isolated CI
 
-The builder needs Docker, Nitro CLI 1.4 or newer, `syft`, AWS CLI, a real Linux `kmstool_enclave_cli` ELF, and access to the non-exportable signing KMS key. It must use a clean commit and a digest-pinned base image.
+The builder needs Go 1.25 or newer, Docker, Nitro CLI 1.4 or newer, `syft`, AWS CLI, a real Linux `kmstool_enclave_cli` ELF, and access to the non-exportable signing KMS key. It must use a clean commit and a digest-pinned base image.
 
 ```bash
 export PRYV_TRUSTED_BUILDER=1
 export AWS_REGION=us-east-1
-export PYTHON_BASE_IMAGE='python@sha256:...'
+export PYTHON_BASE_IMAGE='python:3.12-slim-trixie@sha256:...'
+export NITRO_TLS_PROFILE=compatibility
 export KMSTOOL_ENCLAVE_CLI_PATH=/secure/input/kmstool_enclave_cli
 export LIBNSM_SO_PATH=/secure/input/libnsm.so
 export EIF_SIGNING_CERT_PATH=/secure/input/eif-signing-cert.pem
@@ -112,6 +113,38 @@ The builder emits:
 - `release-manifest.sig`
 
 The build refuses credentials that are not an STS session for `EIF_BUILD_ROLE_ARN`. The manifest binds that role, the clean source commit, unique release security epoch, EIF SHA-384/size, base-image digest, SBOM digest, `kmstool_enclave_cli`/`libnsm.so` digests, PCR0/PCR1/PCR2/PCR8, KMS key ARNs, build identity, and TLS SPKI pin. The EIF and manifest are signed with the KMS-held P-384 key; no private signing key is exported. Generate a new epoch for every release or secret/TLS rotation. Reuse an epoch only when reproducing the exact same release inputs; because it is baked into the EIF, changing it creates new measurements and prevents a new envelope from being replayed to an older same-commit enclave.
+
+### Optional ML-DSA-65 manifest signature
+
+To require dual signatures for a deployment, provision an independent, KMS-generated `ML_DSA_65` signing key under the isolated build-role policy. Configure its exact ARN as `PQ_MANIFEST_SIGNING_KMS_KEY_ARN` on both the builder and trusted operator. The builder needs OpenSSL 3.5+ for offline ML-DSA verification. Place `release-manifest.mldsa.sig` alongside the manifest when transferring artifacts to the operator.
+
+Both signers sign the same raw manifest bytes. The operator authenticates both signatures against its configured KMS keys before provisioning secrets. A missing second signature, unexpected signer, failed verification, disabled signer, or unexpected grant blocks deployment. Rotate the operator's independently provisioned expected ARN with the signed release. Keep the old authorized release inputs available for rollback. The default release policy uses P-384 alone. The EIF itself always uses the Nitro-supported P-384 signature. Real KMS signing, key rotation and revocation require a staging rehearsal. [AWS KMS post-quantum keys](https://docs.aws.amazon.com/kms/latest/developerguide/pqkeys.html)
+
+### Hybrid TLS profiles
+
+The public connection passes through HAProxy and vsock to Gunicorn inside the EIF. Python must link to OpenSSL 3.5 or newer. The release builder probes both profiles with an independent Go client inside the container before signing. Manifest schema 2 records the selected profile, preferred group, image ID, Python version and linked OpenSSL version.
+
+| Measured profile | Fresh connection from a hybrid-capable client | Classical client |
+|---|---|---|
+| `compatibility` (default) | Prefers TLS 1.3 with `X25519MLKEM768` (group 4588) | Accepts X25519 and supported TLS 1.2 clients |
+| `strict` (dedicated deployment) | Requires TLS 1.3 with group 4588 and disables session tickets | Rejects the handshake |
+
+Use a separate DNS name and release for a strict cohort. Set `NITRO_TLS_PROFILE=strict` on the isolated builder and `EXPECTED_NITRO_TLS_PROFILE=strict` on its operator. The expected operator profile defaults to `compatibility`. The profile is measured into the EIF. Changing it requires new PCR approval. The secret bundle cannot select or override it.
+
+Gunicorn inherits the OpenSSL profile before Python initializes TLS. OpenSSL-backed provider, storage and billing clients in that process also inherit its group configuration unless a client supplies its own. A classical-only upstream can therefore be unreachable from a strict release. Exercise each enabled outbound integration separately before promoting it. KMS and other independent TLS stacks need separate evidence.
+
+The operator needs Go 1.25 or newer. The deploy procedure builds the probe for the operator and the parent. The parent tests its loopback ingress before cleanup and the operator tests the public endpoint. Both verify the certificate chain, hostname and signed SPKI pin, then check default, forced hybrid and forced classical offers on separate connections. Only the forced hybrid connection sends the health request. To repeat from a trusted staging client:
+
+```sh
+(cd scripts/pqtls && go run . -url "https://${DOMAIN_NAME}/health/presidio" \
+  -pin "$TLS_SPKI_PIN_SHA256" -profile "${EXPECTED_NITRO_TLS_PROFILE:-compatibility}")
+```
+
+Public discovery at `/.well-known/pryv-capabilities` reports the configured profile, online encrypted archive writer versions and whether client-verified inference is available. Discovery is advisory. Clients must decide their required policy independently and authenticate their own handshake.
+
+For a private staging CA, configure `SSL_CERT_FILE` with the independently supplied CA bundle. Run each probe against the intended terminator. A TLS policy or SPKI pin alone cannot establish fresh client-verified Nitro identity. This release still requires a separately verified, nonce-bound attestation channel before advertising that capability. Nitro evidence, P-384 release signatures, WebPKI, wallet signatures, and AWS KMS recipient wrapping retain their existing authentication and key-management dependencies.
+
+[OpenSSL group selection](https://docs.openssl.org/3.5/man3/SSL_CTX_set1_curves/) · [AWS KMS recipient wrapping](https://docs.aws.amazon.com/kms/latest/APIReference/API_RecipientInfo.html)
 
 ## 4. Approve the measured release
 

@@ -1,0 +1,29 @@
+{
+  "description": "Public synthetic vector for offline recovery only",
+  "recoveryKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  "archive": {
+    "version": 3,
+    "suite": "xchacha20poly1305",
+    "account": "a8f2942ca60223f639453d2fb4f6dc629146c3e5ef8c51744e9c62dd12891659",
+    "epoch": 1,
+    "generation": "b4a2ed7b595835112c1cf9a586a163fe",
+    "recovery": {
+      "nonce": "Nnpqrq_ha9tUTrO20ZjIdtjIR1_dgJKr",
+      "ciphertext": "hZPoo0RmkMVQ1NXeg8gXiwmaiIJKl8BaG1EN3aaM_9okgmCQGpfACI46HfpIDyNe"
+    },
+    "index": {
+      "nonce": "3mi53MKO2k9EBp0TDq6Q3yvS_bIZwevB",
+      "ciphertext": "VMvo9G1GbUv4ZOz96Eo6lkCQ9EAqeUIxQQttY-N_lHBqRKD7bhOaajjFI92hYYK6vtNSnpdwgtg8evdXQYjcYJLc30psEcyl5CFbTd9eqYCtACdAMCPXp6FZVERgTwjrLFeErD5kiFrVkE59WMyo-jZZH1wmVqf2cUOJlADth0QlJ07Vh3RUCesJVSXLtswL3gCjS--RZ3-qJ3y1vmDPrJxaXTyDZKHrT3R0lx7G8wni7F6CRpt5qW5NpLqoWYVGbYHpwTUYOCsxRJ4N3uUVa5wJY7PrY7TW06vsozQO28-Jx0ffJtaWM2B6IXRj-diSwYQF2EtdrPmILz_t_dkha-eWJdyzikcxcVPG1AXZSf6ILE-KSqMnzALdbdGAeBmG4iuMQeGexdU5k_sD21mxo0LzuoZbFPo"
+    },
+    "documents": [
+      {
+        "nonce": "l1kJb5FBER27pVE2eqEz6ff4Zv8RgJgG",
+        "ciphertext": "h9_tQ1fOBfjiSGzTqSVmcfJZydY_VGYXWsIimIS8aNfWZTW7ig41iMHw1pvgPlV-qfAXhYvplz5urvF5N-mKAcglbq9-jEedjbLjwrkIecHJUVrsZQdxcquowAuiCjtj6FoxIardShy1eKl-X-V4aKKvV0fHEVdv1Zf3SAXZ9bmlFJUJb53OPW7dqieMjpM-4m_piPFWb7p552S-2tXswdCehg1fUtRadDG3EB99V1RpmdOQR5flBmI0jxozc-xXzUKfpwurUwOsf2IKIvetv_S3QabJfs4MfBVQVES5gotqIkdWlmKJjdlcq8f_1m13U3nBCGIzXU-5b60Ww5mUOXY"
+      },
+      {
+        "nonce": "7_iyQr_bKoOKLGAOCHDOyW_0FsWq77EK",
+        "ciphertext": "AqJ-Sdqy7m72u2snPyaZK1A3rp6EDEoVgTEhHps66M4PiJHAfuhRzZR1j-0M_pXtzmoT-VIq_50OKUPkzfmGla6unLBv3215dD2IPvN_hrG8b-GeUz7-FmM6_WCAS54BzsMDi84_cdOZV_nm8JDLPoFToK6L6LOCXtFHR0hbZvtImSsoN16w5f6WrxzbcymwBR4r06qVy9QeM9SwWMryJV7g_j-YQcZopBfjrPLDlryKx3Ar96gJh0vvWN9n5O4GE1foO7R9wLDqaSqMYGTDLUv4fld9eBY-pfEaXlZH04jXC86iaaGZNiWZ20vhlENznJjlXHcckwzgdC62g_ygfAx2V1wa2BqYkV4qq-IIMlDshDWYsafZMkRZFLpT3tYLdwk0KZBJ_mhTm4RaGwPjwgRsDmO7gM7IOopteYDKv0rIz9xzCyo8Y92hXy5kjBBQPc_xUDUAglQYPPhm1b7VKZv5OpNiy2_pr1ODifVQ08McCmYfLpJKTQIWJZNvyovAIjuZwETIuMjLlkQRr8C_Q68T_ispb5XgdzrvlvFjQ-1OtWhiPVk66cJyC0skuu4W3y-rjlsqrs4pWnbYVUDnpqt_ahx2GQ-EfTnxD2s31y8_X8WsPmMjLypnsJ3zFskNv5JHHqOgSsDVtR3PwcPuz_Zf2cTVqebr9a5XBjWKwTvazgk5c8QLQAemLiFi9QdsgYW1OIWq56MVIrJuhHt3o8h_ML1x96HRYCRcayJiSHiPet0_sJ7kK5HogcvbHuCFlAXg6GXat4YDXe9PUr1O7Jn9qkwvP6NtiWtbTQhhkYSUg0uQ5YEPMYuX5iwy8cJ5SWlYJ7-5Eu3jXz89mSdFeBJF9cQoB3mgyQpfuqTUo9Q"
+      }
+    ]
+  }
+}

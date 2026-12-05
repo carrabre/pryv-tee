@@ -157,6 +157,7 @@ verify_parent_instance_role() {
 [[ -e /dev/nitro_enclaves ]] || die "Nitro Enclaves is not enabled on this instance."
 verify_parent_instance_role
 verify_release_inputs
+"$STAGING_DIR/parent-tlscheck" -h >/dev/null 2>&1 || die "The staged TLS client cannot run on this parent."
 
 install -d -m 0755 "$RELEASES_DIR" /run/pryv-tee
 install -d -m 0700 /etc/pryv-tee
@@ -167,6 +168,9 @@ chmod 0755 "$RELEASE_DIR"/scripts/nitro/*.sh "$RELEASE_DIR"/scripts/nitro/*.py
 install -m 0444 "$EIF_STAGING_PATH" "$ARTIFACTS_DIR/$EIF_OUTPUT_NAME"
 install -m 0444 "$MANIFEST_STAGING_PATH" "$ARTIFACTS_DIR/release-manifest.json"
 install -m 0444 "$SIGNATURE_STAGING_PATH" "$ARTIFACTS_DIR/release-manifest.sig"
+if jq -e '.kms.pqManifestSigner' "$MANIFEST_STAGING_PATH" >/dev/null; then
+  install -m 0444 "$STAGING_DIR/release-manifest.mldsa.sig" "$ARTIFACTS_DIR/release-manifest.mldsa.sig"
+fi
 install -m 0444 "$BUILDER_DESCRIBE_PATH" "$ARTIFACTS_DIR/describe-eif.builder.json"
 install -m 0444 "$SBOM_STAGING_PATH" "$ARTIFACTS_DIR/sbom.cdx.json"
 install -m 0400 "$SECRET_ENVELOPE_STAGING_PATH" "$RELEASE_DIR/enclave-secrets.envelope.json"
@@ -264,15 +268,13 @@ systemctl start pryv-enclave.service
 systemctl enable --now haproxy.service
 
 wait_for_pinned_health() {
-  local status=""
+  local profile
+  profile="$(jq -er '.transport.profile' "$MANIFEST_STAGING_PATH")"
   for _attempt in $(seq 1 45); do
-    status="$(curl --silent --show-error \
-      --resolve "${DOMAIN_NAME}:443:127.0.0.1" \
-      --pinnedpubkey "$TLS_SPKI_PIN_SHA256" \
-      --output /run/pryv-tee/health.json \
-      --write-out '%{http_code}' \
-      "https://${DOMAIN_NAME}/health/presidio" || true)"
-    [[ "$status" == "200" ]] && return 0
+    if "$STAGING_DIR/parent-tlscheck" -loopback -url "https://${DOMAIN_NAME}/health/presidio" \
+        -pin "$TLS_SPKI_PIN_SHA256" -profile "$profile"; then
+      return 0
+    fi
     sleep 2
   done
   die "the pinned enclave TLS health check did not succeed."

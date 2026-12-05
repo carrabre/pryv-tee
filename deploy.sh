@@ -20,6 +20,7 @@ ENCLAVE_INSTANCE_ROLE_ARN="${ENCLAVE_INSTANCE_ROLE_ARN:-}"
 ENCLAVE_INSTANCE_ROLE_POLICY_ARN="${ENCLAVE_INSTANCE_ROLE_POLICY_ARN:-}"
 EIF_SIGNING_KMS_KEY_ARN="${EIF_SIGNING_KMS_KEY_ARN:-}"
 EIF_BUILD_ROLE_ARN="${EIF_BUILD_ROLE_ARN:-}"
+PQ_MANIFEST_SIGNING_KMS_KEY_ARN="${PQ_MANIFEST_SIGNING_KMS_KEY_ARN:-}"
 EIF_ARTIFACT_PATH="${EIF_ARTIFACT_PATH:-}"
 EIF_MANIFEST_PATH="${EIF_MANIFEST_PATH:-}"
 EIF_MANIFEST_SIGNATURE_PATH="${EIF_MANIFEST_SIGNATURE_PATH:-}"
@@ -37,6 +38,7 @@ KMS_PROXY_PORT="${KMS_PROXY_PORT:-8000}"
 ENCLAVE_CPU_COUNT="${ENCLAVE_CPU_COUNT:-4}"
 ENCLAVE_MEMORY_MIB="${ENCLAVE_MEMORY_MIB:-5908}"
 LIVE_HEALTHCHECK_URL="${LIVE_HEALTHCHECK_URL:-}"
+EXPECTED_NITRO_TLS_PROFILE="${EXPECTED_NITRO_TLS_PROFILE:-compatibility}"
 PRYV_DEDICATED_HOST="${PRYV_DEDICATED_HOST:-0}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -119,10 +121,11 @@ validate_clean_source() {
 }
 
 validate_inputs() {
-  local tools=(aws curl git jq openssl scp ssh tar)
+  local tools=(aws curl git go jq openssl scp ssh tar)
   for tool_name in "${tools[@]}"; do require_tool "$tool_name"; done
   select_deploy_python
   validate_clean_source
+  (cd "$REPO_ROOT/scripts/pqtls" && go build -trimpath -o "$TMP_DIR/tlscheck" .)
   for variable_name in \
     AWS_REGION DOMAIN_NAME ENCLAVE_SECRET_ID ENCLAVE_CONFIG_KMS_KEY_ARN \
     ENCLAVE_INSTANCE_ROLE_ARN ENCLAVE_INSTANCE_ROLE_POLICY_ARN \
@@ -170,22 +173,9 @@ resolve_ec2_host() {
 }
 
 verify_release_artifacts() {
-  local manifest_signer manifest_algorithm sbom_expected sbom_actual
-  manifest_signer="$(jq -er '.kms.artifactSigningKeyArn' "$EIF_MANIFEST_PATH")"
-  manifest_algorithm="$(jq -er '.kms.manifestSigningAlgorithm' "$EIF_MANIFEST_PATH")"
-  [[ "$manifest_signer" == "$EIF_SIGNING_KMS_KEY_ARN" ]] || die "Unexpected manifest signing key."
-  [[ "$manifest_algorithm" == "ECDSA_SHA_384" ]] || die "Unexpected manifest signing algorithm."
-
-  log "Verifying the detached release signature with AWS KMS"
-  aws kms verify \
-    --region "$AWS_REGION" \
-    --key-id "$EIF_SIGNING_KMS_KEY_ARN" \
-    --message "fileb://${EIF_MANIFEST_PATH}" \
-    --message-type RAW \
-    --signature "fileb://${EIF_MANIFEST_SIGNATURE_PATH}" \
-    --signing-algorithm ECDSA_SHA_384 \
-    --query SignatureValid \
-    --output text | grep -qx 'True' || die "KMS rejected the release manifest signature."
+  local sbom_expected sbom_actual
+  source "$REPO_ROOT/scripts/nitro/manifest_signatures.sh"
+  verify_manifest_signatures "$EIF_MANIFEST_PATH" "$EIF_MANIFEST_SIGNATURE_PATH"
 
   TLS_SPKI_PIN_SHA256="$("$DEPLOY_PYTHON" "$REPO_ROOT/scripts/nitro/verify_release_artifact.py" \
     --manifest "$EIF_MANIFEST_PATH" \
@@ -196,6 +186,8 @@ verify_release_artifacts() {
     --expected-signing-key-arn "$EIF_SIGNING_KMS_KEY_ARN" \
     --expected-build-role-arn "$EIF_BUILD_ROLE_ARN" \
     --print-field tlsSpkiSha256)" || die "Release artifact verification failed."
+  [[ "$(jq -er '.transport.profile' "$EIF_MANIFEST_PATH")" == "$EXPECTED_NITRO_TLS_PROFILE" ]] || \
+    die "Signed TLS profile differs from EXPECTED_NITRO_TLS_PROFILE."
   RELEASE_SECURITY_EPOCH="$(jq -er '.release.securityEpoch' "$EIF_MANIFEST_PATH")"
   [[ "$RELEASE_SECURITY_EPOCH" =~ ^[0-9a-f]{32}$ ]] || \
     die "The signed release security epoch is invalid."
@@ -206,6 +198,7 @@ verify_release_artifacts() {
 }
 
 verify_live_signing_key_policy() {
+  local key_arn="$1" key_spec="$2"
   local policy_path grants_path metadata_path
   policy_path="${TMP_DIR}/artifact-signing-key-policy.json"
   grants_path="${TMP_DIR}/artifact-signing-key-grants.json"
@@ -213,18 +206,18 @@ verify_live_signing_key_policy() {
 
   aws kms describe-key \
     --region "$AWS_REGION" \
-    --key-id "$EIF_SIGNING_KMS_KEY_ARN" \
+    --key-id "$key_arn" \
     --output json > "$metadata_path"
-  jq -e '
+  jq -e --arg spec "$key_spec" '
     .KeyMetadata.Enabled == true and
     .KeyMetadata.KeyUsage == "SIGN_VERIFY" and
-    .KeyMetadata.KeySpec == "ECC_NIST_P384" and
+    .KeyMetadata.KeySpec == $spec and
     (.KeyMetadata.Origin == "AWS_KMS" or .KeyMetadata.Origin == "AWS_CLOUDHSM")
-  ' "$metadata_path" >/dev/null || die "The artifact-signing key is not an enabled, non-exportable P-384 signing key."
+  ' "$metadata_path" >/dev/null || die "The artifact-signing key is not an enabled, non-exportable signing key with the expected specification."
 
   aws kms get-key-policy \
     --region "$AWS_REGION" \
-    --key-id "$EIF_SIGNING_KMS_KEY_ARN" \
+    --key-id "$key_arn" \
     --policy-name default \
     --query Policy \
     --output text > "$policy_path"
@@ -235,7 +228,7 @@ verify_live_signing_key_policy() {
 
   aws kms list-grants \
     --region "$AWS_REGION" \
-    --key-id "$EIF_SIGNING_KMS_KEY_ARN" \
+    --key-id "$key_arn" \
     --output json > "$grants_path"
   jq -e '(.Grants | type == "array" and length == 0)' "$grants_path" >/dev/null || \
     die "The artifact-signing KMS key has an unauthorized grant."
@@ -465,7 +458,24 @@ write_deployment_json() {
     }' > "${TMP_DIR}/deployment.json"
 }
 
+build_parent_probe() {
+  local machine target_arch
+  machine="$(ssh "${SSH_ARGS[@]}" "$SSH_TARGET" uname -m)"
+  case "$machine" in
+    x86_64) target_arch=amd64 ;;
+    aarch64) target_arch=arm64 ;;
+    *) die "Unsupported Nitro parent architecture." ;;
+  esac
+  (cd "$REPO_ROOT/scripts/pqtls" && CGO_ENABLED=0 GOOS=linux GOARCH="$target_arch" \
+    go build -trimpath -o "$TMP_DIR/parent-tlscheck" .)
+}
+
 upload_release_bundle() {
+  local signatures=("${TMP_DIR}/release-manifest.sig")
+  if [[ -n "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" ]]; then
+    install -m 0444 "$(dirname "$EIF_MANIFEST_PATH")/release-manifest.mldsa.sig" "${TMP_DIR}/release-manifest.mldsa.sig"
+    signatures+=("${TMP_DIR}/release-manifest.mldsa.sig")
+  fi
   install -m 0444 "$EIF_ARTIFACT_PATH" "${TMP_DIR}/${EIF_OUTPUT_NAME}"
   install -m 0444 "$EIF_MANIFEST_PATH" "${TMP_DIR}/release-manifest.json"
   install -m 0444 "$EIF_MANIFEST_SIGNATURE_PATH" "${TMP_DIR}/release-manifest.sig"
@@ -477,11 +487,12 @@ upload_release_bundle() {
     "umask 077; install -d -m 0700 '$REMOTE_STAGING_DIR' '$REMOTE_STAGING_DIR/runtime'"
   scp "${SSH_ARGS[@]}" \
     "${TMP_DIR}/parent-runtime.tgz" \
+    "${TMP_DIR}/parent-tlscheck" \
     "${TMP_DIR}/deployment.json" \
     "${TMP_DIR}/enclave-secrets.envelope.json" \
     "${TMP_DIR}/${EIF_OUTPUT_NAME}" \
     "${TMP_DIR}/release-manifest.json" \
-    "${TMP_DIR}/release-manifest.sig" \
+    "${signatures[@]}" \
     "${TMP_DIR}/describe-eif.builder.json" \
     "${TMP_DIR}/sbom.cdx.json" \
     "$SSH_TARGET:$REMOTE_STAGING_DIR/"
@@ -496,16 +507,13 @@ run_remote_deploy() {
 }
 
 run_live_health_check() {
-  local healthcheck_url status
+  local healthcheck_url
   healthcheck_url="${LIVE_HEALTHCHECK_URL:-https://${DOMAIN_NAME}/health/presidio}"
-  log "Verifying the live endpoint with the KMS-signed enclave public-key pin"
+  log "Verifying the signed enclave pin and measured TLS profile from the operator"
   for _attempt in $(seq 1 20); do
-    status="$(curl --silent --show-error \
-      --pinnedpubkey "$TLS_SPKI_PIN_SHA256" \
-      --output "${TMP_DIR}/live-health.json" \
-      --write-out '%{http_code}' \
-      "$healthcheck_url" || true)"
-    [[ "$status" == "200" ]] && return 0
+    if "$TMP_DIR/tlscheck" -url "$healthcheck_url" -pin "$TLS_SPKI_PIN_SHA256" -profile "$EXPECTED_NITRO_TLS_PROFILE"; then
+      return 0
+    fi
     sleep 3
   done
   die "Pinned live health check failed for ${healthcheck_url}."
@@ -518,10 +526,14 @@ main() {
   resolve_ec2_host
   SSH_TARGET="${SSH_USER}@${EC2_HOST}"
   verify_release_artifacts
-  verify_live_signing_key_policy
+  verify_live_signing_key_policy "$EIF_SIGNING_KMS_KEY_ARN" ECC_NIST_P384
+  if [[ -n "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" ]]; then
+    verify_live_signing_key_policy "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" ML_DSA_65
+  fi
   verify_live_kms_attestation_policy
   verify_live_instance_role_policy
   create_parent_runtime_snapshot
+  build_parent_probe
   prepare_secret_envelope
   write_deployment_json
   upload_release_bundle

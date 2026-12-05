@@ -21,6 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from scripts.nitro.gunicorn_tls import policy_path
 from scripts.nitro.secret_bundle import SecretBundleError, load_secret_bundle, materialize_secret_bundle
 from scripts.nitro.secret_envelope import (
     SecretEnvelopeError,
@@ -140,6 +141,7 @@ def require_production_security_invariants() -> None:
     for key, expected in required_values.items():
         if os.environ.get(key) != expected:
             raise RuntimeError(f"Required enclave security invariant is not enabled: {key}")
+    policy_path(os.environ.get("NITRO_TLS_PROFILE"))
     for key in (
         "PRYV_BUILD_COMMIT",
         "EXPECTED_TLS_SPKI_SHA256",
@@ -289,7 +291,7 @@ def load_static_runtime_env() -> None:
             raise RuntimeError("Nitro runtime config keys must be non-empty strings.")
         if not isinstance(value, str):
             raise RuntimeError(f"Nitro runtime config value for '{key}' must be a string.")
-        os.environ.setdefault(key, value)
+        os.environ[key] = value
 
 
 def fetch_parent_credentials() -> dict[str, str]:
@@ -522,7 +524,8 @@ def validate_enclave_tls_identity() -> None:
     domain_name = os.environ.get("DOMAIN_NAME", "").strip()
     if domain_name:
         hostname_check = subprocess.run(
-            [openssl_bin, "x509", "-in", str(cert_path), "-noout", "-checkhost", domain_name],
+            [openssl_bin, "verify", "-partial_chain", "-trusted", str(cert_path),
+             "-purpose", "sslserver", "-verify_hostname", domain_name, str(cert_path)],
             capture_output=True,
             check=False,
         )
@@ -671,7 +674,7 @@ def run_supervised_app(
     specs = build_forwarder_specs()
     app_process = subprocess.Popen(
         app_command,
-        env=dict(os.environ),
+        env={**os.environ, "OPENSSL_CONF": str(policy_path(os.environ["NITRO_TLS_PROFILE"]))},
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -730,6 +733,8 @@ def normalize_app_command(command: list[str]) -> list[str]:
             "--log-level",
             "--certfile",
             "--keyfile",
+            "-c",
+            "--config",
         } and idx + 1 < len(normalized):
             idx += 2
             continue
@@ -737,6 +742,7 @@ def normalize_app_command(command: list[str]) -> list[str]:
             arg.startswith("--access-logfile=")
             or arg.startswith("--error-logfile=")
             or arg.startswith("--log-level=")
+            or arg.startswith("--config=")
             or arg.startswith("--certfile=")
             or arg.startswith("--keyfile=")
         ):
@@ -766,25 +772,28 @@ def normalize_app_command(command: list[str]) -> list[str]:
             f"Unable to locate executable '{normalized[0]}' on PATH '{os.environ.get('PATH', '')}'"
         )
     normalized[0] = resolved_executable
-    if os.path.basename(resolved_executable) == "gunicorn":
-        cert_path = os.environ.get("NITRO_TLS_CERT_PATH", "").strip()
-        key_path = os.environ.get("NITRO_TLS_KEY_PATH", "").strip()
-        if os.environ.get("NITRO_REQUIRE_ENCLAVE_TLS") != "1" or not cert_path or not key_path:
-            raise RuntimeError("Gunicorn may only start with required enclave TLS material.")
-        normalized.extend(
-            [
-                "--certfile",
-                cert_path,
-                "--keyfile",
-                key_path,
-                "--log-level",
-                "critical",
-                "--access-logfile",
-                "/dev/null",
-                "--error-logfile",
-                "/dev/null",
-            ]
-        )
+    if os.path.basename(resolved_executable) != "gunicorn":
+        raise RuntimeError("The enclave requires its configured Gunicorn TLS listener.")
+    cert_path = os.environ.get("NITRO_TLS_CERT_PATH", "").strip()
+    key_path = os.environ.get("NITRO_TLS_KEY_PATH", "").strip()
+    if os.environ.get("NITRO_REQUIRE_ENCLAVE_TLS") != "1" or not cert_path or not key_path:
+        raise RuntimeError("Gunicorn may only start with required enclave TLS material.")
+    normalized.extend(
+        [
+            "--config",
+            str(Path(__file__).with_name("gunicorn_tls.py")),
+            "--certfile",
+            cert_path,
+            "--keyfile",
+            key_path,
+            "--log-level",
+            "critical",
+            "--access-logfile",
+            "/dev/null",
+            "--error-logfile",
+            "/dev/null",
+        ]
+    )
     return normalized
 
 

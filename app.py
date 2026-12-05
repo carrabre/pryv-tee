@@ -74,8 +74,10 @@ from api_key_functions import (
     verify_api_key_bcrypt,
 )
 from wallet_auth import verify_wallet_auth_message, wallet_auth_diagnostics
+from httpx import HTTPError
 from pinata import (
     MAX_PINNED_CHATS,
+    ArchiveInventoryError,
     ChatHistoryItemNotFoundError,
     ChatHistoryNotFoundError,
     MaxPinnedChatsReachedError,
@@ -90,6 +92,7 @@ from pinata import (
     get_chat_history,
     get_encrypted_chat_document,
     get_encrypted_chat_history_document,
+    get_indexed_encrypted_chat_export,
     get_api_account,
     get_api_ledger,
     get_api_keys_by_user,
@@ -2689,6 +2692,16 @@ def create_app():
             """,
             code,
         )
+
+    @app.get("/.well-known/pryv-capabilities")
+    def pryv_capabilities():
+        profile = os.environ.get("NITRO_TLS_PROFILE") if os.environ.get("NITRO_ENCLAVE_MODE") == "1" else None
+        return {
+            "version": 1,
+            "configuredTlsProfile": profile if profile in ("compatibility", "strict") else None,
+            "clientVerifiedInference": False,
+            "archive": {"writeVersions": [2], "indexedExportFormat": "pryv.indexed_encrypted_chat_export.v1"},
+        }, 200, {"Cache-Control": "no-store"}
 
     @app.get("/health/presidio")
     def health_presidio():
@@ -7412,9 +7425,21 @@ def create_app():
         if auth_err is not None:
             return auth_err
 
-        payload, export_err = _encrypted_chat_export_payload(user_id, chat_id)
-        if export_err is not None:
-            return export_err
+        export_mode = request.args.get("inventory")
+        if export_mode is None:
+            payload, export_err = _encrypted_chat_export_payload(user_id, chat_id)
+            if export_err is not None:
+                return export_err
+        elif export_mode == "indexed" and chat_id is None:
+            try:
+                payload = get_indexed_encrypted_chat_export(user_id)
+            except ArchiveInventoryError as exc:
+                return {"error": str(exc)}, 409
+            except (HTTPError, OSError, KeyError, ValueError):
+                return {"error": "Archive storage is unavailable"}, 503
+            payload["exported_at"] = now()
+        else:
+            return {"error": "Use inventory=indexed without a chatId for an indexed export"}, 400
 
         resp = Response(json.dumps(camelize_json(payload)), mimetype="application/json")
         resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private, max-age=0"

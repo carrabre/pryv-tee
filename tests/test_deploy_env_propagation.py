@@ -119,7 +119,8 @@ def test_parent_never_receives_build_or_signing_material() -> None:
     assert "nitro-cli sign-eif" not in remote
     assert "EIF_ARTIFACT_PATH" in deploy
     assert "release-manifest.sig" in deploy
-    assert "aws kms verify" in deploy
+    assert "verify_manifest_signatures" in deploy
+    assert "aws kms verify" in (REPO_ROOT / "scripts/nitro/manifest_signatures.sh").read_text()
     assert "aws kms list-grants" in deploy
     assert "verify_live_signing_key_policy" in deploy
     assert "--expected-build-role-arn" in deploy

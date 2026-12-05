@@ -55,7 +55,7 @@ def _sha384(value: bytes) -> str:
 
 def _manifest(eif_path: Path) -> dict:
     return {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "release": {"securityEpoch": SECURITY_EPOCH},
         "artifact": {
             "fileName": eif_path.name,
@@ -72,6 +72,8 @@ def _manifest(eif_path: Path) -> dict:
             "workflow": "https://ci.example.test/runs/1",
             "buildTimestamp": "2026-07-21T00:00:00Z",
             "baseImage": "python@sha256:" + "b" * 64,
+            "imageId": "sha256:" + "a" * 64,
+            "tlsRuntime": {"python": "3.12", "openssl": "OpenSSL 3.5.0"},
             "sbomSha384": "c" * 96,
             "kmstoolSha384": "e" * 96,
             "libnsmSha384": "f" * 96,
@@ -84,7 +86,12 @@ def _manifest(eif_path: Path) -> dict:
             "signingCertificateSha384": "d" * 96,
         },
         "measurements": dict(PCRS),
-        "transport": {"termination": "enclave", "tlsSpkiSha256": TLS_PIN},
+        "transport": {
+            "termination": "enclave",
+            "tlsSpkiSha256": TLS_PIN,
+            "profile": "compatibility",
+            "preferredGroup": "X25519MLKEM768",
+        },
     }
 
 
@@ -157,7 +164,7 @@ def test_signed_release_manifest_binds_digest_pcrs_and_tls_pin(tmp_path: Path) -
 
 
 @pytest.mark.parametrize(
-    "attack", ["artifact", "pcr", "unsigned", "debug", "parent_tls", "epoch"]
+    "attack", ["artifact", "pcr", "unsigned", "debug", "parent_tls", "epoch", "missing_profile", "wrong_group", "old_schema"]
 )
 def test_release_verification_rejects_security_downgrades(tmp_path: Path, attack: str) -> None:
     eif_path = tmp_path / "pryv-tee.eif"
@@ -174,6 +181,12 @@ def test_release_verification_rejects_security_downgrades(tmp_path: Path, attack
         described["DebugMode"] = True
     elif attack == "parent_tls":
         manifest["transport"]["termination"] = "parent"
+    elif attack == "missing_profile":
+        del manifest["transport"]["profile"]
+    elif attack == "wrong_group":
+        manifest["transport"]["preferredGroup"] = "X25519"
+    elif attack == "old_schema":
+        manifest["schemaVersion"] = 1
     else:
         manifest["release"]["securityEpoch"] = "not-an-epoch"
     with pytest.raises(ReleaseVerificationError):
@@ -578,6 +591,10 @@ def test_enclave_tls_identity_validates_key_pair_hostname_and_signed_pin(
     monkeypatch.setenv("EXPECTED_TLS_SPKI_SHA256", pin)
     enclave_bootstrap.validate_enclave_tls_identity()
 
+    monkeypatch.setenv("DOMAIN_NAME", "other.example.test")
+    with pytest.raises(RuntimeError, match="does not cover DOMAIN_NAME"):
+        enclave_bootstrap.validate_enclave_tls_identity()
+    monkeypatch.setenv("DOMAIN_NAME", "api.example.test")
     monkeypatch.setenv("EXPECTED_TLS_SPKI_SHA256", TLS_PIN)
     with pytest.raises(RuntimeError, match="KMS-signed release pin"):
         enclave_bootstrap.validate_enclave_tls_identity()

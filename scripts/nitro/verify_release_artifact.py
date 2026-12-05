@@ -127,7 +127,7 @@ def validate_manifest(
     expected_signing_key_arn: str | None = None,
     expected_build_role_arn: str | None = None,
 ) -> dict[str, str]:
-    if manifest.get("schemaVersion") != 1:
+    if manifest.get("schemaVersion") != 2:
         raise ReleaseVerificationError("Unsupported release manifest schemaVersion.")
 
     release = _required_object(manifest, "release")
@@ -174,6 +174,11 @@ def validate_manifest(
     base_image = _required_string(builder, "baseImage")
     if not re.search(r"@sha256:[0-9a-f]{64}$", base_image):
         raise ReleaseVerificationError("builder.baseImage must be pinned by SHA-256 digest.")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", _required_string(builder, "imageId")):
+        raise ReleaseVerificationError("Missing or invalid OCI image ID.")
+    runtime = _required_object(builder, "tlsRuntime")
+    _required_string(runtime, "python")
+    _required_string(runtime, "openssl")
     _normalize_pcr(_required_string(builder, "sbomSha384"), name="builder.sbomSha384")
     _normalize_pcr(_required_string(builder, "kmstoolSha384"), name="builder.kmstoolSha384")
     _normalize_pcr(_required_string(builder, "libnsmSha384"), name="builder.libnsmSha384")
@@ -195,6 +200,15 @@ def validate_manifest(
         raise ReleaseVerificationError("Unexpected isolated build role ARN in release manifest.")
     if _required_string(kms, "manifestSigningAlgorithm") != "ECDSA_SHA_384":
         raise ReleaseVerificationError("Only ECDSA_SHA_384 manifest signatures are accepted.")
+    if "pqManifestSigner" in kms:
+        signer = _required_object(kms, "pqManifestSigner")
+        if (
+            not KMS_KEY_ARN_RE.fullmatch(_required_string(signer, "keyArn"))
+            or signer["keyArn"] == signing_key
+            or signer.get("keySpec") != "ML_DSA_65"
+            or signer.get("algorithm") != "ML_DSA_SHAKE_256"
+        ):
+            raise ReleaseVerificationError("Invalid secondary release-manifest signer.")
     _normalize_pcr(
         _required_string(kms, "signingCertificateSha384"),
         name="kms.signingCertificateSha384",
@@ -217,6 +231,11 @@ def validate_manifest(
     debug_mode = _find_key(describe_eif, "DebugMode")
     if debug_mode is True:
         raise ReleaseVerificationError("Debug EIFs are forbidden for deployment.")
+
+    if transport.get("profile") not in ("compatibility", "strict"):
+        raise ReleaseVerificationError("Missing or invalid measured TLS profile.")
+    if transport.get("preferredGroup") != "X25519MLKEM768":
+        raise ReleaseVerificationError("The release must prefer X25519MLKEM768.")
 
     tls_pin = _validate_tls_pin(_required_string(transport, "tlsSpkiSha256"))
     if transport.get("termination") != "enclave":

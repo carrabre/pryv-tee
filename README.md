@@ -20,7 +20,8 @@ The production deployment path targets AWS Nitro Enclaves, but the repository ca
 - Stripe subscriptions and Apple in-app purchase verification
 - Pinata-backed persistence and encrypted chat v2 envelopes
 - MCP and machine-payment sidecars
-- Direct AWS Nitro Enclaves deployment tooling
+- Nitro enclave TLS with hybrid X25519MLKEM768 key exchange and optional ML-DSA-65 release-manifest co-signing
+- Offline V2 archive migration and V3 recovery rehearsal
 
 ```mermaid
 flowchart LR
