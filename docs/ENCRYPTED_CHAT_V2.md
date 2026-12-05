@@ -113,7 +113,9 @@ Manual/e2e coverage:
 node scripts/generate_encrypted_chat_fixture.mjs
 node scripts/test_encrypted_chat_e2e.mjs --skipBackend
 node scripts/test_encrypted_chat_e2e.mjs --baseUrl http://127.0.0.1:5002 --expectPromptAccepted
-python scripts/audit_encrypted_chat_clients.py --strict
 ```
 
-See `docs/CROSS_DEVICE_CHAT_HISTORY.md` for the desktop/mobile sync contract and live same-wallet verification checklist.
+Client implementations must use the same wallet identity, authenticated v2
+routes, and encryption contract across devices. The repository-owned fixture
+and E2E script verify that shared contract without requiring adjacent private
+repositories.

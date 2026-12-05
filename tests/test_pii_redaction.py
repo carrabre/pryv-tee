@@ -29,6 +29,16 @@ def test_build_presidio_analyzer_detects_ssn_like_values(monkeypatch, tmp_path):
     assert any(result.entity_type == "US_SSN" and text[result.start : result.end] == "123-45-6789" for result in results)
 
 
+def test_build_presidio_analyzer_disables_public_suffix_network_fetches(monkeypatch, tmp_path):
+    import tldextract
+
+    _configure_tld_cache(monkeypatch, tmp_path)
+    build_presidio_analyzer()
+
+    assert tldextract.extract.suffix_list_urls == ()
+    assert tldextract.extract("user@example.com").fqdn == "example.com"
+
+
 def test_anonymize_prompt_defaults_focus_on_high_confidence_identifiers(monkeypatch, tmp_path):
     _configure_tld_cache(monkeypatch, tmp_path)
 

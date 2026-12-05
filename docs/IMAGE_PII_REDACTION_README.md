@@ -44,23 +44,19 @@ Important inputs and flags:
 
 - `piiEntities`
 - `piiConfig.image`
-- `PII_IMAGE_REDACTION`
 - `PII_SCORE_THRESHOLD`
-- `PII_IMAGE_FAIL_OPEN`
 
 ## Failure mode
 
-The intended default is fail-closed. If image redaction fails, the request should error instead of sending the raw image upstream.
+Image redaction fails closed. If redaction fails, the request errors instead of sending the raw image upstream.
 
 That now includes the metadata scrub step: if `exiftool` is unavailable or metadata removal fails, the request returns `METADATA_SCRUB_FAILED`.
 
-However, there is still an explicit `PII_IMAGE_FAIL_OPEN=1` escape hatch in current code. Treat that as internal-only and risky.
-
 ## Request-level caveat
 
-Callers can still request `skipPiiRedaction.image` in the current shared builder. That is one of the hardening gaps noted by the security review.
-
-Opaque `attachmentIds` are also rejected while PII redaction is active because the current repo does not have an upload interception point that can scrub those bytes before provider dispatch.
+Client requests cannot disable image redaction. Opaque `attachmentIds` are
+rejected while PII redaction is active because the service cannot scrub bytes
+it cannot inspect.
 
 ## Provider notes
 
@@ -71,9 +67,9 @@ Opaque `attachmentIds` are also rejected while PII redaction is active because t
 ## Tests
 
 ```bash
-python -m pytest tests/test_basic_redaction.py
-python -m pytest tests/test_pii_validation.py
-python -m pytest tests/test_pii_preview_approval.py
+python -m pytest tests/test_pii_preview.py
+python -m pytest tests/test_pii_preview_image_timing.py
+python -m pytest tests/test_pii_redaction.py
 ```
 
 ## Related docs
@@ -81,4 +77,4 @@ python -m pytest tests/test_pii_preview_approval.py
 - `docs/TEXT_PII_REDACTION_README.md`
 - `docs/PDF_PII_REDACTION_README.md`
 - `docs/tests/README.md`
-- `docs/root/TEE_SERVER_SECURITY_REVIEW_2026-03-05.md`
+- `SECURITY.md`

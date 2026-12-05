@@ -45,7 +45,7 @@ def create_address_recognizer() -> PatternRecognizer:
     Catches street numbers + street names + common suffixes.
     """
     patterns = [
-        # Full street address: 123 Main Street, 801 West End Avenue
+        # Full street address: 123 Example Street
         Pattern(
             "STREET_FULL",
             r'\d{1,6}\s+(?:[A-Z][a-z]+\s+){1,5}(?:Street|Avenue|Boulevard|Road|Lane|Drive|Way|Court|Place|Circle|Parkway|Terrace)',

@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import pwd
-import shlex
 import shutil
 import socket
+import ssl
+import stat
 import subprocess
 import sys
 import time
@@ -14,14 +17,17 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import boto3
-from botocore.config import Config
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.nitro.secret_bundle import SecretBundleError, load_secret_bundle, materialize_secret_bundle
+from scripts.nitro.secret_envelope import (
+    SecretEnvelopeError,
+    decrypt_secret_bundle as decrypt_secret_envelope,
+    load_envelope,
+    validate_envelope,
+)
 
 
 DEFAULT_APP_COMMAND = [
@@ -64,45 +70,58 @@ class ForwarderSpec:
 
 def main() -> int:
     load_static_runtime_env()
+    require_production_security_invariants()
     ensure_loopback_ready()
     maybe_drop_privileges()
     ciphertext_path = Path(
         os.environ.get(
             "NITRO_SECRET_CIPHERTEXT_PATH",
-            "/app/deployment/nitro/release/enclave-secrets.bin",
+            "/tmp/nitro/runtime/enclave-secrets.bin",  # nosec B108
         )
     )
     plaintext_path = Path(
         os.environ.get(
             "NITRO_SECRET_PLAINTEXT_PATH",
-            "/tmp/nitro/runtime/secret-bundle.json",
+            "/tmp/nitro/runtime/secret-bundle.json",  # nosec B108
         )
     )
-    secret_root = os.environ.get("NITRO_SECRET_ROOT", "/tmp/nitro/runtime")
+    secret_root = os.environ.get("NITRO_SECRET_ROOT", "/tmp/nitro/runtime")  # nosec B108
 
     children = start_forwarders()
     try:
         if plaintext_path.exists():
+            secure_unlink(plaintext_path)
+            raise RuntimeError("A pre-existing plaintext secret bundle is forbidden.")
+        if not ciphertext_path.exists():
+            fetch_parent_ciphertext_with_retries(ciphertext_path)
+        wait_for_local_tcp_listener(
+            host="127.0.0.1",
+            port=int(os.environ.get("KMS_PROXY_PORT", "8000")),
+            timeout_seconds=float(os.environ.get("NITRO_PROXY_READY_TIMEOUT_SEC", "20")),
+        )
+        credentials = load_bootstrap_credentials_with_retries()
+        decrypt_secret_bundle_with_retries(
+            ciphertext_path=ciphertext_path,
+            plaintext_path=plaintext_path,
+            credentials=credentials,
+        )
+        try:
             bundle = load_secret_bundle(plaintext_path)
-        else:
-            wait_for_local_tcp_listener(
-                host="127.0.0.1",
-                port=int(os.environ.get("PARENT_EGRESS_PROXY_PORT", "3128")),
-                timeout_seconds=float(os.environ.get("NITRO_PROXY_READY_TIMEOUT_SEC", "20")),
+            env = materialize_secret_bundle(
+                bundle,
+                default_root=secret_root,
+                require_enclave_tls=True,
+                expected_source_commit=os.environ["PRYV_BUILD_COMMIT"],
+                expected_tls_spki_pin=os.environ["EXPECTED_TLS_SPKI_SHA256"],
+                expected_release_security_epoch=os.environ["PRYV_RELEASE_SECURITY_EPOCH"],
             )
-            credentials = load_bootstrap_credentials_with_retries()
-            decrypt_secret_bundle_with_retries(
-                ciphertext_path=ciphertext_path,
-                plaintext_path=plaintext_path,
-                credentials=credentials,
-            )
-            bundle = load_secret_bundle(plaintext_path)
-
-        env = materialize_secret_bundle(bundle, default_root=secret_root)
+        finally:
+            secure_unlink(plaintext_path)
         os.environ.update(env)
         ensure_runtime_path()
         configure_outbound_proxy_env()
         os.environ.setdefault("APP_PORT", "5000")
+        validate_enclave_tls_identity()
 
         app_command = normalize_app_command(list(sys.argv[1:]) or list(DEFAULT_APP_COMMAND))
         return run_supervised_app(app_command, children)
@@ -110,6 +129,24 @@ def main() -> int:
         stop_forwarders(children)
 
     return 0
+
+
+def require_production_security_invariants() -> None:
+    required_values = {
+        "NITRO_ENCLAVE_MODE": "1",
+        "NITRO_REQUIRE_ATTESTED_KMS": "1",
+        "NITRO_REQUIRE_ENCLAVE_TLS": "1",
+    }
+    for key, expected in required_values.items():
+        if os.environ.get(key) != expected:
+            raise RuntimeError(f"Required enclave security invariant is not enabled: {key}")
+    for key in (
+        "PRYV_BUILD_COMMIT",
+        "EXPECTED_TLS_SPKI_SHA256",
+        "PRYV_RELEASE_SECURITY_EPOCH",
+    ):
+        if not os.environ.get(key, "").strip():
+            raise RuntimeError(f"Required immutable enclave build value is missing: {key}")
 
 
 def load_bootstrap_credentials() -> dict[str, str]:
@@ -209,35 +246,16 @@ def ensure_runtime_path() -> None:
 
 
 def configure_outbound_proxy_env() -> str:
-    """
-    Ensure the enclave has a concrete outbound proxy URL.
-
-    Blank HTTP(S)_PROXY values are treated as unset so misconfigured secret
-    bundles or inherited environments do not disable the Nitro parent egress
-    proxy silently.
-    """
+    """Force all supported HTTP clients through the measured local bridge."""
     default_port = str(os.environ.get("PARENT_EGRESS_PROXY_PORT", "3128")).strip() or "3128"
-    default_proxy = f"http://127.0.0.1:{default_port}"
-
-    https_proxy = str(os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or "").strip()
-    http_proxy = str(os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy") or "").strip()
-    proxy_url = https_proxy or http_proxy or default_proxy
+    proxy_url = f"http://127.0.0.1:{default_port}"
 
     os.environ["HTTP_PROXY"] = proxy_url
     os.environ["HTTPS_PROXY"] = proxy_url
     os.environ["http_proxy"] = proxy_url
     os.environ["https_proxy"] = proxy_url
 
-    current_no_proxy = str(
-        os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
-    ).strip()
-    no_proxy_values: list[str] = []
-    for candidate in (current_no_proxy, "127.0.0.1,localhost"):
-        for item in candidate.split(","):
-            normalized = item.strip()
-            if normalized and normalized not in no_proxy_values:
-                no_proxy_values.append(normalized)
-    no_proxy = ",".join(no_proxy_values)
+    no_proxy = "127.0.0.1,localhost"
     os.environ["NO_PROXY"] = no_proxy
     os.environ["no_proxy"] = no_proxy
 
@@ -293,39 +311,136 @@ def fetch_parent_credentials() -> dict[str, str]:
     return payload
 
 
+def fetch_parent_ciphertext(ciphertext_path: Path) -> None:
+    port = int(os.environ.get("PARENT_SECRET_BUNDLE_VSOCK_PORT", "7001"))
+    host_cid = int(os.environ.get("PARENT_VSOCK_CID", "3"))
+    maximum_size = 8 * 1024 * 1024
+    data = bytearray()
+
+    with socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM) as client:
+        client.settimeout(10)
+        client.connect((host_cid, port))
+        while True:
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            data.extend(chunk)
+            if len(data) > maximum_size:
+                raise RuntimeError("Encrypted secret bundle exceeded the maximum size.")
+
+    if not data:
+        raise RuntimeError("Parent returned an empty encrypted secret bundle.")
+    ciphertext_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(ciphertext_path.parent, 0o700)
+    ciphertext_path.write_bytes(bytes(data))
+    os.chmod(ciphertext_path, 0o600)
+
+
+def fetch_parent_ciphertext_with_retries(ciphertext_path: Path) -> None:
+    attempts = int(os.environ.get("NITRO_CIPHERTEXT_FETCH_ATTEMPTS", "20"))
+    delay_seconds = float(os.environ.get("NITRO_CIPHERTEXT_FETCH_DELAY_SEC", "1"))
+    last_error: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            fetch_parent_ciphertext(ciphertext_path)
+            return
+        except Exception as exc:  # pragma: no cover - exercised on Nitro
+            last_error = exc
+            secure_unlink(ciphertext_path)
+            if attempt < attempts:
+                time.sleep(delay_seconds)
+    raise RuntimeError("Unable to fetch the encrypted bundle from the parent.") from last_error
+
+
 def decrypt_secret_bundle(
     *,
     ciphertext_path: Path,
     plaintext_path: Path,
     credentials: dict[str, str],
 ) -> None:
-    plaintext_path.parent.mkdir(parents=True, exist_ok=True)
-
+    if os.environ.get("NITRO_REQUIRE_ATTESTED_KMS") != "1":
+        raise RuntimeError("Attested KMS decryption is required.")
     if not ciphertext_path.exists():
         raise FileNotFoundError(f"Encrypted secret bundle not found: {ciphertext_path}")
-
-    kmstool_errors = try_kmstool_decrypt(
-        ciphertext_path=ciphertext_path,
-        plaintext_path=plaintext_path,
-        credentials=credentials,
+    kmstool_bin = Path(
+        os.environ.get("KMSTOOL_ENCLAVE_CLI_BIN", "/usr/local/bin/kmstool_enclave_cli")
     )
-    if plaintext_path.exists():
-        return
+    if not kmstool_bin.is_file() or not os.access(kmstool_bin, os.X_OK):
+        raise RuntimeError("The real executable kmstool_enclave_cli is required.")
+    if kmstool_bin.read_bytes()[:4] != b"\x7fELF":
+        raise RuntimeError("kmstool_enclave_cli is not an ELF binary.")
 
-    try_boto3_kms_decrypt(
-        ciphertext_path=ciphertext_path,
-        plaintext_path=plaintext_path,
-        credentials=credentials,
+    for required_key in ("AccessKeyId", "SecretAccessKey", "Token"):
+        if not isinstance(credentials.get(required_key), str) or not credentials[required_key]:
+            raise RuntimeError("Bootstrap credentials are incomplete.")
+
+    envelope = load_envelope(ciphertext_path)
+    _metadata, encrypted_data_key, _nonce, _ciphertext = validate_envelope(
+        envelope,
+        expected_source_commit=os.environ["PRYV_BUILD_COMMIT"],
+        expected_tls_spki_pin=os.environ["EXPECTED_TLS_SPKI_SHA256"],
+        expected_release_security_epoch=os.environ["PRYV_RELEASE_SECURITY_EPOCH"],
     )
-    if plaintext_path.exists():
-        return
-
-    if kmstool_errors:
+    ciphertext_b64 = base64.b64encode(encrypted_data_key).decode("ascii")
+    command = [
+        str(kmstool_bin),
+        "decrypt",
+        "--region",
+        os.environ["AWS_REGION"],
+        "--proxy-port",
+        os.environ.get("KMS_PROXY_PORT", "8000"),
+        "--aws-access-key-id",
+        credentials["AccessKeyId"],
+        "--aws-secret-access-key",
+        credentials["SecretAccessKey"],
+        "--aws-session-token",
+        credentials["Token"],
+        "--ciphertext",
+        ciphertext_b64,
+    ]
+    completed = subprocess.run(command, capture_output=True, check=False)
+    if completed.returncode != 0:
         raise RuntimeError(
-            "Unable to decrypt secret bundle with kmstool_enclave_cli or boto3 fallback: "
-            + " | ".join(kmstool_errors)
+            f"Attested kmstool decryption failed with exit status {completed.returncode}."
         )
-    raise RuntimeError("Unable to decrypt secret bundle with boto3 fallback.")
+    if len(completed.stdout) > 1024:
+        raise RuntimeError("Attested KMS returned an oversized response.")
+    try:
+        kmstool_output = completed.stdout.decode("ascii").strip()
+    except UnicodeDecodeError as exc:
+        raise RuntimeError("Attested KMS returned a malformed response.") from exc
+    if not kmstool_output.startswith("PLAINTEXT: ") or "\n" in kmstool_output:
+        raise RuntimeError("Attested KMS returned an unexpected response format.")
+    try:
+        data_key = base64.b64decode(
+            kmstool_output.removeprefix("PLAINTEXT: "),
+            validate=True,
+        )
+    except ValueError as exc:
+        raise RuntimeError("Attested KMS returned malformed base64.") from exc
+    if len(data_key) != 32:
+        raise RuntimeError("Attested KMS returned an invalid envelope data key.")
+
+    plaintext = decrypt_secret_envelope(
+        envelope,
+        data_key=data_key,
+        expected_source_commit=os.environ["PRYV_BUILD_COMMIT"],
+        expected_tls_spki_pin=os.environ["EXPECTED_TLS_SPKI_SHA256"],
+        expected_release_security_epoch=os.environ["PRYV_RELEASE_SECURITY_EPOCH"],
+    )
+
+    plaintext_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(plaintext_path.parent, 0o700)
+    partial_path = plaintext_path.with_name(f".{plaintext_path.name}.partial")
+    secure_unlink(partial_path)
+    partial_path.write_bytes(plaintext)
+    os.chmod(partial_path, 0o600)
+    try:
+        load_secret_bundle(partial_path)
+        partial_path.replace(plaintext_path)
+    except Exception:
+        secure_unlink(partial_path)
+        raise
 
 
 def decrypt_secret_bundle_with_retries(
@@ -340,6 +455,7 @@ def decrypt_secret_bundle_with_retries(
 
     for attempt in range(1, attempts + 1):
         try:
+            secure_unlink(plaintext_path)
             decrypt_secret_bundle(
                 ciphertext_path=ciphertext_path,
                 plaintext_path=plaintext_path,
@@ -353,90 +469,86 @@ def decrypt_secret_bundle_with_retries(
 
     if last_error is None:
         raise RuntimeError("Secret decryption failed without an explicit exception.")
-    raise RuntimeError(f"Unable to decrypt Nitro secret bundle: {last_error}") from last_error
+    raise RuntimeError("Unable to decrypt the Nitro secret bundle with attested KMS.") from last_error
 
 
-def try_kmstool_decrypt(
-    *,
-    ciphertext_path: Path,
-    plaintext_path: Path,
-    credentials: dict[str, str],
-) -> list[str]:
-    kmstool_bin = os.environ.get("KMSTOOL_ENCLAVE_CLI_BIN", "/usr/local/bin/kmstool_enclave_cli")
-    if not Path(kmstool_bin).exists():
-        return ["kmstool_enclave_cli is not present in the enclave image"]
+def secure_unlink(path: Path) -> None:
+    try:
+        if path.is_file() and not path.is_symlink():
+            size = path.stat().st_size
+            with path.open("r+b", buffering=0) as stream:
+                remaining = size
+                zeros = b"\0" * min(65536, max(1, size))
+                while remaining > 0:
+                    chunk = zeros[: min(len(zeros), remaining)]
+                    stream.write(chunk)
+                    remaining -= len(chunk)
+                os.fsync(stream.fileno())
+        path.unlink(missing_ok=True)
+    except OSError:
+        path.unlink(missing_ok=True)
 
-    command_templates = [
-        os.environ.get(
-            "KMSTOOL_ENCLAVE_CLI_TEMPLATE",
-            (
-                "{kmstool_bin} decrypt --region {aws_region} --proxy-port {kms_proxy_port} "
-                "--aws-access-key-id {access_key_id} "
-                "--aws-secret-access-key {secret_access_key} "
-                "--aws-session-token {session_token} "
-                "--ciphertext {ciphertext_path} --plaintext {plaintext_path}"
-            ),
-        ),
-        (
-            "{kmstool_bin} decrypt --region {aws_region} --proxy-port {kms_proxy_port} "
-            "--aws-access-key-id {access_key_id} "
-            "--aws-secret-access-key {secret_access_key} "
-            "--aws-session-token {session_token} "
-            "--ciphertext-file {ciphertext_path} --plaintext-file {plaintext_path}"
-        ),
-    ]
 
-    substitutions = {
-        "kmstool_bin": kmstool_bin,
-        "aws_region": os.environ["AWS_REGION"],
-        "kms_proxy_port": os.environ.get("KMS_PROXY_PORT", "8000"),
-        "access_key_id": credentials["AccessKeyId"],
-        "secret_access_key": credentials["SecretAccessKey"],
-        "session_token": credentials["Token"],
-        "ciphertext_path": str(ciphertext_path),
-        "plaintext_path": str(plaintext_path),
-    }
+def validate_enclave_tls_identity() -> None:
+    cert_path = Path(os.environ.get("NITRO_TLS_CERT_PATH", ""))
+    key_path = Path(os.environ.get("NITRO_TLS_KEY_PATH", ""))
+    expected_pin = os.environ.get("EXPECTED_TLS_SPKI_SHA256", "")
+    if not expected_pin.startswith("sha256//"):
+        raise RuntimeError("The immutable TLS SPKI pin is invalid.")
 
-    errors: list[str] = []
-    for template in command_templates:
-        command = shlex.split(template.format(**substitutions))
-        completed = subprocess.run(
-            command,
+    for label, path in (("certificate", cert_path), ("private key", key_path)):
+        if not path.is_file() or path.is_symlink():
+            raise RuntimeError(f"Enclave TLS {label} must be a regular non-symlink file.")
+    if stat.S_IMODE(key_path.stat().st_mode) != 0o600:
+        raise RuntimeError("Enclave TLS private key permissions must be 0600.")
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        context.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+    except ssl.SSLError as exc:
+        raise RuntimeError("Enclave TLS certificate and private key are invalid or mismatched.") from exc
+
+    openssl_bin = resolve_executable("openssl")
+    if not openssl_bin:
+        raise RuntimeError("OpenSSL is required to validate the enclave TLS identity.")
+    check = subprocess.run(
+        [openssl_bin, "x509", "-in", str(cert_path), "-noout", "-checkend", "86400"],
+        capture_output=True,
+        check=False,
+    )
+    if check.returncode != 0:
+        raise RuntimeError("Enclave TLS certificate is expired or expires within 24 hours.")
+    domain_name = os.environ.get("DOMAIN_NAME", "").strip()
+    if domain_name:
+        hostname_check = subprocess.run(
+            [openssl_bin, "x509", "-in", str(cert_path), "-noout", "-checkhost", domain_name],
             capture_output=True,
-            text=True,
             check=False,
         )
-        if completed.returncode == 0 and plaintext_path.exists():
-            return []
-        errors.append(
-            f"cmd={' '.join(command)} stderr={completed.stderr.strip()} stdout={completed.stdout.strip()}"
-        )
-    return errors
+        if hostname_check.returncode != 0:
+            raise RuntimeError("Enclave TLS certificate does not cover DOMAIN_NAME.")
 
-
-def try_boto3_kms_decrypt(
-    *,
-    ciphertext_path: Path,
-    plaintext_path: Path,
-    credentials: dict[str, str],
-) -> None:
-    region = os.environ["AWS_REGION"]
-    proxy_url = os.environ.get("HTTPS_PROXY", os.environ.get("HTTP_PROXY", "http://127.0.0.1:3128"))
-    config = Config(
-        region_name=region,
-        proxies={"http": proxy_url, "https": proxy_url},
-        retries={"max_attempts": 3, "mode": "standard"},
+    public_key = subprocess.run(
+        [openssl_bin, "x509", "-in", str(cert_path), "-pubkey", "-noout"],
+        capture_output=True,
+        check=False,
     )
-    client = boto3.client(
-        "kms",
-        region_name=region,
-        aws_access_key_id=credentials["AccessKeyId"],
-        aws_secret_access_key=credentials["SecretAccessKey"],
-        aws_session_token=credentials["Token"],
-        config=config,
+    if public_key.returncode != 0 or not public_key.stdout:
+        raise RuntimeError("Unable to extract the enclave TLS public key.")
+    public_key_der = subprocess.run(
+        [openssl_bin, "pkey", "-pubin", "-outform", "DER"],
+        input=public_key.stdout,
+        capture_output=True,
+        check=False,
     )
-    plaintext = client.decrypt(CiphertextBlob=ciphertext_path.read_bytes())["Plaintext"]
-    plaintext_path.write_bytes(plaintext)
+    if public_key_der.returncode != 0 or not public_key_der.stdout:
+        raise RuntimeError("Unable to encode the enclave TLS public key.")
+    actual_pin = "sha256//" + base64.b64encode(
+        hashlib.sha256(public_key_der.stdout).digest()
+    ).decode("ascii")
+    if actual_pin != expected_pin:
+        raise RuntimeError("Enclave TLS certificate does not match the KMS-signed release pin.")
 
 
 def start_forwarders() -> list[subprocess.Popen[str]]:
@@ -612,13 +724,21 @@ def normalize_app_command(command: list[str]) -> list[str]:
         if arg == "--capture-output":
             idx += 1
             continue
-        if arg in {"--access-logfile", "--error-logfile", "--log-level"} and idx + 1 < len(normalized):
+        if arg in {
+            "--access-logfile",
+            "--error-logfile",
+            "--log-level",
+            "--certfile",
+            "--keyfile",
+        } and idx + 1 < len(normalized):
             idx += 2
             continue
         if (
             arg.startswith("--access-logfile=")
             or arg.startswith("--error-logfile=")
             or arg.startswith("--log-level=")
+            or arg.startswith("--certfile=")
+            or arg.startswith("--keyfile=")
         ):
             idx += 1
             continue
@@ -647,8 +767,16 @@ def normalize_app_command(command: list[str]) -> list[str]:
         )
     normalized[0] = resolved_executable
     if os.path.basename(resolved_executable) == "gunicorn":
+        cert_path = os.environ.get("NITRO_TLS_CERT_PATH", "").strip()
+        key_path = os.environ.get("NITRO_TLS_KEY_PATH", "").strip()
+        if os.environ.get("NITRO_REQUIRE_ENCLAVE_TLS") != "1" or not cert_path or not key_path:
+            raise RuntimeError("Gunicorn may only start with required enclave TLS material.")
         normalized.extend(
             [
+                "--certfile",
+                cert_path,
+                "--keyfile",
+                key_path,
                 "--log-level",
                 "critical",
                 "--access-logfile",
@@ -689,5 +817,5 @@ def resolve_executable(executable: str) -> str | None:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (FileNotFoundError, RuntimeError, SecretBundleError) as exc:
+    except (FileNotFoundError, RuntimeError, SecretBundleError, SecretEnvelopeError) as exc:
         raise SystemExit(1) from exc

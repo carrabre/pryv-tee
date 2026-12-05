@@ -246,20 +246,16 @@ This is useful for prompts that embed structured payloads.
 ## Request controls
 
 - `piiEntities`
-- `skipPiiRedaction`
-- `noPiiRedaction`
 - `piiConfig`
 
-`skipPiiRedaction` and `noPiiRedaction` still exist in current shared chat and preview code, but they should not be treated as safe for arbitrary callers. `/v1/pii/redact` rejects both bypass flags and always runs redaction.
+Redaction-bypass fields are unsupported. Requests that attempt to enable a
+bypass are rejected.
 
 ## Known caveats
 
-The current security review calls out two important gaps:
-
-- text redaction can fail open on some shared chat/preview exception paths
-- bypass flags are still accepted from callers on shared chat/preview routes
-
-The public redact-only route is stricter for those two cases: text redaction errors fail closed and bypass flags are rejected. Redaction is still best described as a default privacy control, not a perfect hard guarantee.
+Text redaction errors fail closed. Redaction is still not a perfect hard
+guarantee: recognizers can miss novel or ambiguous sensitive data, and operators
+must assess provider and persistence behavior for their deployment.
 
 ## Persistence note
 
@@ -269,7 +265,8 @@ Redacted provider input and persisted chat history are not the same thing.
 - legacy chat persistence can still store chats and `pii_parameters` in Pinata-backed JSON
 - encrypted chat v2 stores opaque encrypted envelopes and is documented in `docs/ENCRYPTED_CHAT_V2.md`
 
-See `docs/root/TEE_SERVER_SECURITY_REVIEW_2026-03-05.md` for the historical plaintext-persistence finding and `docs/ENCRYPTED_CHAT_V2.md` for the current v2 mitigation.
+See `docs/ENCRYPTED_CHAT_V2.md` for the encrypted-storage design and remaining
+plaintext-processing boundaries.
 
 ## Good uses
 
@@ -280,8 +277,8 @@ See `docs/root/TEE_SERVER_SECURITY_REVIEW_2026-03-05.md` for the historical plai
 ## Quick checks
 
 ```bash
-python -m pytest tests/test_pii_preview_approval.py
-python -m pytest tests/test_pii_validation.py
+python -m pytest tests/test_pii_preview.py
+python -m pytest tests/test_pii_redaction.py
 ```
 
 ## Related docs
@@ -289,4 +286,4 @@ python -m pytest tests/test_pii_validation.py
 - `docs/IMAGE_PII_REDACTION_README.md`
 - `docs/PDF_PII_REDACTION_README.md`
 - `docs/OPENAI_INFERENCE_PII_README.md`
-- `docs/root/TEE_SERVER_SECURITY_REVIEW_2026-03-05.md`
+- `SECURITY.md`

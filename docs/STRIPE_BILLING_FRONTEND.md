@@ -1,10 +1,12 @@
 # Stripe Billing Frontend Integration
 
-This document describes the current billing path used by the `pryv-chat-ui-latest` web app, plus the raw Stripe-related endpoints exposed by this server.
+This document describes a reference web-client billing path and the
+Stripe-related endpoints exposed by this server.
 
 ## Current frontend flow
 
-For the current Next.js web app, the browser should not call `https://api.pryv.ai/stripe/*` directly.
+In the reference Next.js pattern, the browser should not call
+`https://api.example.com/stripe/*` directly.
 
 The browser-facing routes are:
 
@@ -56,7 +58,7 @@ Only after that does it fall back to:
 - `NEXT_PUBLIC_TEE_ENCLAVE_URL`
 - `NEXT_PUBLIC_TEE_ENDPOINT`
 
-This means local billing can work even when the broader frontend is otherwise configured against `api.pryv.ai`.
+This means local billing can work even when the broader frontend is otherwise configured against `api.example.com`.
 
 ## Required server configuration
 

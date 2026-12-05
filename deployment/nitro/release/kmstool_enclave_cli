@@ -1,3 +1,0 @@
-#!/usr/bin/env bash
-echo "kmstool_enclave_cli was not supplied during build. Set KMSTOOL_ENCLAVE_CLI_PATH before running deploy.sh." >&2
-exit 1

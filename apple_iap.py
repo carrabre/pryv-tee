@@ -122,18 +122,9 @@ APPLE_NOTIFICATIONS_PRODUCTION_ENABLED = _env_bool(
     "APPLE_NOTIFICATIONS_PRODUCTION_ENABLED", default=True
 )
 
-APPLE_ALLOW_SANDBOX_UNSAFE = _env_bool(
-    "APPLE_IAP_ALLOW_UNSAFE_SANDBOX",
-    "APPLE_ALLOW_SANDBOX_UNSAFE",
-    default=False,
-)
 APPLE_IAP_ENABLE_ONLINE_CHECKS = _env_bool(
     "APPLE_IAP_ENABLE_ONLINE_CHECKS",
     default=True,
-)
-APPLE_IAP_ALLOW_RETRYABLE_SANDBOX_FALLBACK = _env_bool(
-    "APPLE_IAP_ALLOW_RETRYABLE_SANDBOX_FALLBACK",
-    default=False,
 )
 
 # Deprecated compatibility only. The notification route no longer relies on a
@@ -293,25 +284,6 @@ def _coerce_environment(environment: Any):
 
 def _environment_supports_official_verification(environment: str) -> bool:
     return environment in {"Production", "Sandbox"}
-
-
-def _unsafe_local_verification_allowed(environment: str, allow_unsafe_fallback: bool) -> bool:
-    if environment not in {"Xcode", "LocalTesting"}:
-        return False
-    if not DEBUG:
-        return False
-    return bool(allow_unsafe_fallback or APPLE_ALLOW_SANDBOX_UNSAFE)
-
-
-def _retryable_sandbox_fallback_allowed(
-    environment: str,
-    verification_error: AppleVerificationError,
-) -> bool:
-    return (
-        environment == "Sandbox"
-        and verification_error.retryable
-        and APPLE_IAP_ALLOW_RETRYABLE_SANDBOX_FALLBACK
-    )
 
 
 def get_allowed_product_ids() -> list[str]:
@@ -630,7 +602,7 @@ def _make_verification_diagnostics(environment: str) -> AppleVerificationDiagnos
     return AppleVerificationDiagnostics(
         environment=environment,
         verifier_mode=(
-            "official" if _environment_supports_official_verification(environment) else "unsafe_local"
+            "official" if _environment_supports_official_verification(environment) else "unsupported"
         ),
         online_checks_enabled=_online_checks_enabled_for_environment(environment),
         used_fallback=False,
@@ -776,34 +748,6 @@ def _classify_verification_exception(
             diagnostics=diagnostics,
         )
     return None
-
-
-def _unsafe_transaction_from_payload(payload: dict[str, Any]):
-    return type("UnsafeAppleTransaction", (), payload)()
-
-
-def verify_jws_and_decode(
-    signed_transaction: str,
-    allow_unsafe_fallback: bool = False,
-    environment: str = "Production",
-) -> dict:
-    if not signed_transaction:
-        raise ValueError("Empty signed transaction")
-    environment_name = _normalize_environment_name(environment)
-    if _environment_supports_official_verification(environment_name):
-        try:
-            decoded = _decode_official_signed_transaction(
-                signed_transaction,
-                environment=environment_name,
-            )
-            return _attr_to_dict(decoded) or {}
-        except Exception:
-            if _unsafe_local_verification_allowed(environment_name, allow_unsafe_fallback):
-                return decode_jws_payload_unsafe(signed_transaction)
-            raise
-    if _unsafe_local_verification_allowed(environment_name, allow_unsafe_fallback):
-        return decode_jws_payload_unsafe(signed_transaction)
-    raise ValueError(f"Unsupported Apple transaction environment: {environment_name}")
 
 
 def _status_from_components(
@@ -1061,23 +1005,6 @@ def normalize_from_signed_transaction_with_diagnostics(
                 environment=environment_name,
                 diagnostics=diagnostics,
             )
-            if classified is not None and _retryable_sandbox_fallback_allowed(environment_name, classified):
-                payload = decode_jws_payload_unsafe(signed_transaction)
-                diagnostics.verifier_mode = "sandbox_retryable_fallback"
-                diagnostics.used_fallback = True
-                detected_environment = _extract_environment_hint_from_signed_transaction(
-                    signed_transaction
-                )
-                diagnostics.detected_environment = detected_environment or environment_name
-                _record_bundle_id_validation(diagnostics, payload.get("bundleId"))
-                return (
-                    build_entitlement_from_decoded(
-                        transaction=_unsafe_transaction_from_payload(payload),
-                        fallback_product_id=product_id,
-                        raw_signed_transaction=signed_transaction,
-                    ),
-                    diagnostics,
-                )
             if classified is not None:
                 retry_environment = _get_environment_retry_target(
                     signed_transaction,
@@ -1132,25 +1059,7 @@ def normalize_from_signed_transaction_with_diagnostics(
                             raise retry_classified from retry_exc
                         raise
                 raise classified from exc
-            if not _unsafe_local_verification_allowed(environment_name, allow_unsafe_fallback=True):
-                raise
-    if _unsafe_local_verification_allowed(environment_name, allow_unsafe_fallback=True):
-        payload = verify_jws_and_decode(
-            signed_transaction,
-            allow_unsafe_fallback=True,
-            environment=environment_name,
-        )
-        diagnostics.verifier_mode = "unsafe_local"
-        diagnostics.used_fallback = True
-        _record_bundle_id_validation(diagnostics, payload.get("bundleId"))
-        return (
-            build_entitlement_from_decoded(
-                transaction=_unsafe_transaction_from_payload(payload),
-                fallback_product_id=product_id,
-                raw_signed_transaction=signed_transaction,
-            ),
-            diagnostics,
-        )
+            raise
     raise AppleVerificationError(
         APPLE_LOCAL_TESTING_UNSUPPORTED_MESSAGE,
         code="APPLE_LOCAL_TESTING_UNSUPPORTED",

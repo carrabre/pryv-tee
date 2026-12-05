@@ -42,8 +42,6 @@ Internal-only routes exist under `/internal/mpp/*`. They are not public and are 
   - `pdfs`
   - `piiEntities` or `pii_entities`
   - `piiConfig` or `pii_config`
-  - `skipPiiRedaction` or `skip_pii_redaction`
-  - `noPiiRedaction` or `no_pii_redaction`
   - OpenAI-style `messages[].content[]` parts with `text` and `image_url`
 - Use the preview route to inspect the cleaned prompt and `piiParameters` before a real model call
 - Buy prepaid Pryv credits with MPP and immediately receive a normal Pryv API key
@@ -110,7 +108,7 @@ Notable details from the current payload:
 - image input comes from OpenAI-style `messages[].content[]`
 - PDFs are accepted through top-level `pdfs[]`
 - URL grounding is accepted through top-level `urls[]`
-- aliases are advertised for `skipPiiRedaction`, `noPiiRedaction`, `piiEntities`, and `piiConfig`
+- aliases are advertised for `piiEntities` and `piiConfig`
 
 ## Pricing
 
@@ -281,10 +279,6 @@ The MPP chat route intentionally accepts the same extended payload surface as Pr
 - `tools`
 - `urls`
 - `pdfs`
-- `skipPiiRedaction`
-- `skip_pii_redaction`
-- `noPiiRedaction`
-- `no_pii_redaction`
 - `piiEntities`
 - `pii_entities`
 - `piiConfig`
@@ -420,7 +414,6 @@ MPP_SMOKE_URL="https://<domain>/mpp/v1/chat/completions" \
 MPP_TEMPO_RPC_URL="<rpc-url>" \
 MPP_SMOKE_PRIVATE_KEY="<payer-private-key>" \
 MPP_SMOKE_PII_ENTITIES="EMAIL_ADDRESS,US_SSN" \
-MPP_SMOKE_SKIP_PII_REDACTION='{"image":true}' \
 MPP_SMOKE_PII_CONFIG='{"pdf":{"maxPages":2}}' \
 node scripts/session-smoke.mjs
 ```
@@ -432,7 +425,7 @@ What the smoke script does:
 - prints message chunks
 - records receipts
 - closes the channel cleanly
-- accepts `MPP_SMOKE_PII_ENTITIES`, `MPP_SMOKE_SKIP_PII_REDACTION`, and `MPP_SMOKE_PII_CONFIG` so you can test granular MPP redaction without editing the script
+- accepts `MPP_SMOKE_PII_ENTITIES` and `MPP_SMOKE_PII_CONFIG` so you can test MPP redaction without editing the script
 
 ### 5. Integrate chat in your own Node client
 
@@ -460,7 +453,6 @@ const stream = await session.sse('https://<domain>/mpp/v1/chat/completions', {
     messages: [{ role: 'user', content: 'Reply with OK.' }],
     stream: true,
     piiEntities: ['EMAIL_ADDRESS', 'US_SSN'],
-    skipPiiRedaction: { image: true },
     piiConfig: { pdf: { maxPages: 2 } },
   }),
 })
@@ -475,8 +467,9 @@ await session.close()
 MPP chat accepts the same redaction controls as the regular Pryv chat surface:
 
 - `piiEntities` / `pii_entities` selects exactly which entity types are redacted
-- `skipPiiRedaction` / `skip_pii_redaction` supports full or per-modality bypass
 - `piiConfig` / `pii_config` tunes PDF/image/preview behavior
+
+Client requests cannot disable redaction.
 
 If you omit `piiEntities`, the server falls back to its default entity list.
 

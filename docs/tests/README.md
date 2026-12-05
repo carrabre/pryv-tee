@@ -1,113 +1,32 @@
-# Test Suite Overview
+# Test suite
 
-This directory is no longer just the PII test area. It now covers auth, streaming, model catalog, public API billing math, mobile billing security, webhook security, chat pinning, and media redaction.
+The repository contains more than 200 automated tests. They are designed to run without live provider, billing, or storage credentials.
 
-## High-signal tests
+## Coverage areas
 
-### Auth and access control
+- Authentication and account state: `test_account_status_routes.py`, `test_secure_openai_client.py`, and `test_runtime_logging.py`
+- Apple and Stripe billing: `test_apple_iap_verify.py`, `test_stripe_price_details.py`, and `test_pinata_subscription_persistence.py`
+- Chat and job persistence: `test_chat_branching_and_prompt_stream.py`, `test_chat_pinata_groups.py`, and `test_prompt_job_recovery_contract.py`
+- Encrypted chat: `test_encrypted_chat_crypto.py`, `test_encrypted_chat_fixture_contract.py`, and `test_encrypted_chat_v2.py`
+- PII behavior: `test_pii_model_redaction.py`, `test_pii_preview.py`, `test_pii_preview_image_timing.py`, `test_pii_redact_api.py`, and `test_pii_redaction.py`
+- MCP and payment internals: `test_mcp_internal_routes.py`, `test_mpp_internal_routes.py`, and `test_pryv_mcp_server.py`
+- Nitro deployment helpers: `test_deploy_env_propagation.py`, `test_nitro_proxy_config.py`, `test_nitro_secret_bundle.py`, and `test_vsock_forwarder.py`
+- Public API and rate behavior: `test_public_api_pinata_groups.py`, `test_reasoning_modes.py`, and `test_pii_draft_store.py`
 
-- `test_auth_guards.py`: asserts that protected app routes reject missing auth.
-- `test_wallet_auth_replay.py`: wallet-auth replay protection coverage.
-- `test_apple_iap_verify_auth.py`: Apple verification auth behavior.
-- `test_apple_iap_notifications_security.py`: Apple notification security checks.
-- `test_webhook_security.py`: Stripe webhook handling and validation expectations.
-- `test_redirect_validation.py`: redirect allowlist behavior for billing and mobile flows.
-
-### Prompting, jobs, and streaming
-
-- `test_prompt_stream_resilience.py`: async prompt acceptance, cancel idempotency, partial persistence, and job metadata behavior.
-- `test_streaming_smoothness.py`: eager first chunk behavior and provider fallback behavior when deltas are missing.
-- `test_api_integration.py`: broader API-level integration coverage.
-
-### PII flows
-
-- `test_pii_preview_approval.py`: preview, draft digest, approval token, and prompt handoff.
-- `test_basic_redaction.py`: baseline image redaction.
-- `test_pii_receipt_redaction.py`: receipt fixture coverage for image and PDF redaction.
-- `test_pii_validation.py`: OCR-based leak detection for redacted outputs.
-- `test_visual_comparison.py`: before/after visual artifact generation.
-
-### Catalog, billing, and product behavior
-
-- `test_models_catalog.py`: verifies the current model catalog, including removal of `gpt-5.2`.
-- `test_public_api_billing_math.py`: prepaid credit math and public API billing paths.
-- `test_chat_pinning.py`: pin and unpin behavior in chat-history persistence.
-- `test_performance.py`: performance-oriented redaction checks.
-
-## Current model expectations
-
-The tests reflect the current catalog in `models.py`:
-
-- `gpt-5.5`
-- `gpt-5.4`
-- `grok-4-1-fast-reasoning`
-- `claude-sonnet-4-6`
-- `claude-opus-4-7`
-- `gemini-3.1-pro-preview`
-
-Deprecated compatibility note: tests still cover `gpt-5.4-pro` as an accepted alias
-that normalizes to `gpt-5.4` with `reasoning.effort = "high"`.
-
-## Recommended commands
-
-Run targeted tests while changing a subsystem:
+## Running tests
 
 ```bash
-python -m pytest tests/test_auth_guards.py
-python -m pytest tests/test_pii_preview_approval.py
-python -m pytest tests/test_prompt_stream_resilience.py
-python -m pytest tests/test_streaming_smoothness.py
-python -m pytest tests/test_models_catalog.py
+python -m pytest -q
 ```
 
-For the media-redaction path:
+Run a focused file while developing:
 
 ```bash
-python -m pytest tests/test_basic_redaction.py
-python -m pytest tests/test_pii_receipt_redaction.py
-python -m pytest tests/test_pii_validation.py
+python -m pytest tests/test_pii_preview.py -q
+python -m pytest tests/test_apple_iap_verify.py -q
+python -m pytest tests/test_pryv_mcp_server.py -q
 ```
 
-For server-backed integration:
+Install the packages in `requirements.txt` and `requirements-dev.txt` first. Tesseract and a spaCy English model are needed to exercise the complete media-redaction runtime, though most unit tests isolate those dependencies.
 
-```bash
-python -m pytest tests/test_api_integration.py
-```
-
-## Environment notes
-
-Many unit-style tests set their own lightweight env defaults, but media tests still depend on local tooling:
-
-- `en_core_web_lg`
-- Tesseract OCR
-- Pillow
-- PyMuPDF
-- Presidio packages
-
-Optional for better face handling:
-
-```bash
-pip install opencv-python face_recognition
-```
-
-## Fixtures
-
-Receipt and image fixtures are documented in `docs/test_data/README.md`. The main redaction fixture pair is:
-
-- `test_data/testPII.png`
-- `test_data/testPII.pdf`
-
-## What these tests are trying to protect
-
-- auth should be required for user-bound routes
-- stream first-token latency should stay low
-- cancellation should be safe and idempotent
-- draft-based PII preview/approval should stay compatible
-- model docs should stay aligned with the live catalog
-- redacted media should not leak obvious OCR-visible PII
-
-## Important caveat
-
-Some tests describe the intended hardening target rather than the fully matched current runtime. In particular, the security review and auth tests call out gaps around `GET /prompt/metadata` and `GET /api/mobile/subscription-status`.
-
-When a test and docs disagree with runtime behavior, treat the test as the desired contract and the security review as the current-state warning.
+Tests must use fakes, monkeypatching, temporary files, and synthetic identifiers. They must not call production endpoints or require secrets from a contributor's `.env`.

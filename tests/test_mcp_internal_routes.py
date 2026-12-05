@@ -257,8 +257,6 @@ def test_internal_mcp_agent_command_cannot_bypass_redaction_by_default(client, m
 
     monkeypatch.setattr(app_module, "anonymize_prompt", fake_anonymize_prompt)
     monkeypatch.setattr(app_module, "stream_ai_response", fake_stream_ai_response)
-    monkeypatch.delenv("ALLOW_AGENT_NO_PII_REDACTION", raising=False)
-
     model_id = next(iter(app_module.models.keys()))
     payload = {
         "model": model_id,
@@ -277,12 +275,10 @@ def test_internal_mcp_agent_command_cannot_bypass_redaction_by_default(client, m
 
     response = client.post("/internal/mcp/agent-command", data=body, headers=headers)
 
-    assert response.status_code == 200
-    data = response.get_json()
-    assert data["piiParameters"] == {"<EMAIL_ADDRESS_1>": "secret@example.com"}
-    assert "<EMAIL_ADDRESS_1>" in captured["content_for_model"]
-    assert "secret@example.com" not in captured["content_for_model"]
-    assert len(calls) == 1
+    assert response.status_code == 400
+    assert response.get_json()["error"]["code"] == "pii_redaction_bypass_unsupported"
+    assert captured == {}
+    assert calls == []
 
 
 def test_internal_mcp_agent_command_requires_configured_proxy_when_policy_requires_it(client, monkeypatch):

@@ -12,7 +12,8 @@ Use it for:
 - opening billing management
 - deleting an account
 
-For route-by-route schemas, see `docs/PRYV_TEE_API.md`. For multimodal `/prompt` details such as PDFs, images, video, and PII controls, see `docs/api/FRONTEND_API_GUIDE.md`.
+For route families, see `docs/PRYV_TEE_API.md`. Focused multimodal and
+redaction behavior is documented in the PII guides under `docs/`.
 
 ## Base URL
 
@@ -23,7 +24,7 @@ const API_BASE_URL =
   process.env.EXPO_PUBLIC_TEE_ENCLAVE_URL ??
   process.env.EXPO_PUBLIC_TEE_BASE_URL ??
   process.env.NEXT_PUBLIC_TEE_ENCLAVE_URL ??
-  "https://api.pryv.ai";
+  "https://api.example.com";
 ```
 
 Strip trailing slashes once and reuse the result everywhere.
@@ -93,9 +94,7 @@ Use these action names when building the signed message:
 | `/apple-iap/verify` | `POST` | `apple_iap_verify` |
 | `/account` | `DELETE` | `account_delete` |
 
-`GET /user-hash` still has a legacy `user_read` fallback in server code for older clients. Do not rely on that in new frontend code.
-
-Likewise, use `subscription_status` for `GET /subscription-status`. `subscription_status_read` is stale and should not be used by current clients.
+Use `subscription_status` for `GET /subscription-status`.
 
 ## Reference TypeScript helpers
 
@@ -477,7 +476,7 @@ Body:
 ```json
 {
   "userId": "<hashedUserId>",
-  "returnUrl": "https://app.pryv.ai/settings/billing",
+  "returnUrl": "https://app.example.com/settings/billing",
   "walletAddress": "0x...",
   "authMessage": "Pryv TEE | action=stripe_create_portal_session | nonce=... | ts=...",
   "signature": "0x..."
@@ -589,7 +588,6 @@ Do not infer subscription state from local purchase state. Refresh `GET /subscri
 
 - `docs/PRYV_TEE_API.md`
 - `docs/guides/TEMPO_WALLET_SETUP.md`
-- `docs/api/FRONTEND_API_GUIDE.md`
 - `docs/guides/EXPO_MOBILE_AUTH_GUIDE.md`
 - `docs/guides/EXPO_REACT_NATIVE_SUBSCRIPTIONS.md`
 - `docs/guides/ACCOUNT_DELETION_GUIDE.md`

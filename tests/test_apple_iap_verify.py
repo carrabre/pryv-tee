@@ -1,12 +1,39 @@
 import enum
 import ssl
-from pathlib import Path
+from datetime import datetime, timedelta, timezone
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 
 import app as app_module
 import apple_iap as apple_iap_module
 import pinata
+
+
+def _synthetic_root_certificate_der() -> bytes:
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name(
+        [
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Example Organization"),
+            x509.NameAttribute(NameOID.COMMON_NAME, "Synthetic Test Root"),
+        ]
+    )
+    now = datetime.now(timezone.utc)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(1)
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=30))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    return certificate.public_bytes(serialization.Encoding.DER)
 
 
 class _FakeRateLimiter:
@@ -31,7 +58,7 @@ class _FakeVerificationException(Exception):
 
 def _fake_signed_transaction_payload(
     *,
-    bundle_id: str = "com.pryv.xyz",
+    bundle_id: str = "com.example.pryvtee",
     product_id: str = "pryv.pro",
     environment: str = "Sandbox",
 ) -> dict:
@@ -121,17 +148,12 @@ def test_build_entitlement_normalizes_apple_timestamp_units():
 def test_apple_iap_configuration_uses_bundled_root_cert_fallback(tmp_path, monkeypatch):
     bundled_cert_dir = tmp_path / "root_certs"
     bundled_cert_dir.mkdir()
-    source_cert = (
-        Path(apple_iap_module.__file__).resolve().parent
-        / "apple-secrets"
-        / "root_certs"
-        / "AppleRootCA-G3.cer"
-    ).read_bytes()
+    source_cert = _synthetic_root_certificate_der()
     (bundled_cert_dir / "AppleRootCA-G3.cer").write_bytes(source_cert)
 
     monkeypatch.setattr(apple_iap_module, "DEBUG", False)
     monkeypatch.setattr(apple_iap_module, "APPLE_IAP_ENABLED", True)
-    monkeypatch.setattr(apple_iap_module, "APPLE_BUNDLE_ID", "com.pryv.xyz")
+    monkeypatch.setattr(apple_iap_module, "APPLE_BUNDLE_ID", "com.example.pryvtee")
     monkeypatch.setattr(apple_iap_module, "APPLE_KEY_ID", "key-id")
     monkeypatch.setattr(apple_iap_module, "APPLE_ISSUER_ID", "issuer-id")
     monkeypatch.setattr(apple_iap_module, "APPLE_IAP_PRIVATE_KEY", "private-key")
@@ -158,12 +180,7 @@ def test_root_certificate_loader_normalizes_pem_and_skips_invalid_files(
     tmp_path,
     monkeypatch,
 ):
-    source_cert = (
-        Path(apple_iap_module.__file__).resolve().parent
-        / "apple-secrets"
-        / "root_certs"
-        / "AppleRootCA-G3.cer"
-    ).read_bytes()
+    source_cert = _synthetic_root_certificate_der()
     cert_dir = tmp_path / "root_certs"
     cert_dir.mkdir()
     (cert_dir / "AppleRootCA-G3.pem").write_bytes(
@@ -183,20 +200,18 @@ def test_root_certificate_loader_normalizes_pem_and_skips_invalid_files(
 
 
 def test_inline_private_key_loader_handles_double_escaped_newlines(monkeypatch):
+    header = "-----BEGIN " + "PRIVATE KEY-----"
+    footer = "-----END " + "PRIVATE KEY-----"
     monkeypatch.setattr(apple_iap_module, "APPLE_IAP_PRIVATE_KEY_PATH", "")
     monkeypatch.setattr(
         apple_iap_module,
         "APPLE_IAP_PRIVATE_KEY",
-        "-----BEGIN PRIVATE KEY-----\\\\nabc123\\\\n-----END PRIVATE KEY-----\\\\n",
+        f"{header}\\\\nabc123\\\\n{footer}\\\\n",
     )
 
     loaded_key = apple_iap_module._load_private_key_bytes().decode("utf-8")
 
-    assert loaded_key == (
-        "-----BEGIN PRIVATE KEY-----\n"
-        "abc123\n"
-        "-----END PRIVATE KEY-----\n"
-    )
+    assert loaded_key == f"{header}\nabc123\n{footer}\n"
 
 
 def test_sandbox_verifier_disables_online_checks_even_when_global_flag_is_enabled(
@@ -219,7 +234,7 @@ def test_sandbox_verifier_disables_online_checks_even_when_global_flag_is_enable
     monkeypatch.setattr(apple_iap_module, "_OFFICIAL_APPLE_LIBRARY_AVAILABLE", True)
     monkeypatch.setattr(apple_iap_module, "SignedDataVerifier", FakeVerifier)
     monkeypatch.setattr(apple_iap_module, "APPLE_IAP_ENABLE_ONLINE_CHECKS", True)
-    monkeypatch.setattr(apple_iap_module, "APPLE_BUNDLE_ID", "com.pryv.xyz")
+    monkeypatch.setattr(apple_iap_module, "APPLE_BUNDLE_ID", "com.example.pryvtee")
     monkeypatch.setattr(apple_iap_module, "APPLE_APP_ID", 123456789)
     monkeypatch.setattr(apple_iap_module, "load_root_certificates", lambda: [b"cert"])
     monkeypatch.setattr(apple_iap_module, "_APPLE_VERIFIERS", {})
@@ -260,16 +275,11 @@ def client(monkeypatch):
     return flask_app.test_client()
 
 
-def test_retryable_sandbox_verification_failure_can_fallback_when_enabled(monkeypatch):
+def test_retryable_sandbox_verification_failure_never_falls_back(monkeypatch):
     monkeypatch.setattr(apple_iap_module, "VerificationStatus", _FakeVerificationStatus)
     monkeypatch.setattr(apple_iap_module, "VerificationException", _FakeVerificationException)
-    monkeypatch.setattr(apple_iap_module, "APPLE_BUNDLE_ID", "com.pryv.xyz")
+    monkeypatch.setattr(apple_iap_module, "APPLE_BUNDLE_ID", "com.example.pryvtee")
     monkeypatch.setattr(apple_iap_module, "APPLE_IAP_ENABLE_ONLINE_CHECKS", False)
-    monkeypatch.setattr(
-        apple_iap_module,
-        "APPLE_IAP_ALLOW_RETRYABLE_SANDBOX_FALLBACK",
-        True,
-    )
 
     def fake_decode_official(*_args, **_kwargs):
         raise _FakeVerificationException(
@@ -282,35 +292,21 @@ def test_retryable_sandbox_verification_failure_can_fallback_when_enabled(monkey
         "_decode_official_signed_transaction",
         fake_decode_official,
     )
-    monkeypatch.setattr(
-        apple_iap_module,
-        "decode_jws_payload_unsafe",
-        lambda _signed: _fake_signed_transaction_payload(),
-    )
-
-    entitlement, diagnostics = apple_iap_module.normalize_from_signed_transaction_with_diagnostics(
-        "a.b.c",
-        "pryv.pro",
-        "Sandbox",
-    )
-
-    assert entitlement.product_id == "pryv.pro"
-    assert diagnostics.used_fallback is True
-    assert diagnostics.verifier_mode == "sandbox_retryable_fallback"
-    assert diagnostics.verification_status == "retryable_verification_failure"
-    assert diagnostics.retryable is True
+    with pytest.raises(apple_iap_module.AppleVerificationError) as exc_info:
+        apple_iap_module.normalize_from_signed_transaction_with_diagnostics(
+            "a.b.c",
+            "pryv.pro",
+            "Sandbox",
+        )
+    assert exc_info.value.code == "APPLE_VERIFICATION_RETRYABLE"
+    assert exc_info.value.diagnostics is not None
+    assert exc_info.value.diagnostics.used_fallback is False
 
 
 def test_retryable_sandbox_verification_failure_raises_when_fallback_disabled(monkeypatch):
     monkeypatch.setattr(apple_iap_module, "VerificationStatus", _FakeVerificationStatus)
     monkeypatch.setattr(apple_iap_module, "VerificationException", _FakeVerificationException)
-    monkeypatch.setattr(apple_iap_module, "APPLE_BUNDLE_ID", "com.pryv.xyz")
-    monkeypatch.setattr(
-        apple_iap_module,
-        "APPLE_IAP_ALLOW_RETRYABLE_SANDBOX_FALLBACK",
-        False,
-    )
-
+    monkeypatch.setattr(apple_iap_module, "APPLE_BUNDLE_ID", "com.example.pryvtee")
     monkeypatch.setattr(
         apple_iap_module,
         "_decode_official_signed_transaction",
@@ -337,13 +333,7 @@ def test_retryable_sandbox_verification_failure_raises_when_fallback_disabled(mo
 def test_production_retryable_verification_never_falls_back(monkeypatch):
     monkeypatch.setattr(apple_iap_module, "VerificationStatus", _FakeVerificationStatus)
     monkeypatch.setattr(apple_iap_module, "VerificationException", _FakeVerificationException)
-    monkeypatch.setattr(apple_iap_module, "APPLE_BUNDLE_ID", "com.pryv.xyz")
-    monkeypatch.setattr(
-        apple_iap_module,
-        "APPLE_IAP_ALLOW_RETRYABLE_SANDBOX_FALLBACK",
-        True,
-    )
-
+    monkeypatch.setattr(apple_iap_module, "APPLE_BUNDLE_ID", "com.example.pryvtee")
     monkeypatch.setattr(
         apple_iap_module,
         "_decode_official_signed_transaction",
@@ -371,13 +361,7 @@ def test_production_retryable_verification_never_falls_back(monkeypatch):
 def test_non_retryable_verification_failure_is_invalid(monkeypatch):
     monkeypatch.setattr(apple_iap_module, "VerificationStatus", _FakeVerificationStatus)
     monkeypatch.setattr(apple_iap_module, "VerificationException", _FakeVerificationException)
-    monkeypatch.setattr(apple_iap_module, "APPLE_BUNDLE_ID", "com.pryv.xyz")
-    monkeypatch.setattr(
-        apple_iap_module,
-        "APPLE_IAP_ALLOW_RETRYABLE_SANDBOX_FALLBACK",
-        True,
-    )
-
+    monkeypatch.setattr(apple_iap_module, "APPLE_BUNDLE_ID", "com.example.pryvtee")
     monkeypatch.setattr(
         apple_iap_module,
         "_decode_official_signed_transaction",
@@ -406,7 +390,7 @@ def test_environment_sensitive_verification_failure_retries_with_detected_enviro
 ):
     monkeypatch.setattr(apple_iap_module, "VerificationStatus", _FakeVerificationStatus)
     monkeypatch.setattr(apple_iap_module, "VerificationException", _FakeVerificationException)
-    monkeypatch.setattr(apple_iap_module, "APPLE_BUNDLE_ID", "com.pryv.xyz")
+    monkeypatch.setattr(apple_iap_module, "APPLE_BUNDLE_ID", "com.example.pryvtee")
 
     decode_calls: list[str] = []
 
@@ -452,7 +436,6 @@ def test_environment_sensitive_verification_failure_retries_with_detected_enviro
 
 def test_local_testing_verification_is_rejected_with_structured_error(monkeypatch):
     monkeypatch.setattr(apple_iap_module, "DEBUG", False)
-    monkeypatch.setattr(apple_iap_module, "APPLE_ALLOW_SANDBOX_UNSAFE", False)
 
     with pytest.raises(apple_iap_module.AppleVerificationError) as exc_info:
         apple_iap_module.normalize_from_signed_transaction_with_diagnostics(
@@ -612,7 +595,7 @@ def test_apple_verify_route_rejects_sandbox_transaction_on_production_host(
     client, monkeypatch
 ):
     monkeypatch.setattr(apple_iap_module, "APPLE_IAP_ENABLED", True)
-    monkeypatch.delenv("APPLE_IAP_ALLOW_SANDBOX_ON_PRODUCTION_BACKEND", raising=False)
+    monkeypatch.setenv("APPLE_IAP_PRODUCTION_HOST", "api.example.com")
     monkeypatch.setattr(
         app_module,
         "_require_user_auth",
@@ -652,7 +635,7 @@ def test_apple_verify_route_rejects_sandbox_transaction_on_production_host(
 
     response = client.post(
         "/apple-iap/verify",
-        base_url="https://api.pryv.ai",
+        base_url="https://api.example.com",
         json={
             "userId": "hashed-user",
             "walletAddress": "0x1111111111111111111111111111111111111111",

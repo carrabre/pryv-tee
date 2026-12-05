@@ -13,7 +13,7 @@ import { tempo as tempoChain, tempoModerato } from 'viem/chains'
 
 const config = {
   port: Number.parseInt(process.env.MPP_GATEWAY_PORT || '3001', 10),
-  realm: process.env.MPP_REALM || 'pryv.ai',
+  realm: process.env.MPP_REALM || 'localhost',
   secretKey: process.env.MPP_SECRET_KEY || '',
   internalSharedSecret: process.env.MPP_INTERNAL_SHARED_SECRET || '',
   sqlitePath: process.env.MPP_SQLITE_PATH || '/var/lib/pryv/mpp/mpp.db',

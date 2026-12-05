@@ -26,7 +26,7 @@ Use one canonical backend base URL in the app:
 const DEFAULT_BASE_URL =
   process.env.EXPO_PUBLIC_TEE_ENCLAVE_URL ??
   process.env.EXPO_PUBLIC_TEE_BASE_URL ??
-  "https://api.pryv.ai";
+  "https://api.example.com";
 ```
 
 If your deployment is mounted behind a prefix, include it in the base URL.
@@ -66,7 +66,7 @@ Rules:
 const DEFAULT_BASE_URL =
   process.env.EXPO_PUBLIC_TEE_ENCLAVE_URL ??
   process.env.EXPO_PUBLIC_TEE_BASE_URL ??
-  "https://api.pryv.ai";
+  "https://api.example.com";
 
 export type WalletSigner = (params: {
   walletAddress: string;
@@ -187,7 +187,7 @@ that is usually not an auth-contract failure. In that case, check:
 
 1. the API base URL
 2. DNS resolution
-3. TLS certificate validity for `api.pryv.ai`
+3. TLS certificate validity for `api.example.com`
 4. CORS policy
 5. device network connectivity
 
@@ -211,12 +211,12 @@ or, for `GET /user-hash`:
 Useful checks:
 
 ```bash
-curl -I https://api.pryv.ai/health/presidio
-openssl s_client -connect api.pryv.ai:443 -servername api.pryv.ai </dev/null 2>/dev/null | openssl x509 -noout -subject -ext subjectAltName
+curl -I https://api.example.com/health/presidio
+openssl s_client -connect api.example.com:443 -servername api.example.com </dev/null 2>/dev/null | openssl x509 -noout -subject -ext subjectAltName
 ```
 
 ## Related docs
 
 - `docs/guides/FRONTEND_ACCOUNT_GUIDE.md`
-- `docs/api/FRONTEND_API_GUIDE.md`
+- `docs/PRYV_TEE_API.md`
 - `docs/guides/EXPO_REACT_NATIVE_SUBSCRIPTIONS.md`

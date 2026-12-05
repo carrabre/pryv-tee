@@ -55,20 +55,20 @@ def test_setup_pinata_creates_prefixed_sandbox_groups(monkeypatch):
 
 def test_sandbox_host_selects_sandbox_group_and_cache_scope(monkeypatch):
     monkeypatch.setenv("PNT_SANDBOX_STORAGE_ENABLED", "true")
-    monkeypatch.setenv("PNT_SANDBOX_HOSTS", "test.pryv.ai,dev.pryv.ai")
+    monkeypatch.setenv("PNT_SANDBOX_HOSTS", "test.example.com,dev.example.com")
 
     app = Flask(__name__)
     app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"] = "grp_prod_subs"
     app.config["PNT_SANDBOX_USER_SUBSCRIPTIONS_GROUP_ID"] = "grp_sandbox_subs"
 
-    with app.test_request_context("/", base_url="https://api.pryv.ai"):
+    with app.test_request_context("/", base_url="https://api.example.com"):
         assert pinata.active_pinata_storage_environment() == "production"
         assert pinata.get_pinata_group_id("PNT_USER_SUBSCRIPTIONS_GROUP_ID") == "grp_prod_subs"
         assert pinata._scoped_cache_key("subscription", "user_123") == (
             "subscription:production:user_123"
         )
 
-    with app.test_request_context("/", base_url="https://test.pryv.ai"):
+    with app.test_request_context("/", base_url="https://test.example.com"):
         assert pinata.active_pinata_storage_environment() == "sandbox"
         assert (
             pinata.get_pinata_group_id("PNT_USER_SUBSCRIPTIONS_GROUP_ID")
@@ -88,7 +88,7 @@ def test_sandbox_header_can_select_sandbox_storage(monkeypatch):
 
     with app.test_request_context(
         "/",
-        base_url="https://api.pryv.ai",
+        base_url="https://api.example.com",
         headers={"X-Pryv-Storage-Environment": "sandbox"},
     ):
         assert pinata.active_pinata_storage_environment() == "sandbox"
@@ -105,7 +105,7 @@ def test_sandbox_stripe_prices_do_not_fall_back_to_live(monkeypatch):
     monkeypatch.setattr(pinata, "STRIPE_SANDBOX_PRICE_ID_PRO", "price_test_pro")
 
     app = Flask(__name__)
-    with app.test_request_context("/", base_url="https://test.pryv.ai"):
+    with app.test_request_context("/", base_url="https://test.example.com"):
         assert pinata.get_available_price_ids() == {
             "basic": "price_test_basic",
             "pro": "price_test_pro",

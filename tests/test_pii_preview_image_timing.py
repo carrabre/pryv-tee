@@ -166,15 +166,7 @@ def test_pii_preview_returns_metadata_scrub_error_when_exiftool_fails(client, mo
     assert body["code"] == "METADATA_SCRUB_FAILED"
 
 
-def test_pii_preview_skips_metadata_scrub_when_image_redaction_is_skipped(client, monkeypatch):
-    import utils as utils_module
-
-    monkeypatch.setattr(
-        utils_module,
-        "scrub_file_metadata_with_exiftool",
-        lambda *args, **kwargs: pytest.fail("metadata scrub should not run when image redaction is skipped"),
-    )
-
+def test_pii_preview_rejects_image_redaction_bypass(client):
     model_id = next(iter(app_module.models.keys()))
     payload = _image_payload(model_id, skip_image_redaction=True)
     response = client.post(
@@ -183,8 +175,5 @@ def test_pii_preview_skips_metadata_scrub_when_image_redaction_is_skipped(client
         headers={"X-Request-Id": "preview-corr-image-skip"},
     )
 
-    assert response.status_code == 200
-    body = response.get_json()
-    parts = body["preview"]["contentForModel"]
-    image_part = next(part for part in parts if part["type"] == "input_image")
-    assert image_part["imageUrl"] == SAMPLE_IMAGE_DATA_URL
+    assert response.status_code == 400
+    assert response.get_json()["code"] == "PII_REDACTION_BYPASS_UNSUPPORTED"

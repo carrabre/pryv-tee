@@ -108,7 +108,7 @@ def test_stream_ai_response_logs_openai_provider_status_and_body(monkeypatch):
 def test_secure_httpx_client_logs_proxy_resolution(monkeypatch):
     logged_events = []
 
-    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.internal:3128")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:3128")
     monkeypatch.setattr(
         soc,
         "runtime_log",
@@ -121,7 +121,7 @@ def test_secure_httpx_client_logs_proxy_resolution(monkeypatch):
     client.close()
 
     proxy_event = next(item for item in logged_events if item["event"] == "ai.proxy.configured")
-    assert proxy_event["payload"]["proxy"] == "http://proxy.internal:3128"
+    assert proxy_event["payload"]["proxy"] == "http://proxy.example:3128"
     assert proxy_event["payload"]["source"] == "env:HTTPS_PROXY"
 
 

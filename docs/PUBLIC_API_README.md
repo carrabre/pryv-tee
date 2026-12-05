@@ -135,8 +135,6 @@ It also supports repo-specific extensions:
 - `pdfs`
 - `reasoning`
 - `piiEntities`
-- `skipPiiRedaction`
-- `noPiiRedaction`
 - `piiConfig`
 
 Images are extracted from OpenAI-style `messages[].content` parts of type `image_url`.
@@ -161,8 +159,6 @@ The MPP route is intended to match the regular `/v1/chat/completions` request bo
 - `urls`
 - `pdfs`
 - `piiEntities` / `pii_entities`
-- `skipPiiRedaction` / `skip_pii_redaction`
-- `noPiiRedaction` / `no_pii_redaction`
 - `piiConfig` / `pii_config`
 
 ### Streaming
@@ -238,9 +234,7 @@ Keep the public API mentally separate:
 
 ## Security note
 
-The public chat and preview APIs use the same shared redaction builder as the app routes. The repo security review still calls out two important caveats for those shared flows:
-
-- bypass flags are currently accepted from callers
-- text redaction still has a fail-open exception path
-
-`POST /v1/pii/redact` is stricter: bypass flags are rejected and text redaction errors fail closed with an error response. Do not describe any API as a perfect zero-leak boundary; redaction is a best-effort privacy control.
+The public chat, preview, and redact APIs fail closed on redaction errors and do
+not allow clients to disable redaction. Do not describe any API as a perfect
+zero-leak boundary; recognizer coverage and deployment configuration still
+determine the effective privacy boundary.

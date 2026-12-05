@@ -37,7 +37,7 @@ def _config(tmp_path: Path) -> MCPConfig:
         browser_session_ttl_sec=3600,
         cookie_name="pryv_mcp_session",
         cookie_secure=True,
-        web_app_base_url="https://www.pryv.ai",
+        web_app_base_url="https://www.example.com",
         pryv_auth_shared_secret="shared-auth-secret",
         enable_wallet_login_fallback=False,
         service_documentation_url=None,
@@ -291,7 +291,7 @@ def test_oauth_interaction_redirects_to_pryv_login_without_shared_web_session(tm
 
     assert response.status_code == 302
     assert response.headers["location"] == (
-        "https://www.pryv.ai/login"
+        "https://www.example.com/login"
         f"?redirect=%2Fmcp%2Fcontinue%3Frequest_id%3D{request_id}"
     )
 
@@ -317,7 +317,7 @@ def test_oauth_interaction_redirects_to_pryv_login_for_expired_shared_web_sessio
 
     assert response.status_code == 302
     assert response.headers["location"] == (
-        "https://www.pryv.ai/login"
+        "https://www.example.com/login"
         f"?redirect=%2Fmcp%2Fcontinue%3Frequest_id%3D{request_id}"
     )
 
@@ -361,7 +361,7 @@ def test_oauth_interaction_clears_stale_mcp_session_cookie_on_web_login_redirect
 
     assert response.status_code == 302
     assert response.headers["location"] == (
-        "https://www.pryv.ai/login"
+        "https://www.example.com/login"
         f"?redirect=%2Fmcp%2Fcontinue%3Frequest_id%3D{request_id}"
     )
     set_cookie = response.headers.get("set-cookie") or ""
@@ -425,7 +425,7 @@ def test_switch_account_clears_local_mcp_session_and_redirects_to_pryv_logout(tm
 
     assert response.status_code == 302
     assert response.headers["location"] == (
-        "https://www.pryv.ai/logout"
+        "https://www.example.com/logout"
         f"?redirect=%2Fmcp%2Fcontinue%3Frequest_id%3D{request_id}"
     )
     assert server.pryv_store.get_browser_session(session_id) is None
@@ -454,7 +454,7 @@ def test_valid_shared_web_session_without_subscription_redirects_to_account_bill
 
     assert response.status_code == 302
     assert response.headers["location"] == (
-        "https://www.pryv.ai/account"
+        "https://www.example.com/account"
         f"?section=subscription&mcp_request_id={request_id}"
     )
 

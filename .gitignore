@@ -10,15 +10,22 @@ __pycache__/
 .mypy_cache/
 venv/
 ENV/
-.venv/
+.venv*/
+build/
+dist/
+*.egg-info/
+pip-wheel-metadata/
 
 # IDEs
 .vscode/
 .idea/
+.history/
+.fleet/
 .DS_Store
 *.swp
 *.swo
 *~
+*.code-workspace
 
 # OS
 Thumbs.db
@@ -27,15 +34,38 @@ Thumbs.db
 .env
 .env.local
 .env.recovered
+.env.*
+!.env.example
 
-# Packaging / tooling
-*.egg-info/
-pip-wheel-metadata/
-.python-version
+# Credentials and private key material
+*.key
+*.crt
+*.cer
+*.der
+*.p8
+*.p12
+*.pfx
+*.pem
+*.secret
+*.jks
+*.keystore
+*.mobileprovision
+*.provisionprofile
+*.kdbx
+*credentials*.json
+*service-account*.json
+apple-secrets/*
+!apple-secrets/README.md
 
 # Logs
 *.log
+*.log.*
 subscription_status.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+*.crash
+*.ips
 
 # Test outputs (generated files - excluded)
 test_outputs/
@@ -45,7 +75,10 @@ test_outputs/
 *_original.png
 htmlcov/
 .coverage
+.coverage.*
 coverage.xml
+.nyc_output/
+coverage/
 
 # Test data input files are tracked in git
 # (test_data/ directory should be committed)
@@ -53,6 +86,40 @@ coverage.xml
 # Temporary files
 create_comparisons.py
 test_clueless_poster.py
+*.tmp
+*.temp
+*.bak
+*.backup
+*.old
+*.orig
+*.rej
+
+# Local data, exports, uploads, and archives
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sql
+*.dump
+*.dmp
+*.csv.gz
+*.jsonl
+*.ndjson
+uploads/
+user-content/
+local-data/
+artifacts/
+*.zip
+*.7z
+*.rar
+*.tar
+*.tar.gz
+*.tgz
+*.gz
+*.bz2
+*.xz
+*.bundle
+*.patch
 
 # Local installer / JS artifacts
 AWSCLIV2.pkg
@@ -60,6 +127,3 @@ AWSCLIV2.pkg
 /package-lock.json
 node_modules/
 mpp-gateway/node_modules/
-mpp-gateway/*.db
-mpp-gateway/*.db-shm
-mpp-gateway/*.db-wal

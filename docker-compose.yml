@@ -1,30 +1,38 @@
 services:
-  caddy-server:
-    image: aniket711/dns_caddy_service:arm64
-    init: true
-    network_mode: host
-    restart: unless-stopped
-    env_file: "/init-params/.env.caddy"
-    volumes:
-      - /app/ecdsa.sec:/app/ecdsa.sec
-      - /init-params/Caddyfile:/etc/caddy/caddy_config/Caddyfile
-      - /init-params/caddy_data:/data
-      - /init-params/caddy_config:/config
-
   pryv-server:
-    image: acfinc/pryv-tee:arm64
-    pull_policy: always
-    network_mode: host
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: pryv-tee:local
     restart: unless-stopped
-    env_file: "/init-params/.env"
+    env_file: .env
     environment:
-      - APPLE_IAP_PRIVATE_KEY_PATH=/run/secrets/apple/apple_iap_key.p8
-      - APPLE_ROOT_CERT_DIR=/run/secrets/apple/root_certs
+      NITRO_ENCLAVE_MODE: "0"
+      FLASK_DEBUG: "0"
+      MPLCONFIGDIR: /tmp/matplotlib
+      SPACY_MODEL_NAME: ${SPACY_MODEL_NAME:-en_core_web_md}
+      APPLE_IAP_PRIVATE_KEY_PATH: /run/secrets/apple/apple_iap_key.p8
+      APPLE_ROOT_CERT_DIR: /run/secrets/apple/root_certs
     read_only: true
     tmpfs:
       - /tmp
       - /var/tmp
     volumes:
-      - /init-params/apple:/run/secrets/apple:ro
+      - ./apple-secrets:/run/secrets/apple:ro
     security_opt:
       - no-new-privileges:true
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-5000}:5000"
+    command:
+      - gunicorn
+      - --workers=1
+      - --worker-class=gthread
+      - --threads=4
+      - --timeout=300
+      - --graceful-timeout=60
+      - --keep-alive=75
+      - --max-requests=1000
+      - --max-requests-jitter=100
+      - --log-level=warning
+      - --bind=0.0.0.0:5000
+      - wsgi:app

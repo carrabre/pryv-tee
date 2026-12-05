@@ -151,7 +151,7 @@ def _sandbox_storage_enabled() -> bool:
 def _configured_sandbox_hosts() -> set[str]:
     raw_hosts = os.environ.get(
         "PNT_SANDBOX_HOSTS",
-        "dev.pryv.ai,test.pryv.ai,api-sandbox.pryv.ai",
+        "dev.example.com,test.example.com,api-sandbox.example.com",
     )
     return {
         host.strip().lower()
@@ -647,7 +647,8 @@ def _list_pinata_groups() -> list[dict] | None:
 
     while True:
         params = {"pageToken": page_token} if page_token else None
-        res = pinata_httpx.get(f"{PNT_BASE_URL}/groups/{PNT_NETWORK}", params=params)
+        url = f"{PNT_BASE_URL}/groups/{PNT_NETWORK}"
+        res = pinata_httpx.get(url, params=params) if params else pinata_httpx.get(url)
         if res.status_code != 200:
             dbg(
                 "Failed to fetch Pinata groups. Are PNT_BASE_URL and PNT_NETWORK properly set?"
@@ -3034,8 +3035,10 @@ def save_user_subscription(
                 )
                 if existing_has_entitlement and not incoming_has_entitlement and (
                     incoming_period_end is None
-                    or existing_period_end is None
-                    or incoming_period_end <= existing_period_end
+                    or (
+                        existing_period_end is not None
+                        and incoming_period_end <= existing_period_end
+                    )
                 ):
                     runtime_log(
                         "subscription.save.apple_stale_inactive_skip",

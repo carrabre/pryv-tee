@@ -40,8 +40,8 @@ class Model(TypedDict):
     supports_web_search: bool
 
 
-# Should always be kept in-sync with `models.ts` in `pryv-chat-ui`,
-# except for server-side variables.
+# Client applications should derive their visible model catalog from this
+# service rather than maintaining a private, duplicated source of truth.
 models: dict[ModelId, Model] = {
     "gpt-5.5": {
         "id": "gpt-5.5",

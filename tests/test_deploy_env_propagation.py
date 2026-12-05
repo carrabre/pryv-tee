@@ -16,284 +16,186 @@ def _deploy_sh_without_main() -> str:
     return deploy_sh.replace(marker, "\n", 1)
 
 
-def test_local_dotenv_is_propagated_into_secret_bundle_and_deploy_env(tmp_path: Path) -> None:
+def test_parent_deployment_json_uses_a_nonsecret_allowlist(tmp_path: Path) -> None:
     helper_path = tmp_path / "deploy-helpers.sh"
     helper_path.write_text(_deploy_sh_without_main(), encoding="utf-8")
 
-    bundle_path = tmp_path / "secret-bundle.json"
-    bundle_path.write_text(
-        json.dumps(
-            {
-                "env": {
-                    "PNT_GATEWAY_HOST": "x",
-                    "PNT_JWT": "x",
-                    "OPENAI_API_KEY": "x",
-                    "XAI_API_KEY": "x",
-                    "CLAUDE_API_KEY": "x",
-                    "GOOGLE_API_KEY": "x",
-                    "STRIPE_SECRET_KEY": "x",
-                    "STRIPE_WEBHOOK_SECRET": "x",
-                    "STRIPE_PRICE_ID_BASIC": "x",
-                    "STRIPE_PRICE_ID_PRO": "x",
-                    "PLAN_MAX_USD_SPENT_FREE": "1",
-                    "PLAN_MAX_USD_SPENT_BASIC": "2",
-                    "PLAN_MAX_USD_SPENT_PRO": "3",
-                    "WALLET_HASH_SALT": "x",
-                    "PII_APPROVAL_HMAC_SECRET": "x",
-                    "API_KEY_INDEX_PEPPER": "x",
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-
     env = os.environ.copy()
-    env["REPO_ROOT"] = str(REPO_ROOT)
-    env["TMP_DIR"] = str(tmp_path)
-    env["PRYV_DOTENV_PATH"] = str(tmp_path / "missing.env")
-
+    env.update(
+        {
+            "OPENAI_API_KEY": "must-never-appear",
+            "PNT_JWT": "must-never-appear",
+            "STRIPE_SECRET_KEY": "must-never-appear",
+            "APPLE_IAP_PRIVATE_KEY": "must-never-appear",
+        }
+    )
     subprocess.run(
         [
             "bash",
             "-lc",
-            f"""
+            f'''
 set -Eeuo pipefail
-source {helper_path}
+source "{helper_path}"
 trap - EXIT
-REPO_ROOT="{REPO_ROOT}"
 TMP_DIR="{tmp_path}"
-overlay_env_from_local_dotenv "{bundle_path}"
-write_deploy_env
-""",
+AWS_REGION="us-east-1"
+DOMAIN_NAME="api.example.test"
+ENCLAVE_NAME="test-enclave"
+REMOTE_BASE_DIR="/opt/pryv-tee"
+REMOTE_RELEASE_NAME="release-1"
+SOURCE_COMMIT="{'a' * 40}"
+RELEASE_SECURITY_EPOCH="{'7' * 32}"
+EIF_OUTPUT_NAME="pryv-tee.eif"
+ENCLAVE_CID="16"
+APP_PORT="5000"
+PARENT_PROXY_PORT="5000"
+PARENT_EGRESS_PROXY_PORT="3128"
+PARENT_CREDENTIALS_VSOCK_PORT="7000"
+PARENT_SECRET_BUNDLE_VSOCK_PORT="7001"
+KMS_PROXY_PORT="8000"
+ENCLAVE_CPU_COUNT="4"
+ENCLAVE_MEMORY_MIB="5908"
+ENCLAVE_CONFIG_KMS_KEY_ARN="arn:aws:kms:us-east-1:123456789012:key/11111111-1111-1111-1111-111111111111"
+ENCLAVE_INSTANCE_ROLE_ARN="arn:aws:iam::123456789012:role/pryv-enclave"
+EIF_SIGNING_KMS_KEY_ARN="arn:aws:kms:us-east-1:123456789012:key/22222222-2222-2222-2222-222222222222"
+EIF_BUILD_ROLE_ARN="arn:aws:iam::123456789012:role/pryv-isolated-builder"
+TLS_SPKI_PIN_SHA256="sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+write_deployment_json
+''',
         ],
         check=True,
         cwd=REPO_ROOT,
         env=env,
     )
 
-    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
-    bundle_env = bundle["env"]
-    assert bundle_env["MPP_INTERNAL_SHARED_SECRET"]
-    assert bundle_env["MCP_INTERNAL_SHARED_SECRET"]
-    assert bundle_env["API_KEY_INDEX_PEPPER"]
-
-    deploy_env_text = (tmp_path / "deploy.env").read_text(encoding="utf-8")
-    assert 'MPP_SECRET_KEY="' in deploy_env_text
-    assert 'MPP_INTERNAL_SHARED_SECRET="' in deploy_env_text
-    assert 'MCP_INTERNAL_SHARED_SECRET="' in deploy_env_text
-    assert 'MCP_DOMAIN_NAME="' in deploy_env_text
-    assert 'MCP_RESOURCE_SERVER_URL="' in deploy_env_text
-    assert 'MCP_WEB_APP_BASE_URL="' in deploy_env_text
-    assert 'PRYV_AUTH_SHARED_SECRET="' in deploy_env_text
-    assert 'MCP_ENABLE_WALLET_LOGIN_FALLBACK="' in deploy_env_text
-    assert 'MPP_TEMPO_CURRENCY="' in deploy_env_text
-    assert 'MPP_DEBUG_LOGS="' not in deploy_env_text
+    deployment = json.loads((tmp_path / "deployment.json").read_text(encoding="utf-8"))
+    serialized = json.dumps(deployment)
+    assert "must-never-appear" not in serialized
+    assert not any(
+        token in serialized
+        for token in ("OPENAI_API_KEY", "PNT_JWT", "STRIPE_SECRET_KEY", "APPLE_IAP_PRIVATE_KEY")
+    )
+    assert deployment["tlsSpkiSha256"].startswith("sha256//")
+    assert deployment["releaseSecurityEpoch"] == "7" * 32
+    assert deployment["artifactBuildRoleArn"].endswith("role/pryv-isolated-builder")
+    assert deployment["enclaveInstanceRoleArn"].endswith("role/pryv-enclave")
 
 
-def test_local_dotenv_propagates_apple_iap_runtime_config(tmp_path: Path) -> None:
-    helper_path = tmp_path / "deploy-helpers.sh"
-    helper_path.write_text(_deploy_sh_without_main(), encoding="utf-8")
-
-    dotenv_path = tmp_path / "apple.env"
-    dotenv_path.write_text(
-        "\n".join(
-            [
-                "APPLE_IAP_ENABLED=true",
-                "APPLE_ENV_DEFAULT=Production",
-                "APPLE_NOTIFICATIONS_PRODUCTION_ENABLED=true",
-                "APPLE_IAP_ENABLE_ONLINE_CHECKS=true",
-                "APPLE_IAP_ALLOW_RETRYABLE_SANDBOX_FALLBACK=false",
-                "APPLE_ISSUER_ID=test-issuer",
-                "APPLE_KEY_ID=test-key",
-                "APPLE_BUNDLE_ID=com.pryv.xyz",
-                "APPLE_APP_ID=123456789",
-                "APPLE_IAP_PRIVATE_KEY=test-private-key",
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
+def test_deploy_never_uploads_or_installs_a_dotenv() -> None:
+    deploy = (REPO_ROOT / "deploy.sh").read_text(encoding="utf-8")
+    remote = (REPO_ROOT / "scripts/nitro/remote_deploy.sh").read_text(encoding="utf-8")
+    units = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in (REPO_ROOT / "deployment/nitro/systemd").glob("*.service")
     )
 
-    bundle_path = tmp_path / "secret-bundle.json"
-    bundle_path.write_text(
-        json.dumps(
-            {
-                "env": {
-                    "PNT_GATEWAY_HOST": "x",
-                    "PNT_JWT": "x",
-                    "OPENAI_API_KEY": "x",
-                    "XAI_API_KEY": "x",
-                    "CLAUDE_API_KEY": "x",
-                    "GOOGLE_API_KEY": "x",
-                    "STRIPE_SECRET_KEY": "x",
-                    "STRIPE_WEBHOOK_SECRET": "x",
-                    "STRIPE_PRICE_ID_BASIC": "x",
-                    "STRIPE_PRICE_ID_PRO": "x",
-                    "PLAN_MAX_USD_SPENT_FREE": "1",
-                    "PLAN_MAX_USD_SPENT_BASIC": "2",
-                    "PLAN_MAX_USD_SPENT_PRO": "3",
-                    "WALLET_HASH_SALT": "x",
-                    "PII_APPROVAL_HMAC_SECRET": "x",
-                    "API_KEY_INDEX_PEPPER": "x",
-                }
-            }
-        ),
-        encoding="utf-8",
+    assert "local-dotenv.env" not in deploy
+    assert "source \"${STAGING_DIR}/local-dotenv.env\"" not in remote
+    assert "EnvironmentFile=-/etc/pryv-tee/local-dotenv.env" not in units
+    assert "/etc/pryv-tee/local-dotenv.env" in remote  # scrubbed, never installed
+    assert "enclave-secrets.envelope.json" in deploy
+
+
+def test_deploy_requires_clean_git_archive_and_reviewed_parent_paths() -> None:
+    deploy = (REPO_ROOT / "deploy.sh").read_text(encoding="utf-8")
+    assert "status --porcelain=v1 --untracked-files=all" in deploy
+    assert "Production deployment is blocked for dirty or untracked worktrees" in deploy
+    assert "git -C \"$REPO_ROOT\" archive" in deploy
+    assert "parent-runtime.tgz" in deploy
+    assert "app.py" not in deploy
+    assert "mpp-gateway/src" not in deploy
+    assert "pryv_mcp" not in deploy
+    assert "tests/" not in deploy
+
+
+def test_parent_never_receives_build_or_signing_material() -> None:
+    deploy = (REPO_ROOT / "deploy.sh").read_text(encoding="utf-8")
+    remote = (REPO_ROOT / "scripts/nitro/remote_deploy.sh").read_text(encoding="utf-8")
+
+    assert "SIGNING_PRIVATE_KEY_PATH" not in deploy
+    assert "KMSTOOL_ENCLAVE_CLI_PATH" not in deploy
+    assert "docker build" not in remote
+    assert "nitro-cli build-enclave" not in remote
+    assert "nitro-cli sign-eif" not in remote
+    assert "EIF_ARTIFACT_PATH" in deploy
+    assert "release-manifest.sig" in deploy
+    assert "aws kms verify" in deploy
+    assert "aws kms list-grants" in deploy
+    assert "verify_live_signing_key_policy" in deploy
+    assert "--expected-build-role-arn" in deploy
+
+
+def test_recipient_key_template_forbids_grant_creation() -> None:
+    policy_template = (
+        REPO_ROOT / "deployment/nitro/kms/enclave-recipient-key-policy.json.tmpl"
+    ).read_text(encoding="utf-8")
+    assert "kms:CreateGrant" not in policy_template
+    assert "kms:Create*" not in policy_template
+    assert "kms:ListGrants" in policy_template
+
+
+def test_parent_bootstrap_proxies_restrict_the_expected_enclave_peer() -> None:
+    credentials_server = (
+        REPO_ROOT / "scripts/nitro/parent_credential_server.py"
+    ).read_text(encoding="utf-8")
+    ciphertext_server = (
+        REPO_ROOT / "scripts/nitro/parent_ciphertext_server.py"
+    ).read_text(encoding="utf-8")
+    bridge = (REPO_ROOT / "scripts/nitro/run_parent_bridge.sh").read_text(
+        encoding="utf-8"
     )
 
-    env = os.environ.copy()
-    env["REPO_ROOT"] = str(REPO_ROOT)
-    env["TMP_DIR"] = str(tmp_path)
-    env["PRYV_DOTENV_PATH"] = str(dotenv_path)
+    for server in (credentials_server, ciphertext_server):
+        assert 'expected_enclave_cid = int(os.environ["ENCLAVE_CID"])' in server
+        assert "addr[0] != expected_enclave_cid" in server
+    assert "ENCLAVE_INSTANCE_ROLE_NAME" in credentials_server
+    assert 'ENCLAVE_CID="$ENCLAVE_CID"' in bridge
 
-    subprocess.run(
-        [
-            "bash",
-            "-lc",
-            f"""
-set -Eeuo pipefail
-source {helper_path}
-trap - EXIT
-REPO_ROOT="{REPO_ROOT}"
-TMP_DIR="{tmp_path}"
-overlay_env_from_local_dotenv "{bundle_path}"
-""",
-        ],
-        check=True,
-        cwd=REPO_ROOT,
-        env=env,
+
+def test_trusted_builder_requires_real_nitro_attestation_binaries() -> None:
+    builder = (REPO_ROOT / "scripts/nitro/build_release_artifacts.sh").read_text(
+        encoding="utf-8"
     )
-
-    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
-    bundle_env = bundle["env"]
-    assert bundle_env["APPLE_IAP_ENABLED"] == "true"
-    assert bundle_env["APPLE_ENV_DEFAULT"] == "Production"
-    assert bundle_env["APPLE_NOTIFICATIONS_PRODUCTION_ENABLED"] == "true"
-    assert bundle_env["APPLE_IAP_ENABLE_ONLINE_CHECKS"] == "true"
-    assert bundle_env["APPLE_IAP_ALLOW_RETRYABLE_SANDBOX_FALLBACK"] == "false"
-    assert bundle_env["APPLE_ISSUER_ID"] == "test-issuer"
-    assert bundle_env["APPLE_KEY_ID"] == "test-key"
-    assert bundle_env["APPLE_BUNDLE_ID"] == "com.pryv.xyz"
-    assert bundle_env["APPLE_APP_ID"] == "123456789"
-    assert bundle_env["APPLE_IAP_PRIVATE_KEY"] == "test-private-key"
+    dockerfile = (REPO_ROOT / "Dockerfile.nitro").read_text(encoding="utf-8")
+    dockerignore = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8")
+    assert "KMSTOOL_ENCLAVE_CLI_PATH" in builder
+    assert "LIBNSM_SO_PATH" in builder
+    assert '== "7f454c46"' in builder
+    assert "EIF_BUILD_ROLE_ARN" in builder
+    assert "assumed-role" in builder
+    assert "/usr/local/lib/libnsm.so" in dockerfile
+    assert "!deployment/nitro/release/libnsm.so" in dockerignore
 
 
-def test_local_dotenv_propagates_sandbox_runtime_config(tmp_path: Path) -> None:
-    helper_path = tmp_path / "deploy-helpers.sh"
-    helper_path.write_text(_deploy_sh_without_main(), encoding="utf-8")
+def test_remote_cutover_fails_closed_and_scrubs_legacy_material() -> None:
+    remote = (REPO_ROOT / "scripts/nitro/remote_deploy.sh").read_text(encoding="utf-8")
+    assert "fail_closed_cleanup" in remote
+    assert "restore_previous_runtime_resources" not in remote
+    assert "systemctl stop haproxy.service" in remote
+    assert "systemctl disable --now caddy.service" in remote
+    assert "docker system prune --all --force --volumes" in remote
+    assert "scrub_legacy_parent_material" in remote
+    assert 'rm -rf -- /var/lib/caddy /etc/caddy' in remote
 
-    dotenv_path = tmp_path / "sandbox.env"
-    dotenv_path.write_text(
-        "\n".join(
-            [
-                "PNT_SANDBOX_STORAGE_ENABLED=true",
-                "PNT_SANDBOX_GROUP_PREFIX=sandbox_",
-                "PNT_SANDBOX_HOSTS=dev.pryv.ai,test.pryv.ai,api-sandbox.pryv.ai",
-                "STRIPE_SANDBOX_SECRET_KEY=sk_test_123",
-                "STRIPE_SANDBOX_WEBHOOK_SECRET=whsec_test_123",
-                "STRIPE_SANDBOX_PRICE_ID_BASIC=price_test_basic",
-                "STRIPE_SANDBOX_PRICE_ID_PRO=price_test_pro",
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
+
+def test_caddy_template_cannot_terminate_or_proxy_tls() -> None:
+    caddy = (REPO_ROOT / "deployment/nitro/caddy/pryv-nitro-proxy.caddy.tmpl").read_text(
+        encoding="utf-8"
     )
+    meaningful_lines = [
+        line.strip() for line in caddy.splitlines() if line.strip() and not line.lstrip().startswith("#")
+    ]
+    assert meaningful_lines == []
 
-    bundle_path = tmp_path / "secret-bundle.json"
-    bundle_path.write_text(
-        json.dumps(
-            {
-                "env": {
-                    "PNT_GATEWAY_HOST": "x",
-                    "PNT_JWT": "x",
-                    "OPENAI_API_KEY": "x",
-                    "XAI_API_KEY": "x",
-                    "CLAUDE_API_KEY": "x",
-                    "GOOGLE_API_KEY": "x",
-                    "STRIPE_SECRET_KEY": "x",
-                    "STRIPE_WEBHOOK_SECRET": "x",
-                    "STRIPE_PRICE_ID_BASIC": "x",
-                    "STRIPE_PRICE_ID_PRO": "x",
-                    "PLAN_MAX_USD_SPENT_FREE": "1",
-                    "PLAN_MAX_USD_SPENT_BASIC": "2",
-                    "PLAN_MAX_USD_SPENT_PRO": "3",
-                    "WALLET_HASH_SALT": "x",
-                    "PII_APPROVAL_HMAC_SECRET": "x",
-                    "API_KEY_INDEX_PEPPER": "x",
-                }
-            }
-        ),
-        encoding="utf-8",
+
+def test_haproxy_is_tcp_pass_through_to_the_enclave_bridge() -> None:
+    config = (REPO_ROOT / "deployment/nitro/haproxy/pryv-tls-passthrough.cfg.tmpl").read_text(
+        encoding="utf-8"
     )
-
-    env = os.environ.copy()
-    env["REPO_ROOT"] = str(REPO_ROOT)
-    env["TMP_DIR"] = str(tmp_path)
-    env["PRYV_DOTENV_PATH"] = str(dotenv_path)
-
-    subprocess.run(
-        [
-            "bash",
-            "-lc",
-            f"""
-set -Eeuo pipefail
-source {helper_path}
-trap - EXIT
-REPO_ROOT="{REPO_ROOT}"
-TMP_DIR="{tmp_path}"
-overlay_env_from_local_dotenv "{bundle_path}"
-write_deploy_env
-""",
-        ],
-        check=True,
-        cwd=REPO_ROOT,
-        env=env,
-    )
-
-    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
-    bundle_env = bundle["env"]
-    assert bundle_env["PNT_SANDBOX_STORAGE_ENABLED"] == "true"
-    assert bundle_env["PNT_SANDBOX_GROUP_PREFIX"] == "sandbox_"
-    assert bundle_env["PNT_SANDBOX_HOSTS"] == "dev.pryv.ai,test.pryv.ai,api-sandbox.pryv.ai"
-    assert bundle_env["STRIPE_SANDBOX_SECRET_KEY"] == "sk_test_123"
-    assert bundle_env["STRIPE_SANDBOX_WEBHOOK_SECRET"] == "whsec_test_123"
-    assert bundle_env["STRIPE_SANDBOX_PRICE_ID_BASIC"] == "price_test_basic"
-    assert bundle_env["STRIPE_SANDBOX_PRICE_ID_PRO"] == "price_test_pro"
-
-    deploy_env_text = (tmp_path / "deploy.env").read_text(encoding="utf-8")
-    assert 'SANDBOX_DOMAIN_NAMES="dev.pryv.ai, test.pryv.ai, api-sandbox.pryv.ai"' in deploy_env_text
-
-
-def test_remote_deploy_sources_uploaded_local_dotenv() -> None:
-    deploy_sh = (REPO_ROOT / "deploy.sh").read_text(encoding="utf-8")
-    assert "load_operator_env_from_local_dotenv" in deploy_sh
-    assert "load_operator_env_from_local_dotenv\n  validate_inputs" in deploy_sh
-
-    remote_deploy = (REPO_ROOT / "scripts/nitro/remote_deploy.sh").read_text(encoding="utf-8")
-    assert 'LOCAL_DOTENV_REMOTE_PATH="${STAGING_DIR}/local-dotenv.env"' in remote_deploy
-    assert 'source "${STAGING_DIR}/local-dotenv.env"' in remote_deploy
-    assert 'LOCAL_DOTENV_ENV_FILE="/etc/pryv/local-dotenv.env"' in remote_deploy
-    assert 'SHARED_LOG_DIR="${SHARED_DIR}/logs"' not in remote_deploy
-    assert 'PARENT_ENCLAVE_LOG_PORT="${PARENT_ENCLAVE_LOG_PORT:-5502}"' not in remote_deploy
-    assert 'PARENT_ENCLAVE_LOG_VSOCK_PORT="${PARENT_ENCLAVE_LOG_VSOCK_PORT:-5501}"' not in remote_deploy
-    assert 'ENCLAVE_LOG_PORT="${ENCLAVE_LOG_PORT:-5501}"' not in remote_deploy
-    assert 'PARENT_ENCLAVE_LOG_PATH="${PARENT_ENCLAVE_LOG_PATH:-${SHARED_LOG_DIR}/enclave-runtime.log}"' not in remote_deploy
-
-
-def test_remote_deploy_omits_log_bridge_ports_from_enclave_runtime() -> None:
-    remote_deploy = (REPO_ROOT / "scripts/nitro/remote_deploy.sh").read_text(encoding="utf-8")
-    assert '--arg enclave_log_port "$ENCLAVE_LOG_PORT"' not in remote_deploy
-    assert '--arg parent_enclave_log_vsock_port "$PARENT_ENCLAVE_LOG_VSOCK_PORT"' not in remote_deploy
-    assert '--arg parent_runtime_log_vsock_port "$PARENT_RUNTIME_LOG_VSOCK_PORT"' not in remote_deploy
-    assert 'ENCLAVE_LOG_PORT: $enclave_log_port' not in remote_deploy
-    assert 'PARENT_ENCLAVE_LOG_VSOCK_PORT: $parent_enclave_log_vsock_port' not in remote_deploy
-    assert 'PARENT_RUNTIME_LOG_VSOCK_PORT: $parent_runtime_log_vsock_port' not in remote_deploy
-
-
-
-def test_remote_deploy_restores_previous_runtime_resources_on_rollback() -> None:
-    remote_deploy = (REPO_ROOT / "scripts/nitro/remote_deploy.sh").read_text(encoding="utf-8")
-    assert 'restore_previous_runtime_resources() {' in remote_deploy
-    assert 'sync_nitro_env_resources "$previous_cpu_count" "$previous_memory_mib"' in remote_deploy
-    assert 'bash "${PREVIOUS_CURRENT}/scripts/nitro/bootstrap_parent.sh" --configure-only "$NITRO_ENV_FILE"' in remote_deploy
-    assert 'restore_previous_runtime_resources 2>/dev/null || true' in remote_deploy
+    assert "mode tcp" in config
+    assert "bind :443" in config
+    assert "127.0.0.1:__PARENT_PROXY_PORT__" in config
+    assert "ssl crt" not in config
+    assert "http-request" not in config.split("frontend pryv_enclave_tls", 1)[1].split(
+        "frontend pryv_http_redirect", 1
+    )[0]

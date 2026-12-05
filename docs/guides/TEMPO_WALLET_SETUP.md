@@ -140,7 +140,7 @@ function getApiBaseUrl() {
   return (
     process.env.NEXT_PUBLIC_TEE_ENCLAVE_URL ??
     process.env.NEXT_PUBLIC_TEE_BASE_URL ??
-    "https://api.pryv.ai"
+    "https://api.example.com"
   ).replace(/\/+$/, "");
 }
 
@@ -315,5 +315,5 @@ Treat `/user-hash` success as a successful sign-in. Hydrate `/user` and `/subscr
 
 - `docs/guides/FRONTEND_ACCOUNT_GUIDE.md`
 - `docs/guides/EXPO_MOBILE_AUTH_GUIDE.md`
-- `docs/guides/NEXTJS_SIGNIN_CONFIRMATION_FIX.md`
+- `docs/guides/FRONTEND_ACCOUNT_GUIDE.md`
 - `docs/PRYV_TEE_API.md`

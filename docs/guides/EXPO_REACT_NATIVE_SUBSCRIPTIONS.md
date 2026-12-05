@@ -75,7 +75,7 @@ Example response:
   "provider": "stripe",
   "updated_at": 1766296005000,
   "appleIapContext": {
-    "appAccountToken": "9fd21f5b-a26a-4f0b-98ca-882d2dcd7f7a",
+    "appAccountToken": "<APP_ACCOUNT_TOKEN_UUID>",
     "productIds": ["pryv.basic", "pryv.pro"]
   }
 }
@@ -210,7 +210,7 @@ This file handles wallet auth signing and hashed account lookup.
 const DEFAULT_BASE_URL =
   process.env.EXPO_PUBLIC_TEE_ENCLAVE_URL ??
   process.env.EXPO_PUBLIC_TEE_BASE_URL ??
-  "https://api.pryv.ai";
+  "https://api.example.com";
 
 export type WalletSigner = (params: {
   walletAddress: string;
@@ -1194,4 +1194,4 @@ The direct authenticated endpoints above are the clearer long-term mobile contra
 
 - Wallet auth contract: [EXPO_MOBILE_AUTH_GUIDE.md](./EXPO_MOBILE_AUTH_GUIDE.md)
 - Backend billing contract: [../STRIPE_BILLING_FRONTEND.md](../STRIPE_BILLING_FRONTEND.md)
-- Apple server flow: [APPLE_IAP_SERVER_INTEGRATION.md](./APPLE_IAP_SERVER_INTEGRATION.md)
+- Apple trust material: [Apple secret material](../../apple-secrets/README.md)

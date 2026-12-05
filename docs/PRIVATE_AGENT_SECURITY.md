@@ -33,7 +33,7 @@ The agent path formats the command, instruction, context, and attached file snip
 
 Important implementation points:
 
-- `_normalize_agent_command_request` ignores caller-provided `skipPiiRedaction` unless `ALLOW_AGENT_NO_PII_REDACTION=1`.
+- `_normalize_agent_command_request` rejects caller-provided redaction bypasses.
 - `_execute_agent_command` calls `_build_redacted_payload_and_content_for_model`.
 - `content_for_model` is the only prompt passed to `stream_ai_response`.
 - `piiParameters` are returned for auditability, but the model-bound content contains placeholders.

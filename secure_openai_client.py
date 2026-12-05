@@ -1,9 +1,6 @@
 from __future__ import annotations
 
-"""
-Secure OpenAI client implementation that uses secure HTTP transport
-based on network-hardening-playbook.md recommendations
-"""
+"""OpenAI client configuration with explicit timeouts and proxy controls."""
 
 from openai import OpenAI
 import httpx

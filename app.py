@@ -38,7 +38,6 @@ from flask import (
     jsonify,
     render_template,
     request,
-    send_file,
     stream_with_context,
 )
 from flask_cors import CORS
@@ -161,9 +160,14 @@ if DEBUG:
 
 def check_tesseract():
     """Check if Tesseract OCR binary is available for image PII redaction."""
-    # Unit tests / local environments may not have Tesseract installed.
-    # Allow explicitly skipping this hard requirement.
     if os.environ.get("SKIP_TESSERACT_CHECK", "0") == "1":
+        if (
+            str(os.environ.get("PRYV_ENV") or "").strip().lower() == "production"
+            or os.environ.get("NITRO_ENCLAVE_MODE", "0") == "1"
+        ):
+            raise EnvironmentError(
+                "SKIP_TESSERACT_CHECK is not permitted in production."
+            )
         return
     try:
         subprocess.run(
@@ -187,6 +191,15 @@ class _VideoProcessingError(Exception):
 
 def _require_ffmpeg() -> None:
     if os.environ.get("SKIP_FFMPEG_CHECK", "0") == "1":
+        if (
+            str(os.environ.get("PRYV_ENV") or "").strip().lower() == "production"
+            or os.environ.get("NITRO_ENCLAVE_MODE", "0") == "1"
+        ):
+            raise _VideoProcessingError(
+                "Video processing dependency checks cannot be skipped in production.",
+                code="FFMPEG_CHECK_BYPASS_FORBIDDEN",
+                status=500,
+            )
         return
     missing = [name for name in ("ffmpeg", "ffprobe") if shutil.which(name) is None]
     if missing:
@@ -1139,6 +1152,21 @@ def _preview_runtime_log(
         pass
 
 
+class _PromptBuildError(Exception):
+    def __init__(
+        self,
+        message: str,
+        code: str,
+        status: int = 400,
+        extra: dict | None = None,
+    ):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.status = status
+        self.extra = extra or {}
+
+
 def _anonymize_prompt_with_timeout(
     prompt: str,
     entities: list[str] | None = None,
@@ -1271,7 +1299,11 @@ def _get_pii_approval_secret() -> str:
 
 
 def _get_pii_draft_db_path() -> str:
-    return os.environ.get("PII_DRAFT_DB_PATH", "/tmp/nitro/runtime/pii_drafts.sqlite3")
+    # The enclave runtime mounts this private, ephemeral directory.
+    return os.environ.get(  # nosec B108
+        "PII_DRAFT_DB_PATH",
+        "/tmp/nitro/runtime/pii_drafts.sqlite3",
+    )
 
 
 def _ensure_pii_draft_db(conn: sqlite3.Connection) -> None:
@@ -1311,7 +1343,15 @@ def _pii_draft_db_connect() -> sqlite3.Connection:
     path = _get_pii_draft_db_path()
     parent_dir = os.path.dirname(path)
     if isinstance(parent_dir, str) and parent_dir:
-        os.makedirs(parent_dir, exist_ok=True)
+        os.makedirs(parent_dir, mode=0o700, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    os.close(fd)
+    os.chmod(path, 0o600)
     conn = sqlite3.connect(path, timeout=2.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
@@ -1906,20 +1946,48 @@ def _run_with_app_context(app, func, *args, **kwargs):
         return func(*args, **kwargs)
 
 
-ALLOWED_REDIRECT_PREFIXES = (
-    "pryvapp://",
-    "pryv://",
-    "com.pryv.xyz://",
-    "https://pryv.xyz",
-    "https://app.pryv.xyz",
-    "https://pryv.ai",
-    "https://app.pryv.ai",
-    "https://hostedapp.work",
-    "http://127.0.0.1",
-    "http://localhost",
-)
+LOCAL_WEB_APP_URL = "http://127.0.0.1:8743"
+ALLOWED_APP_REDIRECT_SCHEMES = frozenset({"pryvapp", "pryv", "com.example.pryvtee"})
 
-DEFAULT_PORTAL_RETURN_URL = "https://pryv.xyz/manage"
+
+def _configured_http_origins(env_name: str, defaults: tuple[str, ...]) -> set[str]:
+    candidates = list(defaults)
+    candidates.extend(
+        value.strip()
+        for value in str(os.environ.get(env_name) or "").split(",")
+        if value.strip()
+    )
+    origins: set[str] = set()
+    for candidate in candidates:
+        try:
+            parsed = urlparse(candidate)
+            if (
+                parsed.scheme not in {"http", "https"}
+                or not parsed.netloc
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.path not in {"", "/"}
+                or parsed.params
+                or parsed.query
+                or parsed.fragment
+            ):
+                continue
+            # Accessing port validates malformed values such as ":not-a-port".
+            parsed.port
+            origins.add(f"{parsed.scheme.lower()}://{parsed.netloc.lower()}")
+        except (TypeError, ValueError):
+            continue
+    return origins
+
+
+def _allowed_redirect_origins() -> set[str]:
+    return _configured_http_origins(
+        "PRYV_ALLOWED_REDIRECT_ORIGINS",
+        ("http://127.0.0.1:8743", "http://localhost:8743"),
+    )
+
+
+DEFAULT_PORTAL_RETURN_URL = f"{LOCAL_WEB_APP_URL}/manage"
 
 
 def validate_redirect_url(url: str | None) -> bool:
@@ -1927,19 +1995,21 @@ def validate_redirect_url(url: str | None) -> bool:
     if not url or not isinstance(url, str):
         return False
 
-    if any(url.startswith(prefix) for prefix in ALLOWED_REDIRECT_PREFIXES):
-        return True
-
     try:
-        parsed = urlparse(url)
+        candidate = url.strip()
+        if not candidate or len(candidate) > 2048 or any(char.isspace() for char in candidate):
+            return False
+        parsed = urlparse(candidate)
+        if parsed.scheme.lower() in ALLOWED_APP_REDIRECT_SCHEMES:
+            return bool(parsed.netloc or parsed.path) and parsed.username is None and parsed.password is None
         if parsed.scheme not in ("http", "https"):
             return False
-        host = parsed.hostname or ""
-        return any(
-            host == domain or host.endswith(f".{domain}")
-            for domain in ("pryv.xyz", "pryv.ai", "hostedapp.work")
-        )
-    except Exception:
+        if not parsed.netloc or parsed.username is not None or parsed.password is not None:
+            return False
+        parsed.port
+        origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+        return origin in _allowed_redirect_origins()
+    except (TypeError, ValueError):
         return False
 
 
@@ -1947,10 +2017,13 @@ def get_public_web_app_url() -> str:
     candidate = (
         os.environ.get("PUBLIC_WEB_APP_URL")
         or os.environ.get("PRYV_WEB_APP_URL")
-        or "https://www.pryv.ai"
+        or LOCAL_WEB_APP_URL
     )
-    if not isinstance(candidate, str) or not candidate.strip():
-        return "https://www.pryv.ai"
+    if not isinstance(candidate, str) or not validate_redirect_url(candidate):
+        return LOCAL_WEB_APP_URL
+    parsed = urlparse(candidate)
+    if parsed.scheme not in {"http", "https"}:
+        return LOCAL_WEB_APP_URL
     return candidate.rstrip("/")
 
 
@@ -1959,7 +2032,7 @@ def is_valid_eth_address(address: str | None) -> bool:
     Check if string is a valid Ethereum address format.
     
     Valid format: 0x followed by 40 hexadecimal characters (42 total).
-    Example: 0x817312E75736A5301e44BbD1A5d5377729890a18
+    Example: 0x1111111111111111111111111111111111111111
     """
     if not address or not isinstance(address, str):
         return False
@@ -1998,6 +2071,27 @@ def _get_json_alias(record: dict | None, *keys: str) -> object:
         if key in record:
             return record.get(key)
     return None
+
+
+def _pii_redaction_bypass_requested(record: dict | None) -> bool:
+    if not isinstance(record, dict):
+        return False
+    for key in (
+        "skip_pii_redaction",
+        "skipPiiRedaction",
+        "no_pii_redaction",
+        "noPiiRedaction",
+    ):
+        if key not in record:
+            continue
+        value = record.get(key)
+        if value is True:
+            return True
+        if isinstance(value, str) and value.strip().lower() in {"1", "true", "yes", "on"}:
+            return True
+        if isinstance(value, dict) and any(bool(item) for item in value.values()):
+            return True
+    return False
 
 
 def _normalize_chat_pii_parameters(value: object) -> dict[str, str] | None:
@@ -2181,52 +2275,8 @@ def _wallet_user_id_from_request(*, expected_action: str, parsed_body: dict | No
     return salt_wallet_address(wallet_address.lower()), None
 
 
-def _is_loopback_addr(addr: str | None) -> bool:
-    if not isinstance(addr, str) or not addr:
-        return False
-    return addr in ("127.0.0.1", "::1", "localhost")
-
-
-def _local_dev_auth_bypass(expected_user_id: str | None, parsed_body: dict | None = None) -> str | None:
-    """
-    Allow unauthenticated access in local DEBUG mode only.
-    Useful for local frontend dev where wallet auth headers are not wired.
-    """
-    if not DEBUG:
-        return None
-    if os.environ.get("LOCAL_DEV_AUTH_BYPASS", "1") != "1":
-        return None
-    try:
-        forwarded = request.headers.get("X-Forwarded-For", "")
-        addr = forwarded.split(",")[0].strip() if forwarded else request.remote_addr
-    except Exception:
-        addr = request.remote_addr
-    if not _is_loopback_addr(addr):
-        return None
-    if request.headers.get("Authorization"):
-        return None
-    wallet_address, _message, signature = _extract_wallet_auth_fields(parsed_body)
-    # Only treat as wallet-auth when wallet/signature present (prompt payload also uses "message").
-    if wallet_address or signature:
-        return None
-    return _normalize_user_id(expected_user_id) or expected_user_id
-
-
 def _require_user_auth(expected_user_id: str | None, *, expected_action: str | None = None, parsed_body: dict | None = None):
     normalized_expected = _normalize_user_id(expected_user_id)
-    bypass_user_id = _local_dev_auth_bypass(expected_user_id, parsed_body)
-    if bypass_user_id is not None:
-        runtime_log(
-            "auth.require.accept",
-            {
-                "route": request.path,
-                "method": request.method,
-                "mode": "local_dev_bypass",
-                "expected_action": expected_action,
-                "uid_ref": compact_id(bypass_user_id),
-            },
-        )
-        return bypass_user_id, None
     api_user_id, api_err = _api_key_user_id_from_request()
     if api_err is not None:
         runtime_log(
@@ -2326,8 +2376,6 @@ def _require_user_auth(expected_user_id: str | None, *, expected_action: str | N
 
 
 def create_app():
-    os.environ.setdefault("TLDEXTRACT_CACHE", "/tmp/tldextract-cache")
-    os.environ.setdefault("TLDEXTRACT_CACHE_TIMEOUT", "1")
     # Verify Tesseract is available before starting app
     check_tesseract()
     app = Flask(__name__)
@@ -2338,30 +2386,37 @@ def create_app():
     video_max_mb = max(1, int(os.environ.get("VIDEO_MAX_MB", "100")))
     max_request_mb = max(40, video_max_mb + 5)
     app.config["MAX_CONTENT_LENGTH"] = max_request_mb * 1024 * 1024
-    logging.disable(logging.CRITICAL)
-    logging.getLogger("werkzeug").disabled = True
-    logging.getLogger("gunicorn.access").disabled = True
-    logging.getLogger("gunicorn.error").disabled = True
+    configured_log_level = str(os.environ.get("LOG_LEVEL") or "INFO").upper()
+    log_level = getattr(logging, configured_log_level, logging.INFO)
+    logging.basicConfig(level=log_level)
+    logging.getLogger("werkzeug").setLevel(max(log_level, logging.WARNING))
 
-    # Validate critical environment variables
-    required_env_vars = [
+    # A production/enclave process must fail closed when security-critical
+    # configuration is absent. Local development remains feature-gated and
+    # does not contact external providers until credentials are supplied.
+    runtime_environment = str(os.environ.get("PRYV_ENV") or "development").strip().lower()
+    production_mode = (
+        runtime_environment == "production"
+        or os.environ.get("NITRO_ENCLAVE_MODE", "0") == "1"
+    )
+    required_production_env_vars = [
         "PNT_GATEWAY_HOST",
         "PNT_JWT",
-        "OPENAI_API_KEY",
-        "XAI_API_KEY",
-        "CLAUDE_API_KEY",
-        "GOOGLE_API_KEY",
-        "PLAN_MAX_USD_SPENT_FREE",
-        "PLAN_MAX_USD_SPENT_BASIC",
-        "PLAN_MAX_USD_SPENT_PRO",
         "WALLET_HASH_SALT",
         "PII_APPROVAL_HMAC_SECRET",
+        "API_KEY_INDEX_PEPPER",
+        "PRYV_AUTH_SHARED_SECRET",
+        "MCP_INTERNAL_SHARED_SECRET",
+        "MPP_INTERNAL_SHARED_SECRET",
     ]
 
-    missing_vars = [var for var in required_env_vars if not os.environ.get(var)]
-    if missing_vars:
-        if DEBUG:
-            raise EnvironmentError(f"Missing required environment variables: {missing_vars}")
+    missing_vars = [
+        var for var in required_production_env_vars if not os.environ.get(var)
+    ]
+    if production_mode and missing_vars:
+        raise EnvironmentError(
+            f"Missing required production environment variables: {missing_vars}"
+        )
 
     try:
         from apple_iap import APPLE_IAP_ENABLED, validate_apple_iap_configuration
@@ -2375,32 +2430,34 @@ def create_app():
         raise
 
     # Restrict CORS to trusted origins only and ensure preflight works for /prompt
-    allowed_origins = [
+    default_allowed_origins = (
         "http://localhost:8743",
         "http://127.0.0.1:8743",
         "http://localhost:8473",
         "http://127.0.0.1:8473",
         "http://localhost:1147",
-        "https://pryv.xyz",
-        "https://pryv.ai",
-    ]
-    allowed_origin_patterns = [
-        re.compile(r"^https://([a-zA-Z0-9-]+\.)*pryv\.xyz$"),
-        re.compile(r"^https://([a-zA-Z0-9-]+\.)*pryv\.ai$"),
-        re.compile(r"^https://([a-zA-Z0-9-]+\.)*hostedapp\.work$"),
-    ]
+    )
+    allowed_origins = _configured_http_origins(
+        "PRYV_ALLOWED_CORS_ORIGINS",
+        default_allowed_origins,
+    )
 
     def origin_is_allowed(origin: str | None) -> bool:
         if not origin or not isinstance(origin, str):
             return False
-        if origin in allowed_origins:
-            return True
-        return any(pattern.match(origin) for pattern in allowed_origin_patterns)
+        try:
+            parsed = urlparse(origin)
+            if parsed.path not in {"", "/"} or parsed.params or parsed.query or parsed.fragment:
+                return False
+            parsed.port
+            normalized = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+            return normalized in allowed_origins
+        except (TypeError, ValueError):
+            return False
 
-    allowed_cors_origins = allowed_origins + allowed_origin_patterns
     CORS(
         app,
-        origins=allowed_cors_origins,
+        origins=sorted(allowed_origins),
         methods=["GET", "POST", "DELETE", "OPTIONS"],
         allow_headers=[
             "Content-Type",
@@ -2418,6 +2475,8 @@ def create_app():
     )
 
     def _run_pinata_setup() -> None:
+        if not os.environ.get("PNT_JWT"):
+            return
         with app.app_context():
             setup_pinata()
 
@@ -2562,18 +2621,17 @@ def create_app():
     def request_entity_too_large(e):
         return {"error": "Request entity too large"}, 413
 
-    # Log loaded Stripe signing secret(s) and verification mode (presence only)
+    # Log loaded Stripe signing secret(s) (presence only).
     try:
         from pinata import get_active_stripe_webhook_secret
 
         secret_env = get_active_stripe_webhook_secret() or ""
         parts = [p.strip() for p in secret_env.split(",") if p and p.strip()]
-        enforce_verification = not DEBUG
         dbg_stripe(
             "🔐 Stripe webhook startup config",
             {
                 "debug": DEBUG,
-                "enforce_verification": enforce_verification,
+                "enforce_verification": True,
                 "secret_present": bool(secret_env),
                 "secret_count": len(parts),
             },
@@ -2631,11 +2689,6 @@ def create_app():
             """,
             code,
         )
-
-    @app.route("/network-hardening-playbook.md")
-    def serve_playbook():
-        """Serve the network hardening playbook documentation"""
-        return send_file("network-hardening-playbook.md", mimetype="text/markdown")
 
     @app.get("/health/presidio")
     def health_presidio():
@@ -2695,27 +2748,17 @@ def create_app():
                 expected_action="user_read",
             )
         if not res.ok:
-            allow_legacy = DEBUG or os.environ.get("ALLOW_LEGACY_USER_HASH", "0") == "1"
-            legacy_prefix = "Retrieve My User Hash"
-            legacy_ok = False
-            if allow_legacy and isinstance(message, str) and message.startswith(legacy_prefix):
-                try:
-                    legacy_ok = bool(verify_signature(message, signature, wallet_address))
-                except Exception:
-                    legacy_ok = False
-            if not legacy_ok:
-                dbg("[AUTH] ❌ Wallet auth failed", {"wallet": wallet_address, "code": res.code})
-                _persist_account_diagnostic(
-                    "auth.user_hash.reject",
-                    {
-                        "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
-                        "reason": res.code,
-                        "allow_legacy": allow_legacy,
-                        **auth_diag,
-                    },
-                    level="WARNING",
-                )
-                return {"error": "Failed to verify."}, 403
+            dbg("[AUTH] ❌ Wallet auth failed", {"wallet": wallet_address, "code": res.code})
+            _persist_account_diagnostic(
+                "auth.user_hash.reject",
+                {
+                    "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                    "reason": res.code,
+                    **auth_diag,
+                },
+                level="WARNING",
+            )
+            return {"error": "Failed to verify."}, 403
 
         user_hash = salt_wallet_address(wallet_address)
         _persist_account_diagnostic(
@@ -2945,14 +2988,6 @@ def create_app():
             info["resolvedKind"] = None
         return info
 
-    class _PromptBuildError(Exception):
-        def __init__(self, message: str, code: str, status: int = 400, extra: dict | None = None):
-            super().__init__(message)
-            self.message = message
-            self.code = code
-            self.status = status
-            self.extra = extra or {}
-
     def _redact_csv_preview_parts(
         csvs,
         *,
@@ -3045,7 +3080,7 @@ def create_app():
         no_pii_redaction: bool,
         collect_debug_meta: bool = False,
         correlation_id: str | None = None,
-        fail_closed_text_redaction: bool = False,
+        fail_closed_text_redaction: bool = True,
     ) -> dict:
         """Shared core for /prompt and /pii/preview.
 
@@ -3258,15 +3293,11 @@ def create_app():
             if isinstance(e, _PromptBuildError):
                 raise
             dbg("anonymize_prompt failed", e)
-            if fail_closed_text_redaction:
-                raise _PromptBuildError(
-                    "PII text redaction failed",
-                    code="PII_TEXT_REDACTION_FAILED",
-                    status=500,
-                    extra={"error": str(e)},
-                ) from e
-            clean_prompt = user_message_content
-            new_pii_parameters = {}
+            raise _PromptBuildError(
+                "PII text redaction failed",
+                code="PII_TEXT_REDACTION_FAILED",
+                status=500,
+            ) from e
 
         # Merge placeholder mapping
         existing_placeholder_types: dict[str, int] = {}
@@ -3430,14 +3461,7 @@ def create_app():
         image_debug = [] if collect_debug_meta else None
 
         # Redact images unless skipped (and not disabled server-wide)
-        image_redaction_enabled = os.environ.get("PII_IMAGE_REDACTION", "1") != "0"
-        if not image_redaction_enabled:
-            try:
-                dbg("privacy_step", {"step": "image_redaction_disabled_env", "PII_IMAGE_REDACTION": os.environ.get("PII_IMAGE_REDACTION")})
-            except Exception:
-                pass
-
-        if image_redaction_enabled and not skip_pii_image and isinstance(images, list) and images:
+        if not skip_pii_image and isinstance(images, list) and images:
             from utils import (
                 MetadataScrubError,
                 data_url_to_base64,
@@ -3538,7 +3562,7 @@ def create_app():
                                     status=500,
                                     extra={
                                         "error": str(e),
-                                        "hint": "Check server env PII_IMAGE_REDACTION, and ensure OCR + image deps are installed (tesseract, opencv, libgl).",
+                                        "hint": "Ensure OCR and image dependencies are installed (tesseract, opencv, libgl).",
                                         "image": describe_image_item(img),
                                     },
                                 )
@@ -3632,7 +3656,7 @@ def create_app():
                                     status=500,
                                     extra={
                                         "error": str(e),
-                                        "hint": "Check server env PII_IMAGE_REDACTION, and ensure OCR + image deps are installed (tesseract, opencv, libgl).",
+                                        "hint": "Ensure OCR and image dependencies are installed (tesseract, opencv, libgl).",
                                         "image": describe_image_item(img),
                                     },
                                 )
@@ -3736,7 +3760,11 @@ def create_app():
 
             if not skip_pii_pdf and isinstance(pdfs, list) and pdfs:
                 PII_STYLE = os.environ.get("PII_STYLE", "placeholders")
-                from utils import redact_pdf_base64
+                from utils import (
+                    PDFPageLimitError,
+                    PDFRedactionConfigurationError,
+                    redact_pdf_base64,
+                )
                 redacted_list = []
                 for idx, item in enumerate(pdfs):
                     if not isinstance(item, dict):
@@ -3755,6 +3783,20 @@ def create_app():
                                 item = {**item, "base64": rb}
                             else:
                                 item = {**item, "base_64": rb}
+                        except PDFPageLimitError as e:
+                            raise _PromptBuildError(
+                                str(e),
+                                code="PDF_TOO_MANY_PAGES",
+                                status=400,
+                                extra={"pdfIndex": idx},
+                            )
+                        except PDFRedactionConfigurationError as e:
+                            raise _PromptBuildError(
+                                str(e),
+                                code="INVALID_PDF_REDACTION_CONFIG",
+                                status=400,
+                                extra={"pdfIndex": idx},
+                            )
                         except Exception as e:
                             raise _PromptBuildError(f"PDF redaction failed: {str(e)}", code="PDF_REDACTION_FAILED", status=500, extra={"pdfIndex": idx})
                     redacted_list.append(item)
@@ -4280,6 +4322,12 @@ def create_app():
                 "auth_ms": _stage_duration_ms(auth_started_at, auth_completed_at),
             },
         )
+        if _pii_redaction_bypass_requested(json_data):
+            return _err(
+                "PII redaction bypass controls are not supported.",
+                "PII_REDACTION_BYPASS_UNSUPPORTED",
+                400,
+            )
 
         encrypted_chat_v2_requested = _coerce_encrypted_chat_v2_flag(
             _get_json_alias(json_data, "encrypted_chat_v2", "encrypted_chat_v_2", "encryptedChatV2")
@@ -4322,23 +4370,10 @@ def create_app():
                 400,
             )
 
-        # Parse skipPiiRedaction + piiEntities (same as /prompt)
-        skip_pii_param = json_data.get("skip_pii_redaction")
         skip_pii_text = False
         skip_pii_pdf = False
         skip_pii_image = False
         skip_pii_csv = False
-        if skip_pii_param is not None:
-            if isinstance(skip_pii_param, bool):
-                skip_pii_text = skip_pii_param
-                skip_pii_pdf = skip_pii_param
-                skip_pii_image = skip_pii_param
-                skip_pii_csv = skip_pii_param
-            elif isinstance(skip_pii_param, dict):
-                skip_pii_text = bool(skip_pii_param.get("text", False))
-                skip_pii_pdf = bool(skip_pii_param.get("pdf", False))
-                skip_pii_image = bool(skip_pii_param.get("image", False))
-                skip_pii_csv = bool(skip_pii_param.get("csv", False))
 
         pii_entities = json_data.get("pii_entities")
         if isinstance(pii_entities, list) and pii_entities:
@@ -4634,6 +4669,12 @@ def create_app():
         _, auth_err = _require_user_auth(draft_user_id, expected_action="pii_approve")
         if auth_err is not None:
             return auth_err
+        if _pii_redaction_bypass_requested(json_data):
+            return _err(
+                "PII redaction bypass controls are not supported.",
+                "PII_REDACTION_BYPASS_UNSUPPORTED",
+                400,
+            )
         _pii_draft_mark_approved(draft_id, now_ms)
 
         token = _pii_approval_token_sign(draft_id, digest, int(exp))
@@ -4743,6 +4784,12 @@ def create_app():
                 "Invalid JSON body.",
                 code="INVALID_JSON_BODY",
             )
+        if _pii_redaction_bypass_requested(json_data):
+            return log_and_return_error(
+                "PII redaction bypass controls are not supported.",
+                code="PII_REDACTION_BYPASS_UNSUPPORTED",
+                status=400,
+            )
 
         if (
             "message" not in json_data
@@ -4814,24 +4861,9 @@ def create_app():
                     status=400,
                 )
 
-        # Parse skipPiiRedaction parameter (frontend-controlled PII redaction toggle)
-        # Supports both boolean (skip all) or object format { text?: bool, pdf?: bool, image?: bool }
-        skip_pii_param = json_data.get("skip_pii_redaction")
         skip_pii_text = False
         skip_pii_pdf = False
-        skip_pii_image = False  # Default to False (apply image redaction) to maintain current behavior
-        
-        if skip_pii_param is not None:
-            if isinstance(skip_pii_param, bool):
-                # Boolean format: apply to all types
-                skip_pii_text = skip_pii_param
-                skip_pii_pdf = skip_pii_param
-                skip_pii_image = skip_pii_param
-            elif isinstance(skip_pii_param, dict):
-                # Object format: granular control
-                skip_pii_text = skip_pii_param.get("text", False)
-                skip_pii_pdf = skip_pii_param.get("pdf", False)
-                skip_pii_image = skip_pii_param.get("image", False)
+        skip_pii_image = False
         
         # Parse piiEntities parameter (specify which PII entity types to redact)
         # If not provided, uses default list of 14 entity types
@@ -4928,12 +4960,10 @@ def create_app():
 
         # Testing variables
         no_save = _get_json_alias(json_data, "no_save", "noSave")
-        no_pii_redaction = json_data.get("no_pii_redaction")
+        no_pii_redaction = False
         #
         if not isinstance(no_save, bool):
             no_save = False
-        if not isinstance(no_pii_redaction, bool):
-            no_pii_redaction = False
         encrypted_chat_v2_requested = _coerce_encrypted_chat_v2_flag(
             _get_json_alias(json_data, "encrypted_chat_v2", "encrypted_chat_v_2", "encryptedChatV2")
         )
@@ -8109,7 +8139,6 @@ def create_app():
         from apple_iap import (
             APPLE_IAP_ENABLED,
             APPLE_ENV_DEFAULT,
-            APPLE_IAP_ALLOW_RETRYABLE_SANDBOX_FALLBACK,
             APPLE_IAP_ENABLE_ONLINE_CHECKS,
             APPLE_ACTIVE_STATUSES,
             AppleVerificationError,
@@ -8150,7 +8179,6 @@ def create_app():
                 "environment": environment,
                 "has_signed_tx": bool(signed_tx),
                 "online_checks_enabled": APPLE_IAP_ENABLE_ONLINE_CHECKS,
-                "retryable_sandbox_fallback_enabled": APPLE_IAP_ALLOW_RETRYABLE_SANDBOX_FALLBACK,
             },
         )
 
@@ -8290,13 +8318,17 @@ def create_app():
                 )
             entitlement_environment = str(entitlement.environment or environment or "").strip()
             request_host = (request.host or "").split(":", 1)[0].strip().lower()
-            allow_sandbox_on_production_backend = str(
-                os.environ.get("APPLE_IAP_ALLOW_SANDBOX_ON_PRODUCTION_BACKEND") or ""
-            ).strip().lower() in {"1", "true", "yes", "on"}
+            production_host = str(
+                os.environ.get("APPLE_IAP_PRODUCTION_HOST")
+                or os.environ.get("DOMAIN_NAME")
+                or ""
+            ).split(":", 1)[0].strip().lower()
+            if production_host in {"", "localhost", "127.0.0.1"}:
+                production_host = ""
             if (
-                request_host == "api.pryv.ai"
+                production_host
+                and request_host == production_host
                 and entitlement_environment.lower() != "production"
-                and not allow_sandbox_on_production_backend
             ):
                 runtime_log(
                     "apple.verify.reject",
@@ -9312,18 +9344,13 @@ def create_app():
         # Get the raw body exactly as received for signature verification
         raw_body = request.get_data(cache=False, as_text=False)
         signature = request.headers.get("Stripe-Signature")
-        try:
-            # Log raw signature header for exact comparison (contains no secrets)
-            dbg_stripe("🧾 Stripe-Signature header", signature)
-        except Exception:
-            pass
+        dbg_stripe("Stripe signature header present", bool(signature))
         try:
             from pinata import get_active_stripe_webhook_secret
 
             webhook_secret = get_active_stripe_webhook_secret() or ""
             secret_present = bool(webhook_secret)
             parts = [p.strip() for p in webhook_secret.split(",") if p and p.strip()]
-            enforce_verification = os.environ.get("STRIPE_VERIFY_WEBHOOKS", "1") == "1"
             dbg_stripe(
                 "🔐 Webhook verification context",
                 {
@@ -9331,7 +9358,7 @@ def create_app():
                     "sig_header_present": bool(signature),
                     "secret_present": secret_present,
                     "secret_count": len(parts),
-                    "enforce_verification": enforce_verification,
+                    "enforce_verification": True,
                 },
             )
         except Exception:
@@ -9343,9 +9370,7 @@ def create_app():
             elog_on_pinata(request.path, error_details)
             return error_details, 400
 
-        # Verify signature only when not in DEBUG (mirror production behavior locally)
-        enforce_verification = not DEBUG
-        if enforce_verification and not verify_webhook_signature(raw_body, signature):
+        if not verify_webhook_signature(raw_body, signature):
             dbg_stripe("Webhook rejected: Invalid signature")
             error_details = {"error": "Invalid signature."}
             elog_on_pinata(request.path, error_details)
@@ -9791,70 +9816,7 @@ def create_app():
             return {"error": "Invalid JSON payload"}, 400
         except Exception as e:
             dbg_stripe("❌ Webhook processing error", str(e))
-            return {"error": str(e)}, 500
-
-    @app.post("/stripe/webhook/test")
-    def test_webhook():
-        """Test endpoint to manually trigger webhook processing for development."""
-        if not DEBUG:
-            return {"error": "Test webhook only available in debug mode"}, 403
-
-        json_data = request.get_json(silent=True) or {}
-        user_id = json_data.get("userId", "test-user-12345678")
-
-        # Simulate a checkout.session.completed event
-        mock_event = {
-            "type": "checkout.session.completed",
-            "data": {
-                "object": {
-                    "id": f"cs_test_{int(time.time())}",
-                    "mode": "subscription",
-                    "subscription": f"sub_test_{int(time.time())}",
-                    "metadata": {"user_id": user_id},
-                    "customer": f"cus_test_{int(time.time())}",
-                }
-            },
-        }
-
-        try:
-            # Process the mock event
-            session = mock_event["data"]["object"]
-            subscription_id = session["subscription"]
-
-            # Create mock subscription data
-            mock_subscription = {
-                "id": subscription_id,
-                "status": "active",
-                "current_period_start": int(time.time()),
-                "current_period_end": int(time.time()) + (30 * 24 * 60 * 60),  # 30 days
-                "metadata": {"user_id": user_id},
-                "items": {
-                    "data": [{"price": {"id": "price_1RnaLJ1N0mY0y9UX6w1QmANL"}}]
-                },
-            }
-
-            save_user_subscription(
-                user_id=user_id,
-                subscription_id=subscription_id,
-                status="active",
-                webhook_data=mock_subscription,
-            )
-
-            dbg_stripe(
-                "🧪 Test webhook processed successfully",
-                {"user_id": user_id, "subscription_id": subscription_id},
-            )
-
-            return {
-                "status": "success",
-                "message": "Test subscription created and saved to IPFS",
-                "user_id": user_id,
-                "subscription_id": subscription_id,
-            }, 200
-
-        except Exception as e:
-            dbg_stripe("❌ Test webhook error", str(e))
-            return {"error": str(e)}, 500
+            return {"error": "Webhook processing failed"}, 500
 
     @app.get("/stripe/user-data/<user_id>")
     def get_user_stripe_data(user_id):
@@ -10230,20 +10192,6 @@ def create_app():
             "description": "Optional PDF attachment list passed through the shared redaction/build pipeline.",
         },
         {
-            "name": "skipPiiRedaction",
-            "required": False,
-            "type": "boolean|object",
-            "aliases": ["skip_pii_redaction"],
-            "description": "PII redaction toggle. Use true/false for all media or { text?: boolean, pdf?: boolean, image?: boolean } for granular control.",
-        },
-        {
-            "name": "noPiiRedaction",
-            "required": False,
-            "type": "boolean",
-            "aliases": ["no_pii_redaction"],
-            "description": "Legacy PII bypass flag. Accepted by current code paths for parity with /v1/chat/completions.",
-        },
-        {
             "name": "piiEntities",
             "required": False,
             "type": "array",
@@ -10310,7 +10258,7 @@ def create_app():
             "defaultCommand": "write_code",
             "redaction": {
                 "enabled": True,
-                "bypassAllowed": os.environ.get("ALLOW_AGENT_NO_PII_REDACTION", "0") == "1",
+                "bypassAllowed": False,
                 "defaultEntityTypes": _DEFAULT_PII_ENTITY_TYPES,
                 "additionalSupportedEntityTypes": _ADDITIONAL_PII_ENTITY_TYPES,
             },
@@ -10330,8 +10278,6 @@ def create_app():
             "requestFields": _CHAT_COMPLETION_OPTION_FIELDS,
             "requestFieldNames": [field["name"] for field in _CHAT_COMPLETION_OPTION_FIELDS],
             "aliases": {
-                "skipPiiRedaction": "skip_pii_redaction",
-                "noPiiRedaction": "no_pii_redaction",
                 "piiEntities": "pii_entities",
                 "piiConfig": "pii_config",
             },
@@ -10366,14 +10312,6 @@ def create_app():
                 "defaultTextRedactionEngine": resolve_pii_text_redaction_engine(),
                 "modelRedaction": model_pii_taxonomy_metadata(),
                 "controls": {
-                    "skipPiiRedaction": {
-                        "type": "boolean|object",
-                        "fields": ["text", "pdf", "image"],
-                    },
-                    "noPiiRedaction": {
-                        "type": "boolean",
-                        "legacy": True,
-                    },
                     "piiConfig": {
                         "type": "object",
                         "sections": ["text", "jsonMode", "image", "pdf", "preview"],
@@ -10385,6 +10323,12 @@ def create_app():
     def _normalize_chat_completion_request(json_data: dict) -> tuple[dict | None, Response | None]:
         if not isinstance(json_data, dict):
             return None, _openai_error("Invalid JSON body", "invalid_params", 400)
+        if _pii_redaction_bypass_requested(json_data):
+            return None, _openai_error(
+                "PII redaction bypass controls are not supported",
+                "pii_redaction_bypass_unsupported",
+                400,
+            )
 
         model_id = json_data.get("model")
         messages = json_data.get("messages")
@@ -10429,7 +10373,6 @@ def create_app():
         if isinstance(context, str) and len(context) > MAX_CONTEXT_LENGTH:
             return None, _openai_error("Context too long", "invalid_params", 400, {"max": MAX_CONTEXT_LENGTH})
 
-        skip_pii_redaction = _get_any(json_data, "skip_pii_redaction", "skipPiiRedaction", "no_pii_redaction", "noPiiRedaction")
         pii_entities = _get_any(json_data, "pii_entities", "piiEntities")
         tools_in = _get_any(json_data, "tools")
         urls_in = _get_any(json_data, "urls")
@@ -10440,19 +10383,6 @@ def create_app():
         skip_pii_pdf = False
         skip_pii_image = False
         no_pii_redaction = False
-        if isinstance(skip_pii_redaction, bool):
-            skip_pii_text = skip_pii_pdf = skip_pii_image = bool(skip_pii_redaction)
-        elif isinstance(skip_pii_redaction, dict):
-            skip_pii_text = bool(skip_pii_redaction.get("text"))
-            skip_pii_pdf = bool(skip_pii_redaction.get("pdf"))
-            skip_pii_image = bool(skip_pii_redaction.get("image"))
-        elif isinstance(skip_pii_redaction, str) and skip_pii_redaction.lower() == "true":
-            skip_pii_text = skip_pii_pdf = skip_pii_image = True
-
-        no_pii_any = _get_any(json_data, "no_pii_redaction", "noPiiRedaction")
-        if isinstance(no_pii_any, bool):
-            no_pii_redaction = bool(no_pii_any)
-
         pii_entities_list = None
         if isinstance(pii_entities, list):
             pii_entities_list = [str(x) for x in pii_entities if isinstance(x, str)]
@@ -10915,6 +10845,12 @@ def create_app():
     def _normalize_agent_command_request(json_data: dict) -> tuple[dict | None, Response | None]:
         if not isinstance(json_data, dict):
             return None, _openai_error("Invalid JSON body", "invalid_params", 400)
+        if _pii_redaction_bypass_requested(json_data):
+            return None, _openai_error(
+                "PII redaction bypass controls are not supported",
+                "pii_redaction_bypass_unsupported",
+                400,
+            )
         model_id = normalize_model_id(str(json_data.get("model") or json_data.get("modelId") or "").strip())
         if not model_id or model_id not in models:
             return None, _openai_error("Invalid model", "invalid_model", 400)
@@ -10958,9 +10894,7 @@ def create_app():
 
         pii_entities = _get_any(json_data, "pii_entities", "piiEntities")
         pii_entities_list = [str(x) for x in pii_entities if isinstance(x, str)] if isinstance(pii_entities, list) else None
-        skip_pii_redaction = _get_any(json_data, "skip_pii_redaction", "skipPiiRedaction")
-        if os.environ.get("ALLOW_AGENT_NO_PII_REDACTION", "0") != "1":
-            skip_pii_redaction = False
+        skip_pii_redaction = False
 
         return (
             {
@@ -11335,83 +11269,6 @@ def create_app():
         ok = revoke_api_key(user_id, key_id)
         return {"success": bool(ok)}, 200
 
-    # -------------------------------------------------------------------------
-    # DEV helpers (DEBUG only): seed key + credit balance without Stripe
-    # -------------------------------------------------------------------------
-
-    def _require_dev_admin_secret() -> bool:
-        secret = os.environ.get("DEV_ADMIN_SECRET")
-        if not isinstance(secret, str) or not secret:
-            return False
-        provided = request.headers.get("X-Dev-Admin-Secret")
-        return isinstance(provided, str) and hmac.compare_digest(provided, secret)
-
-    @app.post("/api/v1/dev/seed-key")
-    def api_v1_dev_seed_key():
-        if not DEBUG:
-            return {"error": "Not found"}, 404
-        if not _require_dev_admin_secret():
-            return {"error": "Unauthorized"}, 401
-
-        body = request.get_json(silent=True) or {}
-        user_id = body.get("userId")
-        if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
-            return {"error": "userId is required"}, 400
-
-        name = body.get("name") or "Dev Key"
-        if not isinstance(name, str) or not name.strip():
-            name = "Dev Key"
-
-        rpm = body.get("rate_limit_rpm") or body.get("rateLimitRpm") or 60
-        tpm = body.get("rate_limit_tpm") or body.get("rateLimitTpm") or 100_000
-        try:
-            rpm = int(rpm)
-            tpm = int(tpm)
-        except Exception:
-            return {"error": "Invalid rate limits"}, 400
-
-        plain_key, record = _build_api_key_record(
-            account_user_id=user_id,
-            options={
-                "name": name.strip(),
-                "rate_limit_rpm": rpm,
-                "rate_limit_tpm": tpm,
-                "daily_spend_limit_usd": None,
-                "expires_at": None,
-            },
-            metadata={"dev_seeded": True},
-        )
-        save_api_key(record, old_file_id=None)
-        return {"api_key": plain_key, "key_id": record["key_id"], "created_at": record["created_at"]}, 200
-
-    @app.post("/api/v1/dev/credit")
-    def api_v1_dev_credit():
-        if not DEBUG:
-            return {"error": "Not found"}, 404
-        if not _require_dev_admin_secret():
-            return {"error": "Unauthorized"}, 401
-
-        body = request.get_json(silent=True) or {}
-        user_id = body.get("userId")
-        amount = body.get("amountMicrousd") or body.get("amount_microusd")
-        if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
-            return {"error": "userId is required"}, 400
-        try:
-            amt = int(amount)
-        except Exception:
-            return {"error": "amountMicrousd must be int"}, 400
-        if amt == 0:
-            return {"error": "amountMicrousd must be non-zero"}, 400
-
-        account, entry = apply_api_balance_delta(
-            user_id=user_id,
-            delta_microusd=amt,
-            reason="admin_adjust",
-            stripe_event_id=None,
-            stripe_payment_intent=None,
-        )
-        return {"balanceMicrousd": int(account.get("balance_microusd") or 0), "entry": entry}, 200
-
     # =========================================================================
     # region Public API (OpenAI-compatible, API-key auth)
     # =========================================================================
@@ -11611,9 +11468,6 @@ def create_app():
         has_media = any(isinstance(value, list) and len(value) > 0 for value in (images, pdfs, csvs))
         if not has_text and not has_media:
             return None, _openai_error("At least one of text, images, pdfs, or csvs is required", "invalid_params", 400)
-
-        if isinstance(images, list) and images and os.environ.get("PII_IMAGE_REDACTION", "1") == "0":
-            return None, _openai_error("Image redaction is disabled", "image_redaction_disabled", 503)
 
         pii_entities = body.get("pii_entities")
         if pii_entities is not None and not isinstance(pii_entities, list):
@@ -12742,50 +12596,15 @@ def create_app():
         resp = jsonify(result)
         return _attach_rate_headers(resp, info)
 
-    @app.route("/temp")
-    def temp():
-        if not DEBUG:
-            return redirect("/")
-
-        data = None
-        user_id = "0xa9sd80i2kd90w"
-        chat_id = "ash98as-as9d0asj-asd9a0sn-asdsa"
-
-        # user_hash = salt_wallet_address("")
-        # (user, _) = get_user(user_hash)
-
-        # dbg("user_hash", user_hash)
-
-        # data = temp_pinata(user_hash)
-
-        # data = get_all_files()
-
-        return data if data is not None else {}, 200
-
-    @app.route("/stripe-test")
-    def stripe_test():
-        """Serve the Stripe testing frontend"""
-        if not DEBUG:
-            return redirect("/")
-
-        return render_template("stripe_test.html")
-
     # =========================================================================
     # region Privacy
     # =========================================================================
 
-    # Security headers middleware based on network-hardening-playbook.md
     @app.after_request
     def add_security_headers(response):
-        """Add security headers to all responses based on network hardening playbook"""
-        # Clear any tracking data as per playbook recommendation
-        # Error: Clear-Site-Data header on 'http://127.0.0.1:5000/prompt': The request's credentials mode prohibits modifying cookies and other local data.
-        # response.headers["Clear-Site-Data"] = "*"
-
-        # Additional security headers
+        """Add browser security headers to all responses."""
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
-        response.headers["X-XSS-Protection"] = "1; mode=block"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Permissions-Policy"] = (
             "geolocation=(), microphone=(), camera=(), usb=(), serial=(), "

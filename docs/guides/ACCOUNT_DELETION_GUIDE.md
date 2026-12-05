@@ -108,7 +108,7 @@ export interface DeleteAccountError {
 ```typescript
 import { Alert } from 'react-native';
 
-const API_BASE_URL = 'https://your-server.com'; // Replace with your server URL
+const API_BASE_URL = 'https://api.example.com'; // Replace with your server URL
 
 /**
  * Delete user account and all associated data
@@ -628,7 +628,7 @@ if (!result.success) {
 ```typescript
 // api/accountService.ts
 
-const API_BASE_URL = 'https://your-server.com';
+const API_BASE_URL = 'https://api.example.com';
 
 export interface DeleteAccountRequest {
   userId: string;
@@ -790,5 +790,5 @@ describe('Account Deletion', () => {
 4. **Clear app state** after successful deletion
 5. **Log partial failures** for support purposes
 
-For questions or issues, refer to the main [API Guide](../api/FRONTEND_API_GUIDE.md) or contact support.
-
+For questions or issues, refer to the main [API overview](../PRYV_TEE_API.md)
+or the public support policy.

@@ -4,7 +4,10 @@ import path from 'node:path'
 import {createRequire} from 'node:module'
 import {fileURLToPath} from 'node:url'
 
-const require = createRequire(import.meta.url)
+const gatewayPackagePath = fileURLToPath(
+  new URL('../mpp-gateway/package.json', import.meta.url),
+)
+const require = createRequire(gatewayPackagePath)
 
 function loadExternalDependency(specifier) {
   try {
@@ -13,14 +16,14 @@ function loadExternalDependency(specifier) {
     const message =
       error instanceof Error ? error.message : `Unable to load ${specifier}`
     throw new Error(
-      `Missing dependency ${specifier}. This helper expects ../pryv-chat-ui/node_modules to be present. ${message}`,
+      `Missing dependency ${specifier}. Run npm ci in mpp-gateway first. ${message}`,
     )
   }
 }
 
-const {xchacha20poly1305} = loadExternalDependency('../../pryv-chat-ui/node_modules/@noble/ciphers/chacha')
-const {hkdf} = loadExternalDependency('../../pryv-chat-ui/node_modules/@panva/hkdf')
-const {privateKeyToAccount} = loadExternalDependency('../../pryv-chat-ui/node_modules/viem/accounts')
+const {xchacha20poly1305} = loadExternalDependency('@noble/ciphers/chacha')
+const {hkdf} = loadExternalDependency('@panva/hkdf')
+const {privateKeyToAccount} = loadExternalDependency('viem/accounts')
 
 export const FIXTURE_PATH = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),

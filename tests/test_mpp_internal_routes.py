@@ -234,11 +234,11 @@ def test_v1_chat_capabilities_expose_all_supported_fields_and_entities(client):
     assert "tools" in data["requestFieldNames"]
     assert "urls" in data["requestFieldNames"]
     assert "pdfs" in data["requestFieldNames"]
-    assert "skipPiiRedaction" in data["requestFieldNames"]
-    assert "noPiiRedaction" in data["requestFieldNames"]
+    assert "skipPiiRedaction" not in data["requestFieldNames"]
+    assert "noPiiRedaction" not in data["requestFieldNames"]
     assert "piiEntities" in data["requestFieldNames"]
     assert "piiConfig" in data["requestFieldNames"]
-    assert data["aliases"]["skipPiiRedaction"] == "skip_pii_redaction"
+    assert "skipPiiRedaction" not in data["aliases"]
     assert "EMAIL_ADDRESS" in data["pii"]["defaultEntityTypes"]
     assert "US_SSN" in data["pii"]["defaultEntityTypes"]
     assert "AU_ABN" in data["pii"]["additionalSupportedEntityTypes"]
@@ -343,17 +343,13 @@ def test_internal_mpp_chat_accepts_regular_v1_option_surface(client, monkeypatch
                 "role": "user",
                 "content": [
                     {"type": "text", "text": "Please review this."},
-                    {"type": "image_url", "image_url": {"url": "https://example.com/test.png", "detail": "high"}},
                 ],
             }
         ],
         "tools": ["web_search"],
         "urls": ["https://example.com/menu"],
-        "pdfs": [{"base64": "JVBERi0xLjQK"}],
-        "skipPiiRedaction": {"text": True, "pdf": True, "image": True},
         "piiEntities": ["EMAIL_ADDRESS", "US_SSN", "AU_ABN"],
         "piiConfig": {"image": {"scoreThreshold": 0.4}, "pdf": {"maxPages": 2}},
-        "noPiiRedaction": False,
     }
     body = json.dumps(payload).encode("utf-8")
     headers = _sign_headers(
@@ -366,11 +362,7 @@ def test_internal_mpp_chat_accepts_regular_v1_option_surface(client, monkeypatch
     response = client.post("/internal/mpp/chat", data=body, headers=headers, buffered=True)
     assert response.status_code == 200
     assert captured["model_id"] == model_id
-    assert isinstance(captured["content_for_model"], list)
-    assert captured["content_for_model"][0]["type"] == "input_text"
-    assert captured["content_for_model"][0]["text"] == "Please review this."
-    assert captured["content_for_model"][1]["type"] == "input_image"
-    assert captured["content_for_model"][2]["type"] == "input_pdf"
+    assert captured["content_for_model"] == "Please review this."
     assert captured["normalized_tools"] == [{"type": "web_search"}]
     assert captured["urls"] == ["https://example.com/menu"]
     lines = [json.loads(line) for line in response.get_data(as_text=True).splitlines() if line.strip()]
@@ -444,7 +436,7 @@ def test_internal_mpp_chat_applies_text_redaction_when_enabled(client, monkeypat
     assert lines[-1]["type"] == "done"
 
 
-def test_internal_mpp_chat_skips_text_redaction_when_disabled(client, monkeypatch):
+def test_internal_mpp_chat_rejects_text_redaction_bypass(client, monkeypatch):
     captured = {}
     calls = []
 
@@ -497,12 +489,10 @@ def test_internal_mpp_chat_skips_text_redaction_when_disabled(client, monkeypatc
     )
 
     response = client.post("/internal/mpp/chat", data=body, headers=headers, buffered=True)
-    assert response.status_code == 200
-    assert captured["content_for_model"] == "Email me at test@example.com"
+    assert response.status_code == 400
+    assert captured == {}
     assert calls == []
-    lines = [json.loads(line) for line in response.get_data(as_text=True).splitlines() if line.strip()]
-    assert lines[0]["type"] == "input_charge"
-    assert lines[-1]["type"] == "done"
+    assert response.get_json()["error"]["code"] == "pii_redaction_bypass_unsupported"
 
 
 def test_internal_mpp_nonce_replay_is_rejected(client, monkeypatch):

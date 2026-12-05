@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import threading
@@ -7,9 +8,16 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from PIL import Image
 
 import ai_functions
 import app as app_module
+
+
+def _synthetic_frame_data_url() -> str:
+    output = io.BytesIO()
+    Image.new("RGB", (64, 64), "white").save(output, format="JPEG")
+    return "data:image/jpeg;base64," + base64.b64encode(output.getvalue()).decode("ascii")
 
 
 class _FakeRateLimiter:
@@ -1523,7 +1531,7 @@ def test_prompt_job_routes_emit_lookup_logs(client, monkeypatch):
 
 def test_prompt_multipart_auth_accepts_header_only_fields(client, monkeypatch):
     saved_messages = []
-    wallet_address = "0x817312E75736A5301e44BbD1A5d5377729890a18"
+    wallet_address = "0x1111111111111111111111111111111111111111"
     user_record = {
         "tier": "basic",
         "period_begin_time": app_module.now(),
@@ -1548,7 +1556,7 @@ def test_prompt_multipart_auth_accepts_header_only_fields(client, monkeypatch):
     monkeypatch.setattr(app_module, "PROMPT_JOB_EXECUTOR", _ImmediateExecutor())
     monkeypatch.setattr(app_module, "stream_ai_response", lambda *args, **kwargs: iter([["MULTIPART_OK"]]))
     monkeypatch.setattr(app_module, "_run_ffprobe_json", lambda _video_path: {"format": {"duration": "1.0"}})
-    monkeypatch.setattr(app_module, "_extract_frame_data_url", lambda **kwargs: "data:image/jpeg;base64,ZmFrZQ==")
+    monkeypatch.setattr(app_module, "_extract_frame_data_url", lambda **kwargs: _synthetic_frame_data_url())
     monkeypatch.setattr(
         app_module,
         "verify_wallet_auth_message",
@@ -1569,7 +1577,6 @@ def test_prompt_multipart_auth_accepts_header_only_fields(client, monkeypatch):
                     "userId": wallet_address,
                     "chatId": "chat-1234567890",
                     "modelId": model_id,
-                    "skipPiiRedaction": {"image": True},
                     "message": {
                         "id": "msg-1234567890",
                         "content": "tell me what happens",
@@ -1596,7 +1603,7 @@ def test_prompt_multipart_auth_accepts_header_only_fields(client, monkeypatch):
 
 
 def test_prompt_multipart_auth_accepts_payload_fallback_fields(client, monkeypatch):
-    wallet_address = "0x817312E75736A5301e44BbD1A5d5377729890a18"
+    wallet_address = "0x1111111111111111111111111111111111111111"
     user_record = {
         "tier": "basic",
         "period_begin_time": app_module.now(),
@@ -1617,7 +1624,7 @@ def test_prompt_multipart_auth_accepts_payload_fallback_fields(client, monkeypat
     monkeypatch.setattr(app_module, "PROMPT_JOB_EXECUTOR", _ImmediateExecutor())
     monkeypatch.setattr(app_module, "stream_ai_response", lambda *args, **kwargs: iter([["PAYLOAD_OK"]]))
     monkeypatch.setattr(app_module, "_run_ffprobe_json", lambda _video_path: {"format": {"duration": "1.0"}})
-    monkeypatch.setattr(app_module, "_extract_frame_data_url", lambda **kwargs: "data:image/jpeg;base64,ZmFrZQ==")
+    monkeypatch.setattr(app_module, "_extract_frame_data_url", lambda **kwargs: _synthetic_frame_data_url())
     monkeypatch.setattr(
         app_module,
         "verify_wallet_auth_message",
@@ -1641,7 +1648,6 @@ def test_prompt_multipart_auth_accepts_payload_fallback_fields(client, monkeypat
                     "walletAddress": wallet_address,
                     "authMessage": "Pryv TEE | action=prompt | nonce=test | ts=2026-04-11T00:00:00.000Z",
                     "signature": "0xtest",
-                    "skipPiiRedaction": {"image": True},
                     "message": {
                         "id": "msg-1234567890",
                         "content": "tell me what happens",
@@ -1662,7 +1668,7 @@ def test_prompt_multipart_auth_accepts_payload_fallback_fields(client, monkeypat
 def test_prompt_multipart_video_upload_appends_summary_to_context(client, monkeypatch):
     saved_messages = []
     seen_contexts = []
-    wallet_address = "0x817312E75736A5301e44BbD1A5d5377729890a18"
+    wallet_address = "0x1111111111111111111111111111111111111111"
     user_record = {
         "tier": "basic",
         "period_begin_time": app_module.now(),
@@ -1696,7 +1702,7 @@ def test_prompt_multipart_video_upload_appends_summary_to_context(client, monkey
     )
     monkeypatch.setattr(app_module, "_get_upload_size", lambda _video_upload: 1024)
     monkeypatch.setattr(app_module, "_run_ffprobe_json", lambda _video_path: {"format": {"duration": "1.0"}})
-    monkeypatch.setattr(app_module, "_extract_frame_data_url", lambda **kwargs: "data:image/jpeg;base64,ZmFrZQ==")
+    monkeypatch.setattr(app_module, "_extract_frame_data_url", lambda **kwargs: _synthetic_frame_data_url())
     monkeypatch.setattr(app_module, "get_ai_response", lambda **kwargs: "video summary from test")
 
     def _stream_ai_response(*args, **kwargs):
@@ -1714,7 +1720,6 @@ def test_prompt_multipart_video_upload_appends_summary_to_context(client, monkey
                     "userId": wallet_address,
                     "chatId": "chat-1234567890",
                     "modelId": model_id,
-                    "skipPiiRedaction": {"image": True},
                     "message": {
                         "id": "msg-1234567890",
                         "content": "tell me what happens",
@@ -1744,7 +1749,7 @@ def test_prompt_multipart_video_upload_appends_summary_to_context(client, monkey
 
 
 def test_prompt_request_lookup_sees_video_job_during_preprocessing(client, monkeypatch):
-    wallet_address = "0x817312E75736A5301e44BbD1A5d5377729890a18"
+    wallet_address = "0x1111111111111111111111111111111111111111"
     user_hash = app_module.salt_wallet_address(wallet_address.lower())
     user_record = {
         "tier": "basic",
@@ -1809,7 +1814,7 @@ def test_prompt_request_lookup_sees_video_job_during_preprocessing(client, monke
         return {"format": {"duration": "1.0"}}
 
     monkeypatch.setattr(app_module, "_run_ffprobe_json", _run_ffprobe_json)
-    monkeypatch.setattr(app_module, "_extract_frame_data_url", lambda **kwargs: "data:image/jpeg;base64,ZmFrZQ==")
+    monkeypatch.setattr(app_module, "_extract_frame_data_url", lambda **kwargs: _synthetic_frame_data_url())
     monkeypatch.setattr(app_module, "get_ai_response", lambda **kwargs: "video summary from test")
     model_id = next(iter(app_module.models.keys()))
     request_id = "req-video-preprocessing"
@@ -1824,7 +1829,6 @@ def test_prompt_request_lookup_sees_video_job_during_preprocessing(client, monke
                             "userId": wallet_address,
                             "chatId": "chat-video-preprocessing",
                             "modelId": model_id,
-                            "skipPiiRedaction": {"image": True},
                             "message": {
                                 "id": "msg-video-preprocessing",
                                 "content": "tell me what happens",
@@ -1867,7 +1871,7 @@ def test_prompt_request_lookup_sees_video_job_during_preprocessing(client, monke
 
 
 def test_prompt_multipart_video_rejects_oversize_upload(client, monkeypatch):
-    wallet_address = "0x817312E75736A5301e44BbD1A5d5377729890a18"
+    wallet_address = "0x1111111111111111111111111111111111111111"
     user_record = {
         "tier": "basic",
         "period_begin_time": app_module.now(),
@@ -1906,7 +1910,6 @@ def test_prompt_multipart_video_rejects_oversize_upload(client, monkeypatch):
                     "userId": wallet_address,
                     "chatId": "chat-oversize-1234567890",
                     "modelId": model_id,
-                    "skipPiiRedaction": {"image": True},
                     "message": {
                         "id": "msg-oversize-1234567890",
                         "content": "tell me what happens",
@@ -1940,7 +1943,6 @@ def test_prompt_multipart_auth_requires_wallet_fields(client, monkeypatch):
                     "userId": "user-1234567890",
                     "chatId": "chat-1234567890",
                     "modelId": model_id,
-                    "skipPiiRedaction": {"image": True},
                     "message": {
                         "id": "msg-1234567890",
                         "content": "tell me what happens",

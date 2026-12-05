@@ -1,0 +1,6 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic deterministic encrypted-chat compatibility fixture"
+paths = ['''(?:^|/)test_data/encrypted_chat_e2e_fixture\.json$''']

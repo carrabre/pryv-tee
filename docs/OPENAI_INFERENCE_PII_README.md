@@ -6,13 +6,10 @@ This document is for reviewers who want the current OpenAI-path story without ov
 
 The backend does apply server-side text, image, and PDF redaction by default before OpenAI inference. It also uses hardened outbound HTTP clients.
 
-But the current repo security review still flags important gaps:
-
-- text redaction can fail open on shared chat/preview exception paths
-- bypass flags are still accepted from callers on shared chat/preview routes
-- chats and `pii_parameters` are persisted to Pinata as plaintext JSON
-
-So the correct statement is "default privacy controls exist" rather than "PII can never reach OpenAI."
+Redaction errors fail closed and client requests cannot disable redaction.
+Legacy chat modes can still persist chats and placeholder maps to the configured
+storage provider, so the correct statement is "privacy controls exist" rather
+than "PII can never reach a provider or storage system."
 
 ## OpenAI-relevant routes
 
@@ -55,15 +52,7 @@ PDFs go through text-layer redaction first, with raster fallback if needed. Meta
 
 OpenAI calls use the hardened HTTP client wrappers in `secure_openai_client.py` and related modules. The goal is to avoid leaking cookies, forwarded IP headers, and similar tracking metadata.
 
-## What is not a solved guarantee yet
-
-### Text fail-open
-
-If the text anonymization path throws, shared chat/preview code can still fall back to the raw prompt in some exception paths. The public redact-only route fails closed instead.
-
-### Caller-controlled bypass
-
-`skipPiiRedaction` and `noPiiRedaction` are still accepted by shared chat/preview code and are not yet fully restricted to trusted-only flows. The public redact-only route rejects both flags.
+## What is not a solved guarantee
 
 ### Persistence
 
@@ -75,7 +64,7 @@ Use phrasing like:
 
 - "Pryv applies server-side redaction by default before provider dispatch."
 - "The repo includes image and PDF fail-closed behavior in the common path."
-- "The current implementation still has known hardening gaps documented in the March 2026 backend security review."
+- "Recognizer coverage and deployment configuration determine the effective privacy boundary."
 
 Avoid phrasing like:
 
@@ -88,9 +77,9 @@ Avoid phrasing like:
 Useful tests:
 
 ```bash
-python -m pytest tests/test_pii_preview_approval.py
-python -m pytest tests/test_pii_validation.py
-python -m pytest tests/test_api_integration.py
+python -m pytest tests/test_pii_preview.py
+python -m pytest tests/test_pii_redaction.py
+python -m pytest tests/test_secure_openai_client.py
 ```
 
 ## Related docs
@@ -98,4 +87,4 @@ python -m pytest tests/test_api_integration.py
 - `docs/TEXT_PII_REDACTION_README.md`
 - `docs/IMAGE_PII_REDACTION_README.md`
 - `docs/PDF_PII_REDACTION_README.md`
-- `docs/root/TEE_SERVER_SECURITY_REVIEW_2026-03-05.md`
+- `SECURITY.md`
