@@ -6,13 +6,15 @@ Requires=pryv-egress-proxy.service
 
 [Service]
 Type=simple
-EnvironmentFile=/etc/pryv/nitro.env
-EnvironmentFile=-/etc/pryv/local-dotenv.env
-ExecStart=/opt/pryv/current/scripts/nitro/run_parent_bridge.sh
+EnvironmentFile=/etc/pryv-tee/nitro.env
+ExecStart=/opt/pryv-tee/current/scripts/nitro/run_parent_bridge.sh
 Restart=always
 RestartSec=3
 StandardOutput=null
 StandardError=null
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
 
 [Install]
 WantedBy=multi-user.target

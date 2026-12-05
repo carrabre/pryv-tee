@@ -1,0 +1,55 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "KeyAdministrationWithoutPlaintextAccess",
+      "Effect": "Allow",
+      "Principal": {"AWS": "__KMS_ADMIN_ROLE_ARN__"},
+      "Action": [
+        "kms:Describe*",
+        "kms:Enable*",
+        "kms:List*",
+        "kms:Put*",
+        "kms:Update*",
+        "kms:Revoke*",
+        "kms:Disable*",
+        "kms:Get*",
+        "kms:Delete*",
+        "kms:TagResource",
+        "kms:UntagResource",
+        "kms:ScheduleKeyDeletion",
+        "kms:CancelKeyDeletion",
+        "kms:RotateKeyOnDemand"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "DeploymentMayEncryptButNotDecrypt",
+      "Effect": "Allow",
+      "Principal": {"AWS": "__DEPLOY_ROLE_ARN__"},
+      "Action": [
+        "kms:Encrypt",
+        "kms:DescribeKey",
+        "kms:GetKeyPolicy",
+        "kms:ListGrants"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "OnlyApprovedEnclaveMayDecrypt",
+      "Effect": "Allow",
+      "Principal": {"AWS": "__ENCLAVE_INSTANCE_ROLE_ARN__"},
+      "Action": "kms:Decrypt",
+      "Resource": "*",
+      "Condition": {
+        "StringEqualsIgnoreCase": {
+          "kms:RecipientAttestation:ImageSha384": "__PCR0__",
+          "kms:RecipientAttestation:PCR0": "__PCR0__",
+          "kms:RecipientAttestation:PCR1": "__PCR1__",
+          "kms:RecipientAttestation:PCR2": "__PCR2__",
+          "kms:RecipientAttestation:PCR8": "__PCR8__"
+        }
+      }
+    }
+  ]
+}

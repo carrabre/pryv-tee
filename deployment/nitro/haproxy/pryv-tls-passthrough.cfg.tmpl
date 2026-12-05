@@ -1,0 +1,26 @@
+global
+    user haproxy
+    group haproxy
+    maxconn 4096
+
+defaults
+    mode tcp
+    timeout connect 10s
+    timeout client 10m
+    timeout server 10m
+    option dontlognull
+
+# Port 443 is opaque TCP. The parent never receives a TLS private key and
+# cannot decode or modify HTTP messages carried through this connection.
+frontend pryv_enclave_tls
+    bind :443
+    default_backend pryv_enclave_tls_backend
+
+backend pryv_enclave_tls_backend
+    server enclave 127.0.0.1:__PARENT_PROXY_PORT__ check
+
+# Plain HTTP carries no protected request body; redirect it before routing.
+frontend pryv_http_redirect
+    mode http
+    bind :80
+    http-request redirect scheme https code 308

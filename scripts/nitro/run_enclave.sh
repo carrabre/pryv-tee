@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-ENV_FILE="${PRYV_NITRO_ENV_FILE:-/etc/pryv/nitro.env}"
+ENV_FILE="${PRYV_NITRO_ENV_FILE:-/etc/pryv-tee/nitro.env}"
 if [[ -f "$ENV_FILE" ]]; then
   # shellcheck disable=SC1090
   source "$ENV_FILE"

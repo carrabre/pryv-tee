@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
 
@@ -18,11 +17,10 @@ def build_parser() -> argparse.ArgumentParser:
         description="Validate the JSON secret bundle used by the Nitro deployment."
     )
     parser.add_argument("bundle_path", help="Path to the JSON bundle to validate.")
-    parser.add_argument(
-        "--pretty",
-        action="store_true",
-        help="Print the normalized bundle after validation.",
-    )
+    parser.add_argument("--require-enclave-tls", action="store_true")
+    parser.add_argument("--expected-source-commit")
+    parser.add_argument("--expected-tls-spki-pin")
+    parser.add_argument("--expected-release-security-epoch")
     return parser
 
 
@@ -32,15 +30,18 @@ def main() -> int:
 
     try:
         bundle = load_secret_bundle(args.bundle_path)
-        normalized = validate_secret_bundle(bundle)
+        validate_secret_bundle(
+            bundle,
+            require_enclave_tls=args.require_enclave_tls,
+            expected_source_commit=args.expected_source_commit,
+            expected_tls_spki_pin=args.expected_tls_spki_pin,
+            expected_release_security_epoch=args.expected_release_security_epoch,
+        )
     except SecretBundleError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    if args.pretty:
-        print(json.dumps(normalized, indent=2, sort_keys=True))
-    else:
-        print("secret bundle: ok")
+    print("secret bundle: ok")
     return 0
 
 

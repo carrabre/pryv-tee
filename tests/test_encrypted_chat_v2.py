@@ -1006,3 +1006,64 @@ def test_chat_branch_rejected_for_encrypted_chat_v2_users(client, monkeypatch):
 
     assert response.status_code == 409
     assert response.get_json()["error"] == "Encrypted chat v2 branching is client-managed."
+
+
+@pytest.mark.parametrize("state", ["complete", "missing", "duplicate", "substituted", "changed_chat", "changed_history"])
+def test_indexed_export_validates_every_reference_and_rechecks_storage(client, monkeypatch, state):
+    user = _fixture_user_id()
+    chat_id = _fixture()["ids"]["chatId"]
+    history = app_module.snakeize_json(_encrypted_chat_history_document(chat_id))
+    chat = app_module.snakeize_json(_encrypted_chat_document(chat_id))
+    if state == "duplicate":
+        history["items"].append(deepcopy(history["items"][0]))
+    if state == "substituted":
+        chat["chat_id"] = "another-chat-id"
+    counts = {"history": 0, "chat": 0}
+
+    def get_file(kind, user_id, bypass_cache):
+        assert user_id == user and bypass_cache is True
+        counts[kind] += 1
+        if kind == "chat" and state == "missing":
+            return None
+        cid = kind + "-cid"
+        if state == "changed_" + kind and counts[kind] > 1:
+            cid += "-new"
+        return {"id": kind + "-file", "cid": cid}
+
+    def get_chat_file(user_id, requested_chat, bypass_cache):
+        assert requested_chat == chat_id
+        return get_file("chat", user_id, bypass_cache)
+
+    def authorize(user_id, expected_action):
+        assert (user_id, expected_action) == (user, "chat_export")
+        return user, None
+
+    monkeypatch.setattr(app_module, "_require_user_auth", authorize)
+    monkeypatch.setattr(pinata_module, "get_encrypted_chat_file", get_chat_file)
+    monkeypatch.setattr(pinata_module, "get_encrypted_chat_history_file",
+                        lambda user_id, bypass_cache: get_file("history", user_id, bypass_cache))
+    monkeypatch.setattr(pinata_module, "get_json_from_cid", {"history-cid": history, "chat-cid": chat}.__getitem__)
+    response = client.get("/v2/chat-export", query_string={"userId": user, "inventory": "indexed"})
+    if state == "complete":
+        assert response.status_code == 200
+        assert counts == {"history": 2, "chat": 2}
+        body = response.get_json()
+        assert body["format"] == "pryv.indexed_encrypted_chat_export.v1"
+        assert body["history"]["cid"] == "history-cid"
+        assert [(entry["chatId"], entry["cid"]) for entry in body["chats"]] == [(chat_id, "chat-cid")]
+    else:
+        assert response.status_code == 409
+        assert "chats" not in response.get_json()
+
+
+def test_capabilities_distinguish_strict_tls_from_verified_inference(client, monkeypatch):
+    monkeypatch.setenv("NITRO_ENCLAVE_MODE", "1")
+    monkeypatch.setenv("NITRO_TLS_PROFILE", "strict")
+    response = client.get("/.well-known/pryv-capabilities")
+    assert response.headers["Cache-Control"] == "no-store"
+    body = response.get_json()
+    assert body["configuredTlsProfile"] == "strict"
+    assert body["clientVerifiedInference"] is False
+    assert body["archive"]["writeVersions"] == [2]
+    monkeypatch.setenv("NITRO_ENCLAVE_MODE", "0")
+    assert client.get("/.well-known/pryv-capabilities").get_json()["configuredTlsProfile"] is None

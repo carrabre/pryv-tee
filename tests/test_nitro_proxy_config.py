@@ -112,6 +112,9 @@ def test_normalize_app_command_strips_logging_flags(monkeypatch):
     )
     bootstrap_mod = importlib.import_module("scripts.nitro.enclave_bootstrap")
     monkeypatch.setenv("APP_PORT", "5000")
+    monkeypatch.setenv("NITRO_REQUIRE_ENCLAVE_TLS", "1")
+    monkeypatch.setenv("NITRO_TLS_CERT_PATH", "/tmp/nitro/runtime/tls/fullchain.pem")
+    monkeypatch.setenv("NITRO_TLS_KEY_PATH", "/tmp/nitro/runtime/tls/private-key.pem")
     monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
     monkeypatch.setattr(
         bootstrap_mod,
@@ -129,6 +132,9 @@ def test_normalize_app_command_strips_logging_flags(monkeypatch):
             "--error-logfile",
             "-",
             "--capture-output",
+            "--certfile",
+            "/tmp/attacker-cert.pem",
+            "--keyfile=/tmp/attacker-key.pem",
             "-b",
             "0.0.0.0:9999",
             "wsgi:app",
@@ -140,6 +146,10 @@ def test_normalize_app_command_strips_logging_flags(monkeypatch):
     assert normalized[normalized.index("--log-level") + 1] == "critical"
     assert normalized[normalized.index("--access-logfile") + 1] == "/dev/null"
     assert normalized[normalized.index("--error-logfile") + 1] == "/dev/null"
+    assert normalized.count("--certfile") == 1
+    assert normalized[normalized.index("--certfile") + 1] == "/tmp/nitro/runtime/tls/fullchain.pem"
+    assert normalized.count("--keyfile") == 1
+    assert normalized[normalized.index("--keyfile") + 1] == "/tmp/nitro/runtime/tls/private-key.pem"
     bind_index = normalized.index("-b")
     assert normalized[bind_index + 1] == "127.0.0.1:5000"
 
