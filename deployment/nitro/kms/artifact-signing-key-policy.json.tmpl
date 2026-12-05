@@ -1,0 +1,46 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "KeyAdministrationWithoutSigningAccess",
+      "Effect": "Allow",
+      "Principal": {"AWS": "__KMS_ADMIN_ROLE_ARN__"},
+      "Action": [
+        "kms:Describe*",
+        "kms:Enable*",
+        "kms:List*",
+        "kms:Put*",
+        "kms:Update*",
+        "kms:Revoke*",
+        "kms:Disable*",
+        "kms:Get*",
+        "kms:Delete*",
+        "kms:TagResource",
+        "kms:UntagResource",
+        "kms:ScheduleKeyDeletion",
+        "kms:CancelKeyDeletion"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "IsolatedBuilderMaySign",
+      "Effect": "Allow",
+      "Principal": {"AWS": "__BUILD_ROLE_ARN__"},
+      "Action": ["kms:Sign", "kms:GetPublicKey", "kms:DescribeKey"],
+      "Resource": "*"
+    },
+    {
+      "Sid": "DeploymentMayOnlyVerify",
+      "Effect": "Allow",
+      "Principal": {"AWS": "__DEPLOY_ROLE_ARN__"},
+      "Action": [
+        "kms:Verify",
+        "kms:GetPublicKey",
+        "kms:DescribeKey",
+        "kms:GetKeyPolicy",
+        "kms:ListGrants"
+      ],
+      "Resource": "*"
+    }
+  ]
+}

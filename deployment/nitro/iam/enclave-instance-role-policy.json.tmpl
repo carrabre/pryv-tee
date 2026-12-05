@@ -1,0 +1,11 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AttestedSecretBundleDecryptOnly",
+      "Effect": "Allow",
+      "Action": ["kms:Decrypt", "kms:DescribeKey"],
+      "Resource": "__ENCLAVE_CONFIG_KMS_KEY_ARN__"
+    }
+  ]
+}

@@ -117,3 +117,29 @@ python scripts/audit_encrypted_chat_clients.py --strict
 ```
 
 See `docs/CROSS_DEVICE_CHAT_HISTORY.md` for the desktop/mobile sync contract and live same-wallet verification checklist.
+Client implementations must use the same wallet identity, authenticated v2
+routes, and encryption contract across devices. The repository-owned fixture
+and E2E script verify that shared contract without requiring adjacent private
+repositories.
+
+## Offline archive migration rehearsal
+
+A signed `GET /v2/chat-export?userId=…&inventory=indexed` enumerates the current history and reads every listed chat by CID. It validates the documents and looks up each live file reference again with the pointer caches bypassed. Missing, repeated, malformed or changed indexed records prevent a successful export. Clients must check for `pryv.indexed_encrypted_chat_export.v1` in the returned format. Older servers may ignore the query option and return a partial export. The inventory covers the entries in that history. It provides no atomic write fence, enumeration of unindexed blobs, or protection against a storage operator serving an earlier complete generation.
+
+The reference tool runs on a client machine with Node and the locked dependencies from `npm ci --prefix mpp-gateway`. Preparation needs the existing 32-byte V2 wrap key exported locally by an authorized client. Supply the account's expected 64-character user hash independently. Keep the offline recovery file separate from the archive.
+
+```sh
+# Generate the recovery credential once in a fresh private location.
+(umask 077; set -C; openssl rand 32 > "$RECOVERY_KEY_FILE")
+node scripts/archive_v3.mjs prepare "$USER_HASH" indexed-export.json archive-v3.json "$RECOVERY_KEY_FILE" "$V2_WRAP_KEY_FILE"
+# On a fresh profile or separate device, with only the archive and the recovery credential:
+node scripts/archive_v3.mjs restore "$USER_HASH" archive-v3.json restored-plaintext.json "$RECOVERY_KEY_FILE"
+```
+
+Both key files contain 32 raw bytes. Preparation authenticates the V2 envelopes, generates a fresh 256-bit root for this offline generation and fresh document keys, and verifies the restored archive before publishing its output. Restore creates a new owner-readable plaintext file. Both commands refuse to replace an existing output. The tool operates entirely offline and preserves the source export.
+
+The draft V3 container seals the root with the recovery credential and the ordered document index with the root. The encrypted index contains the source CIDs, document IDs, revisions and document keys. Each document encrypts its complete JSON body, including message IDs, field names, titles, branch metadata and PII mappings in the same authenticated record. Every seal uses XChaCha20-Poly1305 and a fresh random 24-byte nonce. The outer envelope uses unpadded base64url.
+
+Associated data is the UTF-8 encoding of the compact JSON array `["pryv.archive",3,"xchacha20poly1305",account,generation,epoch,purpose]`. The purposes are `recovery-root`, `document-index`, and `document`. Document associated data appends `kind,id,revision`. Generation is a random 16-byte lowercase hex ID. This offline format supports epoch 1. The trusted client supplies the expected account and checks the recovered index against every document. Detecting rollback of an entire valid generation requires an independently trusted checkpoint.
+
+The synthetic interoperability vector is in `test_data/archive_v3_recovery.json`. The fixture's recovery key is public test material. Active server storage remains V2. Online V3 writes require a transactional generation pointer, an enforced minimum writer version, independently tested client readers, and recovery on a second enrolled device.

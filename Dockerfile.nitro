@@ -1,0 +1,39 @@
+ARG PYTHON_BASE_IMAGE=python:3.12-slim-trixie
+FROM ${PYTHON_BASE_IMAGE}
+WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    NITRO_ENCLAVE_MODE=1 \
+    SPACY_MODEL_NAME=en_core_web_md
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        ffmpeg \
+        iproute2 \
+        libimage-exiftool-perl \
+        openssl \
+        tesseract-ocr \
+        libglib2.0-0t64 && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
+
+RUN python -c "import ssl, sys; sys.exit(ssl.OPENSSL_VERSION_INFO < (3, 5))"
+
+COPY requirements-enclave.txt requirements-enclave-redactor.txt ./
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir -r requirements-enclave.txt && \
+    pip install --no-cache-dir -r requirements-enclave-redactor.txt && \
+    pip install --no-cache-dir --no-deps presidio_image_redactor==0.0.59
+
+COPY . .
+RUN test "$(od -An -t x1 -N4 /app/deployment/nitro/release/kmstool_enclave_cli | tr -d ' \n')" = "7f454c46" && \
+    test "$(od -An -t x1 -N4 /app/deployment/nitro/release/libnsm.so | tr -d ' \n')" = "7f454c46" && \
+    install -m 0644 /app/deployment/nitro/release/libnsm.so /usr/local/lib/libnsm.so && \
+    ldconfig && \
+    install -m 0755 /app/deployment/nitro/release/kmstool_enclave_cli /usr/local/bin/kmstool_enclave_cli && \
+    chmod +x /app/scripts/nitro/entrypoint.sh /app/scripts/nitro/run_enclave.sh /app/scripts/nitro/run_parent_bridge.sh /app/scripts/nitro/terminate_enclave.sh
+RUN useradd -m -u 1000 appuser && \
+    chown -R appuser:appuser /app
+ENV NITRO_APP_USER=appuser
+EXPOSE 5000
+CMD ["/usr/local/bin/python3", "/app/scripts/nitro/enclave_bootstrap.py", "/usr/local/bin/gunicorn", "--chdir", "/app", "-w", "4", "--worker-class", "gthread", "--threads", "16", "--timeout", "300", "--graceful-timeout", "60", "--keep-alive", "75", "--log-level", "warning", "--access-logfile", "/dev/null", "--error-logfile", "-", "-b", "127.0.0.1:5000", "wsgi:app"]

@@ -1,20 +1,20 @@
 [Unit]
 Description=Pryv direct AWS Nitro Enclave
-After=network-online.target docker.service nitro-enclaves-allocator.service pryv-kms-proxy.service
+After=network-online.target nitro-enclaves-allocator.service pryv-kms-proxy.service pryv-parent-bridge.service
 Wants=network-online.target
-Requires=docker.service nitro-enclaves-allocator.service pryv-kms-proxy.service
+Requires=nitro-enclaves-allocator.service pryv-kms-proxy.service pryv-parent-bridge.service
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-EnvironmentFile=/etc/pryv/nitro.env
-EnvironmentFile=-/etc/pryv/local-dotenv.env
-ExecStart=/opt/pryv/current/scripts/nitro/run_enclave.sh
-ExecStop=/opt/pryv/current/scripts/nitro/terminate_enclave.sh
+EnvironmentFile=/etc/pryv-tee/nitro.env
+ExecStart=/opt/pryv-tee/current/scripts/nitro/run_enclave.sh
+ExecStop=/opt/pryv-tee/current/scripts/nitro/terminate_enclave.sh
 TimeoutStartSec=1200
 TimeoutStopSec=120
 StandardOutput=null
 StandardError=null
+NoNewPrivileges=yes
 
 [Install]
 WantedBy=multi-user.target

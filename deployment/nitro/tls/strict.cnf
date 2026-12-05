@@ -1,0 +1,13 @@
+openssl_conf = pryv_init
+config_diagnostics = 1
+
+[pryv_init]
+ssl_conf = pryv_tls
+
+[pryv_tls]
+system_default = pryv_policy
+
+[pryv_policy]
+Groups = X25519MLKEM768
+MinProtocol = TLSv1.3
+MaxProtocol = TLSv1.3

@@ -1,56 +1,6 @@
-__PUBLIC_DOMAIN_NAMES__ {
-    tls {
-        issuer acme {
-            dir https://acme-v02.api.letsencrypt.org/directory
-            test_dir https://acme-v02.api.letsencrypt.org/directory
-            disable_tlsalpn_challenge
-        }
-    }
-    header {
-        Strict-Transport-Security "max-age=31536000; includeSubDomains"
-        X-Content-Type-Options "nosniff"
-        X-Frame-Options "DENY"
-        Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'"
-    }
-    @internal path /internal/*
-    respond @internal 404
-
-    handle /mpp/* {
-        reverse_proxy 127.0.0.1:__MPP_GATEWAY_PORT__ {
-            flush_interval -1
-            read_timeout 10m
-            write_timeout 10m
-        }
-    }
-
-    @prompt_stream path /prompt /prompt/jobs/*/stream
-    handle @prompt_stream {
-        reverse_proxy 127.0.0.1:__PARENT_PROXY_PORT__ {
-            flush_interval -1
-        }
-    }
-
-    handle {
-        reverse_proxy 127.0.0.1:__PARENT_PROXY_PORT__
-    }
-}
-
-__MCP_DOMAIN_NAME__ {
-    tls {
-        issuer acme {
-            dir https://acme-v02.api.letsencrypt.org/directory
-            test_dir https://acme-v02.api.letsencrypt.org/directory
-            disable_tlsalpn_challenge
-        }
-    }
-    header {
-        Strict-Transport-Security "max-age=31536000; includeSubDomains"
-        X-Content-Type-Options "nosniff"
-        X-Frame-Options "DENY"
-        Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'"
-    }
-
-    handle {
-        reverse_proxy 127.0.0.1:__MCP_PORT__
-    }
-}
+# Intentionally non-runnable.
+#
+# Caddy must not terminate TLS for the Nitro deployment. Public port 443 is
+# configured by deployment/nitro/haproxy/pryv-tls-passthrough.cfg.tmpl as an
+# opaque TCP stream to the enclave. Reintroducing a Caddy site block or an HTTP
+# reverse_proxy here would restore parent plaintext access (C-01).
