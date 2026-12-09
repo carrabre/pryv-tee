@@ -21,7 +21,6 @@ DEFAULT_MODEL_ID = "gpt-5.5"
 DEFAULT_RUNS = 5
 DEFAULT_TIMEOUT_SECONDS = 90
 DEFAULT_SEED = "pryv-tee-preview-benchmark"
-DEFAULT_IMAGE_PATH = Path(__file__).resolve().parents[2] / "test_data" / "testPII.png"
 DEFAULT_ENTITIES = [
     "EMAIL_ADDRESS",
     "PHONE_NUMBER",
@@ -164,7 +163,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--timeout-seconds", type=int, default=DEFAULT_TIMEOUT_SECONDS)
     parser.add_argument("--seed", default=DEFAULT_SEED)
     parser.add_argument("--private-key", default=None)
-    parser.add_argument("--image-path", default=str(DEFAULT_IMAGE_PATH))
+    parser.add_argument(
+        "--image-path",
+        required=True,
+        help="Path to a local PNG or JPEG fixture that you have permission to use.",
+    )
     return parser.parse_args()
 
 

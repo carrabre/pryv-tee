@@ -22,10 +22,6 @@ This directory is no longer just the PII test area. It now covers auth, streamin
 ### PII flows
 
 - `test_pii_preview_approval.py`: preview, draft digest, approval token, and prompt handoff.
-- `test_basic_redaction.py`: baseline image redaction.
-- `test_pii_receipt_redaction.py`: receipt fixture coverage for image and PDF redaction.
-- `test_pii_validation.py`: OCR-based leak detection for redacted outputs.
-- `test_visual_comparison.py`: before/after visual artifact generation.
 
 ### Catalog, billing, and product behavior
 
@@ -92,10 +88,7 @@ pip install opencv-python face_recognition
 
 ## Fixtures
 
-Receipt and image fixtures are documented in `docs/test_data/README.md`. The main redaction fixture pair is:
-
-- `test_data/testPII.png`
-- `test_data/testPII.pdf`
+Test fixtures and the rules for adding them are documented in `docs/test_data/README.md`.
 
 ## What these tests are trying to protect
 

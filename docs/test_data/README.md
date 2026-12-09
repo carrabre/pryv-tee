@@ -1,53 +1,18 @@
-# Test Fixtures
+# Test fixtures
 
-This folder documents the fixtures that support the redaction and media tests. The actual fixture files live in repo-root `test_data/`.
+Tracked fixtures must be synthetic, redistributable, and free of real personal or customer data.
 
-## Main fixtures
+The repository tracks two fixtures in `test_data/`:
 
-### Receipt fixtures
+- `encrypted_chat_e2e_fixture.json`: a deterministic encrypted-chat contract fixture generated from synthetic Ada Lovelace example data. Its generator and shared constants live in `scripts/generate_encrypted_chat_fixture.mjs` and `scripts/encrypted_chat_fixture_common.mjs`.
+- `archive_v3_recovery.json`: a public synthetic archive v3 recovery vector used by `tests/test_archive_v3_vector.py` and `scripts/test_archive_v3.mjs`.
 
-- `test_data/testPII.png`: receipt image used for OCR-driven image redaction checks
-- `test_data/testPII.pdf`: PDF version of the same receipt for PDF redaction checks
+Most PII tests construct text and media payloads in memory. Local benchmark scripts require callers to provide their own fixture path, so personal receipts, screenshots, movie images, and other unlicensed material stay out of the repository.
 
-These fixtures contain synthetic but realistic values such as:
+When adding a fixture:
 
-- names
-- email addresses
-- phone numbers
-- street addresses
-- payment details
-- receipt and tax identifiers
-
-### Face fixture
-
-- `test_data/clueless.jpg`: image with visible faces used by the optional face-detection and blur path
-
-## Tests that use these fixtures
-
-- `tests/test_basic_redaction.py`
-- `tests/test_pii_receipt_redaction.py`
-- `tests/test_pii_validation.py`
-- `tests/test_visual_comparison.py`
-
-## Expected usage
-
-```bash
-python -m pytest tests/test_pii_receipt_redaction.py
-python -m pytest tests/test_pii_validation.py
-```
-
-## Output artifacts
-
-Some tests generate local comparison files such as:
-
-- redacted PNGs
-- redacted PDFs
-- side-by-side comparison images
-
-These are test outputs, not source fixtures.
-
-## Notes
-
-- The redaction suite assumes Tesseract and the required Python imaging/PDF dependencies are available.
-- The fixtures are useful for regression testing OCR behavior, PDF metadata scrubbing, and face masking.
-- If you add new fixture files, also update `docs/tests/README.md` so the test surface stays discoverable.
+- use synthetic names, addresses, account numbers, and identifiers
+- document the source and license for third-party media
+- keep generated outputs outside Git
+- confirm that no metadata contains author, device, location, or customer information
+- update `docs/tests/README.md` so the test surface stays discoverable
