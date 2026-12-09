@@ -37,8 +37,7 @@ This is the curated docs index for the current codebase. Legacy Marlin, minting,
 ## Testing and operations
 
 - `docs/tests/README.md`: current automated test surface.
-- `docs/test_data/README.md`: fixtures used by the redaction tests.
-- `docs/guides/testing/RUN_PII_TESTS.md`: focused PII test workflow.
+- `docs/test_data/README.md`: test fixtures and the rules for adding them.
 - `docs/guides/network-hardening-playbook.md`: current parent/proxy transport hardening notes.
 
 ## Security review
