@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import ipaddress
+import io
 import re
 import shutil
 import subprocess
@@ -544,17 +545,16 @@ def decode_base64_to_bytes(b64: str) -> bytes:
 
 def pdf_bytes_to_page_images_jpeg_b64(pdf_bytes: bytes, max_pages: int = 10, dpi: int = 144) -> List[str]:
     """
-    Convert a PDF byte stream into a list of JPEG base64 images (one per page) using PyMuPDF.
-    Caps pages for cost and latency. Raises if PyMuPDF not installed.
+    Convert a PDF byte stream into JPEG page images using PDFium.
     """
     try:
-        import fitz  # PyMuPDF
+        import pypdfium2 as pdfium
     except Exception as e:
         dbg("pdf_convert_import_error", str(e))
-        raise RuntimeError("PyMuPDF not installed; cannot convert PDF to images") from e
+        raise RuntimeError("pypdfium2 is not installed; cannot convert PDF to images") from e
 
     try:
-        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        doc = pdfium.PdfDocument(pdf_bytes)
     except Exception as e:
         dbg("pdf_open_error", str(e))
         raise
@@ -563,11 +563,15 @@ def pdf_bytes_to_page_images_jpeg_b64(pdf_bytes: bytes, max_pages: int = 10, dpi
         page_count = min(len(doc), max_pages)
         dbg("pdf_convert_begin", {"total_pages": len(doc), "render_pages": page_count, "dpi": dpi})
         for i in range(page_count):
-            page = doc.load_page(i)
-            mat = fitz.Matrix(dpi / 72.0, dpi / 72.0)
-            pix = page.get_pixmap(matrix=mat, alpha=False)
-            img_bytes = pix.tobytes("jpg")
-            images_b64.append(base64.b64encode(img_bytes).decode("utf-8"))
+            page = doc[i]
+            try:
+                bitmap = page.render(scale=dpi / 72.0)
+                image = bitmap.to_pil().convert("RGB")
+                output = io.BytesIO()
+                image.save(output, format="JPEG", quality=90)
+                images_b64.append(base64.b64encode(output.getvalue()).decode("utf-8"))
+            finally:
+                page.close()
         dbg("pdf_convert_complete", {"rendered": len(images_b64)})
     finally:
         doc.close()
@@ -1448,352 +1452,263 @@ def analyze_line(analyzer, text: str, entities: List[str], score_threshold: floa
     return kept
 
 
-def union_rect(rects):
-    """
-    Compute bounding box union of multiple rectangles.
-    Returns a fitz.Rect or None if no rectangles provided.
-    """
-    import fitz
-    
-    it = iter(rects)
-    first = next(it, None)
-    if first is None:
-        return None
-    
-    out = fitz.Rect(first)
-    for r in it:
-        out |= r
-    return out
+class PDFRedactionError(RuntimeError):
+    """PDF redaction failed before a complete sanitized artifact was produced."""
 
 
-def scrub_pdf_metadata(doc):
-    """
-    Apply comprehensive security scrubbing to a PyMuPDF document.
-    Removes metadata, embedded files, annotations, JavaScript, and form fields.
-    """
-    import fitz
-    
-    # 1. Clear document metadata/XMP
+class PDFPageLimitError(PDFRedactionError):
+    """The complete PDF cannot be processed within the configured page limit."""
+
+
+class PDFRedactionConfigurationError(PDFRedactionError):
+    """A PDF redaction limit or threshold is unsafe or invalid."""
+
+
+def _pdf_redaction_page_limit(max_pages: int | None) -> int:
     try:
-        doc.set_metadata({})
-    except Exception as e:
-        dbg("pdf_metadata_clear_error", str(e))
-    
-    # 2. Remove embedded files
+        server_limit = int(os.environ.get("PII_PDF_MAX_PAGES", "20"))
+    except (TypeError, ValueError) as exc:
+        raise PDFRedactionConfigurationError("PII_PDF_MAX_PAGES must be an integer") from exc
+    if server_limit < 1 or server_limit > 200:
+        raise PDFRedactionConfigurationError("PII_PDF_MAX_PAGES must be between 1 and 200")
+
+    if max_pages is None:
+        return server_limit
+    if isinstance(max_pages, bool):
+        raise PDFRedactionConfigurationError("PDF max_pages must be a positive integer")
     try:
-        for i in reversed(range(doc.embfile_count())):
-            doc.embfile_del(i)
-    except Exception as e:
-        dbg("pdf_embfile_remove_error", str(e))
-    
-    # 3. Remove non-redaction annotations (comments, highlights, form fields, etc.)
+        requested_limit = int(max_pages)
+    except (TypeError, ValueError) as exc:
+        raise PDFRedactionConfigurationError("PDF max_pages must be a positive integer") from exc
+    if requested_limit < 1:
+        raise PDFRedactionConfigurationError("PDF max_pages must be at least 1")
+    return min(server_limit, requested_limit)
+
+
+def _pdf_redaction_dpi() -> int:
     try:
-        for page in doc:
-            annot = page.first_annot
-            to_delete = []
-            while annot:
-                # Keep redaction annotations, remove everything else
-                if annot.type[1] != "Redact":
-                    to_delete.append(annot)
-                annot = annot.next
-            for a in to_delete:
-                page.delete_annot(a)
-    except Exception as e:
-        dbg("pdf_annotation_remove_error", str(e))
-    
-    # 4. Remove JavaScript and other active content
+        dpi = int(os.environ.get("PII_PDF_REDACTION_DPI", "144"))
+    except (TypeError, ValueError) as exc:
+        raise PDFRedactionConfigurationError("PII_PDF_REDACTION_DPI must be an integer") from exc
+    if dpi < 72 or dpi > 300:
+        raise PDFRedactionConfigurationError("PII_PDF_REDACTION_DPI must be between 72 and 300")
+    return dpi
+
+
+def _pdf_redaction_score_threshold(requested: float | str | None) -> float:
+    import math as _math
+
     try:
-        # PyMuPDF's scrub method with sensitive options
-        doc.scrub(
-            attached_files=True,
-            clean_pages=True,
-            embedded_files=True,
-            hidden_text=True,
-            javascript=True,
-            metadata=True,
-            redactions=False,  # Keep our redaction annotations
-            remove_links=False,  # Preserve navigation
-            reset_fields=True,  # Clear form field values
-            reset_responses=True,
-            thumbnails=True,
-            xml_metadata=True,
+        server_maximum = float(os.environ.get("PII_PDF_MAX_SCORE_THRESHOLD", "0.5"))
+    except (TypeError, ValueError) as exc:
+        raise PDFRedactionConfigurationError(
+            "PII_PDF_MAX_SCORE_THRESHOLD must be a number"
+        ) from exc
+    if not _math.isfinite(server_maximum) or server_maximum <= 0.0 or server_maximum > 1.0:
+        raise PDFRedactionConfigurationError(
+            "PII_PDF_MAX_SCORE_THRESHOLD must be greater than 0 and at most 1"
         )
-    except Exception as e:
-        dbg("pdf_scrub_error", str(e))
-    
-    # 5. Scrub bookmarks/outlines that may contain PII
+
+    value = os.environ.get("PII_SCORE_THRESHOLD", "0.45") if requested is None else requested
     try:
-        # Remove all bookmarks/outline entries
-        doc.set_toc([])
-    except Exception as e:
-        dbg("pdf_bookmark_remove_error", str(e))
+        threshold = float(value)
+    except (TypeError, ValueError) as exc:
+        raise PDFRedactionConfigurationError("PDF score_threshold must be a number") from exc
+    if not _math.isfinite(threshold) or threshold <= 0.0 or threshold > server_maximum:
+        raise PDFRedactionConfigurationError(
+            f"PDF score_threshold must be greater than 0 and at most {server_maximum}"
+        )
+    return threshold
 
 
 def redact_pdf_base64(
     b64_pdf: str,
     style: str = "placeholders",
-    max_pages: int = 20,
+    max_pages: int | None = None,
     entities: list[str] | None = None,
     score_threshold: float | None = None,
 ) -> str:
     """
-    Redact PII in a PDF using a comprehensive two-tier approach with security hardening:
-    1) Text-layer redaction (preferred):
-       - Extract text by line using PyMuPDF character-level data.
-       - Run Presidio Analyzer on each line and map detections to exact bounding boxes.
-       - Add redaction annotations and apply true content removal.
-       - Scrub metadata, embedded files, JavaScript, form fields, and annotations.
-    2) Raster fallback:
-       - Render pages to images, apply image redaction, rebuild PDF.
-       - Apply the same comprehensive security scrubbing.
+    Redact every page of a PDF and rebuild a new raster-only document.
 
-    Args:
-        b64_pdf: Base64-encoded PDF content
-        style: Redaction style ("placeholders" or other)
-        max_pages: Maximum number of pages to process
-        entities: Optional list of specific PII entity types to redact. If None, uses default list.
-
-    Raises RuntimeError if redaction cannot be performed (libraries missing or all methods fail).
+    Security invariants:
+      * A document is either processed in full or rejected in full.
+      * No source page, text layer, attachment, annotation, or metadata object is
+        copied into the returned PDF.
+      * Image/OCR redaction runs for every page, including scanned/image-only
+        pages.
+      * Any page failure aborts the entire operation.
     """
-    t0 = time.time()
-    try:
-        dbg(
-            "privacy_step",
-            {
-                "step": "redact_pdf_base64_start",
-                "style": style,
-                "max_pages": max_pages,
-                "input_length": len(b64_pdf or ""),
-            },
-        )
-    except Exception:
-        pass
+    from io import BytesIO as _BytesIO
+
+    started_at = time.monotonic()
+    page_limit = _pdf_redaction_page_limit(max_pages)
+    dpi = _pdf_redaction_dpi()
 
     try:
-        import fitz  # PyMuPDF
-    except Exception as e:
-        dbg("pdf_redactor_import_error", str(e))
-        raise RuntimeError(f"PDF redaction libraries not available: {e}. PDF cannot be processed without redaction.")
+        max_bytes = int(os.environ.get("PII_PDF_MAX_BYTES", str(35 * 1024 * 1024)))
+    except (TypeError, ValueError) as exc:
+        raise PDFRedactionConfigurationError("PII_PDF_MAX_BYTES must be an integer") from exc
+    if max_bytes < 1:
+        raise PDFRedactionConfigurationError("PII_PDF_MAX_BYTES must be positive")
 
+    if not isinstance(b64_pdf, str) or not b64_pdf:
+        raise PDFRedactionError("PDF base64 content is required")
     try:
-        pdf_bytes = base64.b64decode(b64_pdf)
-    except Exception as e:
-        dbg("pdf_redactor_b64_decode_error", str(e))
-        raise ValueError(f"Invalid base64 PDF data: {e}")
+        pdf_bytes = base64.b64decode(b64_pdf, validate=True)
+    except Exception as exc:
+        raise PDFRedactionError("Invalid base64 PDF data") from exc
+    if not pdf_bytes or len(pdf_bytes) > max_bytes:
+        raise PDFRedactionError(f"PDF size must be between 1 and {max_bytes} bytes")
 
-    # Load config from environment or use provided entities
-    import os as _os
-    
-    # Use provided entities parameter, or fall back to environment/defaults
     if entities is None:
-        ents_env = _os.environ.get("PII_ENTITIES")
-        
-        # Use comprehensive entity list matching text/image redaction
+        ents_env = os.environ.get("PII_ENTITIES")
         if isinstance(ents_env, str) and ents_env.strip():
-            entities = [e.strip() for e in ents_env.split(",")]
+            entities = [value.strip() for value in ents_env.split(",") if value.strip()]
         else:
-            # Unified comprehensive list - same as text/image redaction
-            # Frontend can override by passing custom entity list
             try:
                 from pii_recognizers import get_aggressive_entities
+
                 entities = get_aggressive_entities()
             except ImportError:
-                # Fallback to comprehensive built-in list (matches get_aggressive_entities)
                 entities = [
-                    # Standard Presidio entities
-                    "EMAIL_ADDRESS", "PHONE_NUMBER", "CREDIT_CARD", "US_SSN",
-                    "IBAN_CODE", "IP_ADDRESS", "MEDICAL_LICENSE",
-                    "US_BANK_NUMBER", "US_DRIVER_LICENSE", "US_ITIN", "US_PASSPORT",
-                    "UK_NHS", "UK_NINO", "NRP", "PERSON", "URL",
-                    "CRYPTO", "DATE_TIME",
-                    # Custom entities (from pii_recognizers.py)
-                    "ADDRESS", "CREDIT_CARD_LAST4", "US_EIN",
-                    "LOCATION", "RECEIPT_NUMBER", "DATE"
+                    "EMAIL_ADDRESS",
+                    "PHONE_NUMBER",
+                    "CREDIT_CARD",
+                    "US_SSN",
+                    "IBAN_CODE",
+                    "IP_ADDRESS",
+                    "MEDICAL_LICENSE",
+                    "US_BANK_NUMBER",
+                    "US_DRIVER_LICENSE",
+                    "US_ITIN",
+                    "US_PASSPORT",
+                    "UK_NHS",
+                    "UK_NINO",
+                    "NRP",
+                    "PERSON",
+                    "URL",
+                    "CRYPTO",
+                    "DATE_TIME",
+                    "ADDRESS",
+                    "CREDIT_CARD_LAST4",
+                    "US_EIN",
+                    "LOCATION",
+                    "RECEIPT_NUMBER",
+                    "DATE",
                 ]
-    
-    # Allow per-call override, else env, else default
-    if score_threshold is None:
-        try:
-            st_env = _os.environ.get("PII_SCORE_THRESHOLD")
-            # Balanced threshold for PDF: middle ground between 0.25 and 0.65
-            st_val = float(st_env) if st_env is not None else 0.45
-        except Exception:
-            st_val = 0.45
-    else:
-        try:
-            st_val = float(score_threshold)
-        except Exception:
-            st_val = 0.45
 
-    # Tier 1: text-layer redaction with line-by-line analysis
-    try:
-        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-        # Use standard Presidio analyzer without aggressive custom recognizers for PDF
-        # (Custom recognizers are too aggressive for PDF text extraction)
-        from presidio_analyzer import AnalyzerEngine, RecognizerRegistry
-        from presidio_analyzer.nlp_engine import SpacyNlpEngine
-        nlp_engine = SpacyNlpEngine(
-            models=[{"lang_code": "en", "model_name": detect_spacy_model_name()}]
-        )
-        nlp_engine.load()
-        registry = RecognizerRegistry()
-        registry.load_predefined_recognizers(languages=["en"], nlp_engine=nlp_engine)
-        analyzer = AnalyzerEngine(
-            registry=registry,
-            nlp_engine=nlp_engine,
-            supported_languages=["en"],
-        )
-        
-        page_count = min(len(doc), max_pages)
-        total_matches = 0
-        
-        for pi in range(page_count):
-            page = doc.load_page(pi)
-            
-            # Use character-level extraction for precise positioning
-            chars = page.get_text("dict")["blocks"]
-            
-            for block in chars:
-                if block.get("type") != 0:  # Skip non-text blocks (images, etc.)
-                    continue
-                    
-                for line in block.get("lines", []):
-                    # Build line text exactly as it appears
-                    line_chars = []
-                    line_text_parts = []
-                    
-                    for span in line.get("spans", []):
-                        span_text = span.get("text", "")
-                        if span_text:
-                            line_text_parts.append(span_text)
-                            # Store bounding box for the entire span
-                            line_chars.append({
-                                "text": span_text,
-                                "bbox": span.get("bbox", (0, 0, 0, 0))
-                            })
-                    
-                    if not line_text_parts:
-                        continue
-                    
-                    line_text = "".join(line_text_parts)
-                    
-                    # Compute line bounding rectangle
-                    if line_chars:
-                        line_rects = [fitz.Rect(c["bbox"]) for c in line_chars]
-                        line_rect = union_rect(line_rects)
-                        if line_rect is None:
-                            continue
-                    else:
-                        continue
-                    
-                    # Run Presidio on the line text
-                    detections = analyze_line(analyzer, line_text, entities, st_val)
-                    if not detections:
-                        continue
-                    
-                    # For each detection, search for exact bounding boxes within this line
-                    for det in detections:
-                        entity_text = det.text
-                        if not entity_text.strip():
-                            continue
-                        
-                        total_matches += 1
-                        
-                        # Restrict search to this line's rectangle to avoid matching elsewhere
-                        hits = page.search_for(
-                            entity_text,
-                            clip=line_rect,
-                            quads=False  # Get rectangles directly
-                        )
-                        
-                        for hit in hits:
-                            # Add redaction annotation with black fill
-                            page.add_redact_annot(hit, fill=(0, 0, 0))
-            
-            # Apply all redactions on this page (removes actual content)
-            page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS)
-        
-        # Apply comprehensive security scrubbing
-        scrub_pdf_metadata(doc)
-        
-        # Rebuild with garbage collection and compression
-        redacted_bytes = doc.tobytes(deflate=True, garbage=4)
-        doc.close()
-        
-        try:
-            dbg(
-                "privacy_step",
-                {
-                    "step": "redact_pdf_base64_text_layer_complete",
-                    "elapsed_ms": int((time.time() - t0) * 1000),
-                    "pages_processed": page_count,
-                    "matches": total_matches,
-                },
-            )
-        except Exception:
-            pass
-        
-        return base64.b64encode(redacted_bytes).decode("ascii")
-        
-    except Exception as e:
-        dbg("pdf_textlayer_redaction_error", str(e))
-        # Continue to raster fallback
+    threshold = _pdf_redaction_score_threshold(score_threshold)
 
-    # Tier 2: raster fallback for scanned PDFs
     try:
-        # Convert pages to JPEG base64s (existing helper)
-        pages_b64 = pdf_bytes_to_page_images_jpeg_b64(pdf_bytes, max_pages=max_pages, dpi=144)
-        if not pages_b64:
-            raise RuntimeError("Failed to extract pages from PDF for redaction")
-        
-        # Redact each image and rebuild a PDF
-        import fitz
-        from io import BytesIO as _BytesIO
+        import pypdfium2 as pdfium
         from PIL import Image as _Image
-        
-        out = fitz.open()
-        for pb in pages_b64:
-            rb = redact_image_with_style(pb, style=style, entities=entities, score_threshold=st_val)
-            img_bytes = base64.b64decode(rb)
-            
-            # Get image size via Pillow
-            img = _Image.open(_BytesIO(img_bytes))
-            width, height = img.size
-            page = out.new_page(width=width, height=height)
-            rect = fitz.Rect(0, 0, width, height)
-            page.insert_image(rect, stream=img_bytes)
-        
-        # Apply the same comprehensive security scrubbing to raster fallback
-        scrub_pdf_metadata(out)
-        
-        # Rebuild with garbage collection and compression
-        red = out.tobytes(deflate=True, garbage=4)
-        out.close()
-        
+        from pypdf import PdfReader
+    except Exception as exc:
+        raise PDFRedactionError("PDF redaction dependencies are unavailable") from exc
+
+    source_doc = None
+    processed_pages = 0
+    total_pages = 0
+    redacted_pages: list[_Image.Image] = []
+    try:
+        source_reader = PdfReader(_BytesIO(pdf_bytes), strict=True)
+        if source_reader.is_encrypted:
+            raise PDFRedactionError("Encrypted or password-protected PDFs are not supported")
+
+        total_pages = len(source_reader.pages)
+        if total_pages < 1:
+            raise PDFRedactionError("PDF must contain at least one page")
+        if total_pages > page_limit:
+            raise PDFPageLimitError(
+                f"PDF has {total_pages} pages; the complete-document limit is {page_limit}"
+            )
+
+        source_doc = pdfium.PdfDocument(pdf_bytes)
+        if len(source_doc) != total_pages:
+            raise PDFRedactionError("PDF parsers disagree on the page count")
+
+        for page_index in range(total_pages):
+            source_page = source_doc[page_index]
+            try:
+                bitmap = source_page.render(scale=dpi / 72.0)
+                rendered_image = bitmap.to_pil().convert("RGB")
+            finally:
+                source_page.close()
+            if rendered_image.width < 1 or rendered_image.height < 1:
+                raise PDFRedactionError(f"PDF page {page_index + 1} has invalid dimensions")
+
+            rendered_output = _BytesIO()
+            rendered_image.save(rendered_output, format="PNG")
+            rendered_b64 = base64.b64encode(rendered_output.getvalue()).decode("ascii")
+            redacted_b64 = redact_image_with_style(
+                rendered_b64,
+                style=style,
+                entities=entities,
+                score_threshold=threshold,
+            )
+            try:
+                redacted_bytes = base64.b64decode(redacted_b64, validate=True)
+                with _Image.open(_BytesIO(redacted_bytes)) as redacted_image:
+                    redacted_image.load()
+                    if redacted_image.width < 1 or redacted_image.height < 1:
+                        raise ValueError("redacted image has invalid dimensions")
+                    redacted_pages.append(redacted_image.convert("RGB").copy())
+            except Exception as exc:
+                raise PDFRedactionError(
+                    f"PDF page {page_index + 1} did not produce a valid redacted image"
+                ) from exc
+            processed_pages += 1
+
+        if processed_pages != total_pages or len(redacted_pages) != total_pages:
+            raise PDFRedactionError(
+                f"PDF page coverage mismatch: processed {processed_pages} of {total_pages}"
+            )
+
+        output_buffer = _BytesIO()
+        redacted_pages[0].save(
+            output_buffer,
+            format="PDF",
+            save_all=True,
+            append_images=redacted_pages[1:],
+            resolution=float(dpi),
+        )
+        redacted_pdf = output_buffer.getvalue()
+        if not redacted_pdf:
+            raise PDFRedactionError("PDF rebuild produced an empty artifact")
+
+        verification_doc = PdfReader(_BytesIO(redacted_pdf), strict=True)
+        if len(verification_doc.pages) != total_pages:
+            raise PDFRedactionError(
+                f"PDF verification mismatch: rebuilt {len(verification_doc.pages)} of {total_pages} pages"
+            )
+        if getattr(verification_doc, "attachments", {}):
+            raise PDFRedactionError("PDF verification found an embedded file")
+        if any((page.extract_text() or "").strip() for page in verification_doc.pages):
+            raise PDFRedactionError("PDF verification found a surviving text layer")
+
         try:
             dbg(
                 "privacy_step",
                 {
-                    "step": "redact_pdf_base64_raster_complete",
-                    "elapsed_ms": int((time.time() - t0) * 1000),
-                    "pages_rendered": len(pages_b64),
+                    "step": "redact_pdf_base64_complete",
+                    "elapsed_ms": int((time.monotonic() - started_at) * 1000),
+                    "pages_total": total_pages,
+                    "pages_processed": processed_pages,
+                    "raster_only": True,
                 },
             )
         except Exception:
             pass
-        
-        return base64.b64encode(red).decode("ascii")
-        
-    except Exception as e:
-        dbg("pdf_raster_redaction_error", str(e))
-        try:
-            dbg(
-                "privacy_step",
-                {
-                    "step": "redact_pdf_base64_failed",
-                    "elapsed_ms": int((time.time() - t0) * 1000),
-                },
-            )
-        except Exception:
-            pass
-        raise RuntimeError(f"All PDF redaction methods failed: {e}. PDF cannot be processed without redaction.")
+        return base64.b64encode(redacted_pdf).decode("ascii")
+    except (PDFRedactionError, PDFRedactionConfigurationError):
+        raise
+    except Exception as exc:
+        raise PDFRedactionError(
+            f"PDF redaction failed before a complete artifact was produced: {exc}"
+        ) from exc
+    finally:
+        if source_doc is not None:
+            source_doc.close()
+        for redacted_page in redacted_pages:
+            redacted_page.close()

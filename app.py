@@ -3749,7 +3749,11 @@ def create_app():
 
             if not skip_pii_pdf and isinstance(pdfs, list) and pdfs:
                 PII_STYLE = os.environ.get("PII_STYLE", "placeholders")
-                from utils import redact_pdf_base64
+                from utils import (
+                    PDFPageLimitError,
+                    PDFRedactionConfigurationError,
+                    redact_pdf_base64,
+                )
                 redacted_list = []
                 for idx, item in enumerate(pdfs):
                     if not isinstance(item, dict):
@@ -3768,6 +3772,20 @@ def create_app():
                                 item = {**item, "base64": rb}
                             else:
                                 item = {**item, "base_64": rb}
+                        except PDFPageLimitError as e:
+                            raise _PromptBuildError(
+                                str(e),
+                                code="PDF_TOO_MANY_PAGES",
+                                status=400,
+                                extra={"pdfIndex": idx},
+                            )
+                        except PDFRedactionConfigurationError as e:
+                            raise _PromptBuildError(
+                                str(e),
+                                code="INVALID_PDF_REDACTION_CONFIG",
+                                status=400,
+                                extra={"pdfIndex": idx},
+                            )
                         except Exception as e:
                             raise _PromptBuildError(f"PDF redaction failed: {str(e)}", code="PDF_REDACTION_FAILED", status=500, extra={"pdfIndex": idx})
                     redacted_list.append(item)
