@@ -23,7 +23,7 @@ COPY requirements-enclave.txt requirements-enclave-redactor.txt ./
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements-enclave.txt && \
     pip install --no-cache-dir -r requirements-enclave-redactor.txt && \
-    pip install --no-cache-dir --no-deps presidio_image_redactor==0.0.59
+    pip install --no-cache-dir --no-deps presidio_image_redactor==0.0.62
 
 COPY . .
 RUN test "$(od -An -t x1 -N4 /app/deployment/nitro/release/kmstool_enclave_cli | tr -d ' \n')" = "7f454c46" && \
