@@ -32,7 +32,7 @@ This guide explains how to pass images, PDFs, and trigger web search for each AI
 | `grok-4-1-fast-reasoning` | xAI | ✅ | ✅ | ✅ | PDFs converted to JPEG pages server-side (first 8 pages) |
 | `claude-sonnet-4-6` | Anthropic | ✅ | ✅ | ✅ | Native PDF support (best for PDFs) |
 | `claude-opus-4-7` | Anthropic | ✅ | ✅ | ✅ | Latest premium reasoning + native PDF support |
-| `gemini-3.1-pro-preview` | Google | ✅ | ✅ | ✅ | Supports URL grounding + enhanced reasoning (see [Gemini 3 Guide](../GEMINI_3_OVERVIEW.md)) |
+| `gemini-3.1-pro-preview` | Google | ✅ | ✅ | ✅ | Supports URL grounding + enhanced reasoning |
 
 ### Base API Endpoint
 
@@ -1007,7 +1007,7 @@ const response = await fetch('/prompt', {
 - `urls: [...]` → Enables `urlContext` tool (Gemini reads from specific URLs)
 - Both can be used together or independently
 - Grounding metadata available via `/prompt-metadata?requestId=...` endpoint
-- Gemini 3 Pro (preview) adds features such as `thinking_level`, `media_resolution`, and structured output tooling; see the [Gemini 3 Guide](../GEMINI_3_OVERVIEW.md) for details.
+- Gemini 3 Pro (preview) adds features such as `thinking_level`, `media_resolution`, and structured output tooling.
 
 **Accessing Grounding Metadata:**
 
@@ -1409,8 +1409,6 @@ function validatePDFRequest(pdfs: Array<{base64: string}>) {
 - **General web search**: `grok-4-1-fast-reasoning` plus OpenAI/Gemini/Claude
 - **X/Twitter search**: `grok-4-1-fast-reasoning` only
 - **URL grounding**: `gemini-3.1-pro-preview`
-
-See the [Gemini 3 Guide](../GEMINI_3_OVERVIEW.md) for advanced configuration options, thought signatures, and media resolution controls for the latest Google model.
 
 ### Performance Tips
 
