@@ -289,6 +289,37 @@ def test_pii_preview_hides_pdf_body_when_redacted_media_is_disabled(client, monk
     assert pdf_part["base64"]["omitted"] is True
 
 
+@pytest.mark.parametrize(
+    ("error_name", "expected_code"),
+    [
+        ("PDFPageLimitError", "PDF_TOO_MANY_PAGES"),
+        ("PDFRedactionConfigurationError", "INVALID_PDF_REDACTION_CONFIG"),
+    ],
+)
+def test_pii_preview_reports_rejected_pdf_requests_as_client_errors(
+    client, monkeypatch, error_name, expected_code
+):
+    import utils as utils_module
+
+    error_class = getattr(utils_module, error_name)
+
+    def reject(*args, **kwargs):
+        raise error_class("rejected before any page was redacted")
+
+    monkeypatch.setattr(utils_module, "redact_pdf_base64", reject)
+
+    model_id = next(iter(app_module.models.keys()))
+    payload = _make_payload(model_id)
+    payload["pdfs"] = [{"base64": SAMPLE_PDF_BASE64, "fileName": "sample.pdf"}]
+
+    response = client.post("/pii/preview", json=payload, headers={"X-Request-Id": "preview-corr-pdf-reject"})
+
+    assert response.status_code == 400
+    body = response.get_json()
+    assert body["code"] == expected_code
+    assert body["details"] == {"pdfIndex": 0}
+
+
 def test_pii_preview_does_not_emit_runtime_logs(client, capsys):
     model_id = next(iter(app_module.models.keys()))
 

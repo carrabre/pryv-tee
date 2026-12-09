@@ -81,7 +81,7 @@ Many unit-style tests set their own lightweight env defaults, but media tests st
 - `en_core_web_lg`
 - Tesseract OCR
 - Pillow
-- PyMuPDF
+- pypdf and pypdfium2
 - Presidio packages
 
 Optional for better face handling:

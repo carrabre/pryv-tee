@@ -7,7 +7,7 @@ This folder documents the fixtures that support the redaction and media tests. T
 ### Receipt fixtures
 
 - `test_data/testPII.png`: receipt image used for OCR-driven image redaction checks
-- `test_data/testPII.pdf`: PDF version of the same receipt for text-layer and raster-fallback PDF redaction checks
+- `test_data/testPII.pdf`: PDF version of the same receipt for PDF redaction checks
 
 These fixtures contain synthetic but realistic values such as:
 
