@@ -142,6 +142,51 @@ def test_streamable_http_accepts_public_mcp_host_header(tmp_path: Path) -> None:
     assert response.json()["error"] == "invalid_token"
 
 
+@pytest.mark.parametrize(("padding_mib", "expected_status"), [(5, 200), (21, 413)])
+def test_streamable_http_accepts_request_bodies_up_to_20_mib(
+    tmp_path: Path, padding_mib: int, expected_status: int
+) -> None:
+    config = _config(tmp_path)
+    server = build_server(config=config, internal_client=DummyInternalClient())
+    server.pryv_store.save_grant(
+        grant_id="grant-body-limit",
+        user_id="user-body-limit",
+        client_id="client-body-limit",
+        scopes=[config.required_scope],
+        resource=config.resource_server_url,
+    )
+    access_token = server.pryv_provider._issue_access_token(
+        user_id="user-body-limit",
+        client_id="client-body-limit",
+        scopes=[config.required_scope],
+        resource=config.resource_server_url,
+        grant_id="grant-body-limit",
+    )["token"]
+
+    with TestClient(server.streamable_http_app(), base_url="https://mcp.example.com") as client:
+        response = client.post(
+            "/mcp",
+            headers={
+                "Accept": "application/json, text/event-stream",
+                "Authorization": f"Bearer {access_token}",
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {
+                        "experimental": {"padding": {"data": "x" * (padding_mib * 1024 * 1024)}}
+                    },
+                    "clientInfo": {"name": "pytest", "version": "1.0"},
+                },
+            },
+        )
+
+    assert response.status_code == expected_status
+
+
 def test_dynamic_registration_defaults_include_offline_access_for_codex_oauth(tmp_path: Path) -> None:
     server = build_server(config=_config(tmp_path), internal_client=DummyInternalClient())
     redirect_uri = "http://127.0.0.1:62859/callback"
