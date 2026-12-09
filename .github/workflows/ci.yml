@@ -59,9 +59,11 @@ jobs:
         run: bash scripts/pqtls/test_manifest_signatures.sh
       - name: Check negotiation and peer identity
         working-directory: scripts/pqtls
+        # The container runs as a different user from the checkout's owner, so git
+        # refuses the repository and Go's VCS stamping fails the build.
         run: |
           go test -v ./...
-          go build -trimpath -o /tmp/tlscheck .
+          go build -buildvcs=false -trimpath -o /tmp/tlscheck .
       - name: Exercise Gunicorn through the enclave startup configuration
         run: PYTHONPATH="$GITHUB_WORKSPACE" python scripts/pqtls/image_smoke.py
 
