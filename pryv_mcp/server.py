@@ -42,6 +42,10 @@ from pryv_mcp.token_verifier import PryvTokenVerifier
 
 logger = logging.getLogger(__name__)
 
+# chat.run and agent.command accept inline PDFs, images and files, which can exceed
+# mcp's 4 MiB default request body limit.
+MAX_REQUEST_BODY_BYTES = 20 * 1024 * 1024
+
 
 def _now_s() -> int:
     return int(time.time())
@@ -469,6 +473,7 @@ class PryvFastMCP(FastMCP):
                 json_response=self.settings.json_response,
                 stateless=self.settings.stateless_http,
                 security_settings=self.settings.transport_security,
+                max_request_body_size=self.settings.max_request_body_size,
             )
 
         streamable_http_app = StreamableHTTPASGIApp(self._session_manager)
@@ -550,6 +555,7 @@ def build_server(
         stateless_http=True,
         json_response=True,
         streamable_http_path="/mcp",
+        max_request_body_size=MAX_REQUEST_BODY_BYTES,
         transport_security=TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
             allowed_hosts=config.transport_allowed_hosts(),
