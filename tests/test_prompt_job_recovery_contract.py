@@ -84,6 +84,7 @@ def test_prompt_job_runtime_defaults_allow_long_reasoning_budget():
 
 def test_prompt_respond_async_header_returns_202_and_persists_user_message(client, monkeypatch):
     saved_chat_snapshots = []
+    subscription_check = {}
     chat_record = {"messages": []}
     user_record = {
         "tier": "basic",
@@ -112,10 +113,15 @@ def test_prompt_respond_async_header_returns_202_and_persists_user_message(clien
         )
         or "chat-file",
     )
+    def fake_check_user_has_active_subscription(user_id, allow_live_refresh=True):
+        subscription_check["user_id"] = user_id
+        subscription_check["allow_live_refresh"] = allow_live_refresh
+        return {"has_subscription": True, "ui_state": "paid"}
+
     monkeypatch.setattr(
         app_module,
         "check_user_has_active_subscription",
-        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+        fake_check_user_has_active_subscription,
     )
     monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
     monkeypatch.setattr(app_module, "save_prompt_job", lambda *args, **kwargs: "job-file")
@@ -153,6 +159,10 @@ def test_prompt_respond_async_header_returns_202_and_persists_user_message(clien
     assert body["chatId"] == "chat-1234567890"
     assert isinstance(body["jobId"], str) and body["jobId"]
     assert isinstance(body["assistantMessageId"], str) and body["assistantMessageId"]
+    assert subscription_check == {
+        "user_id": "user-1234567890",
+        "allow_live_refresh": False,
+    }
 
     assert saved_chat_snapshots
     assert saved_chat_snapshots[0]["chat"]["messages"][0]["id"] == "msg-1234567890"
@@ -192,7 +202,7 @@ def test_prompt_uses_verified_subscription_tier_for_spend_limit(client, monkeypa
     monkeypatch.setattr(
         app_module,
         "check_user_has_active_subscription",
-        lambda user_id: {
+        lambda user_id, allow_live_refresh=True: {
             "has_subscription": True,
             "ui_state": "paid",
             "tier": "basic",
@@ -264,7 +274,7 @@ def test_completed_async_job_exposes_assistant_message_when_chat_persistence_pen
     monkeypatch.setattr(
         app_module,
         "check_user_has_active_subscription",
-        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+        lambda user_id, allow_live_refresh=True: {"has_subscription": True, "ui_state": "paid"},
     )
     monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
 
@@ -397,7 +407,7 @@ def test_prompt_stream_failure_returns_structured_job_error_without_chat_fallbac
     monkeypatch.setattr(
         app_module,
         "check_user_has_active_subscription",
-        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+        lambda user_id, allow_live_refresh=True: {"has_subscription": True, "ui_state": "paid"},
     )
     monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
 
@@ -564,7 +574,7 @@ def test_prompt_stream_internal_retry_completes_without_error_frame(client, monk
     monkeypatch.setattr(
         app_module,
         "check_user_has_active_subscription",
-        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+        lambda user_id, allow_live_refresh=True: {"has_subscription": True, "ui_state": "paid"},
     )
     monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
     monkeypatch.setattr(app_module, "save_prompt_job", _save_prompt_job)
@@ -728,7 +738,7 @@ def test_prompt_stream_create_fallback_recovery_keeps_success_contract(client, m
     monkeypatch.setattr(
         app_module,
         "check_user_has_active_subscription",
-        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+        lambda user_id, allow_live_refresh=True: {"has_subscription": True, "ui_state": "paid"},
     )
     monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
     monkeypatch.setattr(app_module, "save_prompt_job", _save_prompt_job)
@@ -873,7 +883,7 @@ def test_prompt_stream_create_fallback_failure_keeps_error_contract(client, monk
     monkeypatch.setattr(
         app_module,
         "check_user_has_active_subscription",
-        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+        lambda user_id, allow_live_refresh=True: {"has_subscription": True, "ui_state": "paid"},
     )
     monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
     monkeypatch.setattr(app_module, "save_prompt_job", _save_prompt_job)
@@ -979,7 +989,7 @@ def test_prompt_stream_create_fallback_empty_output_keeps_error_contract(client,
     monkeypatch.setattr(
         app_module,
         "check_user_has_active_subscription",
-        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+        lambda user_id, allow_live_refresh=True: {"has_subscription": True, "ui_state": "paid"},
     )
     monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
     def _save_prompt_job(job, *, job_id, user_id, chat_id, request_id=None, old_file_id=None):
@@ -1104,7 +1114,7 @@ def test_prompt_stream_emits_still_working_before_first_token(client, monkeypatc
     monkeypatch.setattr(
         app_module,
         "check_user_has_active_subscription",
-        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+        lambda user_id, allow_live_refresh=True: {"has_subscription": True, "ui_state": "paid"},
     )
     monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
 
@@ -1185,7 +1195,7 @@ def test_prompt_stream_emits_keepalive_during_midstream_idle_gap(client, monkeyp
     monkeypatch.setattr(
         app_module,
         "check_user_has_active_subscription",
-        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+        lambda user_id, allow_live_refresh=True: {"has_subscription": True, "ui_state": "paid"},
     )
     monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
     monkeypatch.setattr(app_module, "save_prompt_job", lambda *args, **kwargs: "job-file")
@@ -1295,7 +1305,7 @@ def test_prompt_disconnect_after_acceptance_keeps_job_recoverable(client, monkey
     monkeypatch.setattr(
         app_module,
         "check_user_has_active_subscription",
-        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+        lambda user_id, allow_live_refresh=True: {"has_subscription": True, "ui_state": "paid"},
     )
     monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
     monkeypatch.setattr(app_module, "save_prompt_job", _save_prompt_job)
@@ -1540,7 +1550,7 @@ def test_prompt_multipart_auth_accepts_header_only_fields(client, monkeypatch):
     monkeypatch.setattr(
         app_module,
         "check_user_has_active_subscription",
-        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+        lambda user_id, allow_live_refresh=True: {"has_subscription": True, "ui_state": "paid"},
     )
     monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
     monkeypatch.setattr(app_module, "_ensure_prompt_executors", lambda: None)
@@ -1609,7 +1619,7 @@ def test_prompt_multipart_auth_accepts_payload_fallback_fields(client, monkeypat
     monkeypatch.setattr(
         app_module,
         "check_user_has_active_subscription",
-        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+        lambda user_id, allow_live_refresh=True: {"has_subscription": True, "ui_state": "paid"},
     )
     monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
     monkeypatch.setattr(app_module, "_ensure_prompt_executors", lambda: None)
@@ -1679,7 +1689,7 @@ def test_prompt_multipart_video_upload_appends_summary_to_context(client, monkey
     monkeypatch.setattr(
         app_module,
         "check_user_has_active_subscription",
-        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+        lambda user_id, allow_live_refresh=True: {"has_subscription": True, "ui_state": "paid"},
     )
     monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
     monkeypatch.setattr(app_module, "_ensure_prompt_executors", lambda: None)
@@ -1764,7 +1774,7 @@ def test_prompt_request_lookup_sees_video_job_during_preprocessing(client, monke
     monkeypatch.setattr(
         app_module,
         "check_user_has_active_subscription",
-        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+        lambda user_id, allow_live_refresh=True: {"has_subscription": True, "ui_state": "paid"},
     )
     monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
     monkeypatch.setattr(app_module, "_ensure_prompt_executors", lambda: None)
@@ -1881,7 +1891,7 @@ def test_prompt_multipart_video_rejects_oversize_upload(client, monkeypatch):
     monkeypatch.setattr(
         app_module,
         "check_user_has_active_subscription",
-        lambda user_id: {"has_subscription": True, "ui_state": "paid"},
+        lambda user_id, allow_live_refresh=True: {"has_subscription": True, "ui_state": "paid"},
     )
     monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, kind, model_id: 0.0)
     monkeypatch.setattr(app_module, "_ensure_prompt_executors", lambda: None)
