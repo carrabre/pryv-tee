@@ -15,7 +15,8 @@ This note is about transport and request metadata, not message-body PII.
 - wallet addresses are salted before normal chat persistence uses them as `userId`
 - outbound provider clients strip tracking-oriented headers and the SDKs' `X-Stainless-*` host and version headers, and never store or replay cookies
 - live image redaction now strips editable image metadata with `exiftool` before OCR/PII masking
-- PDF processing scrubs embedded metadata from uploaded documents
+- PDF redaction rebuilds every page without copying the source's metadata
+- images and PDFs still lose their metadata when a client skips PII redaction (see the redaction bypass caveat below)
 - attachment file names never reach providers; OpenAI PDF inputs are named `document-1.pdf`, `document-2.pdf`, and so on
 - OpenAI and xAI Responses API calls set `store: false`, so neither provider keeps its default 30-day copy of prompts and responses
 - request bodies are size-limited to reduce oversized hidden-payload abuse
@@ -45,7 +46,10 @@ The current repo still cannot inspect opaque `attachmentIds`. When PII redaction
 
 ### Redaction bypass caveat
 
-Image metadata scrubbing and PDF rebuilding run as part of PII redaction. When a client skips redaction (`noPiiRedaction` on `/prompt`, or `skipPiiRedaction` on the public API and agent commands), images and PDFs can reach the provider as supplied, including any EXIF location data or document metadata they carry.
+A client can skip image or PDF redaction with `skipPiiRedaction` (or `noPiiRedaction`, its alias on the public API and agent commands). That content then reaches the provider unredacted, but most of its metadata is still removed:
+
+- Images sent as PNG, JPEG, or WebP `data:` URLs keep their pixels and orientation tag and lose all other metadata, such as EXIF location data and camera serial numbers. Other image types, and `https:` image URLs that the provider fetches itself, reach the provider as supplied.
+- PDFs keep their pages, text, and attached files, and lose their document information (author, title, producing software), XMP metadata, private application data, and file identifier. Images inside a PDF keep their own bytes, which can include EXIF location data. A PDF that needs a password to open is rejected with `PDF_METADATA_SCRUB_FAILED`.
 
 ## Safe claims
 
@@ -54,6 +58,7 @@ Reasonable current claims:
 - "Outbound provider requests use hardened HTTP clients that strip common tracking headers."
 - "The app salts wallet addresses before standard chat persistence."
 - "Live image redaction strips editable image metadata before provider dispatch."
+- "PNG, JPEG, and WebP images and PDFs lose their editable metadata before provider dispatch, even when PII redaction is skipped."
 - "The repo does not intentionally persist raw request headers to Pinata."
 
 Claims to avoid:

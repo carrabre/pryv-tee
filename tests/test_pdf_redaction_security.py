@@ -6,6 +6,15 @@ from io import BytesIO
 import pytest
 from PIL import Image, ImageDraw
 from pypdf import PdfReader, PdfWriter
+from pypdf.generic import (
+    ArrayObject,
+    ByteStringObject,
+    DecodedStreamObject,
+    DictionaryObject,
+    NameObject,
+    NumberObject,
+    TextStringObject,
+)
 
 import utils
 
@@ -185,3 +194,110 @@ def test_pdf_redaction_rejects_malformed_pdf_without_processing(monkeypatch):
         utils.redact_pdf_base64(malformed)
 
     assert calls == []
+
+
+def _pdf_with_identifying_metadata_base64(*, user_password: str | None = None) -> str:
+    """One text page, plus metadata everywhere a PDF usually carries it."""
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=200, height=200)
+
+    def xmp(text: str):
+        stream = DecodedStreamObject()
+        stream.set_data(f"<x:xmpmeta>{text}</x:xmpmeta>".encode())
+        stream.update({NameObject("/Type"): NameObject("/Metadata"), NameObject("/Subtype"): NameObject("/XML")})
+        return writer._add_object(stream)
+
+    image = DecodedStreamObject()
+    image.set_data(b"\xff\x00\x00")
+    image.update(
+        {
+            NameObject("/Type"): NameObject("/XObject"),
+            NameObject("/Subtype"): NameObject("/Image"),
+            NameObject("/Width"): NumberObject(1),
+            NameObject("/Height"): NumberObject(1),
+            NameObject("/ColorSpace"): NameObject("/DeviceRGB"),
+            NameObject("/BitsPerComponent"): NumberObject(8),
+            NameObject("/Metadata"): xmp("xmp.did:image-document-id"),
+        }
+    )
+    font = DictionaryObject(
+        {
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        }
+    )
+    page[NameObject("/Resources")] = DictionaryObject(
+        {
+            NameObject("/Font"): DictionaryObject({NameObject("/F1"): font}),
+            NameObject("/XObject"): DictionaryObject({NameObject("/Im1"): writer._add_object(image)}),
+        }
+    )
+    content = DecodedStreamObject()
+    content.set_data(b"BT /F1 12 Tf 20 100 Td (Quarterly figures) Tj ET q 10 0 0 10 20 20 cm /Im1 Do Q")
+    page[NameObject("/Contents")] = writer._add_object(content)
+    page[NameObject("/Metadata")] = xmp("page-author-canary")
+    page[NameObject("/PieceInfo")] = DictionaryObject(
+        {NameObject("/Illustrator"): DictionaryObject({NameObject("/Private"): TextStringObject("AppDataCanary")})}
+    )
+    writer.root_object[NameObject("/Metadata")] = xmp("Jane Doe uuid:source-document-id")
+    writer.add_metadata({"/Author": "Jane Doe", "/Title": "Tax return 2025", "/Producer": "ProducerCanary"})
+    writer._ID = ArrayObject([ByteStringObject(b"source-file-id-1"), ByteStringObject(b"source-file-id-2")])
+    if user_password is not None:
+        writer.encrypt(user_password=user_password, owner_password="owner-secret", algorithm="AES-256")
+    output = BytesIO()
+    writer.write(output)
+    return base64.b64encode(output.getvalue()).decode("ascii")
+
+
+def test_pdf_metadata_scrub_keeps_pages_and_text_and_drops_identifying_metadata():
+    source_b64 = _pdf_with_identifying_metadata_base64()
+    source_bytes = base64.b64decode(source_b64)
+    source = PdfReader(BytesIO(source_bytes))
+    canaries = (b"Jane Doe", b"Tax return", b"ProducerCanary", b"source-document-id", b"image-document-id", b"page-author-canary", b"AppDataCanary")
+    assert all(canary in source_bytes for canary in canaries)
+    assert "/ID" in source.trailer
+
+    output_bytes = base64.b64decode(utils.strip_pdf_metadata_base64(source_b64))
+
+    output = PdfReader(BytesIO(output_bytes))
+    page = output.pages[0]
+    image = page["/Resources"]["/XObject"]["/Im1"].get_object()
+    assert len(output.pages) == 1
+    assert page.extract_text().strip() == "Quarterly figures"
+    assert image.get_data() == b"\xff\x00\x00"
+    assert output.metadata is None
+    assert "/ID" not in output.trailer
+    assert "/Metadata" not in output.trailer["/Root"]
+    assert "/Metadata" not in page
+    assert "/PieceInfo" not in page
+    assert "/Metadata" not in image
+    assert not [canary for canary in canaries if canary in output_bytes]
+
+
+def test_pdf_metadata_scrub_opens_pdfs_encrypted_with_an_empty_password():
+    # An empty open password only restricts printing or copying; anyone can read the file.
+    source_b64 = _pdf_with_identifying_metadata_base64(user_password="")
+    assert PdfReader(BytesIO(base64.b64decode(source_b64))).is_encrypted
+
+    output = PdfReader(BytesIO(base64.b64decode(utils.strip_pdf_metadata_base64(source_b64))))
+
+    assert not output.is_encrypted
+    assert output.pages[0].extract_text().strip() == "Quarterly figures"
+    assert output.metadata is None
+    assert "/ID" not in output.trailer
+    assert "/Metadata" not in output.trailer["/Root"]
+
+
+def test_pdf_metadata_scrub_rejects_password_protected_pdfs():
+    source_b64 = _pdf_with_identifying_metadata_base64(user_password="open-sesame")
+
+    with pytest.raises(utils.PDFMetadataScrubError, match="password-protected"):
+        utils.strip_pdf_metadata_base64(source_b64)
+
+
+def test_pdf_metadata_scrub_rejects_malformed_pdf():
+    malformed = base64.b64encode(b"%PDF-1.7\nnot-a-valid-document").decode()
+
+    with pytest.raises(utils.PDFMetadataScrubError):
+        utils.strip_pdf_metadata_base64(malformed)

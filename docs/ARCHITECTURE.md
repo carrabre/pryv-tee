@@ -12,10 +12,13 @@ Apple subscription, MCP, MPP, and Nitro Enclave adapters.
    provider.
 4. Billing and storage adapters persist state when explicitly configured.
 
-Clients can ask to skip redaction for a request: `/prompt` accepts
-`noPiiRedaction`, and the public chat-completions API and agent commands accept
-`skipPiiRedaction`. Skipped content goes to the provider as supplied, so keep
-these flags away from untrusted callers.
+Clients can ask to skip redaction for a request with `skipPiiRedaction`, for
+all content or per type. `noPiiRedaction` is an alias for it on the public
+chat-completions API and agent commands; on `/prompt` it skips only text and CSV
+redaction. Skipped content reaches the provider unredacted, though images and
+PDFs still lose most of their metadata (see the
+[metadata privacy notes](METADATA_PRIVACY.md)), so keep these flags away from
+untrusted callers.
 
 ## Trust boundaries
 

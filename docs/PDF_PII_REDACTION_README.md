@@ -33,6 +33,10 @@ The returned PDF has no text layer, so providers read each page as an image.
 
 Any page or verification failure rejects the whole request with `PDF_REDACTION_FAILED`; no original or partially processed PDF is returned. A PDF over the page limit is rejected with `PDF_TOO_MANY_PAGES`, and an invalid `max_pages` or `score_threshold` with `INVALID_PDF_REDACTION_CONFIG`.
 
+## Skipped redaction
+
+When a client sets `skipPiiRedaction.pdf`, the pages are not redacted, but `strip_pdf_metadata_base64(...)` in `utils.py` still removes the document information, every XMP metadata stream, private application data (`/PieceInfo`), and the file identifier. Pages, text, and attached files are kept. A PDF encrypted only to restrict printing or copying is opened with its empty password and sent unencrypted. A PDF that needs a password to open, or that pypdf cannot read, is rejected with `PDF_METADATA_SCRUB_FAILED`.
+
 ## Request controls
 
 - `piiEntities`

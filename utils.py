@@ -402,9 +402,13 @@ def scrub_file_metadata_with_exiftool(
     file_bytes: bytes,
     *,
     media_type: str,
+    keep_orientation: bool = False,
 ) -> bytes:
     """
     Strip editable metadata from a supported image file via exiftool.
+
+    With keep_orientation, the EXIF Orientation tag is copied back so photos
+    still display the right way up.
 
     Raises MetadataScrubError when the binary is unavailable, the command fails,
     or no scrubbed output can be read back.
@@ -436,8 +440,12 @@ def scrub_file_metadata_with_exiftool(
             tmp_file.write(bytes(file_bytes))
             tmp_path = tmp_file.name
 
+        command = ["exiftool", "-overwrite_original", "-all="]
+        if keep_orientation:
+            command += ["-tagsfromfile", "@", "-Orientation"]
+        command.append(tmp_path)
         result = subprocess.run(
-            ["exiftool", "-overwrite_original", "-all=", tmp_path],
+            command,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -1478,6 +1486,57 @@ class PDFPageLimitError(PDFRedactionError):
 
 class PDFRedactionConfigurationError(PDFRedactionError):
     """A PDF redaction limit or threshold is unsafe or invalid."""
+
+
+class PDFMetadataScrubError(RuntimeError):
+    """A PDF's identifying metadata could not be removed."""
+
+
+def strip_pdf_metadata_base64(pdf_b64: str) -> str:
+    """
+    Remove a PDF's document information dictionary, XMP metadata, private
+    application data and file identifier, keeping its pages and text. Used when
+    a client skips PDF redaction, so only metadata that can identify an author
+    or a source file is dropped. Images embedded in the PDF keep their own bytes.
+    """
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, NameObject
+
+    try:
+        reader = PdfReader(io.BytesIO(decode_base64_to_bytes(pdf_b64)))
+        # PDFs encrypted only to restrict printing or copying open with an empty
+        # password. They are written back out unencrypted.
+        if reader.is_encrypted and not reader.decrypt(""):
+            raise PDFMetadataScrubError("password-protected PDFs cannot be scrubbed")
+        writer = PdfWriter(clone_from=reader)
+        writer.metadata = None
+        # pypdf has no public setter; without this the clone keeps the source ID.
+        writer._ID = None
+        # XMP streams and private application data can sit on any object (pages,
+        # images, fonts), so remove them from everything the catalog reaches.
+        pending, seen = [writer.root_object], set()
+        while pending:
+            obj = pending.pop()
+            if isinstance(obj, IndirectObject):
+                if (obj.idnum, obj.generation) in seen:
+                    continue
+                seen.add((obj.idnum, obj.generation))
+                obj = obj.get_object()
+            if isinstance(obj, DictionaryObject):
+                obj.pop(NameObject("/Metadata"), None)
+                obj.pop(NameObject("/PieceInfo"), None)
+                pending.extend(obj.values())
+            elif isinstance(obj, ArrayObject):
+                pending.extend(obj)
+        # Removed streams stay in the file as orphaned objects unless dropped.
+        writer.compress_identical_objects(remove_duplicates=False, remove_unreferenced=True)
+        out = io.BytesIO()
+        writer.write(out)
+    except PDFMetadataScrubError:
+        raise
+    except Exception as exc:
+        raise PDFMetadataScrubError(f"PDF metadata scrub failed: {exc}") from exc
+    return base64.b64encode(out.getvalue()).decode("ascii")
 
 
 def _pdf_redaction_page_limit(max_pages: int | None) -> int:

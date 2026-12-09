@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
 import time
+from io import BytesIO
 
 import pytest
 
@@ -293,6 +295,16 @@ def test_internal_mpp_chat_streams_ndjson_events(client, monkeypatch):
     assert usage_calls[0]["completion_tokens"] >= 2
 
 
+def _blank_pdf_base64() -> str:
+    from pypdf import PdfWriter
+
+    writer = PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    output = BytesIO()
+    writer.write(output)
+    return base64.b64encode(output.getvalue()).decode("ascii")
+
+
 def test_internal_mpp_chat_accepts_regular_v1_option_surface(client, monkeypatch):
     captured = {}
 
@@ -349,7 +361,7 @@ def test_internal_mpp_chat_accepts_regular_v1_option_surface(client, monkeypatch
         ],
         "tools": ["web_search"],
         "urls": ["https://example.com/menu"],
-        "pdfs": [{"base64": "JVBERi0xLjQK"}],
+        "pdfs": [{"base64": _blank_pdf_base64()}],
         "skipPiiRedaction": {"text": True, "pdf": True, "image": True},
         "piiEntities": ["EMAIL_ADDRESS", "US_SSN", "AU_ABN"],
         "piiConfig": {"image": {"scoreThreshold": 0.4}, "pdf": {"maxPages": 2}},

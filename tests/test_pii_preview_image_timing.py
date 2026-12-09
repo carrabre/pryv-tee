@@ -1,5 +1,10 @@
+import base64
+import io
+import shutil
+
 import app as app_module
 import pytest
+from PIL import Image
 
 
 SAMPLE_IMAGE_DATA_URL = (
@@ -166,13 +171,20 @@ def test_pii_preview_returns_metadata_scrub_error_when_exiftool_fails(client, mo
     assert body["code"] == "METADATA_SCRUB_FAILED"
 
 
-def test_pii_preview_skips_metadata_scrub_when_image_redaction_is_skipped(client, monkeypatch):
+def test_pii_preview_scrubs_only_metadata_when_image_redaction_is_skipped(client, monkeypatch):
     import utils as utils_module
 
+    scrub_calls = []
+
+    def fake_scrub_file_metadata_with_exiftool(file_bytes, *, media_type, keep_orientation=False):
+        scrub_calls.append((media_type, keep_orientation))
+        return b"scrubbed-image-bytes"
+
+    monkeypatch.setattr(utils_module, "scrub_file_metadata_with_exiftool", fake_scrub_file_metadata_with_exiftool)
     monkeypatch.setattr(
         utils_module,
-        "scrub_file_metadata_with_exiftool",
-        lambda *args, **kwargs: pytest.fail("metadata scrub should not run when image redaction is skipped"),
+        "redact_image_with_style",
+        lambda *args, **kwargs: pytest.fail("image redaction should not run when it is skipped"),
     )
 
     model_id = next(iter(app_module.models.keys()))
@@ -187,4 +199,40 @@ def test_pii_preview_skips_metadata_scrub_when_image_redaction_is_skipped(client
     body = response.get_json()
     parts = body["preview"]["contentForModel"]
     image_part = next(part for part in parts if part["type"] == "input_image")
-    assert image_part["imageUrl"] == SAMPLE_IMAGE_DATA_URL
+    assert image_part["imageUrl"] == "data:image/png;base64," + base64.b64encode(b"scrubbed-image-bytes").decode("ascii")
+    assert scrub_calls == [("image/png", True)]
+
+
+@pytest.mark.skipif(shutil.which("exiftool") is None, reason="exiftool is not installed")
+def test_pii_preview_skipped_image_keeps_orientation_and_drops_location(client):
+    exif = Image.Exif()
+    exif[0x0112] = 6  # Orientation: rotate 90 degrees clockwise
+    exif[0x010F] = "CanaryCam"  # Make
+    gps = exif.get_ifd(0x8825)
+    gps[1] = "N"  # GPSLatitudeRef
+    gps[2] = (37.0, 46.0, 30.0)  # GPSLatitude
+    source = io.BytesIO()
+    Image.new("RGB", (40, 20), "red").save(source, "JPEG", exif=exif)
+
+    model_id = next(iter(app_module.models.keys()))
+    payload = _image_payload(model_id, skip_image_redaction=True)
+    payload["images"] = [
+        {"url": "data:image/jpeg;base64," + base64.b64encode(source.getvalue()).decode("ascii"), "detail": "auto"}
+    ]
+    response = client.post(
+        "/pii/preview",
+        json=payload,
+        headers={"X-Request-Id": "preview-corr-image-skip-exif"},
+    )
+
+    assert response.status_code == 200
+    parts = response.get_json()["preview"]["contentForModel"]
+    image_url = next(part for part in parts if part["type"] == "input_image")["imageUrl"]
+    header, encoded = image_url.split(",", 1)
+    assert header == "data:image/jpeg;base64"
+    with Image.open(io.BytesIO(base64.b64decode(encoded))) as scrubbed:
+        scrubbed_exif = scrubbed.getexif()
+        assert scrubbed.size == (40, 20)
+        assert scrubbed_exif.get(0x0112) == 6
+        assert scrubbed_exif.get(0x010F) is None
+        assert not scrubbed_exif.get_ifd(0x8825)

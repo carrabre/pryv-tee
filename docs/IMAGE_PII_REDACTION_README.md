@@ -54,6 +54,8 @@ The intended default is fail-closed. If image redaction fails, the request shoul
 
 That now includes the metadata scrub step: if `exiftool` is unavailable or metadata removal fails, the request returns `METADATA_SCRUB_FAILED`.
 
+When a client skips image redaction, PNG, JPEG, and WebP `data:` images still go through the `exiftool` scrub, which then keeps only the orientation tag so photos display upright. The same `METADATA_SCRUB_FAILED` error applies. Frames extracted from uploaded videos skip the scrub, because ffmpeg does not copy a video's metadata into them.
+
 However, there is still an explicit `PII_IMAGE_FAIL_OPEN=1` escape hatch in current code. Treat that as internal-only and risky.
 
 ## Request-level caveat

@@ -3059,6 +3059,7 @@ def create_app():
         collect_debug_meta: bool = False,
         correlation_id: str | None = None,
         fail_closed_text_redaction: bool = False,
+        scrub_skipped_image_metadata: bool = True,
     ) -> dict:
         """Shared core for /prompt and /pii/preview.
 
@@ -3694,6 +3695,47 @@ def create_app():
                     level=_phase_level(image_elapsed_ms),
                 )
             images = redacted_images
+        elif scrub_skipped_image_metadata and isinstance(images, list) and images:
+            # Skipping redaction keeps an image's pixels, but its metadata (EXIF
+            # location, camera serials, XMP) still never reaches a provider.
+            from utils import (
+                MetadataScrubError,
+                data_url_to_base64,
+                parts_to_data_url,
+                scrub_file_metadata_with_exiftool,
+            )
+
+            scrubbed_images = []
+            for img in images:
+                url = resolve_image_url(img) if isinstance(img, dict) else None
+                b64, media_type = (
+                    data_url_to_base64(url)
+                    if isinstance(url, str) and url.startswith("data:")
+                    else (None, None)
+                )
+                if not b64 or media_type not in ("image/png", "image/jpeg", "image/jpg", "image/webp"):
+                    scrubbed_images.append(img)
+                    continue
+                try:
+                    clean_bytes = scrub_file_metadata_with_exiftool(
+                        base64.b64decode(b64),
+                        media_type=media_type,
+                        keep_orientation=True,
+                    )
+                except MetadataScrubError as e:
+                    raise _PromptBuildError(
+                        "image metadata scrub failed",
+                        code="METADATA_SCRUB_FAILED",
+                        status=500,
+                        extra={
+                            "error": str(e),
+                            "hint": "Check server runtime for exiftool availability and image temp-file access.",
+                            "image": describe_image_item(img),
+                        },
+                    )
+                clean_b64 = base64.b64encode(clean_bytes).decode("ascii")
+                scrubbed_images.append({**img, "url": parts_to_data_url(media_type, clean_b64)})
+            images = scrubbed_images
 
         # Build multimodal parts if images provided
         content_for_model = clean_prompt
@@ -3790,6 +3832,29 @@ def create_app():
                             raise _PromptBuildError(f"PDF redaction failed: {str(e)}", code="PDF_REDACTION_FAILED", status=500, extra={"pdfIndex": idx})
                     redacted_list.append(item)
                 pdfs = redacted_list
+            elif isinstance(pdfs, list) and pdfs:
+                # Skipping redaction keeps a PDF's pages and text, but not the
+                # metadata that can name its author or identify the source file.
+                from utils import PDFMetadataScrubError, strip_pdf_metadata_base64
+
+                scrubbed_pdfs = []
+                for idx, item in enumerate(pdfs):
+                    b64v = (item.get("base64") or item.get("base_64")) if isinstance(item, dict) else None
+                    if not (isinstance(b64v, str) and b64v):
+                        scrubbed_pdfs.append(item)
+                        continue
+                    try:
+                        clean_b64 = strip_pdf_metadata_base64(b64v)
+                    except PDFMetadataScrubError as e:
+                        raise _PromptBuildError(
+                            str(e),
+                            code="PDF_METADATA_SCRUB_FAILED",
+                            status=400,
+                            extra={"pdfIndex": idx},
+                        )
+                    key = "base64" if "base64" in item else "base_64"
+                    scrubbed_pdfs.append({**item, key: clean_b64})
+                pdfs = scrubbed_pdfs
 
         pdf_preview_parts = []
         if isinstance(pdfs, list) and pdfs:
@@ -4038,6 +4103,8 @@ def create_app():
                             skip_pii_image=skip_pii_image,
                             pii_entities=pii_entities,
                             no_pii_redaction=no_pii_redaction,
+                            # ffmpeg-extracted frames carry no user metadata.
+                            scrub_skipped_image_metadata=False,
                         )
                     except _PromptBuildError as e:
                         raise _VideoProcessingError(

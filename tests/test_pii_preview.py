@@ -1,4 +1,8 @@
+import base64
+from io import BytesIO
+
 import pytest
+from pypdf import PdfReader, PdfWriter
 
 import app as app_module
 
@@ -345,9 +349,14 @@ def test_pii_preview_respects_skip_pdf_redaction(client, monkeypatch):
         raising=False,
     )
 
+    source = PdfWriter(clone_from=PdfReader(BytesIO(base64.b64decode(SAMPLE_PDF_BASE64))))
+    source.add_metadata({"/Author": "Jane Doe"})
+    source_pdf = BytesIO()
+    source.write(source_pdf)
+
     model_id = next(iter(app_module.models.keys()))
     payload = _make_payload(model_id)
-    payload["pdfs"] = [{"base64": SAMPLE_PDF_BASE64, "fileName": "sample.pdf"}]
+    payload["pdfs"] = [{"base64": base64.b64encode(source_pdf.getvalue()).decode("ascii"), "fileName": "sample.pdf"}]
     payload["skipPiiRedaction"]["pdf"] = True
     payload["piiConfig"]["pdf"] = {
         "enabled": True,
@@ -361,7 +370,11 @@ def test_pii_preview_respects_skip_pdf_redaction(client, monkeypatch):
     body = response.get_json()
     parts = body["preview"]["contentForModel"]
     pdf_part = next(part for part in parts if part["type"] == "input_pdf")
-    assert pdf_part["base64"] == SAMPLE_PDF_BASE64
+    assert pdf_part["base64"] != REDACTED_PDF_BASE64
+    # Only metadata is removed; the page and its text reach the model unchanged.
+    scrubbed = PdfReader(BytesIO(base64.b64decode(pdf_part["base64"])))
+    assert [page.extract_text().strip() for page in scrubbed.pages] == ["Pivv preview sample"]
+    assert scrubbed.metadata is None
 
 
 def test_pii_preview_rejects_attachment_ids_when_redaction_is_live(client):

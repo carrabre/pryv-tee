@@ -1731,6 +1731,7 @@ curl -i -X OPTIONS https://<host>/pii/approve \
 - PDF_TOO_MANY_PAGES
 - PDFS_TOO_LARGE
 - PDF_REDACTION_FAILED
+- PDF_METADATA_SCRUB_FAILED
 
 **Examples**
 - cURL example:
@@ -1848,6 +1849,7 @@ curl -i -X POST https://<host>/pii/preview \
 - IMAGE_REDACTION_FAILED
 - METADATA_SCRUB_FAILED
 - PDF_REDACTION_FAILED
+- PDF_METADATA_SCRUB_FAILED
 - CSV_PREVIEW_FAILED
 - insufficient_credits
 - rate_limit_exceeded
@@ -2126,6 +2128,7 @@ curl -i -X OPTIONS https://<host>/prompt \
 - PDF_TOO_MANY_PAGES
 - PDFS_TOO_LARGE
 - PDF_REDACTION_FAILED
+- PDF_METADATA_SCRUB_FAILED
 
 **Examples**
 - cURL example (streaming):

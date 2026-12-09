@@ -1257,6 +1257,7 @@ That keeps the UI responsive and lets the caller show the stop/limit badge as so
 | `PDFS_TOO_LARGE` | 413 | Combined PDFs > 35 MiB | Reduce total payload size |
 | `PDFS_NOT_ARRAY` | 400 | `pdfs` field not an array | Use `pdfs: [...]` format |
 | `PDF_REDACTION_FAILED` | 500 | PII redaction failed | Contact support; PDF cannot be processed |
+| `PDF_METADATA_SCRUB_FAILED` | 400 | PDF redaction was skipped, but the PDF needs a password to open or is malformed, so its metadata cannot be removed | Remove the password or re-export the PDF |
 
 ### Error Response Format
 

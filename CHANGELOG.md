@@ -5,6 +5,12 @@
 - Provider requests set `store: false` on OpenAI and xAI Responses API calls,
   never include attachment file names, refuse cookies, and drop the SDKs'
   `X-Stainless-*` host and version headers.
+- Images and PDFs lose their metadata even when a client skips PII
+  redaction: PNG, JPEG, and WebP images keep only their orientation tag, and
+  PDFs lose their document information, XMP metadata, private application
+  data, and file identifier.
+- PII redaction uses tldextract's bundled Public Suffix List instead of
+  downloading it.
 - PDF redaction uses pypdf and PDFium instead of PyMuPDF, and caps an
   out-of-range score threshold instead of rejecting it.
 - Python and MPP gateway dependencies were upgraded to clear known
