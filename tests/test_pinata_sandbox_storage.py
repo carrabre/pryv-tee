@@ -22,7 +22,7 @@ def test_setup_pinata_creates_prefixed_sandbox_groups(monkeypatch):
     created_group_names: list[str] = []
 
     class _FakeClient:
-        def get(self, _url):
+        def get(self, _url, params=None):
             return _FakeResponse(200, {"data": {"groups": []}})
 
         def post(self, _url, json=None):

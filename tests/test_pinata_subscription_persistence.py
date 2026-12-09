@@ -162,6 +162,9 @@ def test_save_user_subscription_resets_user_tier_for_expired_apple_entitlement(
             "status": "active",
             "plan_id": "pryv.pro",
             "tier": "pro",
+            # An earlier period end makes the expiry provably newer; otherwise the
+            # stale-overwrite guard in save_user_subscription keeps the active record.
+            "expires_at": end_ms - 30 * 24 * 60 * 60 * 1000,
         },
         user_data={"tier": "pro", "usd_spent_in_period": 100},
     )

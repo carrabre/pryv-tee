@@ -58,7 +58,7 @@ def test_setup_pinata_accepts_created_status_for_new_groups(monkeypatch):
     calls = []
 
     class _FakeClient:
-        def get(self, url):
+        def get(self, url, params=None):
             calls.append(("get", url))
             return _FakeResponse(200, {"data": {"groups": []}})
 
