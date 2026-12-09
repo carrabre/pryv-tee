@@ -1250,6 +1250,7 @@ That keeps the UI responsive and lets the caller show the stop/limit badge as so
 | `TOO_MANY_PDFS` | 400 | More than 3 PDFs | Reduce to 3 or fewer PDFs |
 | `IMAGE_URL_INVALID_SCHEME` | 400 | URL not `data:` or `https:` | Use only data URLs or HTTPS URLs |
 | `IMAGE_URL_TOO_LONG` | 400 | HTTPS URL > 8192 chars | Use shorter URL or convert to data URL |
+| `UNSUPPORTED_IMAGE_TYPE` | 400 | Image can't be decoded for redaction (for example HEIC, SVG, or a data URL that isn't base64) | Send PNG, JPEG, WebP, or GIF |
 | `IMAGE_DATA_URL_TOO_LARGE` | 400 | Data URL > ~1.5 MiB decoded | Compress image or reduce resolution |
 | `INVALID_PDF_ITEM` | 400 | PDF item malformed | Ensure `{base64: string}` format |
 | `PDF_TOO_LARGE` | 413 | PDF > 32 MiB (Anthropic) | Reduce file size or split document |

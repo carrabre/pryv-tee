@@ -398,6 +398,24 @@ def fetch_image_to_base64(url: str, timeout_s: float = 10.0) -> tuple[str, str]:
         return data_b64, media_type
 
 
+def convert_image_to_png_base64(image_b64: str) -> str:
+    """
+    Re-encode the first frame of any image Pillow can read (a GIF, for example)
+    as PNG. Raises ValueError when the data is not a readable image.
+    """
+    from PIL import Image as _Image
+
+    try:
+        with _Image.open(io.BytesIO(base64.b64decode(image_b64))) as source:
+            has_alpha = "A" in source.getbands() or "transparency" in source.info
+            frame = source.convert("RGBA" if has_alpha else "RGB")
+        output = io.BytesIO()
+        frame.save(output, format="PNG")
+    except Exception as exc:
+        raise ValueError(f"unreadable image: {exc}") from exc
+    return base64.b64encode(output.getvalue()).decode("ascii")
+
+
 def scrub_file_metadata_with_exiftool(
     file_bytes: bytes,
     *,

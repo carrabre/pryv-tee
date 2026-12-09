@@ -236,3 +236,87 @@ def test_pii_preview_skipped_image_keeps_orientation_and_drops_location(client):
         assert scrubbed_exif.get(0x0112) == 6
         assert scrubbed_exif.get(0x010F) is None
         assert not scrubbed_exif.get_ifd(0x8825)
+
+
+def _gif_base64():
+    source = io.BytesIO()
+    Image.new("RGB", (6, 4), "red").save(source, "GIF")
+    return base64.b64encode(source.getvalue()).decode("ascii")
+
+
+def _record_scrub_and_redaction(monkeypatch, calls):
+    import utils as utils_module
+
+    def fake_scrub_file_metadata_with_exiftool(file_bytes, *, media_type):
+        calls.append(("scrub", media_type, file_bytes[:8]))
+        return file_bytes
+
+    def fake_redact_image_with_style(b64_img, *args, **kwargs):
+        calls.append(("redact",))
+        return b64_img
+
+    monkeypatch.setattr(utils_module, "scrub_file_metadata_with_exiftool", fake_scrub_file_metadata_with_exiftool)
+    monkeypatch.setattr(utils_module, "redact_image_with_style", fake_redact_image_with_style)
+
+
+def _preview_image_url(client, image_url, request_id):
+    model_id = next(iter(app_module.models.keys()))
+    payload = _image_payload(model_id)
+    payload["images"] = [{"url": image_url, "detail": "auto"}]
+    return client.post("/pii/preview", json=payload, headers={"X-Request-Id": request_id})
+
+
+def _assert_redacted_png(response, calls):
+    assert response.status_code == 200
+    parts = response.get_json()["preview"]["contentForModel"]
+    header, encoded = next(part for part in parts if part["type"] == "input_image")["imageUrl"].split(",", 1)
+    assert header == "data:image/png;base64"
+    with Image.open(io.BytesIO(base64.b64decode(encoded))) as redacted:
+        assert (redacted.format, redacted.size) == ("PNG", (6, 4))
+    assert calls == [("scrub", "image/png", b"\x89PNG\r\n\x1a\n"), ("redact",)]
+
+
+def test_pii_preview_converts_gif_to_png_before_redacting(client, monkeypatch):
+    calls = []
+    _record_scrub_and_redaction(monkeypatch, calls)
+
+    response = _preview_image_url(client, "data:image/gif;base64," + _gif_base64(), "preview-corr-image-gif")
+
+    _assert_redacted_png(response, calls)
+
+
+def test_pii_preview_redacts_a_remote_gif_instead_of_forwarding_its_url(client, monkeypatch):
+    import utils as utils_module
+
+    calls = []
+    _record_scrub_and_redaction(monkeypatch, calls)
+    monkeypatch.setattr(utils_module, "fetch_image_to_base64", lambda url: (_gif_base64(), "image/gif"))
+
+    response = _preview_image_url(client, "https://images.example.com/screenshot.gif", "preview-corr-image-remote-gif")
+
+    _assert_redacted_png(response, calls)
+
+
+@pytest.mark.parametrize(
+    "image_url, fetched",
+    [
+        ("data:image/heic;base64," + base64.b64encode(b"not-a-decodable-image").decode("ascii"), None),
+        ("data:image/png,not-base64-encoded", None),
+        ("https://images.example.com/page", (base64.b64encode(b"<html></html>").decode("ascii"), "text/html")),
+    ],
+)
+def test_pii_preview_rejects_images_redaction_cannot_read(client, monkeypatch, image_url, fetched):
+    import utils as utils_module
+
+    monkeypatch.setattr(
+        utils_module,
+        "redact_image_with_style",
+        lambda *args, **kwargs: pytest.fail("unreadable images must be rejected before redaction"),
+    )
+    if fetched is not None:
+        monkeypatch.setattr(utils_module, "fetch_image_to_base64", lambda url: fetched)
+
+    response = _preview_image_url(client, image_url, "preview-corr-image-unreadable")
+
+    assert response.status_code == 400
+    assert response.get_json()["code"] == "UNSUPPORTED_IMAGE_TYPE"

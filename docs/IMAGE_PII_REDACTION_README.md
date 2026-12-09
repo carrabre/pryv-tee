@@ -25,12 +25,13 @@ Current request cap: 5 images.
 
 1. validate count, scheme, and size
 2. fetch and normalize remote `https://` images server-side
-3. scrub editable image metadata with `exiftool`
-4. OCR the image with Tesseract-backed helpers
-5. run Presidio entity detection
-6. mask detected text regions
-7. optionally apply face blur tuning from `piiConfig.image.faces`
-8. re-encode the redacted image before provider dispatch
+3. convert any image that isn't PNG, JPEG, or WebP (a GIF, for example) to a PNG of its first frame, and reject one that can't be decoded with `UNSUPPORTED_IMAGE_TYPE`
+4. scrub editable image metadata with `exiftool`
+5. OCR the image with Tesseract-backed helpers
+6. run Presidio entity detection
+7. mask detected text regions
+8. optionally apply face blur tuning from `piiConfig.image.faces`
+9. re-encode the redacted image before provider dispatch
 
 Main helpers live in `utils.py`.
 

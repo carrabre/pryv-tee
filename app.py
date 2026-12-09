@@ -3454,12 +3454,30 @@ def create_app():
         if image_redaction_enabled and not skip_pii_image and isinstance(images, list) and images:
             from utils import (
                 MetadataScrubError,
+                convert_image_to_png_base64,
                 data_url_to_base64,
                 fetch_image_to_base64,
                 parts_to_data_url,
                 redact_image_with_style,
                 scrub_file_metadata_with_exiftool,
             )
+
+            def _redactable_image(b64, media_type, img):
+                # Redaction reads PNG, JPEG, and WebP. Convert any other image (a
+                # GIF, for example) to PNG, and reject what can't be read, so no
+                # image reaches the provider unredacted.
+                if b64 and media_type in ("image/png", "image/jpeg", "image/jpg", "image/webp"):
+                    return b64, media_type
+                try:
+                    return convert_image_to_png_base64(b64 or ""), "image/png"
+                except ValueError as e:
+                    raise _PromptBuildError(
+                        "unsupported image type",
+                        code="UNSUPPORTED_IMAGE_TYPE",
+                        status=400,
+                        extra={"error": str(e), "image": describe_image_item(img)},
+                    )
+
             redacted_images = []
             image_stage_summaries = build_stage_summary["images"]
             for image_index, img in enumerate(images):
@@ -3477,6 +3495,7 @@ def create_app():
                         image_transport_started_at = time.monotonic()
                         b64, media_type = data_url_to_base64(url)
                         image_transport_ms = int((time.monotonic() - image_transport_started_at) * 1000)
+                        b64, media_type = _redactable_image(b64, media_type, img)
                         if b64 and media_type and media_type in ("image/png", "image/jpeg", "image/jpg", "image/webp"):
                             try:
                                 raw_image_bytes = base64.b64decode(b64)
@@ -3571,6 +3590,7 @@ def create_app():
                         image_transport_started_at = time.monotonic()
                         b64, media_type = fetch_image_to_base64(url)
                         image_transport_ms = int((time.monotonic() - image_transport_started_at) * 1000)
+                        b64, media_type = _redactable_image(b64, media_type, img)
                         if b64 and media_type and media_type in ("image/png", "image/jpeg", "image/jpg", "image/webp"):
                             try:
                                 raw_image_bytes = base64.b64decode(b64)
