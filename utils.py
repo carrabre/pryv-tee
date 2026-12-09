@@ -1383,6 +1383,20 @@ class Detection:
     score: float
 
 
+def _use_bundled_public_suffix_list() -> None:
+    # Presidio's email recognizer checks domains with tldextract, whose default
+    # extractor downloads the Public Suffix List from publicsuffix.org (or
+    # raw.githubusercontent.com) the first time it runs. Use the copy bundled
+    # with tldextract instead, so PII redaction never makes outbound requests.
+    import tldextract.tldextract as tldextract_module
+
+    if tldextract_module.TLD_EXTRACTOR.suffix_list_urls:
+        tldextract_module.TLD_EXTRACTOR = tldextract_module.TLDExtract(
+            suffix_list_urls=(),
+            cache_dir=None,
+        )
+
+
 def build_presidio_analyzer():
     """
     Initialize Presidio analyzer with spaCy NLP engine and custom recognizers.
@@ -1390,7 +1404,9 @@ def build_presidio_analyzer():
     """
     from presidio_analyzer import AnalyzerEngine, RecognizerRegistry
     from presidio_analyzer.nlp_engine import SpacyNlpEngine
-    
+
+    _use_bundled_public_suffix_list()
+
     nlp_engine = SpacyNlpEngine(
         models=[{"lang_code": "en", "model_name": detect_spacy_model_name()}]
     )
