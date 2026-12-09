@@ -49,7 +49,7 @@ Images are OCR-processed and redacted before dispatch. Remote image URLs are fet
 
 ### PDFs
 
-PDFs go through text-layer redaction first, with raster fallback if needed. Metadata and active content are scrubbed as part of the pipeline.
+PDFs are rebuilt as raster-only documents: every page is rendered, redacted as an image, and reassembled without the source text layer, metadata, or active content.
 
 ## Transport posture
 

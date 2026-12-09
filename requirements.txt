@@ -15,7 +15,8 @@ python-dotenv==1.2.2
 web3==7.13.0
 tiktoken==0.11.0
 anthropic==0.37.0
-pymupdf==1.26.7
+pypdf==6.21.4
+pypdfium2==5.12.1
 Pillow==13.0.0
 spacy==3.7.6
 pytesseract==0.3.13

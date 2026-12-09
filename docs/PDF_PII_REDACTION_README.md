@@ -22,47 +22,36 @@ Additional provider checks apply for Anthropic and Gemini, and xAI converts PDFs
 
 Primary helper: `redact_pdf_base64(...)` in `utils.py`.
 
-### Tier 1: text-layer redaction
+1. Decode the complete PDF with pypdf and PDFium.
+2. Reject malformed, encrypted, empty, oversized, or over-page-limit documents before redacting any page.
+3. Render every page to an RGB image at the server-controlled DPI.
+4. Run OCR/image redaction on every rendered page, including scanned and mixed-content pages.
+5. Rebuild a new raster-only PDF without copying source text, objects, annotations, metadata, JavaScript, forms, or attachments.
+6. Verify the page count, and check that no embedded file or text layer survived, before returning the result.
 
-1. parse the PDF with PyMuPDF
-2. detect PII in extracted text
-3. place redaction annotations
-4. apply real removals
-5. scrub metadata, form fields, embeds, and JavaScript
+The returned PDF has no text layer, so providers read each page as an image.
 
-### Tier 2: raster fallback
-
-1. render pages to images
-2. run image redaction per page
-3. rebuild the PDF
-4. scrub metadata again
-
-If both tiers fail, the request errors with `PDF_REDACTION_FAILED`.
+Any page or verification failure rejects the whole request with `PDF_REDACTION_FAILED`; no original or partially processed PDF is returned. A PDF over the page limit is rejected with `PDF_TOO_MANY_PAGES`, and an invalid `max_pages` or `score_threshold` with `INVALID_PDF_REDACTION_CONFIG`.
 
 ## Request controls
 
 - `piiEntities`
-- `piiConfig.pdf`
+- `piiConfig.pdf` (`max_pages`, `score_threshold`)
 - `skipPiiRedaction.pdf`
+
+Caller `max_pages` can only lower the server cap, and caller `score_threshold` cannot exceed the server maximum. The server controls `PII_PDF_MAX_PAGES` (default 20), `PII_PDF_REDACTION_DPI` (default 144), `PII_PDF_MAX_BYTES` (default 35 MiB), and `PII_PDF_MAX_SCORE_THRESHOLD` (default 0.5).
 
 As with other PII controls, the skip path still exists in current code and should not be treated as a strong external guarantee.
 
-## Provider mapping after redaction
-
-- OpenAI: converted into `input_file` parts
-- xAI: converted into JPEG page images
-- Anthropic: sent as document blocks
-- Gemini: sent as inline PDF data
-
 ## Failure mode
 
-The PDF path is designed to fail closed. Unlike image redaction, there is no dedicated PDF fail-open env escape hatch.
+The PDF path is designed to fail closed and has no fail-open switch of its own. Every page goes through image redaction, though, so setting `PII_IMAGE_FAIL_OPEN=1` would let a page through unredacted if its image redaction fails. Keep that setting off outside local development.
 
 ## Tests
 
 ```bash
-python -m pytest tests/test_pii_receipt_redaction.py
-python -m pytest tests/test_pii_validation.py
+python -m pytest tests/test_pdf_redaction_security.py
+python -m pytest tests/test_pii_redact_api.py tests/test_pii_preview.py
 ```
 
 ## Related docs
