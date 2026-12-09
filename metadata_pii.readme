@@ -13,9 +13,11 @@ This note is about transport and request metadata, not message-body PII.
 ## Current protections
 
 - wallet addresses are salted before normal chat persistence uses them as `userId`
-- outbound provider clients strip tracking-oriented headers and disable cookies
+- outbound provider clients strip tracking-oriented headers and the SDKs' `X-Stainless-*` host and version headers, and never store or replay cookies
 - live image redaction now strips editable image metadata with `exiftool` before OCR/PII masking
 - PDF processing scrubs embedded metadata from uploaded documents
+- attachment file names never reach providers; OpenAI PDF inputs are named `document-1.pdf`, `document-2.pdf`, and so on
+- OpenAI and xAI Responses API calls set `store: false`, so neither provider keeps its default 30-day copy of prompts and responses
 - request bodies are size-limited to reduce oversized hidden-payload abuse
 - the server does not intentionally persist raw request headers to Pinata
 

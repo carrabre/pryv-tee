@@ -7,6 +7,7 @@ based on network-hardening-playbook.md recommendations
 
 from openai import OpenAI
 import httpx
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 import os
 import time
 from typing import Iterable
@@ -155,21 +156,10 @@ class SecureHTTPXClient(httpx.Client):
     """
 
     def __init__(self, *args, retries: int = 3, backoff_factor: float = 0.2, retry_on_methods: Iterable[str] | None = None, **kwargs):
-        # Set secure default headers
-        default_headers = {
-            "User-Agent": "Mozilla/5.0 (TEEProxy)",
-            "Accept-Language": "",
-            "DNT": "1",
-            "Sec-GPC": "1",
-        }
-
-        if "headers" in kwargs:
-            kwargs["headers"].update(default_headers)
-        else:
-            kwargs["headers"] = default_headers
-
-        # Disable cookies
-        kwargs["cookies"] = None
+        # A jar that accepts no cookies. httpx otherwise keeps Set-Cookie values
+        # (such as Cloudflare's __cf_bm and _cfuvid) and replays them on later
+        # requests from the same client, which links those requests together.
+        kwargs["cookies"] = CookieJar(policy=DefaultCookiePolicy(allowed_domains=[]))
 
         # Prefer HTTP/1.1 by default; many third-party APIs have flaky HTTP/2
         kwargs.setdefault("http2", False)
@@ -206,6 +196,12 @@ class SecureHTTPXClient(httpx.Client):
         ]
 
         for header in tracking_headers:
+            merged.pop(header, None)
+
+        # The OpenAI and Anthropic SDKs add X-Stainless-* headers describing this
+        # host (OS, CPU architecture, exact runtime and SDK versions) and each call
+        # (retry count, timeout). Providers don't need them to serve requests.
+        for header in [name for name in merged if name.lower().startswith("x-stainless-")]:
             merged.pop(header, None)
 
         return merged

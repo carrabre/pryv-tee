@@ -53,6 +53,25 @@ _OPENAI_STREAM_RETRYABLE_ERRORS = (
 )
 _OPENAI_STREAM_MAX_ATTEMPTS = 2
 
+# Attachment names often carry personal details (for example
+# "Jane_Doe_tax_return.pdf"), so provider payloads never include them.
+_ATTACHMENT_NAME_KEYS = frozenset({"file_name", "fileName", "filename"})
+
+
+def _without_attachment_names(parts):
+    if not isinstance(parts, list):
+        return parts
+    return [
+        {key: value for key, value in part.items() if key not in _ATTACHMENT_NAME_KEYS}
+        if isinstance(part, dict)
+        else part
+        for part in parts
+    ]
+
+
+def _provider_pdf_filename(index: int) -> str:
+    return f"document-{index}.pdf"
+
 
 def _truncate_log_value(value: object, *, limit: int = 256) -> str | None:
     try:
@@ -474,6 +493,9 @@ def _build_openai_responses_request_kwargs(
     model = models[model_id]
     request_kwargs: dict[str, object] = {
         "model": model["id"],
+        # Providers keep Responses API input and output for 30 days unless told
+        # otherwise. History is resent on every turn, so nothing relies on it.
+        "store": False,
     }
 
     if isinstance(clean_prompt, list):
@@ -493,9 +515,8 @@ def _build_openai_responses_request_kwargs(
                         file_part = {
                             "type": "input_file",
                             "file_data": data_url,
+                            "filename": _provider_pdf_filename(pdf_count + 1),
                         }
-                        file_name = part.get("file_name")
-                        file_part["filename"] = file_name if file_name else "document.pdf"
                         openai_content.append(file_part)
                         pdf_count += 1
                     else:
@@ -1040,6 +1061,7 @@ def stream_ai_response(
     owner_user_id: str | None = None,
 ):
     model = models[model_id]
+    clean_prompt = _without_attachment_names(clean_prompt)
 
     # Use secure OpenAI client that implements network hardening playbook
     ai = create_secure_openai_client(
@@ -2084,6 +2106,7 @@ def stream_ai_response(
         stream_kwargs = {
             "model": model["id"],
             "input": msgs,
+            "store": False,
         }
         tools_payload = None
         try:
@@ -2188,6 +2211,12 @@ def get_ai_response(
 ):
     model = models[model_id]
     response_text = ""
+    messages = [
+        {**message, "content": _without_attachment_names(message.get("content"))}
+        if isinstance(message, dict)
+        else message
+        for message in messages
+    ]
 
     # Use secure OpenAI client that implements network hardening playbook
     ai = create_secure_openai_client(
@@ -2225,6 +2254,7 @@ def get_ai_response(
             create_kwargs = {
                 "model": model["id"],
                 "input": final_input,
+                "store": False,
             }
             if system_text:
                 create_kwargs["instructions"] = system_text
@@ -2233,6 +2263,7 @@ def get_ai_response(
             # Convert input_pdf to input_file for any multimodal content
             converted_msgs = []
             try:
+                pdf_index = 0
                 for msg in msgs:
                     if not isinstance(msg, dict):
                         converted_msgs.append(msg)
@@ -2246,12 +2277,12 @@ def get_ai_response(
                                 b64 = part.get("base64")
                                 if isinstance(b64, str) and b64:
                                     data_url = f"data:application/pdf;base64,{b64}"
-                                    file_part = {"type": "input_file", "file_data": data_url}
-                                    file_name = part.get("file_name")
-                                    if file_name:
-                                        file_part["filename"] = file_name
-                                    else:
-                                        file_part["filename"] = "document.pdf"
+                                    pdf_index += 1
+                                    file_part = {
+                                        "type": "input_file",
+                                        "file_data": data_url,
+                                        "filename": _provider_pdf_filename(pdf_index),
+                                    }
                                     converted_content.append(file_part)
                                 else:
                                     converted_content.append(part)
@@ -2266,6 +2297,7 @@ def get_ai_response(
             create_kwargs = {
                 "model": model["id"],
                 "input": converted_msgs,
+                "store": False,
             }
         try:
             if tools and models[model_id].get("supports_web_search"):
@@ -2398,6 +2430,7 @@ def get_ai_response(
         create_kwargs = {
             "model": model["id"],
             "input": msgs,
+            "store": False,
         }
         tools_payload = None
         try:
