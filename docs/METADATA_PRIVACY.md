@@ -43,6 +43,10 @@ The March 2026 security review concludes that chat transcripts and `pii_paramete
 
 The current repo still cannot inspect opaque `attachmentIds`. When PII redaction is live, those requests are rejected instead of guessing that an upstream upload path already scrubbed metadata.
 
+### Redaction bypass caveat
+
+Image metadata scrubbing and PDF rebuilding run as part of PII redaction. When a client skips redaction (`noPiiRedaction` on `/prompt`, or `skipPiiRedaction` on the public API and agent commands), images and PDFs can reach the provider as supplied, including any EXIF location data or document metadata they carry.
+
 ## Safe claims
 
 Reasonable current claims:

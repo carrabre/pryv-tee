@@ -101,7 +101,7 @@ Additional commands are available through `make help`. See [CONTRIBUTING.md](CON
 
 ## Security and privacy
 
-PII redaction reduces exposure; it is not a guarantee that sensitive data can never reach an upstream provider or persistence layer. Deployment choices, provider behavior, recognizer coverage, and application-level storage all affect the final privacy boundary. Client requests cannot disable redaction.
+PII redaction reduces exposure; it is not a guarantee that sensitive data can never reach an upstream provider or persistence layer. Deployment choices, provider behavior, recognizer coverage, and application-level storage all affect the final privacy boundary. Clients can skip redaction for a request; see the [architecture notes](docs/ARCHITECTURE.md).
 
 Please report vulnerabilities privately as described in [SECURITY.md](SECURITY.md). Do not include secrets, customer data, or exploitable details in public issues.
 
