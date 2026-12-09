@@ -1514,11 +1514,10 @@ def _pdf_redaction_score_threshold(requested: float | str | None) -> float:
         threshold = float(value)
     except (TypeError, ValueError) as exc:
         raise PDFRedactionConfigurationError("PDF score_threshold must be a number") from exc
-    if not _math.isfinite(threshold) or threshold <= 0.0 or threshold > server_maximum:
-        raise PDFRedactionConfigurationError(
-            f"PDF score_threshold must be greater than 0 and at most {server_maximum}"
-        )
-    return threshold
+    if not _math.isfinite(threshold) or threshold < 0.0 or threshold > 1.0:
+        raise PDFRedactionConfigurationError("PDF score_threshold must be between 0 and 1")
+    # Callers may ask for stricter redaction, never for looser than the server maximum.
+    return min(threshold, server_maximum)
 
 
 def redact_pdf_base64(

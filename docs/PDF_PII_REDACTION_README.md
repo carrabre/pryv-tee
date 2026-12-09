@@ -39,7 +39,7 @@ Any page or verification failure rejects the whole request with `PDF_REDACTION_F
 - `piiConfig.pdf` (`max_pages`, `score_threshold`)
 - `skipPiiRedaction.pdf`
 
-Caller `max_pages` can only lower the server cap, and caller `score_threshold` cannot exceed the server maximum. The server controls `PII_PDF_MAX_PAGES` (default 20), `PII_PDF_REDACTION_DPI` (default 144), `PII_PDF_MAX_BYTES` (default 35 MiB), and `PII_PDF_MAX_SCORE_THRESHOLD` (default 0.5).
+Caller `max_pages` can only lower the server cap. A caller `score_threshold` must be between 0 and 1, and a value above the server maximum is lowered to it, so callers can make PDF redaction stricter but never looser. The server controls `PII_PDF_MAX_PAGES` (default 20), `PII_PDF_REDACTION_DPI` (default 144), `PII_PDF_MAX_BYTES` (default 35 MiB), and `PII_PDF_MAX_SCORE_THRESHOLD` (default 0.5).
 
 As with other PII controls, the skip path still exists in current code and should not be treated as a strong external guarantee.
 
