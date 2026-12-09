@@ -139,20 +139,41 @@ def test_pdf_redaction_processes_image_only_pages(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "unsafe_threshold",
-    [0, -0.1, 0.5001, 1.1, float("nan"), float("inf")],
+    "invalid_threshold",
+    [-0.1, 1.1, float("nan"), float("inf"), "not-a-number"],
 )
-def test_pdf_redaction_rejects_unsafe_thresholds(monkeypatch, unsafe_threshold):
+def test_pdf_redaction_rejects_invalid_thresholds(monkeypatch, invalid_threshold):
     calls: list[tuple[int, int]] = []
     monkeypatch.setattr(utils, "redact_image_with_style", _solid_redactor(calls))
 
     with pytest.raises(utils.PDFRedactionConfigurationError):
         utils.redact_pdf_base64(
             _pdf_base64(["pii@example.com"]),
-            score_threshold=unsafe_threshold,
+            score_threshold=invalid_threshold,
         )
 
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("requested", "applied"),
+    [(0, 0.0), (0.35, 0.35), (0.5, 0.5), (0.5001, 0.5), (1, 0.5)],
+)
+def test_pdf_redaction_never_applies_a_threshold_above_the_server_maximum(
+    monkeypatch, requested, applied
+):
+    applied_thresholds: list[float] = []
+    redact = _solid_redactor([])
+
+    def record_threshold(page_b64: str, *args, **kwargs) -> str:
+        applied_thresholds.append(kwargs["score_threshold"])
+        return redact(page_b64)
+
+    monkeypatch.setattr(utils, "redact_image_with_style", record_threshold)
+
+    utils.redact_pdf_base64(_pdf_base64(["pii@example.com"]), score_threshold=requested)
+
+    assert applied_thresholds == [applied]
 
 
 def test_pdf_redaction_rejects_malformed_pdf_without_processing(monkeypatch):
