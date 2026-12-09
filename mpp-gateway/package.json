@@ -22,5 +22,10 @@
   "devDependencies": {
     "@noble/ciphers": "^1.3.0",
     "@panva/hkdf": "^1.2.1"
+  },
+  "overrides": {
+    "viem": {
+      "ws": "^8.23.0"
+    }
   }
 }
