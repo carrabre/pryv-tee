@@ -455,3 +455,17 @@ def test_stripe_routes_sanitize_exceptions_when_debug_disabled(client, monkeypat
     user_resp = client.get(f"/stripe/user-data/{uid}")
     assert user_resp.status_code == 400
     assert "internal_ipfs_stacktrace" not in user_resp.get_json()["error"]
+
+
+def test_response_security_headers_and_hsts(client):
+    resp = client.get("/health/presidio")
+    assert resp.headers.get("X-Content-Type-Options") == "nosniff"
+    assert resp.headers.get("Referrer-Policy") == "no-referrer"
+    assert resp.headers.get("X-Frame-Options") == "DENY"
+    assert resp.headers.get("X-Permitted-Cross-Domain-Policies") == "none"
+    assert (
+        resp.headers.get("Strict-Transport-Security")
+        == "max-age=31536000; includeSubDomains"
+    )
+    assert "Server" not in resp.headers
+    assert "X-Powered-By" not in resp.headers

@@ -566,6 +566,7 @@ def build_server(
             resource_server_url=config.resource_server_url,
             service_documentation_url=config.service_documentation_url,
             required_scopes=[config.required_scope],
+            validate_token_resource=True,
             client_registration_options=ClientRegistrationOptions(
                 enabled=True,
                 valid_scopes=config.allowed_registration_scopes(),

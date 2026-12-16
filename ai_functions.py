@@ -197,7 +197,8 @@ def _gemini_tools_payload(
 
 
 ai_httpx = SecureHTTPXClient(
-    timeout=30.0,
+    timeout=httpx.Timeout(connect=10.0, read=120.0, write=60.0, pool=30.0),
+    limits=httpx.Limits(max_connections=100, max_keepalive_connections=30),
     verify=True,  # Always verify SSL certificates
     follow_redirects=False,  # Don't follow redirects automatically
 )

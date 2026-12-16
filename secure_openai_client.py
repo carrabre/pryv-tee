@@ -272,10 +272,10 @@ class SecureHTTPXClient(httpx.Client):
         # Sane connection pooling limits by default
         kwargs.setdefault("limits", httpx.Limits(max_connections=100, max_keepalive_connections=20))
 
-        if not kwargs.get("proxies"):
+        if not kwargs.get("proxy") and not kwargs.get("proxies") and not kwargs.get("mounts") and not kwargs.get("transport"):
             proxy_url, proxy_source = resolve_proxy_url_from_env()
             if proxy_url:
-                kwargs["proxies"] = proxy_url
+                kwargs["proxy"] = proxy_url
             _maybe_log_proxy_resolution(proxy_url, proxy_source)
 
         # Retry configuration

@@ -566,3 +566,55 @@ def test_shared_web_session_preserves_consent_approve_and_deny_paths(tmp_path: P
     assert approve_parts.scheme in {"http", "https"}
     assert approve_query["state"] == ["oauth-state"]
     assert approve_query["code"][0].startswith("code_")
+
+
+def test_mcp_rejects_mismatched_token_resource(tmp_path: Path) -> None:
+    import jwt
+
+    config = _config(tmp_path)
+    server = build_server(config=config, internal_client=DummyInternalClient())
+    private_pem = config.load_private_key_pem()
+    assert private_pem
+
+    now_s = int(time.time())
+    server.pryv_store.save_grant(
+        grant_id="grant_wrong_aud",
+        user_id="usr_wrong_aud",
+        client_id="codex-cli",
+        scopes=["pryv:mcp"],
+        resource="https://other.example.com/mcp",
+    )
+    bad_token = jwt.encode(
+        {
+            "sub": "usr_wrong_aud",
+            "gid": "grant_wrong_aud",
+            "cid": "codex-cli",
+            "scope": "pryv:mcp",
+            "iss": config.issuer_url,
+            "aud": "https://other.example.com/mcp",
+            "iat": now_s,
+            "exp": now_s + 300,
+        },
+        private_pem,
+        algorithm="ES256",
+    )
+
+    with TestClient(server.streamable_http_app(), base_url="https://mcp.example.com") as client:
+        response = client.post(
+            "/mcp",
+            headers={
+                "Accept": "application/json, text/event-stream",
+                "Authorization": f"Bearer {bad_token}",
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest", "version": "1.0"},
+                },
+            },
+        )
+    assert response.status_code == 401
