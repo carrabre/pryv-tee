@@ -51,7 +51,16 @@
             };
 
             try { window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify(payload)); } catch (_) {}
-            try { window.parent && window.parent.postMessage(payload, "*"); } catch (_) {}
+            try {
+                const configuredParentOrigin = {{ (parent_origin or "") | tojson }};
+                let targetOrigin = configuredParentOrigin || window.location.origin;
+                if (!targetOrigin && document.referrer) {
+                    try { targetOrigin = new URL(document.referrer).origin; } catch (_) {}
+                }
+                if (window.parent && targetOrigin && /^https?:\/\//i.test(targetOrigin)) {
+                    window.parent.postMessage(payload, targetOrigin);
+                }
+            } catch (_) {}
 
             const redirectTarget = {{ (redirect_url or "") | tojson }};
             const closeWindow = () => {

@@ -86,6 +86,26 @@ def test_sandbox_header_can_select_sandbox_storage(monkeypatch):
     app.config["PNT_USER_SUBSCRIPTIONS_GROUP_ID"] = "grp_prod_subs"
     app.config["PNT_SANDBOX_USER_SUBSCRIPTIONS_GROUP_ID"] = "grp_sandbox_subs"
 
+    # Disabled by default unless PNT_ALLOW_CLIENT_SANDBOX_HEADER=1 is explicitly set.
+    with app.test_request_context(
+        "/",
+        base_url="https://api.pryv.ai",
+        headers={"X-Pryv-Storage-Environment": "sandbox"},
+    ):
+        assert pinata.active_pinata_storage_environment() == "production"
+        assert (
+            pinata.get_pinata_group_id("PNT_USER_SUBSCRIPTIONS_GROUP_ID")
+            == "grp_prod_subs"
+        )
+
+    # Query parameter overrides are never trusted.
+    monkeypatch.setenv("PNT_ALLOW_CLIENT_SANDBOX_HEADER", "true")
+    with app.test_request_context(
+        "/?storageEnvironment=sandbox",
+        base_url="https://api.pryv.ai",
+    ):
+        assert pinata.active_pinata_storage_environment() == "production"
+
     with app.test_request_context(
         "/",
         base_url="https://api.pryv.ai",

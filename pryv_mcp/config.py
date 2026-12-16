@@ -212,7 +212,9 @@ class MCPConfig:
             format=serialization.PrivateFormat.PKCS8,
             encryption_algorithm=serialization.NoEncryption(),
         ).decode("utf-8")
-        key_path.write_text(pem, encoding="utf-8")
+        fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(pem)
         os.chmod(key_path, 0o600)
         return pem
 

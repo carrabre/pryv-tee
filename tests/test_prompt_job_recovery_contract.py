@@ -1432,6 +1432,11 @@ def test_prompt_job_aliases_match_canonical_jobs_routes(client, monkeypatch):
     )
     monkeypatch.setattr(app_module, "_PROMPT_JOBS", {})
     monkeypatch.setattr(app_module, "_PROMPT_JOBS_BY_REQUEST_ID", {})
+    monkeypatch.setattr(
+        app_module,
+        "_require_user_auth",
+        lambda expected_user_id, expected_action=None, parsed_body=None: (expected_user_id, None),
+    )
 
     canonical_job = client.get("/jobs/job-1234567890", query_string={"userId": "user-1234567890"})
     alias_job = client.get(
@@ -1493,6 +1498,11 @@ def test_prompt_job_routes_emit_lookup_logs(client, monkeypatch):
     )
     monkeypatch.setattr(app_module, "_PROMPT_JOBS", {})
     monkeypatch.setattr(app_module, "_PROMPT_JOBS_BY_REQUEST_ID", {})
+    monkeypatch.setattr(
+        app_module,
+        "_require_user_auth",
+        lambda expected_user_id, expected_action=None, parsed_body=None: (expected_user_id, None),
+    )
 
     by_job = client.get("/jobs/job-1234567890", query_string={"userId": "user-1234567890"})
     by_request = client.get(
@@ -1852,7 +1862,14 @@ def test_prompt_request_lookup_sees_video_job_during_preprocessing(client, monke
         assert preprocessing_started.wait(timeout=2)
 
         with client.application.test_client() as lookup_client:
-            lookup_response = lookup_client.get(f"/prompt/requests/{request_id}?userId={user_hash}")
+            lookup_response = lookup_client.get(
+                f"/prompt/requests/{request_id}?userId={user_hash}",
+                headers={
+                    "x-wallet-address": wallet_address,
+                    "x-pryv-tee-auth-message": "Pryv TEE | action=prompt | nonce=test | ts=2026-04-11T00:00:00.000Z",
+                    "x-pryv-tee-auth-signature": "0xtest",
+                },
+            )
 
         assert lookup_response.status_code == 200
         lookup_body = lookup_response.get_json()

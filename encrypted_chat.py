@@ -109,16 +109,17 @@ def _encrypt_bytes(
     }
 
 
-def _decrypt_bytes(envelope: dict[str, Any], *, key: bytes, aad: bytes | None = None) -> bytes:
+def _decrypt_bytes(envelope: dict[str, Any], *, key: bytes, aad: bytes) -> bytes:
     _require_pynacl()
     if not isinstance(envelope, dict):
         raise ValueError("envelope must be a dict")
     if envelope.get("algorithm") != "xchacha20poly1305":
         raise ValueError("Unsupported algorithm")
+    if not isinstance(aad, bytes) or not aad:
+        raise ValueError("Explicit AAD bytes are required")
     ciphertext = _b64u_decode(str(envelope.get("ciphertext") or ""))
     nonce = _b64u_decode(str(envelope.get("nonce") or ""))
-    expected_aad = aad if isinstance(aad, bytes) else _b64u_decode(str(envelope.get("aad") or ""))
-    return crypto_aead_xchacha20poly1305_ietf_decrypt(ciphertext, expected_aad, nonce, bytes(key))
+    return crypto_aead_xchacha20poly1305_ietf_decrypt(ciphertext, aad, nonce, bytes(key))
 
 
 def wrap_chat_key(chat_key: bytes, user_wrap_key: bytes, *, aad: bytes = DEFAULT_WRAP_AAD) -> dict[str, str]:

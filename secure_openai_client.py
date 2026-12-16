@@ -9,11 +9,21 @@ from openai import OpenAI
 import httpx
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 import os
+import re
 import time
 from typing import Iterable
 from urllib.parse import urlparse
 
 from utils import runtime_log
+
+_SENSITIVE_URL_QUERY_RE = re.compile(
+    r"([?&](?:key|api_key|apikey|token|secret|access_token|auth|signature|jwt)=)([^&\s'\"]+)",
+    re.IGNORECASE,
+)
+
+
+def _redact_sensitive_url_params(text: str) -> str:
+    return _SENSITIVE_URL_QUERY_RE.sub(r"\1[REDACTED]", text)
 
 DEFAULT_OPENAI_CONNECT_TIMEOUT_S = 10.0
 DEFAULT_OPENAI_READ_TIMEOUT_S = 600.0
@@ -149,6 +159,101 @@ def build_openai_timeout() -> httpx.Timeout:
     )
 
 
+_TRACKING_HEADER_NAMES = (
+    "cookie",
+    "set-cookie",
+    "referer",
+    "x-forwarded-for",
+    "x-real-ip",
+    "x-originating-ip",
+)
+
+
+def strip_tracking_headers(headers):
+    """Strip tracking, IP-forwarding, and SDK fingerprint headers in place."""
+    for header in _TRACKING_HEADER_NAMES:
+        headers.pop(header, None)
+
+    # The OpenAI and Anthropic SDKs add X-Stainless-* headers describing this
+    # host (OS, CPU architecture, exact runtime and SDK versions) and each call
+    # (retry count, timeout). Providers don't need them to serve requests.
+    for header in [name for name in headers if name.lower().startswith("x-stainless-")]:
+        headers.pop(header, None)
+
+    return headers
+
+
+def _request_with_retry_and_tracing(
+    send_fn,
+    *,
+    method,
+    url,
+    retries: int,
+    backoff: float,
+    retry_on_methods: set[str],
+    retryable_exceptions: tuple[type[BaseException], ...],
+    **kwargs,
+):
+    attempts = retries + 1
+    last_exc = None
+    method_upper = str(method).upper()
+    request_url = str(url)
+    parsed = urlparse(request_url)
+    host = parsed.hostname or None
+    provider = _provider_label_for_host(host)
+    should_trace = _should_trace_transport(provider)
+    path = _sanitize_request_path(request_url)
+    for attempt in range(attempts):
+        attempt_started_at = time.monotonic()
+        try:
+            response = send_fn(method, url, **kwargs)
+            if should_trace:
+                elapsed_ms = int((time.monotonic() - attempt_started_at) * 1000)
+                payload: dict[str, object] = {
+                    "provider": provider or "unknown",
+                    "method": method_upper,
+                    "host": host,
+                    "path": path,
+                    "status": response.status_code,
+                    "elapsed_ms": elapsed_ms,
+                    "attempt": attempt + 1,
+                    "max_attempts": attempts,
+                }
+                upstream_request_id = _extract_upstream_request_id(response)
+                if isinstance(upstream_request_id, str) and upstream_request_id:
+                    payload["upstream_request_id"] = upstream_request_id
+                _log_transport_event(
+                    "ai.http.response",
+                    payload,
+                    level="WARNING" if response.status_code >= 500 or elapsed_ms >= 5000 else "INFO",
+                )
+            return response
+        except retryable_exceptions as exc:
+            last_exc = exc
+            should_retry = method_upper in retry_on_methods and attempt < retries
+            if should_trace:
+                _log_transport_event(
+                    "ai.http.retry" if should_retry else "ai.http.error",
+                    {
+                        "provider": provider or "unknown",
+                        "method": method_upper,
+                        "host": host,
+                        "path": path,
+                        "attempt": attempt + 1,
+                        "max_attempts": attempts,
+                        "elapsed_ms": int((time.monotonic() - attempt_started_at) * 1000),
+                        "error_type": type(exc).__name__,
+                        "error": _redact_sensitive_url_params(str(exc)),
+                    },
+                    level="WARNING" if should_retry else "ERROR",
+                )
+            if not should_retry:
+                break
+            time.sleep(backoff * (2 ** attempt))
+            continue
+    raise last_exc  # type: ignore[misc]
+
+
 class SecureHTTPXClient(httpx.Client):
     """
     HTTPX client wrapper that implements secure headers based on our playbook
@@ -176,103 +281,32 @@ class SecureHTTPXClient(httpx.Client):
         # Retry configuration
         self._retries = max(0, int(retries))
         self._backoff = float(backoff_factor)
-        # Retry on these methods by default (safe to retry; also include POST if no response was received)
-        self._retry_on_methods = {m.upper() for m in (retry_on_methods or ["GET", "HEAD", "OPTIONS", "DELETE", "PUT", "POST"])}
+        # Retry only idempotent methods by default to avoid duplicate LLM billing/side effects.
+        self._retry_on_methods = {m.upper() for m in (retry_on_methods or ["GET", "HEAD", "OPTIONS"])}
 
         super().__init__(*args, **kwargs)
 
     def _merge_headers(self, headers):
         """Override to ensure no tracking headers are added"""
-        merged = super()._merge_headers(headers)
-
-        # Remove any tracking headers
-        tracking_headers = [
-            "cookie",
-            "set-cookie",
-            "referer",
-            "x-forwarded-for",
-            "x-real-ip",
-            "x-originating-ip",
-        ]
-
-        for header in tracking_headers:
-            merged.pop(header, None)
-
-        # The OpenAI and Anthropic SDKs add X-Stainless-* headers describing this
-        # host (OS, CPU architecture, exact runtime and SDK versions) and each call
-        # (retry count, timeout). Providers don't need them to serve requests.
-        for header in [name for name in merged if name.lower().startswith("x-stainless-")]:
-            merged.pop(header, None)
-
-        return merged
+        return strip_tracking_headers(super()._merge_headers(headers))
 
     def request(self, method, url, **kwargs):  # type: ignore[override]
-        attempts = self._retries + 1
-        last_exc = None
-        method_upper = str(method).upper()
-        request_url = str(url)
-        parsed = urlparse(request_url)
-        host = parsed.hostname or None
-        provider = _provider_label_for_host(host)
-        should_trace = _should_trace_transport(provider)
-        path = _sanitize_request_path(request_url)
-        for attempt in range(attempts):
-            attempt_started_at = time.monotonic()
-            try:
-                response = super().request(method, url, **kwargs)
-                if should_trace:
-                    elapsed_ms = int((time.monotonic() - attempt_started_at) * 1000)
-                    payload: dict[str, object] = {
-                        "provider": provider or "unknown",
-                        "method": method_upper,
-                        "host": host,
-                        "path": path,
-                        "status": response.status_code,
-                        "elapsed_ms": elapsed_ms,
-                        "attempt": attempt + 1,
-                        "max_attempts": attempts,
-                    }
-                    upstream_request_id = _extract_upstream_request_id(response)
-                    if isinstance(upstream_request_id, str) and upstream_request_id:
-                        payload["upstream_request_id"] = upstream_request_id
-                    _log_transport_event(
-                        "ai.http.response",
-                        payload,
-                        level="WARNING" if response.status_code >= 500 or elapsed_ms >= 5000 else "INFO",
-                    )
-                return response
-            except (
+        return _request_with_retry_and_tracing(
+            super().request,
+            method=method,
+            url=url,
+            retries=self._retries,
+            backoff=self._backoff,
+            retry_on_methods=self._retry_on_methods,
+            retryable_exceptions=(
                 httpx.ReadError,
                 httpx.ConnectError,
                 httpx.RemoteProtocolError,
                 httpx.WriteError,
                 httpx.TimeoutException,
-            ) as exc:
-                last_exc = exc
-                should_retry = method_upper in self._retry_on_methods and attempt < self._retries
-                if should_trace:
-                    _log_transport_event(
-                        "ai.http.retry" if should_retry else "ai.http.error",
-                        {
-                            "provider": provider or "unknown",
-                            "method": method_upper,
-                            "host": host,
-                            "path": path,
-                            "attempt": attempt + 1,
-                            "max_attempts": attempts,
-                            "elapsed_ms": int((time.monotonic() - attempt_started_at) * 1000),
-                            "error_type": type(exc).__name__,
-                            "error": str(exc),
-                        },
-                        level="WARNING" if should_retry else "ERROR",
-                    )
-                if not should_retry:
-                    break
-                sleep_s = self._backoff * (2 ** attempt)
-                time.sleep(sleep_s)
-                continue
-        # Exhausted retries or not eligible; re-raise last exception
-        raise last_exc  # type: ignore[misc]
+            ),
+            **kwargs,
+        )
 
 
 def create_secure_openai_client(api_key: str, base_url: str = None):

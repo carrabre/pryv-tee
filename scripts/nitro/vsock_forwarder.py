@@ -3,9 +3,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import os
 import socket
 import threading
 from typing import Callable
+
+_SOCKET_IO_TIMEOUT_S = float(os.environ.get("VSOCK_SOCKET_TIMEOUT_S", "300"))
+_CONNECT_TIMEOUT_S = float(os.environ.get("VSOCK_CONNECT_TIMEOUT_S", "15"))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -66,7 +70,7 @@ def run_vsock_listener(*, vsock_port: int, tcp_host: str, tcp_port: int) -> None
         server.listen()
         while True:
             client, address = server.accept()
-            _spawn_proxy(client, lambda: socket.create_connection((tcp_host, tcp_port)))
+            _spawn_proxy(client, lambda: socket.create_connection((tcp_host, tcp_port), timeout=_CONNECT_TIMEOUT_S))
 
 
 def run_tcp_listener(*, tcp_host: str, tcp_port: int, vsock_cid: int, vsock_port: int) -> None:
@@ -99,17 +103,24 @@ def _proxy_connection(
     upstream_factory: Callable[[], socket.socket],
 ) -> None:
     with contextlib.closing(client_socket):
+        client_socket.settimeout(_SOCKET_IO_TIMEOUT_S)
         try:
             upstream_socket = upstream_factory()
         except OSError:
             return
         with contextlib.closing(upstream_socket):
+            upstream_socket.settimeout(_SOCKET_IO_TIMEOUT_S)
             _pump_bidirectional(client_socket, upstream_socket)
 
 
 def _open_vsock(*, vsock_cid: int, vsock_port: int) -> socket.socket:
     sock = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
-    sock.connect((vsock_cid, vsock_port))
+    sock.settimeout(_CONNECT_TIMEOUT_S)
+    try:
+        sock.connect((vsock_cid, vsock_port))
+    except Exception:
+        sock.close()
+        raise
     return sock
 
 
@@ -128,7 +139,10 @@ def _pump_bidirectional(left: socket.socket, right: socket.socket) -> None:
 def _pipe_socket(source: socket.socket, target: socket.socket, stop_event: threading.Event) -> None:
     try:
         while not stop_event.is_set():
-            data = source.recv(65536)
+            try:
+                data = source.recv(65536)
+            except socket.timeout:
+                break
             if not data:
                 break
             target.sendall(data)
@@ -136,6 +150,8 @@ def _pipe_socket(source: socket.socket, target: socket.socket, stop_event: threa
         pass
     finally:
         stop_event.set()
+        with contextlib.suppress(OSError):
+            source.shutdown(socket.SHUT_RD)
         with contextlib.suppress(OSError):
             target.shutdown(socket.SHUT_WR)
 

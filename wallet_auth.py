@@ -39,6 +39,13 @@ def _parse_field(regex: re.Pattern, message: str) -> str | None:
         return None
 
 
+def _has_duplicate_field(regex: re.Pattern, message: str) -> bool:
+    try:
+        return len(regex.findall(message or "")) > 1
+    except Exception:
+        return False
+
+
 def _parse_iso_ts(ts: str) -> int | None:
     try:
         if not isinstance(ts, str) or not ts:
@@ -54,25 +61,40 @@ def _parse_iso_ts(ts: str) -> int | None:
         return None
 
 
-def _nonce_check_and_store(nonce: str, now_ms: int) -> bool:
+def _purge_expired_nonces_locked(now_ms: int) -> None:
+    cutoff = now_ms - _NONCE_TTL_MS
+    while _NONCE_LRU:
+        _, ts = next(iter(_NONCE_LRU.items()))
+        if ts < cutoff:
+            _NONCE_LRU.popitem(last=False)
+        else:
+            break
+
+
+def _nonce_is_replayed(nonce: str, now_ms: int) -> bool:
+    if not isinstance(nonce, str) or not nonce:
+        return True
+    with _NONCE_LOCK:
+        _purge_expired_nonces_locked(now_ms)
+        return nonce in _NONCE_LRU
+
+
+def _nonce_record(nonce: str, now_ms: int) -> bool:
     if not isinstance(nonce, str) or not nonce:
         return False
     with _NONCE_LOCK:
-        # purge expired
-        dead = []
-        for n, ts in _NONCE_LRU.items():
-            if (now_ms - ts) > _NONCE_TTL_MS:
-                dead.append(n)
-        for n in dead:
-            _NONCE_LRU.pop(n, None)
-        # replay?
+        _purge_expired_nonces_locked(now_ms)
         if nonce in _NONCE_LRU:
             return False
         _NONCE_LRU[nonce] = now_ms
-        # cap
+        _NONCE_LRU.move_to_end(nonce)
         while len(_NONCE_LRU) > _NONCE_MAX:
             _NONCE_LRU.popitem(last=False)
         return True
+
+
+def _nonce_check_and_store(nonce: str, now_ms: int) -> bool:
+    return _nonce_record(nonce, now_ms)
 
 
 def verify_wallet_auth_message(
@@ -112,6 +134,24 @@ def verify_wallet_auth_message(
             level="WARNING",
         )
         return WalletAuthResult(False, "MISSING_AUTH_FIELDS")
+
+    if (
+        _has_duplicate_field(_RE_ACTION, message)
+        or _has_duplicate_field(_RE_NONCE, message)
+        or _has_duplicate_field(_RE_TS, message)
+        or (expected_key_id is not None and _has_duplicate_field(_RE_KEYID, message))
+    ):
+        runtime_log(
+            "auth.wallet.reject",
+            {
+                "reason": "DUPLICATE_AUTH_FIELD",
+                "expected_action": expected_action,
+                "action": action,
+                "wallet_ref": wallet_ref,
+            },
+            level="WARNING",
+        )
+        return WalletAuthResult(False, "ACTION_MISMATCH")
 
     if action != expected_action:
         runtime_log(
@@ -192,7 +232,7 @@ def verify_wallet_auth_message(
         )
         return WalletAuthResult(False, "TS_EXPIRED")
 
-    if not _nonce_check_and_store(nonce, now_ms):
+    if _nonce_is_replayed(nonce, now_ms):
         runtime_log(
             "auth.wallet.reject",
             {
@@ -234,6 +274,20 @@ def verify_wallet_auth_message(
             level="ERROR",
         )
         return WalletAuthResult(False, "SIGNATURE_VERIFY_ERROR")
+
+    if not _nonce_record(nonce, now_ms):
+        runtime_log(
+            "auth.wallet.reject",
+            {
+                "reason": "NONCE_REPLAY",
+                "expected_action": expected_action,
+                "action": action,
+                "wallet_ref": wallet_ref,
+                "nonce_ref": compact_id(nonce, 8, 4),
+            },
+            level="WARNING",
+        )
+        return WalletAuthResult(False, "NONCE_REPLAY")
 
     runtime_log(
         "auth.wallet.accept",

@@ -41,6 +41,7 @@ const baseConfigured = Boolean(config.secretKey && config.internalSharedSecret)
 
 const db = new Database(config.sqlitePath)
 db.pragma('journal_mode = WAL')
+db.pragma('busy_timeout = 5000')
 db.exec(`
 create table if not exists kv_store (
   key text primary key,
@@ -286,6 +287,12 @@ const mppx = gatewayConfigured
   : null
 const app = express()
 app.disable('x-powered-by')
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.setHeader('Referrer-Policy', 'no-referrer')
+  res.setHeader('X-Frame-Options', 'DENY')
+  next()
+})
 app.use(express.raw({ type: '*/*', limit: config.bodyLimit }))
 
 function nowMs() {
@@ -899,6 +906,7 @@ async function handleChatRoute(req, res, { isSessionManagementRequest = false } 
     let deltaCount = 0
     let doneEventSeen = false
     let firstDeltaElapsedMs = null
+    let lastAuditSyncMs = Date.now()
     let responseModel = typeof requestBody.model === 'string' ? requestBody.model : null
     const streamStartedAt = Date.now()
     const emit = (event, data) =>
@@ -963,11 +971,15 @@ async function handleChatRoute(req, res, { isSessionManagementRequest = false } 
               channelId: sessionContext.channelId,
               requestId,
             })
-            await syncChannelAudit(sessionContext.channelId, {
-              payerSource,
-              paymentMethod,
-              challengeId: sessionContext.challengeId,
-            })
+            const nowSyncMs = Date.now()
+            if (nowSyncMs - lastAuditSyncMs >= 1000) {
+              await syncChannelAudit(sessionContext.channelId, {
+                payerSource,
+                paymentMethod,
+                challengeId: sessionContext.challengeId,
+              })
+              lastAuditSyncMs = nowSyncMs
+            }
           }
           deltaCount += 1
           completionTokens += Number(event.output_tokens || 0)
@@ -1139,7 +1151,7 @@ async function handleChatRoute(req, res, { isSessionManagementRequest = false } 
       })
       emit('message', JSON.stringify({
         error: {
-          message: error instanceof Error ? error.message : 'Internal error',
+          message: 'Internal server error',
           type: 'server_error',
           code: 'internal_error',
         },
@@ -1275,65 +1287,71 @@ app.post('/mpp/v1/chat/completions', async (req, res) => {
 })
 
 let settlementTimer = null
+let settlingDirtyChannels = false
 
 async function settleDirtyChannels() {
-  if (!settleAccount) return
-  const rows = sql.selectDirtyChannels.all()
-  for (const row of rows) {
-    const settlementId = makeId('settlement')
-    const startedAt = nowMs()
-    try {
-      let chainId = Number.isFinite(row.chain_id) ? Number(row.chain_id) : undefined
-      let escrowContract = typeof row.escrow_contract === 'string' && row.escrow_contract ? row.escrow_contract : undefined
-      if ((!chainId || !escrowContract) && typeof row.state_json === 'string' && row.state_json) {
-        try {
-          const state = Json.parse(row.state_json)
-          if (!chainId && Number.isFinite(state?.chainId)) chainId = Number(state.chainId)
-          if (!escrowContract && typeof state?.escrowContract === 'string' && state.escrowContract) {
-            escrowContract = state.escrowContract
-          }
-        } catch {}
+  if (!settleAccount || settlingDirtyChannels) return
+  settlingDirtyChannels = true
+  try {
+    const rows = sql.selectDirtyChannels.all()
+    for (const row of rows) {
+      const settlementId = makeId('settlement')
+      const startedAt = nowMs()
+      try {
+        let chainId = Number.isFinite(row.chain_id) ? Number(row.chain_id) : undefined
+        let escrowContract = typeof row.escrow_contract === 'string' && row.escrow_contract ? row.escrow_contract : undefined
+        if ((!chainId || !escrowContract) && typeof row.state_json === 'string' && row.state_json) {
+          try {
+            const state = Json.parse(row.state_json)
+            if (!chainId && Number.isFinite(state?.chainId)) chainId = Number(state.chainId)
+            if (!escrowContract && typeof state?.escrowContract === 'string' && state.escrowContract) {
+              escrowContract = state.escrowContract
+            }
+          } catch {}
+        }
+        const tempoClient = getTempoClient({ chainId })
+        if (!tempoClient) throw new Error('Missing Tempo RPC client for settlement.')
+        const txHash = await tempo.settle(channelStore, tempoClient, row.channel_id, {
+          feePayer: settleAccount,
+          ...(escrowContract ? { escrowContract } : {}),
+        })
+        const channel = await channelStore.getChannel(row.channel_id)
+        sql.insertSettlement.run(
+          settlementId,
+          row.channel_id,
+          row.accepted_cumulative,
+          txHash,
+          'success',
+          null,
+          startedAt,
+          nowMs(),
+        )
+        sql.markChannelSettled.run(
+          channel?.highestVoucherAmount?.toString() || row.accepted_cumulative,
+          txHash,
+          nowMs(),
+          row.channel_id,
+        )
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        const detail =
+          !settleAccountMatchesRecipient && /execution reverted/i.test(message)
+            ? `${message}\nPossible cause: MPP_TEMPO_SETTLER_PRIVATE_KEY does not control MPP_TEMPO_RECIPIENT, and Tempo settle() must be sent by the payee account.`
+            : message
+        sql.insertSettlement.run(
+          settlementId,
+          row.channel_id,
+          row.accepted_cumulative,
+          null,
+          'error',
+          detail,
+          startedAt,
+          nowMs(),
+        )
       }
-      const tempoClient = getTempoClient({ chainId })
-      if (!tempoClient) throw new Error('Missing Tempo RPC client for settlement.')
-      const txHash = await tempo.settle(channelStore, tempoClient, row.channel_id, {
-        feePayer: settleAccount,
-        ...(escrowContract ? { escrowContract } : {}),
-      })
-      const channel = await channelStore.getChannel(row.channel_id)
-      sql.insertSettlement.run(
-        settlementId,
-        row.channel_id,
-        row.accepted_cumulative,
-        txHash,
-        'success',
-        null,
-        startedAt,
-        nowMs(),
-      )
-      sql.markChannelSettled.run(
-        channel?.highestVoucherAmount?.toString() || row.accepted_cumulative,
-        txHash,
-        nowMs(),
-        row.channel_id,
-      )
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      const detail =
-        !settleAccountMatchesRecipient && /execution reverted/i.test(message)
-          ? `${message}\nPossible cause: MPP_TEMPO_SETTLER_PRIVATE_KEY does not control MPP_TEMPO_RECIPIENT, and Tempo settle() must be sent by the payee account.`
-          : message
-      sql.insertSettlement.run(
-        settlementId,
-        row.channel_id,
-        row.accepted_cumulative,
-        null,
-        'error',
-        detail,
-        startedAt,
-        nowMs(),
-      )
     }
+  } finally {
+    settlingDirtyChannels = false
   }
 }
 

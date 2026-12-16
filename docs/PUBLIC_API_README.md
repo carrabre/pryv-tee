@@ -11,14 +11,21 @@ The public developer API is separate from the app subscription flow. It is API-k
 
 These return an OpenAI-style model list/detail. Current models come from `models.py`:
 
-- `gpt-5.5`
-- `gpt-5.4`
-- `grok-4-1-fast-reasoning`
-- `claude-sonnet-4-6`
-- `claude-opus-4-7`
-- `gemini-3.1-pro-preview`
+- `gpt-6.3-astra`
+- `gpt-6.2-sol` (default)
+- `gpt-6.1-terra`
+- `gpt-6-luna`
+- `claude-fable-5-2`
+- `claude-opus-5-5`
+- `claude-sonnet-5-5`
+- `claude-haiku-5-5`
+- `gemini-4-carbon`
+- `gemini-4-neon`
+- `gemini-4-hydrogen`
+- `grok-4.7`
+- `grok-4.3`
 
-For OpenAI requests, GPT-5.5 and GPT-5.4 accept an optional top-level `reasoning` object:
+All models accept an optional top-level `reasoning` object (effort levels depend on the model; see `GET /v1/models` and `docs/SUPPORTED_MODELS.md`):
 
 ```json
 {
@@ -28,9 +35,8 @@ For OpenAI requests, GPT-5.5 and GPT-5.4 accept an optional top-level `reasoning
 }
 ```
 
-Supported GPT efforts are `none`, `low`, `medium`, `high`, and `xhigh`.
 Legacy callers can still send `model: "gpt-5.4-pro"`, which the server normalizes to
-`model: "gpt-5.4"` plus `reasoning: { "effort": "high" }`.
+`model: "gpt-6.2-sol"` plus `reasoning: { "effort": "high" }`.
 
 ### Inference
 

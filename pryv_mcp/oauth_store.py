@@ -41,7 +41,8 @@ class SQLiteOAuthStore:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.path)
+        conn = sqlite3.connect(self.path, timeout=5.0)
+        conn.execute("PRAGMA busy_timeout=5000")
         conn.row_factory = sqlite3.Row
         try:
             yield conn
@@ -51,6 +52,7 @@ class SQLiteOAuthStore:
 
     def init_schema(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(
                 """
                 create table if not exists oauth_clients (
@@ -333,6 +335,15 @@ class SQLiteOAuthStore:
                 (_now_s(), code),
             )
 
+    def consume_auth_code(self, code: str) -> bool:
+        now_s = _now_s()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "update oauth_auth_codes set used_at = ? where code = ? and used_at is null and expires_at > ?",
+                (now_s, code, now_s),
+            )
+            return cur.rowcount == 1
+
     def save_grant(self, *, grant_id: str, user_id: str, client_id: str, scopes: list[str], resource: str | None) -> None:
         now_s = _now_s()
         with self._connect() as conn:
@@ -413,14 +424,15 @@ class SQLiteOAuthStore:
         payload["scopes"] = _json_loads(payload.pop("scopes_json", None), [])
         return payload
 
-    def rotate_refresh_token(self, old_token: str, new_token: str) -> None:
+    def rotate_refresh_token(self, old_token: str, new_token: str) -> bool:
         old_hash = refresh_token_hash(old_token)
         new_hash = refresh_token_hash(new_token)
         with self._connect() as conn:
-            conn.execute(
-                "update oauth_refresh_tokens set rotated_to_hash = ? where token_hash = ?",
+            cur = conn.execute(
+                "update oauth_refresh_tokens set rotated_to_hash = ? where token_hash = ? and rotated_to_hash is null and revoked_at is null",
                 (new_hash, old_hash),
             )
+            return cur.rowcount == 1
 
     def revoke_refresh_token(self, token: str) -> None:
         token_hash = refresh_token_hash(token)

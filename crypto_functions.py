@@ -87,8 +87,20 @@ def _normalize_signature(signature: str) -> str | None:
 
 def verify_signature(message: str, signature: str, claimed_address: str) -> bool:
     normalized_sig = _normalize_signature(signature)
-    if normalized_sig is None:
+    if normalized_sig is None or not isinstance(claimed_address, str) or not claimed_address:
         return False
+
+    # Fast local EOA recovery first to avoid blocking RPC calls for standard wallets.
+    encoded_msg = encode_defunct(text=message)
+    try:
+        recovered_address = w3.eth.account.recover_message(
+            encoded_msg,
+            signature=normalized_sig,
+        )
+        if recovered_address.lower() == claimed_address.lower():
+            return True
+    except Exception:
+        pass
 
     rpc_web3 = _get_rpc_web3()
     if rpc_web3 is not None:
@@ -101,25 +113,11 @@ def verify_signature(message: str, signature: str, claimed_address: str) -> bool
             )
             data = Web3.to_bytes(hexstr=_UNIVERSAL_VALIDATOR_BYTECODE) + payload
             call_result = rpc_web3.eth.call({"data": data})
-            if call_result in (b"\x01", b"\x00"):
-                return call_result == b"\x01"
-            if call_result:
-                return call_result[-1:] == b"\x01"
+            return call_result in (b"\x01", (b"\x00" * 31) + b"\x01")
         except Exception:
-            pass
+            return False
 
-    # Fallback: EOA-only recovery (legacy behavior)
-    encoded_msg = encode_defunct(text=message)
-    try:
-        recovered_address = w3.eth.account.recover_message(
-            encoded_msg,
-            signature=normalized_sig,
-        )
-    except Exception:
-        return False
-
-    match = recovered_address.lower() == claimed_address.lower()
-    return match
+    return False
 
 
 def salt_wallet_address(

@@ -76,6 +76,10 @@ class RateLimiter:
             tpm_blocked = (used_tpm + tokens) > tpm_limit if tokens else used_tpm >= tpm_limit
 
             if rpm_blocked or tpm_blocked:
+                if not rq:
+                    self._req_times.pop(key_id, None)
+                if not tq:
+                    self._tok_events.pop(key_id, None)
                 info = {
                     "allowed": False,
                     "code": "rate_limit_exceeded_rpm" if rpm_blocked else "rate_limit_exceeded_tpm",
@@ -97,6 +101,22 @@ class RateLimiter:
             rq.append(now_ms)
             if tokens:
                 tq.append((now_ms, tokens))
+            elif not tq:
+                self._tok_events.pop(key_id, None)
+
+            if len(self._req_times) > 1024:
+                stale_req = [
+                    k for k, v in self._req_times.items()
+                    if not v or (now_ms - v[-1]) > window_ms
+                ]
+                for k in stale_req:
+                    self._req_times.pop(k, None)
+                stale_tok = [
+                    k for k, v in self._tok_events.items()
+                    if not v or (now_ms - v[-1][0]) > window_ms
+                ]
+                for k in stale_tok:
+                    self._tok_events.pop(k, None)
 
             used_rpm2 = len(rq)
             used_tpm2 = sum(t for (_ts, t) in tq)
@@ -125,9 +145,12 @@ class SQLiteRateLimiter:
     Uses a shared DB file for a 60s sliding window.
     """
 
+    _PURGE_INTERVAL_MS = 30_000
+
     def __init__(self, db_path: str):
         self._lock = threading.Lock()
         self._db_path = db_path
+        self._last_purge_ms = 0
         self._conn = self._connect(db_path)
         self._init_schema()
 
@@ -139,7 +162,8 @@ class SQLiteRateLimiter:
         db_dir = os.path.dirname(db_path)
         if db_dir:
             os.makedirs(db_dir, exist_ok=True)
-        conn = sqlite3.connect(db_path, check_same_thread=False)
+        conn = sqlite3.connect(db_path, timeout=5.0, check_same_thread=False)
+        conn.execute("PRAGMA busy_timeout=5000;")
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         return conn
@@ -156,6 +180,12 @@ class SQLiteRateLimiter:
         )
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_rate_tok ON rate_tok (key_id, ts_ms)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_rate_req_ts ON rate_req (ts_ms)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_rate_tok_ts ON rate_tok (ts_ms)"
         )
         self._conn.commit()
 
@@ -180,44 +210,67 @@ class SQLiteRateLimiter:
         window_start = now_ms - window_ms
         with self._lock:
             cur = self._conn.cursor()
-            cur.execute("DELETE FROM rate_req WHERE ts_ms < ?", (window_start,))
-            cur.execute("DELETE FROM rate_tok WHERE ts_ms < ?", (window_start,))
-            cur.execute("SELECT COUNT(1) FROM rate_req WHERE key_id = ? AND ts_ms >= ?", (key_id, window_start))
-            used_rpm = int(cur.fetchone()[0] or 0)
-            cur.execute("SELECT COALESCE(SUM(tokens), 0) FROM rate_tok WHERE key_id = ? AND ts_ms >= ?", (key_id, window_start))
-            used_tpm = int(cur.fetchone()[0] or 0)
-            rpm_remaining = max(0, rpm_limit - used_rpm)
-            tpm_remaining = max(0, tpm_limit - used_tpm)
-            rpm_blocked = used_rpm >= rpm_limit
-            tpm_blocked = (used_tpm + tokens) > tpm_limit if tokens else used_tpm >= tpm_limit
-            rpm_reset_ms = now_ms + window_ms
-            tpm_reset_ms = now_ms + window_ms
-            info = {
-                "allowed": not (rpm_blocked or tpm_blocked),
-                "code": "ok",
-                "retry_after_s": None,
-                "rpm": {
-                    "limit": rpm_limit,
-                    "remaining": rpm_remaining,
-                    "reset": int(rpm_reset_ms / 1000),
-                },
-                "tpm": {
-                    "limit": tpm_limit,
-                    "remaining": tpm_remaining,
-                    "reset": int(tpm_reset_ms / 1000),
-                },
-            }
-            if rpm_blocked or tpm_blocked:
-                info["code"] = "rate_limit_exceeded_rpm" if rpm_blocked else "rate_limit_exceeded_tpm"
-                info["retry_after_s"] = max(1, int((min(rpm_reset_ms, tpm_reset_ms) - now_ms + 999) / 1000))
-                return False, info
-            cur.execute("INSERT INTO rate_req (key_id, ts_ms) VALUES (?, ?)", (key_id, now_ms))
-            if tokens:
-                cur.execute("INSERT INTO rate_tok (key_id, ts_ms, tokens) VALUES (?, ?, ?)", (key_id, now_ms, tokens))
-            self._conn.commit()
-            info["rpm"]["remaining"] = max(0, rpm_limit - (used_rpm + 1))
-            info["tpm"]["remaining"] = max(0, tpm_limit - (used_tpm + tokens))
-            return True, info
+            cur.execute("BEGIN IMMEDIATE")
+            try:
+                if (now_ms - self._last_purge_ms) >= self._PURGE_INTERVAL_MS:
+                    cur.execute("DELETE FROM rate_req WHERE ts_ms < ?", (window_start,))
+                    cur.execute("DELETE FROM rate_tok WHERE ts_ms < ?", (window_start,))
+                    self._last_purge_ms = now_ms
+                cur.execute(
+                    "SELECT COUNT(1) FROM rate_req WHERE key_id = ? AND ts_ms >= ?",
+                    (key_id, window_start),
+                )
+                used_rpm = int(cur.fetchone()[0] or 0)
+                cur.execute(
+                    "SELECT COALESCE(SUM(tokens), 0) FROM rate_tok WHERE key_id = ? AND ts_ms >= ?",
+                    (key_id, window_start),
+                )
+                used_tpm = int(cur.fetchone()[0] or 0)
+                rpm_remaining = max(0, rpm_limit - used_rpm)
+                tpm_remaining = max(0, tpm_limit - used_tpm)
+                rpm_blocked = used_rpm >= rpm_limit
+                tpm_blocked = (used_tpm + tokens) > tpm_limit if tokens else used_tpm >= tpm_limit
+                rpm_reset_ms = now_ms + window_ms
+                tpm_reset_ms = now_ms + window_ms
+                info = {
+                    "allowed": not (rpm_blocked or tpm_blocked),
+                    "code": "ok",
+                    "retry_after_s": None,
+                    "rpm": {
+                        "limit": rpm_limit,
+                        "remaining": rpm_remaining,
+                        "reset": int(rpm_reset_ms / 1000),
+                    },
+                    "tpm": {
+                        "limit": tpm_limit,
+                        "remaining": tpm_remaining,
+                        "reset": int(tpm_reset_ms / 1000),
+                    },
+                }
+                if rpm_blocked or tpm_blocked:
+                    info["code"] = "rate_limit_exceeded_rpm" if rpm_blocked else "rate_limit_exceeded_tpm"
+                    info["retry_after_s"] = max(
+                        1,
+                        int((min(rpm_reset_ms, tpm_reset_ms) - now_ms + 999) / 1000),
+                    )
+                    self._conn.rollback()
+                    return False, info
+                cur.execute("INSERT INTO rate_req (key_id, ts_ms) VALUES (?, ?)", (key_id, now_ms))
+                if tokens:
+                    cur.execute(
+                        "INSERT INTO rate_tok (key_id, ts_ms, tokens) VALUES (?, ?, ?)",
+                        (key_id, now_ms, tokens),
+                    )
+                self._conn.commit()
+                info["rpm"]["remaining"] = max(0, rpm_limit - (used_rpm + 1))
+                info["tpm"]["remaining"] = max(0, tpm_limit - (used_tpm + tokens))
+                return True, info
+            except Exception:
+                try:
+                    self._conn.rollback()
+                except Exception:
+                    pass
+                raise
 
 
 def build_rate_limiter():

@@ -177,7 +177,8 @@ class PryvOAuthProvider(
         if not _status_allows_mcp(status):
             raise TokenError("invalid_grant", "Active Pryv subscription required")
 
-        self.store.mark_auth_code_used(authorization_code.code)
+        if not self.store.consume_auth_code(authorization_code.code):
+            raise TokenError("invalid_grant", "Authorization code already used or expired")
 
         grant_id = f"grant_{uuid4().hex}"
         scopes = _normalize_scopes(authorization_code.scopes)
@@ -273,6 +274,9 @@ class PryvOAuthProvider(
         new_refresh_token: str | None = None
         if OFFLINE_ACCESS_SCOPE in normalized_scopes:
             new_refresh_token = secrets.token_urlsafe(48)
+            if not self.store.rotate_refresh_token(refresh_token.token, new_refresh_token):
+                self.store.revoke_grant(refresh_token.grant_id)
+                raise TokenError("invalid_grant", "Refresh token reuse detected")
             self.store.save_refresh_token(
                 token=new_refresh_token,
                 grant_id=refresh_token.grant_id,
@@ -282,7 +286,6 @@ class PryvOAuthProvider(
                 resource=resource,
                 expires_at=_now_s() + self.config.refresh_token_ttl_sec,
             )
-            self.store.rotate_refresh_token(refresh_token.token, new_refresh_token)
 
         return OAuthToken(
             access_token=access_token["token"],

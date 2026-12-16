@@ -1,3 +1,4 @@
+import importlib.util
 import os
 
 
@@ -25,11 +26,17 @@ def get_spacy_model_candidates() -> list[str]:
 
 
 def detect_spacy_model_name() -> str:
-    import spacy  # type: ignore
-
+    verify_load = os.environ.get("SPACY_VERIFY_LOAD", "0") == "1"
     errors: dict[str, str] = {}
     for candidate in get_spacy_model_candidates():
         try:
+            if not verify_load:
+                if importlib.util.find_spec(candidate) is not None:
+                    return candidate
+                errors[candidate] = "package spec not found"
+                continue
+            import spacy  # type: ignore
+
             spacy.load(candidate)
             return candidate
         except Exception as exc:

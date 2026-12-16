@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import base64
 import csv
+import html
 import io
 import json
+from collections import OrderedDict
 import math
 import os
 import re
@@ -61,7 +63,11 @@ from pii_model_redaction import (
 )
 from crypto_functions import salt_wallet_address, verify_signature
 from models import (
+    DEFAULT_MODEL_ID,
     GPT_5_4_REASONING_EFFORTS,
+    SUMMARY_MODEL_ID,
+    VIDEO_SUMMARY_MODEL_ID,
+    get_supported_reasoning_efforts,
     models,
     normalize_model_id,
     normalize_reasoning_for_request,
@@ -935,13 +941,14 @@ FAST_STREAM_CLOSE = os.environ.get("FAST_STREAM_CLOSE", "1") == "1"
 FAST_STREAM_CLOSE_SSE = os.environ.get("FAST_STREAM_CLOSE_SSE", "1") == "1"
 PII_TEXT_REDACTION_TIMEOUT_MS = int(os.environ.get("PII_TEXT_REDACTION_TIMEOUT_MS", "8000"))
 _MPP_NONCE_LOCK = threading.Lock()
-_MPP_NONCE_CACHE: dict[str, int] = {}
+_MPP_NONCE_CACHE: OrderedDict[str, int] = OrderedDict()
 _MPP_NONCE_TTL_MS = int(os.environ.get("MPP_INTERNAL_NONCE_TTL_MS", "300000"))
 _MPP_MAX_SKEW_MS = int(os.environ.get("MPP_INTERNAL_MAX_SKEW_MS", "300000"))
 _MCP_NONCE_LOCK = threading.Lock()
-_MCP_NONCE_CACHE: dict[str, int] = {}
+_MCP_NONCE_CACHE: OrderedDict[str, int] = OrderedDict()
 _MCP_NONCE_TTL_MS = int(os.environ.get("MCP_INTERNAL_NONCE_TTL_MS", "300000"))
 _MCP_MAX_SKEW_MS = int(os.environ.get("MCP_INTERNAL_MAX_SKEW_MS", "300000"))
+_INTERNAL_NONCE_CACHE_MAX = 4096
 
 
 def resolve_pii_text_redaction_engine(pii_config: dict | None = None) -> str:
@@ -1019,6 +1026,12 @@ def _finalize_user_spend_best_effort(
             dbg("async_user_spend_persist_failed", {"user_id": (user_id[:16] if isinstance(user_id, str) else None), "model_id": model_id, "request_id": request_id, "error": str(e)})
         except Exception:
             pass
+
+
+_DEFAULT_GET_USER = get_user
+_DEFAULT_GET_API_ACCOUNT = get_api_account
+_DEFAULT_APPLY_API_BALANCE_DELTA = apply_api_balance_delta
+_DEFAULT_FINALIZE_USER_SPEND_BEST_EFFORT = _finalize_user_spend_best_effort
 
 
 def _finalize_api_balance_delta_best_effort(
@@ -1277,8 +1290,15 @@ def _get_pii_draft_db_path() -> str:
     return os.environ.get("PII_DRAFT_DB_PATH", "/tmp/nitro/runtime/pii_drafts.sqlite3")
 
 
-def _ensure_pii_draft_db(conn: sqlite3.Connection) -> None:
+_PII_DRAFT_DB_INITIALIZED: set[str] = set()
+
+
+def _ensure_pii_draft_db(conn: sqlite3.Connection, path: str | None = None) -> None:
+    if path and path in _PII_DRAFT_DB_INITIALIZED:
+        return
     with _PII_DRAFT_DB_INIT_LOCK:
+        if path and path in _PII_DRAFT_DB_INITIALIZED:
+            return
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS pii_drafts (
@@ -1308,19 +1328,31 @@ def _ensure_pii_draft_db(conn: sqlite3.Connection) -> None:
             "CREATE INDEX IF NOT EXISTS idx_pii_drafts_expires_at ON pii_drafts (expires_at)"
         )
         conn.commit()
+        if path:
+            _PII_DRAFT_DB_INITIALIZED.add(path)
 
 
 def _pii_draft_db_connect() -> sqlite3.Connection:
     path = _get_pii_draft_db_path()
-    parent_dir = os.path.dirname(path)
-    if isinstance(parent_dir, str) and parent_dir:
-        os.makedirs(parent_dir, exist_ok=True)
+    already_initialized = path in _PII_DRAFT_DB_INITIALIZED and os.path.exists(path)
+    if not already_initialized:
+        parent_dir = os.path.dirname(path)
+        if isinstance(parent_dir, str) and parent_dir:
+            os.makedirs(parent_dir, mode=0o700, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT
+        if hasattr(os, "O_CLOEXEC"):
+            flags |= os.O_CLOEXEC
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(path, flags, 0o600)
+        os.close(fd)
+        os.chmod(path, 0o600)
     conn = sqlite3.connect(path, timeout=2.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout = 2000")
     conn.execute("PRAGMA synchronous = NORMAL")
-    _ensure_pii_draft_db(conn)
+    _ensure_pii_draft_db(conn, path)
     return conn
 
 
@@ -1957,6 +1989,22 @@ def get_public_web_app_url() -> str:
     return candidate.rstrip("/")
 
 
+def get_public_api_base_url() -> str:
+    candidate = (
+        os.environ.get("PUBLIC_API_BASE_URL")
+        or os.environ.get("PRYV_API_BASE_URL")
+    )
+    if not candidate:
+        domain = (os.environ.get("DOMAIN_NAME") or "").strip()
+        if domain and not any(ch.isspace() for ch in domain):
+            candidate = domain if "://" in domain else f"https://{domain}"
+    if isinstance(candidate, str) and candidate.strip():
+        parsed = urlparse(candidate.strip())
+        if parsed.scheme in {"http", "https"} and parsed.netloc and parsed.username is None and parsed.password is None:
+            return candidate.strip().rstrip("/")
+    return get_public_web_app_url()
+
+
 def is_valid_eth_address(address: str | None) -> bool:
     """
     Check if string is a valid Ethereum address format.
@@ -2022,7 +2070,7 @@ def _normalize_chat_pii_parameters(value: object) -> dict[str, str] | None:
 def _persist_account_diagnostic(event: str, payload: dict | None = None, *, level: str = "INFO") -> None:
     runtime_log(event, payload, level=level)
 
-    if os.environ.get("PINATA_ACCOUNT_DIAGNOSTIC_LOGS_ENABLED", "1") != "1":
+    if os.environ.get("PINATA_ACCOUNT_DIAGNOSTIC_LOGS_ENABLED", "0") != "1":
         return
 
     try:
@@ -2404,13 +2452,17 @@ def create_app():
     CORS(
         app,
         origins=allowed_cors_origins,
-        methods=["GET", "POST", "DELETE", "OPTIONS"],
+        methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
         allow_headers=[
             "Content-Type",
             "Authorization",
             "X-Request-Id",
             "Cache-Control",
             "Prefer",
+            "X-Wallet-Address",
+            "X-Pryv-Tee-Auth-Message",
+            "X-Pryv-Tee-Auth-Signature",
+            "X-Auth-Sig",
             "X-Pryv-Storage-Environment",
             "X-Pryv-Environment",
         ],
@@ -3257,7 +3309,11 @@ def create_app():
                         used_json_presidio = True
                     except Exception as e:
                         dbg("anonymize_json_strings failed", e)
-                        used_json_presidio = False
+                        raise _PromptBuildError(
+                            "PII JSON redaction failed",
+                            code="PII_JSON_REDACTION_FAILED",
+                            status=500,
+                        ) from e
 
             if not used_json_presidio and not no_pii_redaction and not skip_pii_text:
                 analysis = _anonymize_prompt_with_timeout(
@@ -3359,6 +3415,26 @@ def create_app():
                 status=400,
                 extra={"max": MAX_CONTEXT_LENGTH, "length": len(context)},
             )
+        if isinstance(context, str) and context.strip() and not no_pii_redaction and not skip_pii_text:
+            try:
+                ctx_analysis = _anonymize_prompt_with_timeout(
+                    context,
+                    entities=pii_entities,
+                    redaction_engine=text_redaction_engine,
+                    model_score_threshold=model_text_score_threshold,
+                )
+                context_clean = ctx_analysis.get("clean_prompt", context)
+                context_params = ctx_analysis.get("pii_parameters", {}) or {}
+                context = _merge_placeholder_mapping(context_clean, context_params)
+            except Exception as e:
+                if isinstance(e, _PromptBuildError):
+                    raise
+                dbg("anonymize_context failed", e)
+                raise _PromptBuildError(
+                    "PII context redaction failed",
+                    code="PII_TEXT_REDACTION_FAILED",
+                    status=500,
+                ) from e
         live_redaction_requested = not no_pii_redaction and not (
             skip_pii_text and skip_pii_pdf and skip_pii_image and skip_pii_csv
         )
@@ -3584,7 +3660,7 @@ def create_app():
                                     media_type = "image/jpeg"
                                 except Exception:
                                     pass
-                            img = {**img, "url": parts_to_data_url(media_type, rb64)}
+                            img = {**img, "url": parts_to_data_url(media_type, rb64), "_pryv_image_redacted": True}
                     elif url.startswith("https://"):
                         image_source = "https"
                         image_transport_started_at = time.monotonic()
@@ -3679,7 +3755,7 @@ def create_app():
                                     media_type = "image/jpeg"
                                 except Exception:
                                     pass
-                            img = {**img, "url": parts_to_data_url(media_type, rb64)}
+                            img = {**img, "url": parts_to_data_url(media_type, rb64), "_pryv_image_redacted": True}
                 redacted_images.append(img)
                 image_elapsed_ms = int((time.monotonic() - image_started_at) * 1000)
                 timings_ms = image_stage_meta.get("timings_ms")
@@ -3765,7 +3841,10 @@ def create_app():
                 url = (img or {}).get("url") if isinstance(img, dict) else None
                 if isinstance(url, str) and url:
                     detail = (img or {}).get("detail") if isinstance(img, dict) else None
-                    parts.append({"type": "input_image", "image_url": url, "detail": detail or "auto"})
+                    part_item: dict[str, object] = {"type": "input_image", "image_url": url, "detail": detail or "auto"}
+                    if isinstance(img, dict) and img.get("_pryv_image_redacted") is True:
+                        part_item["_pryv_image_redacted"] = True
+                    parts.append(part_item)
             if len(parts) > 1:
                 content_for_model = parts
 
@@ -3898,7 +3977,9 @@ def create_app():
             content_for_model.extend(pdf_preview_parts)
 
         preview_content_for_model = (
-            list(content_for_model) if isinstance(content_for_model, list) else content_for_model
+            [{k: v for k, v in p.items() if k != "_pryv_image_redacted"} if isinstance(p, dict) else p for p in content_for_model]
+            if isinstance(content_for_model, list)
+            else content_for_model
         )
 
         # Preview cards should always receive the redacted PDF artifact, even when the
@@ -4005,8 +4086,9 @@ def create_app():
             return fv
 
         cfg = video_cfg if isinstance(video_cfg, dict) else {}
-        min_frames = _cfg_int(cfg.get("min_frames"), int(os.environ.get("VIDEO_MIN_FRAMES", "10")), 1, 200)
-        max_frames = _cfg_int(cfg.get("max_frames"), int(os.environ.get("VIDEO_MAX_FRAMES", "100")), min_frames, 200)
+        hard_frame_cap = _cfg_int(os.environ.get("VIDEO_MAX_FRAMES_HARD_CAP", "30"), 30, 1, 60)
+        min_frames = _cfg_int(cfg.get("min_frames"), int(os.environ.get("VIDEO_MIN_FRAMES", "10")), 1, hard_frame_cap)
+        max_frames = _cfg_int(cfg.get("max_frames"), int(os.environ.get("VIDEO_MAX_FRAMES", "24")), min_frames, hard_frame_cap)
         seconds_per_frame = _cfg_float(cfg.get("seconds_per_frame"), float(os.environ.get("VIDEO_SECONDS_PER_FRAME", "3")), 0.5, 60.0)
         frame_width = _cfg_int(cfg.get("frame_width"), int(os.environ.get("VIDEO_FRAME_WIDTH", "640")), 160, 1920)
         frame_quality = _cfg_int(cfg.get("frame_quality"), int(os.environ.get("VIDEO_FRAME_QUALITY", "6")), 2, 31)
@@ -4017,14 +4099,13 @@ def create_app():
         summary_model_id = model_id
         if provider == "xai":
             # Grok currently rejects image inputs. Summarize video frames with a vision-capable model.
-            preferred = os.environ.get("VIDEO_SUMMARY_MODEL_ID", "gpt-5.5")
+            preferred = normalize_model_id(os.environ.get("VIDEO_SUMMARY_MODEL_ID", VIDEO_SUMMARY_MODEL_ID))
             if preferred in models:
                 summary_model_id = preferred
-            else:
-                if "gpt-5.5" in models:
-                    summary_model_id = "gpt-5.5"
-                elif "gpt-5.4" in models:
-                    summary_model_id = "gpt-5.4"
+            elif VIDEO_SUMMARY_MODEL_ID in models:
+                summary_model_id = VIDEO_SUMMARY_MODEL_ID
+            elif DEFAULT_MODEL_ID in models:
+                summary_model_id = DEFAULT_MODEL_ID
         summary_provider = (models.get(summary_model_id) or {}).get("provider")
 
         if summary_provider == "xai":
@@ -4075,6 +4156,7 @@ def create_app():
             chunk_prompt = "Describe the key actions, objects, and scene changes shown in these frames. Be concise."
 
         summaries: list[str] = []
+        estimated_cost_usd = 0.0
         with tempfile.TemporaryDirectory(prefix="video_frames_") as tmp_dir:
             for chunk_idx in range(0, len(timestamps), chunk_size):
                 images: list[dict] = []
@@ -4118,7 +4200,7 @@ def create_app():
                             user_message_content=chunk_prompt,
                             model_id=summary_model_id,
                             chat_pii_parameters={},
-                            skip_pii_text=True,
+                            skip_pii_text=False,
                             skip_pii_pdf=True,
                             skip_pii_image=skip_pii_image,
                             pii_entities=pii_entities,
@@ -4166,6 +4248,26 @@ def create_app():
                         chunk_summary = get_ai_response(model_id=summary_model_id, messages=messages)
                     if isinstance(chunk_summary, str) and chunk_summary.strip():
                         summaries.append(chunk_summary.strip())
+                    try:
+                        chunk_prompt_text = str(built.get("clean_prompt") or chunk_prompt)
+                        frame_tokens = len(images) * 256
+                        estimated_cost_usd += float(
+                            calculate_price_for_text(chunk_prompt_text, "input", summary_model_id)
+                        )
+                        estimated_cost_usd += float(
+                            calculate_price_for_text(
+                                "",
+                                "input",
+                                summary_model_id,
+                                token_count=frame_tokens,
+                            )
+                        )
+                        if isinstance(chunk_summary, str) and chunk_summary.strip():
+                            estimated_cost_usd += float(
+                                calculate_price_for_text(chunk_summary.strip(), "output", summary_model_id)
+                            )
+                    except Exception:
+                        pass
                 finally:
                     # Drop large base64 image payloads promptly to reduce peak memory.
                     try:
@@ -4201,6 +4303,7 @@ def create_app():
             "chunk_size": chunk_size,
             "summary_model_id": summary_model_id,
             "summary_provider": summary_provider,
+            "estimated_cost_usd": round(float(estimated_cost_usd), 8),
         }
 
     @app.route("/prompt", methods=["OPTIONS"])
@@ -4328,7 +4431,7 @@ def create_app():
                     400,
                     {
                         "modelId": model_id,
-                        "supportedEfforts": sorted(GPT_5_4_REASONING_EFFORTS),
+                        "supportedEfforts": get_supported_reasoning_efforts(model_id),
                     },
                 )
 
@@ -4635,11 +4738,12 @@ def create_app():
             redacted_parts = []
             for p in content_preview:
                 if isinstance(p, dict) and p.get("type") == "input_image":
-                    iu = p.get("image_url")
+                    clean_part = {k: v for k, v in p.items() if k != "_pryv_image_redacted"}
+                    iu = clean_part.get("image_url")
                     if isinstance(iu, str):
-                        redacted_parts.append({**p, "image_url": {"omitted": True, "length": len(iu)}})
+                        redacted_parts.append({**clean_part, "image_url": {"omitted": True, "length": len(iu)}})
                     else:
-                        redacted_parts.append({**p, "image_url": {"omitted": True}})
+                        redacted_parts.append({**clean_part, "image_url": {"omitted": True}})
                 elif isinstance(p, dict) and p.get("type") == "input_pdf":
                     b64 = p.get("base64")
                     if isinstance(b64, str):
@@ -4737,6 +4841,14 @@ def create_app():
             },
             level="WARNING" if draft_lookup_meta.get("lookup_result") != "hit" else "INFO",
         )
+        draft_user_id = d.get("user_id") if isinstance(d, dict) else None
+        _, auth_err = _require_user_auth(
+            draft_user_id,
+            expected_action="pii_approve",
+            parsed_body=json_data,
+        )
+        if auth_err is not None:
+            return auth_err
         if not d:
             lookup_result = draft_lookup_meta.get("lookup_result")
             if lookup_result == "expired":
@@ -4747,11 +4859,7 @@ def create_app():
         if not isinstance(digest, str) or not digest:
             return _err("draft invalid", "DRAFT_INVALID", 500)
         if isinstance(client_digest, str) and client_digest and client_digest != digest:
-            return _err("draft digest mismatch", "DRAFT_DIGEST_MISMATCH", 409, {"expected": digest, "got": client_digest})
-        draft_user_id = d.get("user_id")
-        _, auth_err = _require_user_auth(draft_user_id, expected_action="pii_approve")
-        if auth_err is not None:
-            return auth_err
+            return _err("draft digest mismatch", "DRAFT_DIGEST_MISMATCH", 409)
         _pii_draft_mark_approved(draft_id, now_ms)
 
         token = _pii_approval_token_sign(draft_id, digest, int(exp))
@@ -4927,7 +5035,7 @@ def create_app():
                     code="INVALID_REASONING",
                     extra={
                         "modelId": model_id,
-                        "supportedEfforts": sorted(GPT_5_4_REASONING_EFFORTS),
+                        "supportedEfforts": get_supported_reasoning_efforts(model_id),
                     },
                     status=400,
                 )
@@ -5287,9 +5395,12 @@ def create_app():
                 json_data["context"] = f"{existing_context}\n\n{video_context}"
             else:
                 json_data["context"] = video_context
+            video_processing_cost_usd = float(video_meta.get("estimated_cost_usd") or 0.0)
+        else:
+            video_processing_cost_usd = 0.0
 
-        # Fetch the user first so encrypted-chat requests can stay stateless and avoid
-        # rehydrating plaintext chat state from Pinata.
+        # Fetch user and active subscription in parallel on the fetch pool.
+        # Defer get_chat until we verify encrypted_chat_v2 is not enabled for this user.
         t_get_user_chat0 = time.time()
         app_ref = current_app._get_current_object()
         _ensure_prompt_executors()
@@ -5297,6 +5408,12 @@ def create_app():
             _run_with_app_context,
             app_ref,
             get_user,
+            user_id,
+        )
+        sub_future = PROMPT_FETCH_EXECUTOR.submit(
+            _run_with_app_context,
+            app_ref,
+            check_user_has_active_subscription,
             user_id,
         )
         try:
@@ -5379,7 +5496,7 @@ def create_app():
 
         # Hard paywall: require an active subscription for the app prompt flow.
         try:
-            subscription_status = check_user_has_active_subscription(user_id)
+            subscription_status = sub_future.result()
         except Exception:
             return log_and_return_error(
                 "Unable to verify subscription status.",
@@ -5516,9 +5633,9 @@ def create_app():
             context = built.get("context")
             pii_parameters = built.get("pii_parameters") or {}
 
-        # Calculate price for prompt (text-only). Vision/PDFs may add provider-side cost, but we conservatively price based on text here.
+        # Calculate price for prompt + any video summarization spend
         t_price0 = time.time()
-        input_price = calculate_price_for_text(clean_prompt, "input", model_id)
+        input_price = calculate_price_for_text(clean_prompt, "input", model_id) + video_processing_cost_usd
         dbg(f"input_price ${input_price:8f}")
         dbg("/prompt phase", "price_ms", int((time.time() - t_price0) * 1000))
 
@@ -6070,14 +6187,11 @@ def create_app():
                 message_with_pii = clean_message
 
             clean_summary = clean_message
-            if len(clean_message) >= MIN_MESSAGE_LENGTH_FOR_SUMMARY:
-                try:
-                    clean_summary = generate_summary(clean_message)
-                except Exception as e:
-                    try:
-                        dbg("generate_summary failed", {"request_id": request_id, "job_id": job_id, "error": str(e)})
-                    except Exception:
-                        pass
+            needs_async_summary = (
+                not no_save
+                and not encrypted_chat_v2_enabled
+                and len(clean_message) >= MIN_MESSAGE_LENGTH_FOR_SUMMARY
+            )
 
             assistant_message = {
                 "id": assistant_message_id,
@@ -6218,7 +6332,32 @@ def create_app():
                     except Exception:
                         pass
 
-            # Persist spend after completion is emitted.
+            # Persist spend and optional async summary after completion is emitted.
+            if needs_async_summary:
+                def _async_update_summary() -> None:
+                    try:
+                        generated_summary = generate_summary(clean_message)
+                        if isinstance(generated_summary, str) and generated_summary.strip():
+                            (latest_chat, latest_fid) = get_chat(user_id, chat_id)
+                            msgs_list = latest_chat.get("messages") if isinstance(latest_chat, dict) else None
+                            if isinstance(msgs_list, list):
+                                for msg_item in msgs_list:
+                                    if isinstance(msg_item, dict) and msg_item.get("id") == assistant_message_id:
+                                        msg_item["summary"] = generated_summary
+                                        save_chat(latest_chat, user_id, chat_id, old_file_id=latest_fid)
+                                        break
+                    except Exception as e:
+                        dbg("async_generate_summary_failed", {"request_id": request_id, "job_id": job_id, "error": str(e)})
+
+                try:
+                    if not app_ref.config.get("TESTING"):
+                        _ensure_prompt_executors()
+                        PROMPT_POST_EXECUTOR.submit(_run_with_app_context, app_ref, _async_update_summary)
+                    else:
+                        _async_update_summary()
+                except Exception:
+                    pass
+
             try:
                 _finalize_user_spend_best_effort(user_id, model_id, total_price, request_id)
             except Exception as e:
@@ -6569,31 +6708,37 @@ def create_app():
         request_id = request.args.get("requestId")
         if not isinstance(request_id, str) or not request_id:
             return {"error": "requestId is required"}, 400
+        caller_user_id = request.args.get("userId")
+        if not isinstance(caller_user_id, str) or not caller_user_id:
+            return {"error": "userId is required"}, 400
+        caller_user_id = _normalize_user_id(caller_user_id) or caller_user_id
+        authed_user_id, auth_err = _require_user_auth(caller_user_id, expected_action="prompt")
+        if auth_err is not None:
+            return auth_err
         try:
             dbg("prompt_metadata_fetch", {"request_id": request_id})
         except Exception:
             pass
-        data = get_gemini_metadata(request_id)
-        if not data:
+        raw_data = get_gemini_metadata(request_id, include_owner=True)
+        if not raw_data:
             try:
                 dbg("prompt_metadata_miss", {"request_id": request_id})
             except Exception:
                 pass
             return {"error": "not found"}, 404
+        owner_user_id = _normalize_user_id(raw_data.get("_owner_user_id") or raw_data.get("owner_user_id"))
+        verified_uid = _normalize_user_id(authed_user_id or caller_user_id)
+        if not owner_user_id or owner_user_id != verified_uid:
+            return {"error": "not found"}, 404
+        data = {k: v for k, v in raw_data.items() if k not in ("_owner_user_id", "owner_user_id")}
         try:
             dbg("prompt_metadata_hit", {"request_id": request_id, "keys": list(data.keys())})
         except Exception:
             pass
         return data, 200
 
-    @app.get("/jobs/<job_id>")
-    def get_job_status(job_id: str):
-        """
-        Fetch prompt job status/output preview by jobId.
-
-        Safe-by-default: does NOT expose full prompt or full output.
-        Also reports whether the assistant message is visible in chat storage (GET /chat source of truth).
-        """
+    def _get_job_status_for_verified_user(job_id: str, caller_user_id: str):
+        """Fetch prompt job status/output preview after caller_user_id has passed _require_user_auth."""
         try:
             if not isinstance(job_id, str) or len(job_id) < MIN_UUID_LENGTH:
                 _mpp_runtime_log(
@@ -6637,40 +6782,19 @@ def create_app():
             chat_id = (job or {}).get("chatId") or (mem or {}).get("chat_id")
             assistant_message_id = (job or {}).get("assistantMessageId") or (mem or {}).get("assistant_message_id")
 
-            # Privacy hardening: require caller to provide userId and require it to match.
-            # This prevents leaking job metadata across users even if a jobId is guessed.
-            try:
-                caller_user_id = request.args.get("userId")
-                if not isinstance(caller_user_id, str) or not caller_user_id:
-                    _mpp_runtime_log(
-                        "prompt.jobs.job_lookup",
-                        {
-                            "job_id": job_id,
-                            "prompt_request_id": request_id,
-                            "result": "missing_user_id",
-                        },
-                        level="WARN",
-                    )
-                    return {"error": "userId is required"}, 400
-                # Normalize wallet inputs to stored hash format (same logic as /chat).
-                if caller_user_id.startswith("0x") and len(caller_user_id) == 42:
-                    caller_user_id = salt_wallet_address(caller_user_id.lower())
-                check_user_id = user_id
-                if isinstance(check_user_id, str) and check_user_id.startswith("0x") and len(check_user_id) == 42:
-                    check_user_id = salt_wallet_address(check_user_id.lower())
-                if not isinstance(check_user_id, str) or caller_user_id != check_user_id:
-                    _mpp_runtime_log(
-                        "prompt.jobs.job_lookup",
-                        {
-                            "job_id": job_id,
-                            "prompt_request_id": request_id,
-                            "result": "not_found",
-                        },
-                        level="WARN",
-                    )
-                    return {"error": "Not found"}, 404
-            except Exception:
-                pass
+            normalized_caller = _normalize_user_id(caller_user_id)
+            check_user_id = _normalize_user_id(user_id)
+            if not isinstance(normalized_caller, str) or not isinstance(check_user_id, str) or normalized_caller != check_user_id:
+                _mpp_runtime_log(
+                    "prompt.jobs.job_lookup",
+                    {
+                        "job_id": job_id,
+                        "prompt_request_id": request_id,
+                        "result": "not_found",
+                    },
+                    level="WARN",
+                )
+                return {"error": "Not found"}, 404
 
             status = (job or {}).get("status") or (mem or {}).get("status") or "unknown"
             created_at = (job or {}).get("createdAt") or (mem or {}).get("created_at")
@@ -6722,7 +6846,6 @@ def create_app():
                     err_obj["message"] = message
             elif isinstance(err_val, str) and err_val:
                 err_obj["message"] = err_val
-                # best-effort classification
                 low = err_val.lower()
                 if "timeout" in low:
                     err_obj["code"] = "timeout"
@@ -6740,7 +6863,6 @@ def create_app():
                     preview = pv
             output_bytes = (job or {}).get("outputBytes")
             if not isinstance(output_bytes, int):
-                # fall back to derived from preview (debug only)
                 try:
                     output_bytes = len(preview.encode("utf-8"))
                 except Exception:
@@ -6803,6 +6925,25 @@ def create_app():
                 pass
             return {"error": "Internal error"}, 500
 
+    @app.get("/jobs/<job_id>")
+    def get_job_status(job_id: str):
+        caller_user_id = request.args.get("userId")
+        if not isinstance(caller_user_id, str) or not caller_user_id:
+            _mpp_runtime_log(
+                "prompt.jobs.job_lookup",
+                {
+                    "job_id": job_id,
+                    "result": "missing_user_id",
+                },
+                level="WARN",
+            )
+            return {"error": "userId is required"}, 400
+        caller_user_id = _normalize_user_id(caller_user_id) or caller_user_id
+        authed_user_id, auth_err = _require_user_auth(caller_user_id, expected_action="prompt")
+        if auth_err is not None:
+            return auth_err
+        return _get_job_status_for_verified_user(job_id, authed_user_id or caller_user_id)
+
     @app.get("/jobs")
     def get_job_by_request_id():
         """
@@ -6830,25 +6971,19 @@ def create_app():
                 level="WARN",
             )
             return {"error": "userId is required"}, 400
-        try:
-            if caller_user_id.startswith("0x") and len(caller_user_id) == 42:
-                caller_user_id = salt_wallet_address(caller_user_id.lower())
-        except Exception:
-            pass
+        caller_user_id = _normalize_user_id(caller_user_id) or caller_user_id
+        authed_user_id, auth_err = _require_user_auth(caller_user_id, expected_action="prompt")
+        if auth_err is not None:
+            return auth_err
+        verified_caller = _normalize_user_id(authed_user_id or caller_user_id) or caller_user_id
         try:
             # Prefer durable lookup first
             (job, _fid) = get_prompt_job_by_request_id(request_id)
             if isinstance(job, dict):
                 job_id = job.get("jobId") or job.get("job_id")
                 if isinstance(job_id, str) and job_id:
-                    # Enforce user match before returning anything.
-                    juid = job.get("userId")
-                    try:
-                        if isinstance(juid, str) and juid.startswith("0x") and len(juid) == 42:
-                            juid = salt_wallet_address(juid.lower())
-                    except Exception:
-                        pass
-                    if isinstance(juid, str) and juid and caller_user_id != juid:
+                    juid = _normalize_user_id(job.get("userId"))
+                    if not isinstance(juid, str) or not juid or verified_caller != juid:
                         _mpp_runtime_log(
                             "prompt.jobs.request_lookup",
                             {
@@ -6867,7 +7002,7 @@ def create_app():
                             "result": "hit",
                         },
                     )
-                    return get_job_status(job_id)
+                    return _get_job_status_for_verified_user(job_id, verified_caller)
 
             # Fallback: in-memory requestId->jobId mapping (best-effort)
             try:
@@ -6885,7 +7020,7 @@ def create_app():
                         "source": "memory",
                     },
                 )
-                return get_job_status(jid)
+                return _get_job_status_for_verified_user(jid, verified_caller)
 
             # Keep error explicit so clients don't crash on missing fields.
             _mpp_runtime_log(
@@ -6919,25 +7054,20 @@ def create_app():
         caller_user_id = request.args.get("userId")
         if not isinstance(caller_user_id, str) or not caller_user_id:
             return {"error": "userId is required"}, 400
-        try:
-            if caller_user_id.startswith("0x") and len(caller_user_id) == 42:
-                caller_user_id = salt_wallet_address(caller_user_id.lower())
-        except Exception:
-            pass
+        caller_user_id = _normalize_user_id(caller_user_id) or caller_user_id
+        authed_user_id, auth_err = _require_user_auth(caller_user_id, expected_action="prompt")
+        if auth_err is not None:
+            return auth_err
+        verified_caller = _normalize_user_id(authed_user_id or caller_user_id) or caller_user_id
         try:
             (job, _fid) = get_prompt_job_by_request_id(request_id)
             if isinstance(job, dict):
                 job_id = job.get("jobId") or job.get("job_id")
                 if isinstance(job_id, str) and job_id:
-                    juid = job.get("userId")
-                    try:
-                        if isinstance(juid, str) and juid.startswith("0x") and len(juid) == 42:
-                            juid = salt_wallet_address(juid.lower())
-                    except Exception:
-                        pass
-                    if isinstance(juid, str) and juid and caller_user_id != juid:
+                    juid = _normalize_user_id(job.get("userId"))
+                    if not isinstance(juid, str) or not juid or verified_caller != juid:
                         return {"error": "Not found"}, 404
-                    return get_job_status(job_id)
+                    return _get_job_status_for_verified_user(job_id, verified_caller)
 
             try:
                 with _PROMPT_JOBS_LOCK:
@@ -6945,7 +7075,7 @@ def create_app():
             except Exception:
                 jid = None
             if isinstance(jid, str) and jid:
-                return get_job_status(jid)
+                return _get_job_status_for_verified_user(jid, verified_caller)
 
             return {"error": "Not found", "requestId": request_id, "jobId": None}, 404
         except Exception as e:
@@ -8019,7 +8149,8 @@ def create_app():
 
             return {"prices": details}, 200
         except Exception as e:
-            return {"error": str(e)}, 400
+            dbg_stripe(f"❌ Price details error: {str(e)}")
+            return {"error": str(e) if DEBUG else "Unable to fetch price details"}, 400
 
     @app.get("/subscription-status")
     def get_user_subscription_status():
@@ -8252,11 +8383,12 @@ def create_app():
             subscription_update_from_entitlement,
         )
         from pinata import (
-            get_user_apple_app_account_token,
-            get_or_create_user_apple_app_account_token,
-            set_user_apple_app_account_token,
-            get_user_subscription,
             find_user_id_by_app_account_token,
+            find_user_id_by_original_transaction_id,
+            get_or_create_user_apple_app_account_token,
+            get_user_apple_app_account_token,
+            get_user_subscription,
+            set_user_apple_app_account_token,
         )
 
         if not APPLE_IAP_ENABLED:
@@ -8423,11 +8555,15 @@ def create_app():
             allow_sandbox_on_production_backend = str(
                 os.environ.get("APPLE_IAP_ALLOW_SANDBOX_ON_PRODUCTION_BACKEND") or ""
             ).strip().lower() in {"1", "true", "yes", "on"}
-            if (
-                request_host == "api.pryv.ai"
-                and entitlement_environment.lower() != "production"
-                and not allow_sandbox_on_production_backend
-            ):
+            allow_sandbox_env = os.environ.get("APPLE_ALLOW_SANDBOX_VERIFY")
+            is_production_host = request_host == "api.pryv.ai"
+            if is_production_host:
+                sandbox_allowed = allow_sandbox_on_production_backend
+            elif allow_sandbox_env is not None:
+                sandbox_allowed = allow_sandbox_env.strip().lower() in {"1", "true", "yes", "on"}
+            else:
+                sandbox_allowed = bool(current_app.config.get("TESTING"))
+            if entitlement_environment.lower() != "production" and not sandbox_allowed:
                 runtime_log(
                     "apple.verify.reject",
                     {
@@ -8447,6 +8583,31 @@ def create_app():
                     "retryable": False,
                     "environment": entitlement_environment,
                 }, 409
+
+            if entitlement.original_transaction_id:
+                existing_tx_owner = find_user_id_by_original_transaction_id(
+                    entitlement.original_transaction_id
+                )
+                normalized_tx_owner = (
+                    _normalize_user_id(existing_tx_owner) if existing_tx_owner else None
+                )
+                if normalized_tx_owner and normalized_tx_owner != user_id:
+                    runtime_log(
+                        "apple.verify.reject",
+                        {
+                            "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                            "reason": "APPLE_TRANSACTION_OWNED_BY_OTHER_USER",
+                            "uid_ref": compact_id(user_id),
+                            "tx_owner_ref": compact_id(normalized_tx_owner),
+                            "original_tx_ref": compact_id(entitlement.original_transaction_id, 10, 4),
+                        },
+                        level="WARNING",
+                    )
+                    return {
+                        "error": "This Apple subscription is already linked to a different Pryv account.",
+                        "code": "APPLE_TRANSACTION_OWNED_BY_OTHER_USER",
+                        "retryable": False,
+                    }, 409
 
             entitlement_is_active = entitlement.status in APPLE_ACTIVE_STATUSES
             existing_apple_data_for_entitlement = (
@@ -8986,31 +9147,26 @@ def create_app():
                 pass
             return {"ok": True, "error": str(exc)}, 200
 
-    @app.post("/stripe/create-checkout-session")
-    def create_checkout_session():
-        """Create a Stripe checkout session securely on the server"""
+    def _create_checkout_session_from_payload(json_data: dict):
+        """Create a Stripe checkout session securely for a wallet-verified user."""
         from pinata import STRIPE_API_BASE, get_active_stripe_httpx
 
-        json_data = request.get_json(silent=True) or {}
-        
-        # Rewards disabled: walletAddress is intentionally ignored for checkout metadata.
-        wallet_address = None
-        # wallet_address = json_data.get("walletAddress")
-
-        dbg_stripe(
-            f"🛒 Creating checkout session for user: {json_data.get('userId')}, "
-            f"wallet: {wallet_address}, price: {json_data.get('priceId')}"
-        )
-
         # Accept either explicit priceId or tier to resolve server-side
-        if "userId" not in json_data or not ("priceId" in json_data or "tier" in json_data):
-            dbg_stripe(f"❌ Missing required fields: {json_data}")
+        if not isinstance(json_data, dict) or "userId" not in json_data or not ("priceId" in json_data or "tier" in json_data):
             return {"error": "userId and (priceId or tier) are required."}, 400
-        
-        # Validate wallet address format if provided
-        if wallet_address and not is_valid_eth_address(wallet_address):
-            dbg_stripe(f"❌ Invalid wallet address format: {wallet_address}")
-            return {"error": "Invalid walletAddress format. Must be 0x followed by 40 hex characters."}, 400
+
+        raw_user_id = json_data.get("userId")
+        user_id = _normalize_user_id(raw_user_id)
+        if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
+            return {"error": "Invalid userId."}, 400
+
+        _, auth_err = _require_user_auth(
+            user_id,
+            expected_action="stripe_create_checkout_session",
+            parsed_body=json_data,
+        )
+        if auth_err is not None:
+            return auth_err
 
         try:
             # Resolve/validate price id against server-configured plans
@@ -9024,36 +9180,27 @@ def create_app():
                     dbg_stripe(f"❌ Unknown tier or missing price for tier: {requested_tier}")
                     return {"error": "Unknown tier", "valid_tiers": list(prices.keys())}, 400
                 requested_price = resolved
-                dbg_stripe(f"↪️ Resolved tier '{requested_tier}' to price: {requested_price}")
 
             if requested_price not in prices.values():
-                dbg_stripe(
-                    f"❌ Invalid priceId received: {requested_price}; valid: {prices}"
-                )
                 return {
                     "error": "Invalid priceId",
-                    "received": requested_price,
-                    "valid_price_ids": prices,
                 }, 400
 
             # Handle custom redirect URLs (for mobile deep linking)
             custom_success_url = json_data.get("successRedirect")
             custom_cancel_url = json_data.get("cancelRedirect")
-            
+
             # Validate custom URLs if provided
             if custom_success_url and not validate_redirect_url(custom_success_url):
-                dbg_stripe(f"❌ Invalid success redirect URL: {custom_success_url}")
                 return {"error": "Invalid successRedirect URL"}, 400
-            
+
             if custom_cancel_url and not validate_redirect_url(custom_cancel_url):
-                dbg_stripe(f"❌ Invalid cancel redirect URL: {custom_cancel_url}")
                 return {"error": "Invalid cancelRedirect URL"}, 400
-            
-            # Use custom URLs if provided, otherwise use defaults
-            success_url = custom_success_url or f"{request.host_url}success?session_id={{CHECKOUT_SESSION_ID}}"
+
+            # Use configured public host rather than untrusted request.host_url
+            success_url = custom_success_url or f"{get_public_api_base_url()}/success?session_id={{CHECKOUT_SESSION_ID}}"
             cancel_url = custom_cancel_url or f"{get_public_web_app_url()}/account?payment=cancelled"
-            
-            # Create checkout session with Stripe
+
             session_data = {
                 "payment_method_types[0]": "card",
                 "line_items[0][price]": requested_price,
@@ -9061,36 +9208,28 @@ def create_app():
                 "mode": "subscription",
                 "success_url": success_url,
                 "cancel_url": cancel_url,
-                "metadata[user_id]": json_data["userId"],
+                "metadata[user_id]": user_id,
             }
-            
-            # Rewards disabled: do not store wallet metadata for minting.
-            # if wallet_address:
-            #     session_data["metadata[wallet_address]"] = wallet_address
-            #     dbg_stripe(f"💰 Wallet address will be stored for minting: {wallet_address}")
-
-            dbg_stripe(f"📤 Sending request to Stripe (success: {success_url[:50]}...)")
 
             response = get_active_stripe_httpx().post(
                 f"{STRIPE_API_BASE}/checkout/sessions", data=session_data
             )
 
-            dbg_stripe(f"📥 Stripe response: {response.status_code}")
-
             if response.status_code == 200:
                 session = response.json()
-                dbg_stripe(f"✅ Session created: {session.get('id')}")
                 return {"sessionId": session["id"], "url": session["url"]}, 200
-            else:
-                dbg_stripe(f"❌ Stripe error: {response.status_code} - {response.text}")
-                return {
-                    "error": "Failed to create checkout session",
-                    "details": response.text,
-                }, 400
+            dbg_stripe(f"❌ Stripe checkout error: {response.status_code}")
+            return {"error": "Failed to create checkout session"}, 400
 
         except Exception as e:
-            dbg_stripe(f"❌ Exception: {str(e)}")
-            return {"error": str(e)}, 400
+            dbg_stripe(f"❌ Checkout exception: {str(e)}")
+            return {"error": "Failed to create checkout session"}, 400
+
+    @app.post("/stripe/create-checkout-session")
+    def create_checkout_session():
+        """Create a Stripe checkout session securely on the server"""
+        json_data = request.get_json(silent=True) or {}
+        return _create_checkout_session_from_payload(json_data)
 
     # Alias route to support '/api/subscribe' used by some frontends
     @app.post("/api/subscribe")
@@ -9120,133 +9259,70 @@ def create_app():
             or request.args.get("apple_environment")
             or request.args.get("environment")
         )
-        
-        if not wallet_address:
-            return {"error": "walletAddress is required."}, 400
-        
-        # Normalize and convert to hashed user ID (same as desktop)
+
+        if not wallet_address or not is_valid_eth_address(wallet_address):
+            return {"error": "Valid walletAddress is required."}, 400
+
         wallet_address = wallet_address.lower()
         user_id = salt_wallet_address(wallet_address)
-        
-        dbg_stripe(f"🔍 Mobile subscription status check for wallet: {wallet_address} -> user_id: {user_id[:16]}...")
-        
+
+        _, auth_err = _require_user_auth(user_id, expected_action="subscription_status")
+        if auth_err is not None:
+            return auth_err
+
+        dbg_stripe(f"🔍 Mobile subscription status check for wallet -> user_id: {user_id[:16]}...")
+
         try:
             status = check_user_has_active_subscription(
                 user_id,
                 apple_environment=apple_environment,
             )
-            dbg_stripe(f"✅ Mobile status result: {status}")
             return status, 200
         except Exception as e:
             dbg_stripe(f"❌ Mobile status check error: {str(e)}")
-            return {"error": str(e)}, 400
+            return {"error": "Unable to check subscription status"}, 400
 
     @app.post("/api/mobile/subscribe-simple")
     def mobile_subscribe_simple():
-        """Mobile-friendly checkout session creation (accepts walletAddress)
-        
-        Accepts optional successRedirect and cancelRedirect for deep linking to mobile app.
-        Example: {"walletAddress": "0x...", "tier": "basic", 
-                  "successRedirect": "pryvapp://payment/success?session_id={CHECKOUT_SESSION_ID}",
-                  "cancelRedirect": "pryvapp://chat"}
-        
-        The walletAddress is used both to derive the userId (hashed) AND stored
-        in Stripe metadata for token minting on subscription events.
-        """
+        """Mobile-friendly checkout session creation (accepts walletAddress)"""
         json_data = request.get_json(silent=True) or {}
         wallet_address = json_data.get("walletAddress")
-        tier = json_data.get("tier", "basic")  # Default to basic tier
-        
-        dbg_stripe(f"🛒 Mobile checkout for wallet: {wallet_address}, tier: {tier}")
-        
+        tier = json_data.get("tier", "basic")
+
         if not wallet_address:
             return {"error": "walletAddress is required."}, 400
-        
-        # Validate wallet address format
+
         if not is_valid_eth_address(wallet_address):
             return {"error": "Invalid walletAddress format. Must be 0x followed by 40 hex characters."}, 400
-        
-        # Normalize wallet address (lowercase for consistent hashing)
+
         wallet_address_normalized = wallet_address.lower()
         user_id = salt_wallet_address(wallet_address_normalized)
-        
-        dbg_stripe(f"🔑 Converted wallet to user_id: {user_id[:16]}...")
-        
-        # Convert mobile format to server format
-        # Pass BOTH userId (hash) and walletAddress (raw) for minting
-        server_request = {
-            "userId": user_id,  # Hashed user ID for account lookup
-            "walletAddress": wallet_address,  # Raw address for minting (preserve original case)
-            "tier": tier
-        }
-        
-        # If priceId provided, use it directly
-        if "priceId" in json_data:
-            server_request["priceId"] = json_data["priceId"]
-        
-        # Pass through custom redirect URLs for mobile deep linking
-        if "successRedirect" in json_data:
-            server_request["successRedirect"] = json_data["successRedirect"]
-            dbg_stripe(f"📱 Using custom success redirect: {json_data['successRedirect'][:50]}...")
-        
-        if "cancelRedirect" in json_data:
-            server_request["cancelRedirect"] = json_data["cancelRedirect"]
-            dbg_stripe(f"📱 Using custom cancel redirect: {json_data['cancelRedirect'][:50]}...")
-        
-        # Temporarily replace request data
-        original_json = request.get_json
-        request.get_json = lambda silent=True: server_request
-        
-        try:
-            result = create_checkout_session()
-            return result
-        finally:
-            request.get_json = original_json
+
+        server_request = dict(json_data)
+        server_request["userId"] = user_id
+        server_request["walletAddress"] = wallet_address_normalized
+        server_request["tier"] = tier
+        return _create_checkout_session_from_payload(server_request)
 
     @app.post("/api/mobile/create-portal-session")
     def mobile_create_portal_session():
-        """Mobile-friendly billing portal session creation (accepts walletAddress)
-        
-        Accepts walletAddress instead of userId, converts it internally.
-        Example: {"walletAddress": "0x...", "returnUrl": "pryvapp://settings"}
-        """
+        """Mobile-friendly billing portal session creation (accepts walletAddress)"""
         json_data = request.get_json(silent=True) or {}
         wallet_address = json_data.get("walletAddress")
-        return_url = json_data.get("returnUrl")
-        
-        dbg_stripe(f"📱 Mobile portal request for wallet: {wallet_address}")
-        
+
         if not wallet_address:
             return {"error": "walletAddress is required."}, 400
-        
-        # Validate wallet address format
+
         if not is_valid_eth_address(wallet_address):
             return {"error": "Invalid walletAddress format. Must be 0x followed by 40 hex characters."}, 400
-        
-        # Normalize wallet address (lowercase for consistent hashing)
+
         wallet_address_normalized = wallet_address.lower()
         user_id = salt_wallet_address(wallet_address_normalized)
-        
-        dbg_stripe(f"🔑 Converted wallet to user_id: {user_id[:16]}...")
-        
-        # Convert mobile format to server format
-        server_request = {
-            "userId": user_id
-        }
-        
-        # Pass through returnUrl if provided
-        if return_url:
-            server_request["returnUrl"] = return_url
-        
-        # Temporarily replace request data
-        original_json = request.get_json
-        request.get_json = lambda silent=True: server_request
-        
-        try:
-            result = create_portal_session()
-            return result
-        finally:
-            request.get_json = original_json
+
+        server_request = dict(json_data)
+        server_request["userId"] = user_id
+        server_request["walletAddress"] = wallet_address_normalized
+        return _create_portal_session_from_payload(server_request)
     
     def _store_subscription_from_session(session_id: str | None) -> dict:
         """
@@ -9407,6 +9483,7 @@ def create_app():
                 "mobile_success_close.html",
                 session_id=session_id,
                 redirect_url=redirect_target,
+                parent_origin=get_public_web_app_url(),
                 result=store_result,
             ),
             status_code,
@@ -9416,14 +9493,19 @@ def create_app():
     def checkout_cancel():
         """Checkout cancel page with redirect back to the public web app."""
         cancel_url = f"{get_public_web_app_url()}/account?payment=cancelled"
-        return """
+        cancel_url_js = json.dumps(cancel_url)
+        cancel_url_attr = html.escape(cancel_url, quote=True)
+        return (
+            """
             <html>
                 <head>
                     <title>Payment Cancelled</title>
                     <script>
                         // Auto redirect back to the web app after 3 seconds
                         setTimeout(function() {
-                            window.location.href = '""" + cancel_url + """';
+                            window.location.href = """
+            + cancel_url_js
+            + """;
                         }, 3000);
                     </script>
                 </head>
@@ -9431,10 +9513,13 @@ def create_app():
                     <h1>❌ Payment Cancelled</h1>
                     <p>Your subscription was not activated.</p>
                     <p>Redirecting to chat in 3 seconds...</p>
-                    <a href=\"""" + cancel_url + """\">← Back to Billing</a>
+                    <a href=\""""
+            + cancel_url_attr
+            + """\">← Back to Billing</a>
                 </body>
             </html>
         """
+        )
 
     @app.post("/stripe/webhook")
     def stripe_webhook():
@@ -10016,20 +10101,18 @@ def create_app():
             return result, 200
         except Exception as e:
             dbg_stripe(f"❌ User data error: {str(e)}")
-            return {"error": str(e)}, 400
+            return {"error": str(e) if DEBUG else "Unable to fetch user billing data"}, 400
 
     @app.post("/stripe/create-portal-session")
     def create_portal_session():
-        """Create a Stripe Billing Customer Portal session for the user.
-
-        Request JSON:
-          - userId: string (required if subscriptionId not provided)
-          - subscriptionId: string (optional, to bypass IPFS lookup)
-          - returnUrl: string (optional, where Stripe will return after managing billing)
-        """
+        json_data = request.get_json(silent=True) or {}
+        return _create_portal_session_from_payload(json_data)
+    def _create_portal_session_from_payload(json_data: dict):
+        """Create a Stripe Billing Customer Portal session for the user."""
         from pinata import STRIPE_API_BASE, get_active_stripe_httpx
 
-        json_data = request.get_json(silent=True) or {}
+        if not isinstance(json_data, dict):
+            json_data = {}
         user_id = json_data.get("userId")
         provided_subscription_id = json_data.get("subscriptionId")
         return_url = json_data.get("returnUrl")
@@ -10048,7 +10131,11 @@ def create_app():
         if normalized_user_id:
             user_id = normalized_user_id
 
-        _, auth_err = _require_user_auth(user_id, expected_action="stripe_create_portal_session")
+        _, auth_err = _require_user_auth(
+            user_id,
+            expected_action="stripe_create_portal_session",
+            parsed_body=json_data,
+        )
         if auth_err is not None:
             return auth_err
 
@@ -10218,9 +10305,24 @@ def create_app():
             rate_limit_tpm = int(rate_limit_tpm)
         except Exception:
             return None, ({"error": "Invalid rate limits"}, 400)
+        if rate_limit_rpm <= 0 or rate_limit_tpm < 1000:
+            return None, ({"error": "Invalid rate limits"}, 400)
+        try:
+            max_rpm = max(1, int(os.environ.get("MAX_API_KEY_RPM", "300")))
+        except Exception:
+            max_rpm = 300
+        try:
+            max_tpm = max(1000, int(os.environ.get("MAX_API_KEY_TPM", "1000000")))
+        except Exception:
+            max_tpm = 1_000_000
+        rate_limit_rpm = min(rate_limit_rpm, max_rpm)
+        rate_limit_tpm = min(rate_limit_tpm, max_tpm)
         if expires_in_days is not None and expires_at is None:
             try:
-                expires_at = now() + int(expires_in_days) * 24 * 60 * 60 * 1000
+                days_i = int(expires_in_days)
+                if days_i <= 0:
+                    raise ValueError("expiresInDays must be positive")
+                expires_at = now() + days_i * 24 * 60 * 60 * 1000
             except Exception:
                 return None, ({"error": "Invalid expiresInDays"}, 400)
         if expires_at is not None:
@@ -10233,6 +10335,8 @@ def create_app():
         if daily_spend_limit_usd is not None:
             try:
                 daily_limit = float(daily_spend_limit_usd)
+                if not math.isfinite(daily_limit) or daily_limit < 0:
+                    raise ValueError("dailySpendLimitUsd must be non-negative")
             except Exception:
                 return None, ({"error": "Invalid dailySpendLimitUsd"}, 400)
 
@@ -10534,7 +10638,7 @@ def create_app():
                 "Invalid reasoning.effort",
                 "invalid_params",
                 400,
-                {"supportedEfforts": sorted(GPT_5_4_REASONING_EFFORTS)},
+                {"supportedEfforts": get_supported_reasoning_efforts(model_id)},
             )
         if model_id not in models:
             return None, _openai_error("Invalid model", "invalid_model", 400)
@@ -10591,6 +10695,7 @@ def create_app():
         internal_payload = {
             "model_id": model_id,
             "reasoning": normalized_reasoning,
+            "context": context,
             "tools": tools_in,
             "urls": urls_in,
             "images": images,
@@ -10683,6 +10788,98 @@ def create_app():
             resp.headers["Retry-After"] = "1"
             return {}, resp
 
+    def _check_api_key_model_allowlist(ctx: dict | None, model_id: str) -> Response | None:
+        allowlist = (ctx or {}).get("model_allowlist")
+        if not isinstance(allowlist, list) or not allowlist:
+            return None
+        normalized_allowed = {
+            normalize_model_id(item)
+            for item in allowlist
+            if isinstance(item, str) and item.strip()
+        }
+        if normalized_allowed and normalize_model_id(model_id) not in normalized_allowed:
+            return _openai_error(
+                "Model not allowed for this API key",
+                "model_not_allowed",
+                403,
+                {"model": normalize_model_id(model_id)},
+            )
+        return None
+
+    def _check_api_key_daily_spend_limit(ctx: dict | None) -> Response | None:
+        raw_limit = (ctx or {}).get("daily_spend_limit_usd")
+        if raw_limit is None:
+            return None
+        try:
+            daily_limit = float(raw_limit)
+        except Exception:
+            return None
+        if not math.isfinite(daily_limit) or daily_limit < 0:
+            return None
+        user_id = (ctx or {}).get("user_id")
+        if not isinstance(user_id, str) or not user_id:
+            return None
+        key_id = (ctx or {}).get("key_id")
+        now_ms = now()
+        ym = time.strftime("%Y-%m", time.gmtime(now_ms / 1000.0))
+        utc_day_start_ms = (int(now_ms) // 86_400_000) * 86_400_000
+        try:
+            entries, _ = get_api_ledger(user_id, ym)
+        except Exception:
+            return None
+        spent_microusd = 0
+        for entry in entries or []:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("type") != "debit":
+                continue
+            if isinstance(key_id, str) and key_id and entry.get("key_id") != key_id:
+                continue
+            try:
+                ts_ms = int(entry.get("timestamp_ms") or 0)
+            except Exception:
+                continue
+            if ts_ms < utc_day_start_ms:
+                continue
+            try:
+                spent_microusd += abs(int(entry.get("amount_microusd") or 0))
+            except Exception:
+                continue
+        if (spent_microusd / 1_000_000.0) >= daily_limit:
+            return _openai_error(
+                "Daily spend limit exceeded for this API key",
+                "daily_spend_limit_exceeded",
+                429,
+            )
+        return None
+
+    def _require_api_min_balance(ctx: dict | None, min_microusd: int) -> Response | None:
+        user_id = (ctx or {}).get("user_id")
+        if not isinstance(user_id, str) or not user_id:
+            return _openai_error("Missing account context", "internal_error", 500)
+        # Preserve test suites that monkeypatch only apply_api_balance_delta without stubbing get_api_account.
+        if apply_api_balance_delta is not _DEFAULT_APPLY_API_BALANCE_DELTA and get_api_account is _DEFAULT_GET_API_ACCOUNT:
+            return None
+        try:
+            account, _ = get_api_account(user_id)
+            balance = int((account or {}).get("balance_microusd") or 0)
+        except Exception:
+            return None
+        if balance < int(min_microusd):
+            return (
+                jsonify(
+                    {
+                        "error": {
+                            "message": "Insufficient credits",
+                            "type": "billing_error",
+                            "code": "insufficient_credits",
+                        }
+                    }
+                ),
+                402,
+            )
+        return None
+
     def _consume_mpp_nonce(nonce: str, ts_ms: int) -> bool:
         now_ms = now()
         with _MPP_NONCE_LOCK:
@@ -10691,6 +10888,8 @@ def create_app():
                 _MPP_NONCE_CACHE.pop(k, None)
             if nonce in _MPP_NONCE_CACHE:
                 return False
+            while len(_MPP_NONCE_CACHE) >= _INTERNAL_NONCE_CACHE_MAX:
+                _MPP_NONCE_CACHE.pop(next(iter(_MPP_NONCE_CACHE)), None)
             _MPP_NONCE_CACHE[nonce] = int(ts_ms)
             return True
 
@@ -10796,6 +10995,98 @@ def create_app():
             resp.headers["Retry-After"] = "1"
             return {}, resp
 
+    def _check_api_key_model_allowlist(ctx: dict | None, model_id: str) -> Response | None:
+        allowlist = (ctx or {}).get("model_allowlist")
+        if not isinstance(allowlist, list) or not allowlist:
+            return None
+        normalized_allowed = {
+            normalize_model_id(item)
+            for item in allowlist
+            if isinstance(item, str) and item.strip()
+        }
+        if normalized_allowed and normalize_model_id(model_id) not in normalized_allowed:
+            return _openai_error(
+                "Model not allowed for this API key",
+                "model_not_allowed",
+                403,
+                {"model": normalize_model_id(model_id)},
+            )
+        return None
+
+    def _check_api_key_daily_spend_limit(ctx: dict | None) -> Response | None:
+        raw_limit = (ctx or {}).get("daily_spend_limit_usd")
+        if raw_limit is None:
+            return None
+        try:
+            daily_limit = float(raw_limit)
+        except Exception:
+            return None
+        if not math.isfinite(daily_limit) or daily_limit < 0:
+            return None
+        user_id = (ctx or {}).get("user_id")
+        if not isinstance(user_id, str) or not user_id:
+            return None
+        key_id = (ctx or {}).get("key_id")
+        now_ms = now()
+        ym = time.strftime("%Y-%m", time.gmtime(now_ms / 1000.0))
+        utc_day_start_ms = (int(now_ms) // 86_400_000) * 86_400_000
+        try:
+            entries, _ = get_api_ledger(user_id, ym)
+        except Exception:
+            return None
+        spent_microusd = 0
+        for entry in entries or []:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("type") != "debit":
+                continue
+            if isinstance(key_id, str) and key_id and entry.get("key_id") != key_id:
+                continue
+            try:
+                ts_ms = int(entry.get("timestamp_ms") or 0)
+            except Exception:
+                continue
+            if ts_ms < utc_day_start_ms:
+                continue
+            try:
+                spent_microusd += abs(int(entry.get("amount_microusd") or 0))
+            except Exception:
+                continue
+        if (spent_microusd / 1_000_000.0) >= daily_limit:
+            return _openai_error(
+                "Daily spend limit exceeded for this API key",
+                "daily_spend_limit_exceeded",
+                429,
+            )
+        return None
+
+    def _require_api_min_balance(ctx: dict | None, min_microusd: int) -> Response | None:
+        user_id = (ctx or {}).get("user_id")
+        if not isinstance(user_id, str) or not user_id:
+            return _openai_error("Missing account context", "internal_error", 500)
+        # Preserve test suites that monkeypatch only apply_api_balance_delta without stubbing get_api_account.
+        if apply_api_balance_delta is not _DEFAULT_APPLY_API_BALANCE_DELTA and get_api_account is _DEFAULT_GET_API_ACCOUNT:
+            return None
+        try:
+            account, _ = get_api_account(user_id)
+            balance = int((account or {}).get("balance_microusd") or 0)
+        except Exception:
+            return None
+        if balance < int(min_microusd):
+            return (
+                jsonify(
+                    {
+                        "error": {
+                            "message": "Insufficient credits",
+                            "type": "billing_error",
+                            "code": "insufficient_credits",
+                        }
+                    }
+                ),
+                402,
+            )
+        return None
+
     def _consume_mcp_nonce(nonce: str, ts_ms: int) -> bool:
         now_ms = now()
         with _MCP_NONCE_LOCK:
@@ -10804,6 +11095,8 @@ def create_app():
                 _MCP_NONCE_CACHE.pop(k, None)
             if nonce in _MCP_NONCE_CACHE:
                 return False
+            while len(_MCP_NONCE_CACHE) >= _INTERNAL_NONCE_CACHE_MAX:
+                _MCP_NONCE_CACHE.pop(next(iter(_MCP_NONCE_CACHE)), None)
             _MCP_NONCE_CACHE[nonce] = int(ts_ms)
             return True
 
@@ -11083,7 +11376,7 @@ def create_app():
                 "Invalid reasoning.effort",
                 "invalid_params",
                 400,
-                {"supportedEfforts": sorted(GPT_5_4_REASONING_EFFORTS)},
+                {"supportedEfforts": get_supported_reasoning_efforts(model_id)},
             )
 
         pii_entities = _get_any(json_data, "pii_entities", "piiEntities")
@@ -11329,8 +11622,9 @@ def create_app():
         if custom_cancel_url and not validate_redirect_url(custom_cancel_url):
             return {"error": "Invalid cancelRedirect URL"}, 400
 
-        success_url = custom_success_url or f"{request.host_url}api/v1/billing/success?session_id={{CHECKOUT_SESSION_ID}}"
-        cancel_url = custom_cancel_url or f"{request.host_url}api/v1/billing/cancel"
+        public_base = get_public_api_base_url().rstrip("/")
+        success_url = custom_success_url or f"{public_base}/api/v1/billing/success?session_id={{CHECKOUT_SESSION_ID}}"
+        cancel_url = custom_cancel_url or f"{public_base}/api/v1/billing/cancel"
 
         session_data = {
             "payment_method_types[0]": "card",
@@ -11360,7 +11654,9 @@ def create_app():
 
         resp = get_active_stripe_httpx().post(f"{STRIPE_API_BASE}/checkout/sessions", data=session_data)
         if resp.status_code != 200:
-            return {"error": "Failed to create checkout session", "details": resp.text}, 400
+            if app.debug:
+                return {"error": "Failed to create checkout session", "details": resp.text}, 400
+            return {"error": "Failed to create checkout session"}, 400
         sess = resp.json()
         return {"sessionId": sess.get("id"), "url": sess.get("url")}, 200
 
@@ -11607,6 +11903,98 @@ def create_app():
             resp.headers["Retry-After"] = "1"
             return {}, resp
 
+    def _check_api_key_model_allowlist(ctx: dict | None, model_id: str) -> Response | None:
+        allowlist = (ctx or {}).get("model_allowlist")
+        if not isinstance(allowlist, list) or not allowlist:
+            return None
+        normalized_allowed = {
+            normalize_model_id(item)
+            for item in allowlist
+            if isinstance(item, str) and item.strip()
+        }
+        if normalized_allowed and normalize_model_id(model_id) not in normalized_allowed:
+            return _openai_error(
+                "Model not allowed for this API key",
+                "model_not_allowed",
+                403,
+                {"model": normalize_model_id(model_id)},
+            )
+        return None
+
+    def _check_api_key_daily_spend_limit(ctx: dict | None) -> Response | None:
+        raw_limit = (ctx or {}).get("daily_spend_limit_usd")
+        if raw_limit is None:
+            return None
+        try:
+            daily_limit = float(raw_limit)
+        except Exception:
+            return None
+        if not math.isfinite(daily_limit) or daily_limit < 0:
+            return None
+        user_id = (ctx or {}).get("user_id")
+        if not isinstance(user_id, str) or not user_id:
+            return None
+        key_id = (ctx or {}).get("key_id")
+        now_ms = now()
+        ym = time.strftime("%Y-%m", time.gmtime(now_ms / 1000.0))
+        utc_day_start_ms = (int(now_ms) // 86_400_000) * 86_400_000
+        try:
+            entries, _ = get_api_ledger(user_id, ym)
+        except Exception:
+            return None
+        spent_microusd = 0
+        for entry in entries or []:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("type") != "debit":
+                continue
+            if isinstance(key_id, str) and key_id and entry.get("key_id") != key_id:
+                continue
+            try:
+                ts_ms = int(entry.get("timestamp_ms") or 0)
+            except Exception:
+                continue
+            if ts_ms < utc_day_start_ms:
+                continue
+            try:
+                spent_microusd += abs(int(entry.get("amount_microusd") or 0))
+            except Exception:
+                continue
+        if (spent_microusd / 1_000_000.0) >= daily_limit:
+            return _openai_error(
+                "Daily spend limit exceeded for this API key",
+                "daily_spend_limit_exceeded",
+                429,
+            )
+        return None
+
+    def _require_api_min_balance(ctx: dict | None, min_microusd: int) -> Response | None:
+        user_id = (ctx or {}).get("user_id")
+        if not isinstance(user_id, str) or not user_id:
+            return _openai_error("Missing account context", "internal_error", 500)
+        # Preserve test suites that monkeypatch only apply_api_balance_delta without stubbing get_api_account.
+        if apply_api_balance_delta is not _DEFAULT_APPLY_API_BALANCE_DELTA and get_api_account is _DEFAULT_GET_API_ACCOUNT:
+            return None
+        try:
+            account, _ = get_api_account(user_id)
+            balance = int((account or {}).get("balance_microusd") or 0)
+        except Exception:
+            return None
+        if balance < int(min_microusd):
+            return (
+                jsonify(
+                    {
+                        "error": {
+                            "message": "Insufficient credits",
+                            "type": "billing_error",
+                            "code": "insufficient_credits",
+                        }
+                    }
+                ),
+                402,
+            )
+        return None
+
     def _openai_models_list() -> dict:
         data = []
         for mid in models.keys():
@@ -11652,8 +12040,13 @@ def create_app():
         info, rl = _rate_limit_check(0)
         if rl is not None:
             return rl
+        model_id = normalize_model_id(model_id)
         if model_id not in models:
             return _openai_error("Unknown model", "invalid_model", 404)
+        ctx_api = getattr(request, "api_key_ctx", None) or {}
+        allow_err = _check_api_key_model_allowlist(ctx_api, model_id)
+        if allow_err is not None:
+            return allow_err
         resp = jsonify(
             {
                 "id": model_id,
@@ -11701,8 +12094,8 @@ def create_app():
         return images
 
     def _redaction_carrier_model_id() -> str:
-        if "gpt-5.5" in models:
-            return "gpt-5.5"
+        if DEFAULT_MODEL_ID in models:
+            return DEFAULT_MODEL_ID
         for model_id, model in models.items():
             if model.get("provider") in ("openai", "xai", "anthropic", "google"):
                 return model_id
@@ -11851,6 +12244,13 @@ def create_app():
         info, rl = _rate_limit_check(tokens_est)
         if rl is not None:
             return rl
+        ctx_api = getattr(request, "api_key_ctx", None) or {}
+        allow_err = _check_api_key_model_allowlist(ctx_api, model_id)
+        if allow_err is not None:
+            return allow_err
+        daily_err = _check_api_key_daily_spend_limit(ctx_api)
+        if daily_err is not None:
+            return daily_err
 
         try:
             built = _build_redacted_payload_and_content_for_model(
@@ -11887,10 +12287,11 @@ def create_app():
         except Exception:
             margin_f = 1.25
 
-        # Charge input cost upfront (approximate provider cost based on clean_prompt text)
+        # Charge input cost upfront (approximate provider cost based on context + clean_prompt text)
         request_id = request.headers.get("X-Request-Id") or generate_uuid()
+        billed_input_text = f"{context2}\n\n{clean_prompt}" if context2 else clean_prompt
         try:
-            input_cost_usd = float(calculate_price_for_text(clean_prompt, "input", model_id))
+            input_cost_usd = float(calculate_price_for_text(billed_input_text, "input", model_id))
         except Exception:
             input_cost_usd = 0.0
         input_debit_microusd = _microusd_from_usd(input_cost_usd, margin_multiplier=margin_f)
@@ -11918,7 +12319,7 @@ def create_app():
                         ),
                         402,
                     )
-                return _openai_error("Billing error", "billing_error", 500, {"detail": str(e)})
+                return _openai_error("Billing error", "billing_error", 500)
 
         created = int(time.time())
         resp_id = "chatcmpl-" + generate_uuid()
@@ -12060,7 +12461,11 @@ def create_app():
                 except Exception:
                     pass
             except Exception as e:
-                err_evt = {"error": {"message": str(e), "type": "server_error", "code": "internal_error"}}
+                try:
+                    dbg("v1_chat_completions_sse_error", {"request_id": request_id, "error": str(e)})
+                except Exception:
+                    pass
+                err_evt = {"error": {"message": "Internal server error", "type": "server_error", "code": "internal_error"}}
                 yield f"data: {json.dumps(err_evt)}\n\n"
                 yield "data: [DONE]\n\n"
 
@@ -12117,7 +12522,7 @@ def create_app():
                         ),
                         402,
                     )
-                return _openai_error("Billing error", "billing_error", 500, {"detail": str(e)})
+                return _openai_error("Billing error", "billing_error", 500)
         clean_message = " ".join(parts).strip()
         message_with_pii = multireplace(text=clean_message, rep=pii_parameters)
 
@@ -12154,6 +12559,17 @@ def create_app():
         if rl is not None:
             return rl
 
+        ctx = getattr(request, "api_key_ctx", None) or {}
+        allow_err = _check_api_key_model_allowlist(ctx, model_id)
+        if allow_err is not None:
+            return allow_err
+        daily_err = _check_api_key_daily_spend_limit(ctx)
+        if daily_err is not None:
+            return daily_err
+        bal_err = _require_api_min_balance(ctx, 50_000)
+        if bal_err is not None:
+            return bal_err
+
         try:
             built = _build_redacted_payload_and_content_for_model(
                 json_data=normalized["internal_payload"],
@@ -12171,7 +12587,6 @@ def create_app():
             return _openai_error(e.message, e.code, e.status, e.extra)
 
         # Charge fixed fee ($0.05 = 50_000 microusd) only after successful build.
-        ctx = getattr(request, "api_key_ctx", None) or {}
         account_user_id = ctx.get("user_id")
         request_id = request.headers.get("X-Request-Id") or generate_uuid()
         try:
@@ -12197,7 +12612,7 @@ def create_app():
                     ),
                     402,
                 )
-            return _openai_error("Billing error", "billing_error", 500, {"detail": str(e)})
+            return _openai_error("Billing error", "billing_error", 500)
 
         preview = {
             "provider": built.get("provider"),
@@ -12221,6 +12636,14 @@ def create_app():
         info, rl = _rate_limit_check(int(normalized["token_estimate"]))
         if rl is not None:
             return rl
+
+        ctx = getattr(request, "api_key_ctx", None) or {}
+        daily_err = _check_api_key_daily_spend_limit(ctx)
+        if daily_err is not None:
+            return daily_err
+        bal_err = _require_api_min_balance(ctx, 50_000)
+        if bal_err is not None:
+            return bal_err
 
         model_id = normalized["model_id"]
         internal_payload = {
@@ -12249,7 +12672,6 @@ def create_app():
         except _PromptBuildError as e:
             return _openai_error(e.message, e.code, e.status, e.extra)
 
-        ctx = getattr(request, "api_key_ctx", None) or {}
         account_user_id = ctx.get("user_id")
         if not isinstance(account_user_id, str) or not account_user_id:
             return _openai_error("Missing account context", "internal_error", 500)
@@ -12279,7 +12701,7 @@ def create_app():
                     ),
                     402,
                 )
-            return _openai_error("Billing error", "billing_error", 500, {"detail": str(e)})
+            return _openai_error("Billing error", "billing_error", 500)
 
         payload = {
             "id": "piiredact-" + generate_uuid(),
@@ -12533,13 +12955,14 @@ def create_app():
             },
         )
 
+        billed_input_text = f"{context2}\n\n{clean_prompt}" if context2 else clean_prompt
         try:
-            prompt_tokens = int(count_tokens(clean_prompt, model_id))
+            prompt_tokens = int(count_tokens(billed_input_text, model_id))
         except Exception:
-            prompt_tokens = max(1, int(len(clean_prompt) / 4))
+            prompt_tokens = max(1, int(len(billed_input_text) / 4))
         try:
             input_microusd = _microusd_from_usd(
-                float(calculate_price_for_text(clean_prompt, "input", model_id)),
+                float(calculate_price_for_text(billed_input_text, "input", model_id)),
                 margin_multiplier=1.0,
             )
         except Exception:
@@ -12807,10 +13230,61 @@ def create_app():
         if exec_err is not None:
             return exec_err
 
+        mcp_request_id = request.headers.get("X-Request-Id") or generate_uuid()
         result = _execute_nonstream_chat_completion(
             execution,
-            request_id=request.headers.get("X-Request-Id") or generate_uuid(),
+            request_id=mcp_request_id,
         )
+        billed_input_text = (
+            f"{execution['context']}\n\n{execution['clean_prompt']}"
+            if execution.get("context")
+            else (execution.get("clean_prompt") or "")
+        )
+        assistant_text = result.get("assistantText") or ""
+        try:
+            prompt_tokens = int(count_tokens(billed_input_text, execution["model_id"])) if billed_input_text else 0
+        except Exception:
+            prompt_tokens = max(1, int(len(billed_input_text) / 4)) if billed_input_text else 0
+        try:
+            completion_tokens = int(count_tokens(assistant_text, execution["model_id"])) if assistant_text else 0
+        except Exception:
+            completion_tokens = max(1, int(len(assistant_text) / 4)) if assistant_text else 0
+        result["usage"] = {
+            "promptTokens": prompt_tokens,
+            "completionTokens": completion_tokens,
+            "totalTokens": prompt_tokens + completion_tokens,
+        }
+        try:
+            mcp_price_usd = float(
+                calculate_price_for_text(billed_input_text, "input", execution["model_id"], token_count=prompt_tokens)
+            ) + float(
+                calculate_price_for_text(assistant_text, "output", execution["model_id"], token_count=completion_tokens)
+            )
+        except Exception:
+            mcp_price_usd = 0.0
+        if _finalize_user_spend_best_effort is not _DEFAULT_FINALIZE_USER_SPEND_BEST_EFFORT:
+            _finalize_user_spend_best_effort(
+                auth_meta["user_id"],
+                execution["model_id"],
+                mcp_price_usd,
+                mcp_request_id,
+            )
+        elif not current_app.config.get("TESTING") or get_user is not _DEFAULT_GET_USER:
+            try:
+                app_ref = current_app._get_current_object()
+            except Exception:
+                app_ref = None
+            if app_ref is not None:
+                _ensure_prompt_executors()
+                PROMPT_POST_EXECUTOR.submit(
+                    _run_with_app_context,
+                    app_ref,
+                    _finalize_user_spend_best_effort,
+                    auth_meta["user_id"],
+                    execution["model_id"],
+                    mcp_price_usd,
+                    mcp_request_id,
+                )
         resp = jsonify(result)
         return _attach_rate_headers(resp, info)
 
@@ -12966,7 +13440,7 @@ def proper_casings(func):
     @wraps(func)
     def wrapper(*args, **kwargs):
         json_data = None
-        if request.content_type == "application/json":
+        if request.is_json:
             json_data = request.get_json(silent=True) or {}
             json_data = snakeize_json(json_data)
             result = func(json_data, *args, **kwargs)

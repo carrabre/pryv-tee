@@ -125,18 +125,18 @@ def test_private_pii_preview_normalizes_legacy_gpt54_pro(client):
 
     assert response.status_code == 200
     data = response.get_json()
-    assert data["preview"]["modelId"] == "gpt-5.4"
+    assert data["preview"]["modelId"] == "gpt-6.2-sol"
     assert data["preview"]["reasoning"] == {"effort": "high"}
 
     draft = app_module._pii_draft_get_for_testing(data["draftId"])
-    assert draft["model_id"] == "gpt-5.4"
+    assert draft["model_id"] == "gpt-6.2-sol"
     assert draft["reasoning"] == {"effort": "high"}
 
 
 def test_private_pii_preview_rejects_invalid_gpt_reasoning(client):
     response = client.post(
         "/pii/preview",
-        json=_prompt_payload("gpt-5.5", reasoning={"effort": "minimal"}),
+        json=_prompt_payload("gpt-6.2-sol", reasoning={"effort": "minimal"}),
     )
 
     assert response.status_code == 400
@@ -145,26 +145,58 @@ def test_private_pii_preview_rejects_invalid_gpt_reasoning(client):
     assert data["details"]["supportedEfforts"] == ["high", "low", "medium", "none", "xhigh"]
 
 
-def test_private_pii_preview_rejects_removed_opus46_model(client):
-    response = client.post("/pii/preview", json=_prompt_payload("claude-opus-4-6"))
+def test_private_pii_preview_normalizes_legacy_opus46_and_rejects_unknown_model(client):
+    legacy = client.post("/pii/preview", json=_prompt_payload("claude-opus-4-6"))
+    assert legacy.status_code == 200
+    assert legacy.get_json()["preview"]["modelId"] == "claude-opus-5-5"
+
+    response = client.post("/pii/preview", json=_prompt_payload("removed-legacy-model"))
 
     assert response.status_code == 400
     data = response.get_json()
     assert data["code"] == "INVALID_PARAMETERS"
-    assert data["details"]["modelId"] == "claude-opus-4-6"
+    assert data["details"]["modelId"] == "removed-legacy-model"
 
 
-def test_private_prompt_rejects_web_search_for_anthropic_models(client):
-    payload = _prompt_payload("claude-opus-4-7")
+def test_private_prompt_accepts_web_search_for_anthropic_models(client, monkeypatch):
+    captured = {}
+
+    class _ImmediateFuture:
+        def result(self):
+            return None
+
+    class _ImmediateExecutor:
+        def submit(self, fn, *args, **kwargs):
+            fn(*args, **kwargs)
+            return _ImmediateFuture()
+
+    def fake_stream_ai_response(
+        content_for_model,
+        model_id,
+        context,
+        tools,
+        attachments,
+        urls,
+        request_id,
+        reasoning=None,
+        owner_user_id=None,
+    ):
+        captured["model_id"] = model_id
+        captured["tools"] = tools
+        return iter([["done"]])
+
+    monkeypatch.setattr(app_module, "PROMPT_JOB_EXECUTOR", _ImmediateExecutor())
+    monkeypatch.setattr(app_module, "stream_ai_response", fake_stream_ai_response)
+
+    payload = _prompt_payload("claude-opus-5-5")
     payload["tools"] = ["web_search"]
 
-    response = client.post("/prompt", json=payload)
+    response = client.post("/prompt", json=payload, buffered=True)
 
-    assert response.status_code == 400
-    data = response.get_json()
-    assert data["code"] == "UNSUPPORTED_TOOL_FOR_MODEL"
-    assert data["details"]["modelId"] == "claude-opus-4-7"
-    assert data["details"]["tool"] == "web_search"
+    assert response.status_code == 200
+    response.get_data(as_text=True)
+    assert captured["model_id"] == "claude-opus-5-5"
+    assert captured["tools"] == [{"type": "web_search"}]
 
 
 def test_private_prompt_logs_request_acceptance_and_invalid_reasoning(client, monkeypatch):
@@ -204,7 +236,7 @@ def test_private_prompt_logs_request_acceptance_and_invalid_reasoning(client, mo
 
     accepted = client.post(
         "/prompt",
-        json=_prompt_payload("gpt-5.5", reasoning={"effort": "medium"}),
+        json=_prompt_payload("gpt-6.2-sol", reasoning={"effort": "medium"}),
         headers={"X-Request-Id": "req-accepted"},
         buffered=True,
     )
@@ -214,7 +246,7 @@ def test_private_prompt_logs_request_acceptance_and_invalid_reasoning(client, mo
         item for item in logged_events if item["event"] == "prompt.request.accepted"
     )
     assert acceptance_event["payload"]["request_id"] == "req-accepted"
-    assert acceptance_event["payload"]["model_id"] == "gpt-5.5"
+    assert acceptance_event["payload"]["model_id"] == "gpt-6.2-sol"
     assert acceptance_event["payload"]["reasoning_effort"] == "medium"
     assert acceptance_event["payload"]["content_mode"] == "json"
 
@@ -222,7 +254,7 @@ def test_private_prompt_logs_request_acceptance_and_invalid_reasoning(client, mo
 
     rejected = client.post(
         "/prompt",
-        json=_prompt_payload("gpt-5.4", reasoning={"effort": "minimal"}),
+        json=_prompt_payload("gpt-6.1-terra", reasoning={"effort": "minimal"}),
         headers={"X-Request-Id": "req-rejected"},
     )
 
@@ -232,7 +264,7 @@ def test_private_prompt_logs_request_acceptance_and_invalid_reasoning(client, mo
     )
     assert rejection_event["level"] == "WARN"
     assert rejection_event["payload"]["request_id"] == "req-rejected"
-    assert rejection_event["payload"]["model_id"] == "gpt-5.4"
+    assert rejection_event["payload"]["model_id"] == "gpt-6.1-terra"
     assert rejection_event["payload"]["requested_reasoning_effort"] == "minimal"
     assert rejection_event["payload"]["supported_efforts"] == [
         "high",
@@ -243,9 +275,9 @@ def test_private_prompt_logs_request_acceptance_and_invalid_reasoning(client, mo
     ]
 
 
-@pytest.mark.parametrize("model_id", ["gpt-5.5", "gpt-5.4"])
-@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh"])
-def test_private_prompt_forwards_reasoning_only_for_gpt_models(client, monkeypatch, model_id, effort):
+@pytest.mark.parametrize("model_id", ["gpt-6.3-astra", "gpt-6.2-sol", "claude-sonnet-5-5", "gemini-4-neon", "grok-4.7"])
+@pytest.mark.parametrize("effort", ["low", "medium", "high"])
+def test_private_prompt_forwards_reasoning_across_models(client, monkeypatch, model_id, effort):
     captured = {}
 
     class _ImmediateFuture:
@@ -286,20 +318,8 @@ def test_private_prompt_forwards_reasoning_only_for_gpt_models(client, monkeypat
     assert captured["model_id"] == model_id
     assert captured["reasoning"] == {"effort": effort}
 
-    captured.clear()
-    response = client.post(
-        "/prompt",
-        json=_prompt_payload("claude-sonnet-4-6", reasoning={"effort": "high"}),
-        buffered=True,
-    )
 
-    assert response.status_code == 200
-    response.get_data(as_text=True)
-    assert captured["model_id"] == "claude-sonnet-4-6"
-    assert captured["reasoning"] is None
-
-
-@pytest.mark.parametrize("model_id", ["gpt-5.5", "gpt-5.4"])
+@pytest.mark.parametrize("model_id", ["gpt-6.3-astra", "gpt-6.2-sol", "claude-sonnet-5-5", "gemini-4-neon", "grok-4.3"])
 def test_private_prompt_treats_none_reasoning_as_no_reasoning(client, monkeypatch, model_id):
     captured = {}
 
@@ -369,24 +389,24 @@ def test_public_chat_completions_normalizes_legacy_gpt54_pro_and_validates_reaso
 
     assert response.status_code == 200
     data = response.get_json()
-    assert data["model"] == "gpt-5.4"
-    assert captured["model_id"] == "gpt-5.4"
+    assert data["model"] == "gpt-6.2-sol"
+    assert captured["model_id"] == "gpt-6.2-sol"
     assert captured["reasoning"] == {"effort": "high"}
 
     response = client.post(
         "/v1/chat/completions",
-        json=_chat_completion_payload("gpt-5.5", reasoning={"effort": "medium"}),
+        json=_chat_completion_payload("gpt-6.2-sol", reasoning={"effort": "medium"}),
     )
 
     assert response.status_code == 200
     data = response.get_json()
-    assert data["model"] == "gpt-5.5"
-    assert captured["model_id"] == "gpt-5.5"
+    assert data["model"] == "gpt-6.2-sol"
+    assert captured["model_id"] == "gpt-6.2-sol"
     assert captured["reasoning"] == {"effort": "medium"}
 
     response = client.post(
         "/v1/chat/completions",
-        json=_chat_completion_payload("gpt-5.5", reasoning={"effort": "minimal"}),
+        json=_chat_completion_payload("gpt-6.2-sol", reasoning={"effort": "minimal"}),
     )
 
     assert response.status_code == 400

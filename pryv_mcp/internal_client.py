@@ -12,6 +12,8 @@ import httpx
 
 from pryv_mcp.config import MCPConfig
 
+_DEFAULT_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
+
 
 @dataclass(slots=True)
 class InternalServiceError(Exception):
@@ -26,6 +28,21 @@ class InternalAPIClient:
     def __init__(self, config: MCPConfig):
         self.config = config
         self.base_url = f"http://127.0.0.1:{config.parent_proxy_port}"
+        self._client: httpx.AsyncClient | None = None
+
+    def _get_pooled_client(self) -> httpx.AsyncClient | None:
+        if httpx.AsyncClient is not _DEFAULT_HTTPX_ASYNC_CLIENT:
+            return None
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16)
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
 
     def _headers(self, *, method: str, path: str, body: bytes, user_id: str) -> dict[str, str]:
         ts_ms = str(int(time.time() * 1000))
@@ -72,14 +89,24 @@ class InternalAPIClient:
             else b""
         )
         headers = self._headers(method=method, path=path, body=body, user_id=user_id)
-        async with httpx.AsyncClient(timeout=timeout_s) as client:
-            response = await client.request(
-                method.upper(),
-                f"{self.base_url}{path}",
-                params=query,
-                content=body if method.upper() not in {"GET", "HEAD"} else None,
-                headers=headers,
-            )
+        pooled = self._get_pooled_client()
+        req_kwargs = {
+            "params": query,
+            "content": body if method.upper() not in {"GET", "HEAD"} else None,
+            "headers": headers,
+            "timeout": timeout_s,
+        }
+        if pooled is not None:
+            response = await pooled.request(method.upper(), f"{self.base_url}{path}", **req_kwargs)
+        else:
+            async with httpx.AsyncClient(timeout=timeout_s) as client:
+                response = await client.request(
+                    method.upper(),
+                    f"{self.base_url}{path}",
+                    params=query,
+                    content=body if method.upper() not in {"GET", "HEAD"} else None,
+                    headers=headers,
+                )
         try:
             payload = response.json()
         except Exception:

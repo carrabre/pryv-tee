@@ -10,22 +10,32 @@ CLAUDE_API_KEY = os.environ.get("CLAUDE_API_KEY")
 GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY")
 
 ModelId = Literal[
-    "gpt-5.5",
-    "gpt-5.4",
-    "grok-4-1-fast-reasoning",
-    # Anthropic identifiers
-    "claude-sonnet-4-6",
-    "claude-opus-4-7",
-    # Google Gemini models
-    "gemini-3.1-pro-preview",
+    # OpenAI flagship & reasoning models (December 2026)
+    "gpt-6.3-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-terra",
+    "gpt-6-luna",
+    # Anthropic Claude 5.x identifiers
+    "claude-fable-5-2",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+    # Google Gemini 4 identifiers
+    "gemini-4-carbon",
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    # xAI Grok identifiers
+    "grok-4.7",
+    "grok-4.3",
 ]
 
 Provider = Literal["openai", "xai", "anthropic", "google"]
-Gpt54ReasoningEffort = Literal["none", "low", "medium", "high", "xhigh"]
+ReasoningEffort = Literal["none", "low", "medium", "high", "xhigh", "max"]
+Gpt54ReasoningEffort = ReasoningEffort
 
 
 class ReasoningConfig(TypedDict):
-    effort: Gpt54ReasoningEffort
+    effort: ReasoningEffort
 
 
 class Model(TypedDict):
@@ -38,100 +48,337 @@ class Model(TypedDict):
     input_price: float
     output_price: float
     supports_web_search: bool
+    supports_vision: bool
+    supports_pdf: bool
+    supports_csv: bool
+    supports_video: bool
+    supports_reasoning: bool
+    reasoning_efforts: list[str]
+    default_reasoning_effort: ReasoningEffort
 
 
 # Should always be kept in-sync with `models.ts` in `pryv-chat-ui`,
 # except for server-side variables.
 models: dict[ModelId, Model] = {
-    "gpt-5.5": {
-        "id": "gpt-5.5",
-        "name": "GPT 5.5",
-        "description": "OpenAI's GPT 5.5 flagship model",
+    "gpt-6.3-astra": {
+        "id": "gpt-6.3-astra",
+        "name": "GPT 6.3 Astra",
+        "description": "OpenAI flagship model for deep reasoning and complex tasks",
         "provider": "openai",
         "base_url": None,
         "api_key": OPENAI_API_KEY,
-        "input_price": 5.0,
-        "output_price": 30.0,
+        "input_price": 8.0,
+        "output_price": 40.0,
         "supports_web_search": True,
+        "supports_vision": True,
+        "supports_pdf": True,
+        "supports_csv": False,
+        "supports_video": True,
+        "supports_reasoning": True,
+        "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
+        "default_reasoning_effort": "medium",
     },
-    "gpt-5.4": {
-        "id": "gpt-5.4",
-        "name": "GPT 5.4",
-        "description": "OpenAI's GPT 5.4 model",
+    "gpt-6.2-sol": {
+        "id": "gpt-6.2-sol",
+        "name": "GPT 6.2 Sol",
+        "description": "OpenAI balanced default model for general chat and reasoning",
         "provider": "openai",
         "base_url": None,
         "api_key": OPENAI_API_KEY,
-        "input_price": 2.5,
-        "output_price": 15,
+        "input_price": 2.0,
+        "output_price": 10.0,
         "supports_web_search": True,
+        "supports_vision": True,
+        "supports_pdf": True,
+        "supports_csv": False,
+        "supports_video": True,
+        "supports_reasoning": True,
+        "reasoning_efforts": ["none", "low", "medium", "high", "xhigh"],
+        "default_reasoning_effort": "medium",
     },
-    "grok-4-1-fast-reasoning": {
-        "id": "grok-4-1-fast-reasoning",
-        "name": "Grok 4.1 Fast Reasoning",
-        "description": "Latest reasoning model from xAI (Grok 4.1)",
-        "provider": "xai",
-        "base_url": "https://api.x.ai/v1",
-        "api_key": XAI_API_KEY,
-        # Official xAI pricing is $0.20 / 1M input tokens and
-        # $0.50 / 1M output tokens for the fast reasoning tier.
-        "input_price": 0.20,
+    "gpt-6.1-terra": {
+        "id": "gpt-6.1-terra",
+        "name": "GPT 6.1 Terra",
+        "description": "OpenAI high-throughput mid-tier model",
+        "provider": "openai",
+        "base_url": None,
+        "api_key": OPENAI_API_KEY,
+        "input_price": 1.0,
+        "output_price": 5.0,
+        "supports_web_search": True,
+        "supports_vision": True,
+        "supports_pdf": True,
+        "supports_csv": False,
+        "supports_video": True,
+        "supports_reasoning": True,
+        "reasoning_efforts": ["none", "low", "medium", "high", "xhigh"],
+        "default_reasoning_effort": "medium",
+    },
+    "gpt-6-luna": {
+        "id": "gpt-6-luna",
+        "name": "GPT 6 Luna",
+        "description": "OpenAI ultra-fast model for titles, summaries, and lightweight tasks",
+        "provider": "openai",
+        "base_url": None,
+        "api_key": OPENAI_API_KEY,
+        "input_price": 0.10,
         "output_price": 0.50,
-        # Supports web + X search tools via Responses API
         "supports_web_search": True,
+        "supports_vision": True,
+        "supports_pdf": True,
+        "supports_csv": False,
+        "supports_video": True,
+        "supports_reasoning": True,
+        "reasoning_efforts": ["none", "low", "medium", "high", "xhigh"],
+        "default_reasoning_effort": "medium",
     },
-    "claude-sonnet-4-6": {
-        # Use the Anthropic API name directly (no version suffix)
-        "id": "claude-sonnet-4-6",
-        "name": "Claude Sonnet 4.6",
-        "description": "Anthropic Sonnet 4.6 (vision)",
+    "claude-fable-5-2": {
+        "id": "claude-fable-5-2",
+        "name": "Claude Fable 5.2",
+        "description": "Anthropic premier model for deep synthesis, coding, and agentic work",
         "provider": "anthropic",
         "base_url": None,
         "api_key": CLAUDE_API_KEY,
-        "input_price": 3,   # $3 per 1M input tokens
-        "output_price": 15, # $15 per 1M output tokens
-        "supports_web_search": False,
+        "input_price": 8.0,
+        "output_price": 40.0,
+        "supports_web_search": True,
+        "supports_vision": True,
+        "supports_pdf": True,
+        "supports_csv": False,
+        "supports_video": True,
+        "supports_reasoning": True,
+        "reasoning_efforts": ["none", "low", "medium", "high", "xhigh", "max"],
+        "default_reasoning_effort": "medium",
     },
-    "claude-opus-4-7": {
-        # Use the Anthropic API name directly (no version suffix)
-        "id": "claude-opus-4-7",
-        "name": "Claude Opus 4.7",
-        "description": "Anthropic Opus 4.7 (premium reasoning + vision)",
+    "claude-opus-5-5": {
+        "id": "claude-opus-5-5",
+        "name": "Claude Opus 5.5",
+        "description": "Anthropic Opus 5.5 reasoning and vision model",
         "provider": "anthropic",
         "base_url": None,
         "api_key": CLAUDE_API_KEY,
-        "input_price": 5,   # $5 per 1M input tokens
-        "output_price": 25, # $25 per 1M output tokens
-        "supports_web_search": False,
+        "input_price": 4.0,
+        "output_price": 20.0,
+        "supports_web_search": True,
+        "supports_vision": True,
+        "supports_pdf": True,
+        "supports_csv": False,
+        "supports_video": True,
+        "supports_reasoning": True,
+        "reasoning_efforts": ["none", "low", "medium", "high", "xhigh", "max"],
+        "default_reasoning_effort": "medium",
     },
-    # Google Gemini text-token pricing is per 1M tokens.
-    "gemini-3.1-pro-preview": {
-        "id": "gemini-3.1-pro-preview",
-        "name": "Gemini 3.1 Pro (Preview)",
-        "description": "Google Gemini 3.1 Pro (preview) – improved Gemini 3 generation",
+    "claude-sonnet-5-5": {
+        "id": "claude-sonnet-5-5",
+        "name": "Claude Sonnet 5.5",
+        "description": "Anthropic Sonnet 5.5 balanced speed and intelligence model",
+        "provider": "anthropic",
+        "base_url": None,
+        "api_key": CLAUDE_API_KEY,
+        "input_price": 2.0,
+        "output_price": 10.0,
+        "supports_web_search": True,
+        "supports_vision": True,
+        "supports_pdf": True,
+        "supports_csv": False,
+        "supports_video": True,
+        "supports_reasoning": True,
+        "reasoning_efforts": ["none", "low", "medium", "high", "xhigh", "max"],
+        "default_reasoning_effort": "medium",
+    },
+    "claude-haiku-5-5": {
+        "id": "claude-haiku-5-5",
+        "name": "Claude Haiku 5.5",
+        "description": "Anthropic Haiku 5.5 fast lightweight reasoning model",
+        "provider": "anthropic",
+        "base_url": None,
+        "api_key": CLAUDE_API_KEY,
+        "input_price": 0.10,
+        "output_price": 0.50,
+        "supports_web_search": True,
+        "supports_vision": True,
+        "supports_pdf": True,
+        "supports_csv": False,
+        "supports_video": True,
+        "supports_reasoning": True,
+        "reasoning_efforts": ["none", "low", "medium", "high", "xhigh", "max"],
+        "default_reasoning_effort": "medium",
+    },
+    "gemini-4-carbon": {
+        "id": "gemini-4-carbon",
+        "name": "Gemini 4 Carbon",
+        "description": "Google Gemini 4 flagship multimodal reasoning model",
         "provider": "google",
         "base_url": "https://generativelanguage.googleapis.com",
         "api_key": GOOGLE_API_KEY,
-        "input_price": 2,
-        "output_price": 12,
+        "input_price": 4.0,
+        "output_price": 20.0,
         "supports_web_search": True,
+        "supports_vision": True,
+        "supports_pdf": True,
+        "supports_csv": True,
+        "supports_video": True,
+        "supports_reasoning": True,
+        "reasoning_efforts": ["none", "low", "medium", "high"],
+        "default_reasoning_effort": "medium",
+    },
+    "gemini-4-neon": {
+        "id": "gemini-4-neon",
+        "name": "Gemini 4 Neon",
+        "description": "Google Gemini 4 balanced multimodal reasoning model",
+        "provider": "google",
+        "base_url": "https://generativelanguage.googleapis.com",
+        "api_key": GOOGLE_API_KEY,
+        "input_price": 3.0,
+        "output_price": 15.0,
+        "supports_web_search": True,
+        "supports_vision": True,
+        "supports_pdf": True,
+        "supports_csv": True,
+        "supports_video": True,
+        "supports_reasoning": True,
+        "reasoning_efforts": ["none", "low", "medium", "high", "xhigh"],
+        "default_reasoning_effort": "medium",
+    },
+    "gemini-4-hydrogen": {
+        "id": "gemini-4-hydrogen",
+        "name": "Gemini 4 Hydrogen",
+        "description": "Google Gemini 4 fast multimodal model",
+        "provider": "google",
+        "base_url": "https://generativelanguage.googleapis.com",
+        "api_key": GOOGLE_API_KEY,
+        "input_price": 1.50,
+        "output_price": 7.50,
+        "supports_web_search": True,
+        "supports_vision": True,
+        "supports_pdf": True,
+        "supports_csv": True,
+        "supports_video": True,
+        "supports_reasoning": True,
+        "reasoning_efforts": ["none", "low", "medium", "high", "xhigh"],
+        "default_reasoning_effort": "medium",
+    },
+    "grok-4.7": {
+        "id": "grok-4.7",
+        "name": "Grok 4.7",
+        "description": "xAI Grok 4.7 frontier reasoning and real-time search model",
+        "provider": "xai",
+        "base_url": "https://api.x.ai/v1",
+        "api_key": XAI_API_KEY,
+        "input_price": 2.0,
+        "output_price": 6.0,
+        "supports_web_search": True,
+        "supports_vision": True,
+        "supports_pdf": True,
+        "supports_csv": True,
+        "supports_video": True,
+        "supports_reasoning": True,
+        "reasoning_efforts": ["none", "low", "medium", "high", "xhigh"],
+        "default_reasoning_effort": "medium",
+    },
+    "grok-4.3": {
+        "id": "grok-4.3",
+        "name": "Grok 4.3",
+        "description": "xAI Grok 4.3 fast reasoning and real-time search model",
+        "provider": "xai",
+        "base_url": "https://api.x.ai/v1",
+        "api_key": XAI_API_KEY,
+        "input_price": 1.25,
+        "output_price": 2.50,
+        "supports_web_search": True,
+        "supports_vision": True,
+        "supports_pdf": True,
+        "supports_csv": True,
+        "supports_video": True,
+        "supports_reasoning": True,
+        "reasoning_efforts": ["none", "low", "medium", "high", "xhigh"],
+        "default_reasoning_effort": "medium",
     },
 }
 
-GPT_5_5_MODEL_ID = "gpt-5.5"
-GPT_5_4_MODEL_ID = "gpt-5.4"
+DEFAULT_MODEL_ID: ModelId = "gpt-6.2-sol"
+TITLE_MODEL_ID: ModelId = "gpt-6-luna"
+SUMMARY_MODEL_ID: ModelId = "gpt-6-luna"
+VIDEO_SUMMARY_MODEL_ID: ModelId = "gpt-6.1-terra"
+
+GPT_6_3_ASTRA_MODEL_ID: ModelId = "gpt-6.3-astra"
+GPT_6_2_SOL_MODEL_ID: ModelId = "gpt-6.2-sol"
+GPT_6_1_TERRA_MODEL_ID: ModelId = "gpt-6.1-terra"
+GPT_6_LUNA_MODEL_ID: ModelId = "gpt-6-luna"
+
+# Backwards-compatible aliases kept for internal callers/tests.
+GPT_5_5_MODEL_ID: ModelId = GPT_6_3_ASTRA_MODEL_ID
+GPT_5_4_MODEL_ID: ModelId = GPT_6_2_SOL_MODEL_ID
 LEGACY_GPT_5_4_PRO_MODEL_ID = "gpt-5.4-pro"
+LEGACY_GPT_5_5_PRO_MODEL_ID = "gpt-5.5-pro"
+
+ALL_REASONING_EFFORTS = {"none", "low", "medium", "high", "xhigh", "max"}
 GPT_5_4_REASONING_EFFORTS = {"none", "low", "medium", "high", "xhigh"}
-GPT_REASONING_MODEL_IDS = {GPT_5_5_MODEL_ID, GPT_5_4_MODEL_ID}
+GPT_REASONING_MODEL_IDS = set(models.keys())
+
+LEGACY_MODEL_ALIASES: dict[str, ModelId] = {
+    "gpt-5.6": "gpt-6.3-astra",
+    "gpt-5.6-sol": "gpt-6.3-astra",
+    "gpt-5.5": "gpt-6.3-astra",
+    "gpt-5.5-pro": "gpt-6.3-astra",
+    "gpt-5.6-terra": "gpt-6.2-sol",
+    "gpt-5.4": "gpt-6.2-sol",
+    "gpt-5.3": "gpt-6.2-sol",
+    "gpt-5.2": "gpt-6.2-sol",
+    "gpt-5.1": "gpt-6.2-sol",
+    "gpt-5.4-pro": "gpt-6.2-sol",
+    "gpt-5.6-luna": "gpt-6-luna",
+    "gpt-5.4-mini": "gpt-6-luna",
+    "gpt-5.4-nano": "gpt-6-luna",
+    "claude-opus-5": "claude-opus-5-5",
+    "claude-opus-4-7": "claude-opus-5-5",
+    "claude-opus-4-6": "claude-opus-5-5",
+    "claude-opus-4-5": "claude-opus-5-5",
+    "claude-sonnet-5": "claude-sonnet-5-5",
+    "claude-sonnet-4-6": "claude-sonnet-5-5",
+    "claude-sonnet-4-5": "claude-sonnet-5-5",
+    "claude-fable-5": "claude-fable-5-2",
+    "gemini-3.1-pro-preview": "gemini-4-neon",
+    "gemini-3.1-pro": "gemini-4-neon",
+    "gemini-3-pro-preview": "gemini-4-neon",
+    "gemini-2.5-pro": "gemini-4-neon",
+    "gemini-3.8-flash": "gemini-4-hydrogen",
+    "gemini-3-flash-preview": "gemini-4-hydrogen",
+    "gemini-3.5-flash-lite": "gemini-4-hydrogen",
+    "gemini-2.5-flash": "gemini-4-hydrogen",
+    "grok-4.6": "grok-4.7",
+    "grok-4.5": "grok-4.7",
+    "grok-4-1-fast-reasoning": "grok-4.3",
+    "grok-4-fast-reasoning": "grok-4.3",
+    "grok-4": "grok-4.3",
+}
+
+LEGACY_PRO_DEFAULT_EFFORTS: dict[str, ReasoningEffort] = {
+    LEGACY_GPT_5_5_PRO_MODEL_ID: "high",
+    LEGACY_GPT_5_4_PRO_MODEL_ID: "high",
+}
 
 
 def normalize_model_id(model_id: str) -> str:
-    if model_id == LEGACY_GPT_5_4_PRO_MODEL_ID:
-        return GPT_5_4_MODEL_ID
-    return model_id
+    if not isinstance(model_id, str):
+        return model_id
+    return LEGACY_MODEL_ALIASES.get(model_id, model_id)
 
 
 def is_supported_model_id(model_id: str) -> bool:
-    return normalize_model_id(model_id) in models
+    return isinstance(model_id, str) and normalize_model_id(model_id) in models
+
+
+def get_supported_reasoning_efforts(model_id: str | None = None) -> list[str]:
+    """Return sorted accepted reasoning effort strings (including client-side 'none')."""
+    if isinstance(model_id, str) and model_id:
+        normalized_model_id = normalize_model_id(model_id)
+        spec = models.get(cast(ModelId, normalized_model_id))
+        if spec is not None:
+            accepted = set(spec["reasoning_efforts"])
+            accepted.add("none")
+            return sorted(accepted)
+    return sorted(ALL_REASONING_EFFORTS)
 
 
 def normalize_reasoning_for_request(
@@ -139,17 +386,21 @@ def normalize_reasoning_for_request(
     reasoning: object | None,
 ) -> tuple[ReasoningConfig | None, bool]:
     normalized_model_id = normalize_model_id(model_id)
-    if model_id == LEGACY_GPT_5_4_PRO_MODEL_ID:
-        return {"effort": "high"}, False
-    if normalized_model_id not in GPT_REASONING_MODEL_IDS:
+    if normalized_model_id not in models:
         return None, False
+
+    if model_id in LEGACY_PRO_DEFAULT_EFFORTS and reasoning is None:
+        return {"effort": LEGACY_PRO_DEFAULT_EFFORTS[model_id]}, False
+
     if reasoning is None:
         return None, False
     if not isinstance(reasoning, dict):
         return None, True
+
     effort = reasoning.get("effort")
-    if not isinstance(effort, str) or effort not in GPT_5_4_REASONING_EFFORTS:
+    accepted_efforts = set(get_supported_reasoning_efforts(normalized_model_id))
+    if not isinstance(effort, str) or effort not in accepted_efforts:
         return None, True
     if effort == "none":
         return None, False
-    return {"effort": cast(Gpt54ReasoningEffort, effort)}, False
+    return {"effort": cast(ReasoningEffort, effort)}, False

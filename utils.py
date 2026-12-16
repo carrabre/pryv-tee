@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import inspect
 import ipaddress
 import io
 import re
@@ -166,6 +167,68 @@ def now():
     return int(time.time() * 1000)
 
 
+_PRESIDIO_ANALYZER_LOCK = threading.Lock()
+_PRESIDIO_ANALYZER = None
+_PRESIDIO_ANONYMIZER = None
+_FACE_CASCADE_LOCK = threading.Lock()
+_FACE_CASCADE = None
+_IMAGE_FETCH_CLIENT_LOCK = threading.Lock()
+_IMAGE_FETCH_CLIENT: httpx.Client | None = None
+_MAX_IMAGE_FETCH_BYTES = 20 * 1024 * 1024
+
+
+def _get_presidio_analyzer():
+    global _PRESIDIO_ANALYZER
+    if build_presidio_analyzer is not _DEFAULT_BUILD_PRESIDIO_ANALYZER:
+        return build_presidio_analyzer()
+    if _PRESIDIO_ANALYZER is not None:
+        return _PRESIDIO_ANALYZER
+    with _PRESIDIO_ANALYZER_LOCK:
+        if _PRESIDIO_ANALYZER is None:
+            _PRESIDIO_ANALYZER = build_presidio_analyzer()
+        return _PRESIDIO_ANALYZER
+
+
+def _get_presidio_anonymizer():
+    global _PRESIDIO_ANONYMIZER
+    if _PRESIDIO_ANONYMIZER is not None:
+        return _PRESIDIO_ANONYMIZER
+    with _PRESIDIO_ANALYZER_LOCK:
+        if _PRESIDIO_ANONYMIZER is None:
+            from presidio_anonymizer import AnonymizerEngine
+
+            _PRESIDIO_ANONYMIZER = AnonymizerEngine()
+        return _PRESIDIO_ANONYMIZER
+
+
+def _get_face_cascade():
+    global _FACE_CASCADE
+    if _FACE_CASCADE is not None:
+        return _FACE_CASCADE
+    with _FACE_CASCADE_LOCK:
+        if _FACE_CASCADE is None:
+            import cv2
+
+            _FACE_CASCADE = cv2.CascadeClassifier(
+                cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+            )
+        return _FACE_CASCADE
+
+
+def _get_image_fetch_client() -> httpx.Client:
+    global _IMAGE_FETCH_CLIENT
+    if _IMAGE_FETCH_CLIENT is not None:
+        return _IMAGE_FETCH_CLIENT
+    with _IMAGE_FETCH_CLIENT_LOCK:
+        if _IMAGE_FETCH_CLIENT is None:
+            _IMAGE_FETCH_CLIENT = httpx.Client(
+                timeout=httpx.Timeout(10.0, connect=5.0),
+                verify=True,
+                follow_redirects=False,
+            )
+        return _IMAGE_FETCH_CLIENT
+
+
 def _default_image_redaction_entities() -> list[str]:
     ents_env = os.environ.get("PII_ENTITIES")
     if isinstance(ents_env, str) and ents_env.strip():
@@ -209,7 +272,7 @@ def _build_image_redaction_runtime() -> dict[str, Any]:
 
     from presidio_image_redactor import ImageRedactorEngine, ImageAnalyzerEngine, TesseractOCR
 
-    analyzer = build_presidio_analyzer()
+    analyzer = _get_presidio_analyzer()
     custom_recognizer_count = 0
 
     try:
@@ -305,9 +368,17 @@ def multireplace(text: str, rep: dict[str, str]):
     if not rep:
         return text  # Return text without any string manipulation being done
 
-    rep = dict((re.escape(k), v) for k, v in rep.items())
-    pattern = re.compile("|".join(rep.keys()))
-    return pattern.sub(lambda m: rep[re.escape(m.group(0))], text)
+    # Sort longest keys first so shorter keys never corrupt longer overlapping tokens.
+    sorted_items = sorted(
+        ((k, v) for k, v in rep.items() if isinstance(k, str) and k),
+        key=lambda kv: len(kv[0]),
+        reverse=True,
+    )
+    if not sorted_items:
+        return text
+    escaped_rep = {re.escape(k): v for k, v in sorted_items}
+    pattern = re.compile("|".join(escaped_rep.keys()))
+    return pattern.sub(lambda m: escaped_rep[re.escape(m.group(0))], text)
 
 
 def split_pii_placeholder(pii_placehoder: str):
@@ -381,20 +452,37 @@ def data_url_to_base64(data_url: str) -> tuple[str, str] | tuple[None, None]:
 
 def fetch_image_to_base64(url: str, timeout_s: float = 10.0) -> tuple[str, str]:
     """
-    Fetch an HTTPS image and return (base64_data, media_type).
-    Raises on HTTP errors.
+    Fetch an HTTPS image (capped at 20 MiB, pooling connections) and return
+    (base64_data, media_type). Raises on HTTP or size errors.
     """
     if not is_allowed_image_url(url):
         raise ValueError("Image URL not allowed")
-    with httpx.Client(timeout=timeout_s, follow_redirects=False) as http:
-        r = http.get(url)
+    client = _get_image_fetch_client()
+    with client.stream("GET", url, timeout=timeout_s) as r:
         if 300 <= r.status_code < 400:
             raise ValueError("Image URL redirects are not allowed")
         r.raise_for_status()
+        cl_header = r.headers.get("content-length")
+        if cl_header:
+            try:
+                if int(cl_header) > _MAX_IMAGE_FETCH_BYTES:
+                    raise ValueError("Image exceeds 20 MiB limit")
+            except ValueError as exc:
+                if "limit" in str(exc):
+                    raise
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in r.iter_bytes():
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > _MAX_IMAGE_FETCH_BYTES:
+                raise ValueError("Image exceeds 20 MiB limit")
+            chunks.append(chunk)
         media_type = r.headers.get("content-type", "application/octet-stream").split(";")[0]
         import base64 as _b64
 
-        data_b64 = _b64.b64encode(r.content).decode("utf-8")
+        data_b64 = _b64.b64encode(b"".join(chunks)).decode("utf-8")
         return data_b64, media_type
 
 
@@ -462,13 +550,26 @@ def scrub_file_metadata_with_exiftool(
         if keep_orientation:
             command += ["-tagsfromfile", "@", "-Orientation"]
         command.append(tmp_path)
-        result = subprocess.run(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-        )
+        try:
+            run_kwargs: dict[str, Any] = {
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "check": False,
+            }
+            try:
+                sig = inspect.signature(subprocess.run)
+                accepts_timeout = (
+                    "timeout" in sig.parameters
+                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                )
+            except Exception:
+                accepts_timeout = True
+            if accepts_timeout:
+                run_kwargs["timeout"] = 15
+            result = subprocess.run(command, **run_kwargs)
+        except subprocess.TimeoutExpired as exc:
+            raise MetadataScrubError("exiftool timed out after 15s") from exc
         if result.returncode != 0:
             stderr_text = (result.stderr or result.stdout or "").strip()
             if stderr_text:
@@ -627,18 +728,11 @@ def anonymize_text_with_presidio(text: str, entities: list[str] | None = None, s
         )
     except Exception:
         pass
-    try:
-        from presidio_analyzer import AnalyzerEngine
-        from presidio_anonymizer import AnonymizerEngine
-        from presidio_anonymizer.entities import OperatorConfig
-    except Exception as e:
-        # If Presidio packages are missing, return text unmodified
-        dbg("presidio_import_error", str(e))
-        return text
+    from presidio_anonymizer.entities import OperatorConfig
 
     try:
-        analyzer = AnalyzerEngine()
-        anonymizer = AnonymizerEngine()
+        analyzer = _get_presidio_analyzer()
+        anonymizer = _get_presidio_anonymizer()
         st = score_threshold if isinstance(score_threshold, (int, float)) else None
         results = analyzer.analyze(
             text=text,
@@ -687,13 +781,15 @@ def anonymize_text_with_presidio(text: str, entities: list[str] | None = None, s
             )
         except Exception:
             pass
-        return text
+        # Fail closed: never return unredacted text if PII anonymization fails.
+        raise RuntimeError(f"Presidio text anonymization failed: {e}") from e
 
 
 def anonymize_json_strings(value: Any, entities: list[str] | None = None, score_threshold: float | None = None) -> Any:
     """
     Recursively apply Presidio anonymization only to string leaves inside JSON-like structures.
     Preserves overall shape; non-strings are returned unchanged.
+    Fails closed if Presidio anonymization fails on any string leaf.
     """
     t0 = time.time()
     stats = {"strings_processed": 0, "strings_modified": 0}
@@ -710,20 +806,17 @@ def anonymize_json_strings(value: Any, entities: list[str] | None = None, score_
         pass
 
     def _walk(val: Any) -> Any:
-        try:
-            if isinstance(val, str):
-                stats["strings_processed"] += 1
-                red = anonymize_text_with_presidio(val, entities=entities, score_threshold=score_threshold)
-                if red != val:
-                    stats["strings_modified"] += 1
-                return red
-            if isinstance(val, list):
-                return [_walk(v) for v in val]
-            if isinstance(val, dict):
-                return {k: _walk(v) for k, v in val.items()}
-            return val
-        except Exception:
-            return val
+        if isinstance(val, str):
+            stats["strings_processed"] += 1
+            red = anonymize_text_with_presidio(val, entities=entities, score_threshold=score_threshold)
+            if red != val:
+                stats["strings_modified"] += 1
+            return red
+        if isinstance(val, list):
+            return [_walk(v) for v in val]
+        if isinstance(val, dict):
+            return {k: _walk(v) for k, v in val.items()}
+        return val
 
     try:
         result = _walk(value)
@@ -1033,7 +1126,7 @@ def apply_face_blur(pil_image, faces_cfg: dict | None = None, debug_meta: dict |
             )
 
             gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
-            cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+            cascade = _get_face_cascade()
             min_size = (max(0, int(min_face_size_px)), max(0, int(min_face_size_px)))
 
             rects = None
@@ -1456,6 +1549,9 @@ def build_presidio_analyzer():
         dbg("analyzer_custom_recognizers_error", f"Failed to add custom recognizers: {e}")
     
     return analyzer
+
+
+_DEFAULT_BUILD_PRESIDIO_ANALYZER = build_presidio_analyzer
 
 
 def analyze_line(analyzer, text: str, entities: List[str], score_threshold: float) -> List[Detection]:

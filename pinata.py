@@ -47,51 +47,78 @@ from utils import (
 )
 from typing import Any, Optional
 import threading
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 import hmac
 import hashlib
 
 
 # =============================================================================
-# TTL Cache for Pinata API responses (reduces rate limiting)
+# TTL / LRU Cache & Bounded Lock Maps for Pinata API responses
 # =============================================================================
 class TTLCache:
-    """Simple TTL cache to reduce Pinata API calls."""
-    
+    """Thread-safe O(1) LRU + TTL cache to reduce Pinata API calls."""
+
     def __init__(self, ttl_seconds: int = 10, max_size: int = 500):
-        self._cache: dict[str, tuple[float, any]] = {}
+        self._cache: OrderedDict[str, tuple[float, any]] = OrderedDict()
         self._ttl = ttl_seconds
-        self._max_size = max_size
+        self._max_size = max(1, int(max_size))
         self._lock = threading.Lock()
-    
+
     def get(self, key: str):
         with self._lock:
-            if key in self._cache:
-                expires_at, value = self._cache[key]
+            entry = self._cache.get(key)
+            if entry is not None:
+                expires_at, value = entry
                 if time.time() < expires_at:
+                    self._cache.move_to_end(key)
                     return value
-                else:
-                    del self._cache[key]
+                del self._cache[key]
             return None
-    
+
     def set(self, key: str, value: any):
         with self._lock:
-            # Evict oldest if at capacity
-            if len(self._cache) >= self._max_size:
-                oldest_key = min(self._cache.keys(), key=lambda k: self._cache[k][0])
-                del self._cache[oldest_key]
+            if key in self._cache:
+                self._cache.move_to_end(key)
             self._cache[key] = (time.time() + self._ttl, value)
-    
+            while len(self._cache) > self._max_size:
+                self._cache.popitem(last=False)
+
     def invalidate(self, key: str):
         with self._lock:
             self._cache.pop(key, None)
-    
+
     def invalidate_prefix(self, prefix: str):
         """Invalidate all keys starting with prefix."""
         with self._lock:
             keys_to_delete = [k for k in self._cache.keys() if k.startswith(prefix)]
             for k in keys_to_delete:
                 del self._cache[k]
+
+
+class _BoundedLockMap:
+    """Bounded per-key lock table that evicts oldest idle locks when over capacity."""
+
+    def __init__(self, max_size: int = 4096):
+        self._locks: OrderedDict[str, threading.Lock] = OrderedDict()
+        self._guard = threading.Lock()
+        self._max_size = max(16, int(max_size))
+
+    def __getitem__(self, key: str) -> threading.Lock:
+        with self._guard:
+            lock = self._locks.get(key)
+            if lock is not None:
+                self._locks.move_to_end(key)
+                return lock
+            lock = threading.Lock()
+            self._locks[key] = lock
+            if len(self._locks) > self._max_size:
+                for candidate_key in list(self._locks.keys()):
+                    if len(self._locks) <= self._max_size:
+                        break
+                    candidate_lock = self._locks[candidate_key]
+                    if candidate_key != key and not candidate_lock.locked():
+                        self._locks.pop(candidate_key, None)
+            return lock
 
 
 # Global caches for different Pinata endpoints
@@ -109,11 +136,11 @@ _encrypted_chat_file_cache = TTLCache(ttl_seconds=15, max_size=1000)
 _encrypted_chat_payload_cache = TTLCache(ttl_seconds=30, max_size=1000)
 _encrypted_chat_history_cache = TTLCache(ttl_seconds=15, max_size=1000)
 _cid_download_link_cache = TTLCache(ttl_seconds=900, max_size=3000)
-_cid_json_cache = TTLCache(ttl_seconds=30, max_size=3000)
+_cid_json_cache = TTLCache(ttl_seconds=3600, max_size=2048)
 _chat_inflight_events: dict[str, threading.Event] = {}
 _chat_inflight_lock = threading.Lock()
-_chat_history_write_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
-_mpp_usage_write_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
+_chat_history_write_locks = _BoundedLockMap(max_size=4096)
+_mpp_usage_write_locks = _BoundedLockMap(max_size=4096)
 
 MAX_PINNED_CHATS = 5
 
@@ -164,13 +191,15 @@ def active_pinata_storage_environment() -> str:
     if not _sandbox_storage_enabled() or not has_request_context():
         return "production"
 
-    requested_environment = (
-        request.headers.get("X-Pryv-Storage-Environment")
-        or request.headers.get("X-Pryv-Environment")
-        or request.args.get("storageEnvironment")
-    )
-    if str(requested_environment or "").strip().lower() in {"sandbox", "test", "staging"}:
-        return "sandbox"
+    # Never allow untrusted query parameters to steer production vs sandbox storage.
+    # Header overrides are opt-in via PNT_ALLOW_CLIENT_SANDBOX_HEADER=1 only.
+    if _is_truthy(os.environ.get("PNT_ALLOW_CLIENT_SANDBOX_HEADER")):
+        requested_environment = (
+            request.headers.get("X-Pryv-Storage-Environment")
+            or request.headers.get("X-Pryv-Environment")
+        )
+        if str(requested_environment or "").strip().lower() in {"sandbox", "test", "staging"}:
+            return "sandbox"
 
     host = (request.host or "").split(":", 1)[0].strip().lower()
     if host in _configured_sandbox_hosts() or host.startswith("api-sandbox."):
@@ -804,7 +833,7 @@ def ensure_encrypted_chat_groups_initialized() -> bool:
 # region Public API Billing (prepaid credits)
 # ============================================================================
 
-_api_billing_write_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
+_api_billing_write_locks = _BoundedLockMap(max_size=4096)
 
 
 def _utc_year_month(ts_ms: int) -> str:
@@ -850,11 +879,11 @@ def get_api_account_file(user_id: str, bypass_cache: bool = False):
     return file
 
 
-def get_api_account(user_id: str) -> tuple[ApiAccount, str | None]:
+def get_api_account(user_id: str, *, bypass_cache: bool = False) -> tuple[ApiAccount, str | None]:
     validate_user_id(user_id)
     user_id = _normalize_user_hash(user_id)
 
-    f = get_api_account_file(user_id)
+    f = get_api_account_file(user_id, bypass_cache=bypass_cache)
     if f is None:
         ts = now()
         return (
@@ -879,16 +908,25 @@ def save_api_account(account: ApiAccount, user_id: str, old_file_id: str | None 
         if not ensure_public_api_billing_groups_initialized():
             raise RuntimeError("Pinata public API groups not configured")
 
-    result = replace_json(
-        json_data=account,
-        form_data={
-            "network": PNT_NETWORK,
-            "group_id": get_pinata_group_id("PNT_API_BILLING_GROUP_ID"),
-            "keyvalues": json.dumps({"user_id": user_id, "type": "api_account"}),
-            "name": PNT_API_ACCOUNT_FILE_NAME,
-        },
-        old_file_id=old_file_id,
-    )
+    form_data = {
+        "network": PNT_NETWORK,
+        "group_id": get_pinata_group_id("PNT_API_BILLING_GROUP_ID"),
+        "keyvalues": json.dumps({"user_id": user_id, "type": "api_account"}),
+        "name": PNT_API_ACCOUNT_FILE_NAME,
+    }
+    if replace_json is _DEFAULT_REPLACE_JSON:
+        result = replace_json(
+            json_data=account,
+            form_data=form_data,
+            old_file_id=old_file_id,
+            raise_on_error=True,
+        )
+    else:
+        result = replace_json(
+            json_data=account,
+            form_data=form_data,
+            old_file_id=old_file_id,
+        )
     _api_account_cache.invalidate(_scoped_cache_key("api_account", user_id))
     return result
 
@@ -930,11 +968,16 @@ def get_api_ledger_file(user_id: str, year_month: str, bypass_cache: bool = Fals
     return file
 
 
-def get_api_ledger(user_id: str, year_month: str) -> tuple[list[CreditLedgerEntry], str | None]:
+def get_api_ledger(
+    user_id: str,
+    year_month: str,
+    *,
+    bypass_cache: bool = False,
+) -> tuple[list[CreditLedgerEntry], str | None]:
     validate_user_id(user_id)
     user_id = _normalize_user_hash(user_id)
 
-    f = get_api_ledger_file(user_id, year_month)
+    f = get_api_ledger_file(user_id, year_month, bypass_cache=bypass_cache)
     if f is None:
         return ([], None)
     entries = get_json_from_cid(f["cid"])
@@ -952,16 +995,25 @@ def save_api_ledger(entries: list[CreditLedgerEntry], user_id: str, year_month: 
             raise RuntimeError("Pinata public API groups not configured")
 
     name = f"api-ledger-{year_month}.json"
-    result = replace_json(
-        json_data=entries,
-        form_data={
-            "network": PNT_NETWORK,
-            "group_id": get_pinata_group_id("PNT_API_BILLING_GROUP_ID"),
-            "keyvalues": json.dumps({"user_id": user_id, "type": "api_ledger", "ym": year_month}),
-            "name": name,
-        },
-        old_file_id=old_file_id,
-    )
+    form_data = {
+        "network": PNT_NETWORK,
+        "group_id": get_pinata_group_id("PNT_API_BILLING_GROUP_ID"),
+        "keyvalues": json.dumps({"user_id": user_id, "type": "api_ledger", "ym": year_month}),
+        "name": name,
+    }
+    if replace_json is _DEFAULT_REPLACE_JSON:
+        result = replace_json(
+            json_data=entries,
+            form_data=form_data,
+            old_file_id=old_file_id,
+            raise_on_error=True,
+        )
+    else:
+        result = replace_json(
+            json_data=entries,
+            form_data=form_data,
+            old_file_id=old_file_id,
+        )
     _api_ledger_cache.invalidate(_scoped_cache_key("api_ledger", user_id, year_month))
     return result
 
@@ -1127,7 +1179,7 @@ def apply_api_balance_delta(
 
     lock = _api_billing_write_locks[user_id]
     with lock:
-        (account, account_file_id) = get_api_account(user_id)
+        (account, account_file_id) = get_api_account(user_id, bypass_cache=True)
         old_balance = int(account.get("balance_microusd") or 0)
         new_balance = old_balance + int(delta_microusd)
         if new_balance < 0:
@@ -1139,7 +1191,7 @@ def apply_api_balance_delta(
             account["created_at"] = ts
         save_api_account(account, user_id, account_file_id)
 
-        (entries, ledger_file_id) = get_api_ledger(user_id, ym)
+        (entries, ledger_file_id) = get_api_ledger(user_id, ym, bypass_cache=True)
         entry_type = "adjustment"
         if delta_microusd > 0:
             entry_type = "credit"
@@ -1259,6 +1311,12 @@ def save_api_key(api_key: ApiKey, old_file_id: str | None = None):
         kih = api_key.get("key_index_hash")
         if isinstance(kih, str) and kih:
             _api_keys_cache.invalidate(_scoped_cache_key("api_key", kih))
+        import api_auth  # lazy import to avoid module cycle
+
+        api_auth.invalidate_api_key_cache(
+            key_index_hash=kih if isinstance(kih, str) else None,
+            key_id=str(api_key.get("key_id") or "") or None,
+        )
     except Exception:
         pass
     return result
@@ -2704,15 +2762,17 @@ def find_user_id_by_subscription_id(subscription_id: str) -> Optional[str]:
 
 
 def find_user_id_by_original_transaction_id(original_transaction_id: str) -> Optional[str]:
-    """Try to locate the userId for an Apple subscription by original_transaction_id.
-    Used by ASSN webhooks to map notifications back to users.
-    """
+    """Locate the userId for an Apple subscription by original_transaction_id via metadata query."""
+    if not isinstance(original_transaction_id, str) or not original_transaction_id.strip():
+        return None
+    normalized_tx_id = original_transaction_id.strip()
     try:
         res = pinata_httpx.get(
             f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
             params={
-                "limit": 999,
+                "limit": 10,
                 "group": get_pinata_group_id("PNT_USER_SUBSCRIPTIONS_GROUP_ID"),
+                "keyvalues[original_transaction_id]": normalized_tx_id,
                 "order": "DESC",
             },
         )
@@ -2722,15 +2782,15 @@ def find_user_id_by_original_transaction_id(original_transaction_id: str) -> Opt
 
     for file in files:
         try:
+            kv = file.get("keyvalues") or {}
+            uid = kv.get("user_id")
             cid = file.get("cid")
-            if not cid:
-                continue
-            data = get_json_from_cid(cid)
-            if isinstance(data, dict) and data.get("original_transaction_id") == original_transaction_id:
-                kv = file.get("keyvalues") or {}
-                uid = kv.get("user_id")
-                if uid and isinstance(uid, str) and len(uid) >= MIN_USER_ID_LENGTH:
-                    return uid
+            if cid:
+                data = get_json_from_cid(cid)
+                if isinstance(data, dict) and data.get("original_transaction_id") != normalized_tx_id:
+                    continue
+            if uid and isinstance(uid, str) and len(uid) >= MIN_USER_ID_LENGTH:
+                return uid
         except Exception:
             continue
     return None
@@ -4350,45 +4410,26 @@ def verify_webhook_signature(payload: bytes | str, signature: str) -> bool:
         payload_bytes = b""
         payload_text = ""
 
-    # Allow multiple secrets (e.g., rotating or separate dev/prod) separated by commas
-    # Use the env value verbatim as a single secret
-    secrets: list[str] = [webhook_secret_env]
+    # Allow multiple comma-separated secrets (e.g., rotating or separate dev/prod).
+    secrets: list[str] = [s.strip() for s in str(webhook_secret_env).split(",") if s.strip()]
 
     import stripe
 
-    # stripe.api_key is not required for signature verification
-
     for secret in secrets:
         try:
-            # Will raise on invalid signature or malformed payload
-            # Stripe Python SDK expects payload as str
             stripe.Webhook.construct_event(payload_text, signature, secret)
             return True
         except stripe.error.SignatureVerificationError as e:
-            # Extra diagnostics: compute expected signature tail for this secret
             try:
-                # Parse header: t=..., v1=...
                 parts = dict(p.split("=", 1) for p in signature.split(",") if "=" in p)
                 t = parts.get("t", "")
-                v1_list = [p.split("=", 1)[1] for p in signature.split(",") if p.startswith("v1=")]
-                base = (str(t).encode("ascii") + b"." + payload_bytes)
-                expected = hmac.new(secret.encode("utf-8"), base, hashlib.sha256).hexdigest()
                 payload_sha = hashlib.sha256(payload_bytes).hexdigest()
-                # Detect trailing newline or carriage return characters in secret
-                has_trailing_nl = secret.endswith("\n") or secret.endswith("\r")
                 dbg_stripe(
                     "🔴 Signature verification failed for a provided secret",
                     {
                         "reason": str(e),
-                        "secret_tail": (secret[-6:] if isinstance(secret, str) and len(secret) >= 6 else ""),
-                        "secret_length": len(secret),
-                        "secret_last_char_code": ord(secret[-1]) if secret else None,
-                        "secret_has_trailing_newline": has_trailing_nl,
                         "timestamp": t,
-                        "provided_v1_tails": [s[-6:] for s in v1_list],
-                        "provided_v1": v1_list,
-                        "expected_v1_tail": expected[-6:],
-                        "expected_v1": expected,
+                        "has_signature_header": bool(signature),
                         "payload_len": len(payload_bytes),
                         "payload_sha256_prefix": payload_sha[:12],
                     },
@@ -5108,7 +5149,13 @@ def save_json(json_data: dict, form_data: dict):
     return res
 
 
-def replace_json(json_data: dict, form_data: dict, old_file_id: str = None):
+def replace_json(
+    json_data: dict,
+    form_data: dict,
+    old_file_id: str = None,
+    *,
+    raise_on_error: bool = False,
+):
     save_file_id = None
     save_res_ok = False
 
@@ -5124,11 +5171,15 @@ def replace_json(json_data: dict, form_data: dict, old_file_id: str = None):
 
         if save_res.status_code != 200:
             dbg(f"❌ save_json failed", {"status": save_res.status_code, "body": save_json_body})
+            if raise_on_error:
+                raise RuntimeError(f"Pinata save_json failed with status {save_res.status_code}")
             return old_file_id  # Gracefully fall back without deleting previous file
 
         save_data = save_json_body.get("data") if isinstance(save_json_body, dict) else None
         if not save_data or "id" not in save_data:
             dbg(f"⚠️ Unexpected save_json response structure", {"body": save_json_body})
+            if raise_on_error:
+                raise RuntimeError("Pinata save_json response missing file id")
             return old_file_id  # Avoid crashing on unexpected structure
 
         save_file_id = save_data["id"]
@@ -5158,6 +5209,9 @@ def replace_json(json_data: dict, form_data: dict, old_file_id: str = None):
             pass
 
     return save_file_id
+
+
+_DEFAULT_REPLACE_JSON = replace_json
 
 
 def remove_older_subscription_files(user_id: str, keep_file_id: str | None = None):
