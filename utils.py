@@ -381,6 +381,72 @@ def multireplace(text: str, rep: dict[str, str]):
     return pattern.sub(lambda m: escaped_rep[re.escape(m.group(0))], text)
 
 
+class StreamingPiiRestorer:
+    """Restore `<TYPE_N>` PII placeholders across arbitrary streaming chunk boundaries."""
+
+    def __init__(self, rep: dict[str, str] | None):
+        items = sorted(
+            ((k, v) for k, v in (rep or {}).items() if isinstance(k, str) and k and isinstance(v, str)),
+            key=lambda kv: len(kv[0]),
+            reverse=True,
+        )
+        self._pending = ""
+        if not items:
+            self._map: dict[str, str] = {}
+            self._pattern: re.Pattern[str] | None = None
+            self._prefixes: set[str] = set()
+            self._max_prefix_len = 0
+            return
+
+        self._map = dict(items)
+        self._pattern = re.compile("|".join(re.escape(k) for k, _ in items))
+        self._prefixes = {
+            k[:i]
+            for k, _ in items
+            for i in range(1, len(k))
+        }
+        self._max_prefix_len = max(len(k) - 1 for k, _ in items)
+
+    @property
+    def has_pending(self) -> bool:
+        return bool(self._pending)
+
+    def _replace(self, text: str) -> str:
+        if not text or self._pattern is None:
+            return text
+        return self._pattern.sub(lambda m: self._map[m.group(0)], text)
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        if self._pattern is None:
+            return chunk
+
+        buf = self._pending + chunk
+        hold_len = 0
+        max_check = min(len(buf), self._max_prefix_len)
+        for n in range(max_check, 0, -1):
+            if buf[-n:] in self._prefixes:
+                hold_len = n
+                break
+
+        if hold_len:
+            emit_part = buf[:-hold_len]
+            self._pending = buf[-hold_len:]
+        else:
+            emit_part = buf
+            self._pending = ""
+
+        return self._replace(emit_part) if emit_part else ""
+
+    def flush(self) -> str:
+        if not self._pending:
+            return ""
+        tail = self._pending
+        self._pending = ""
+        return self._replace(tail)
+
+
 def split_pii_placeholder(pii_placehoder: str):
     parts = pii_placehoder[1:-1].split("_")
     nr = int(parts.pop())

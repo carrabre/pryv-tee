@@ -148,6 +148,7 @@ from utils import (
     MONTH_MILLISECONDS,
     MAX_CONTEXT_LENGTH,
     MAX_IMAGES_PER_REQUEST,
+    StreamingPiiRestorer,
     camelize_json,
     compact_id,
     dbg,
@@ -10625,6 +10626,15 @@ def create_app():
         stream = bool(json_data.get("stream", False))
         max_tokens = json_data.get("max_tokens")
         reasoning_in = _get_any(json_data, "reasoning")
+        if reasoning_in is None:
+            reasoning_effort = _get_any(json_data, "reasoning_effort", "reasoningEffort")
+            if reasoning_effort is not None:
+                reasoning_in = {"effort": reasoning_effort} if isinstance(reasoning_effort, str) else reasoning_effort
+        stream_options = _get_any(json_data, "stream_options", "streamOptions")
+        include_usage = bool(
+            isinstance(stream_options, dict)
+            and (stream_options.get("include_usage") or stream_options.get("includeUsage"))
+        )
 
         if not isinstance(model_id, str):
             return None, _openai_error("Invalid model", "invalid_model", 400)
@@ -10723,6 +10733,7 @@ def create_app():
                 "no_pii_redaction": no_pii_redaction,
                 "pii_entities_list": pii_entities_list,
                 "reasoning": normalized_reasoning,
+                "include_usage": include_usage,
                 "internal_payload": internal_payload,
                 "tokens_est": tokens_est,
             },
@@ -12323,9 +12334,15 @@ def create_app():
 
         created = int(time.time())
         resp_id = "chatcmpl-" + generate_uuid()
+        try:
+            prompt_tokens = int(count_tokens(billed_input_text, model_id)) if billed_input_text else 0
+        except Exception:
+            prompt_tokens = max(1, len(billed_input_text) // 4) if billed_input_text else 0
 
         def _stream_sse():
             full_parts: list[str] = []
+            restorer = StreamingPiiRestorer(pii_parameters)
+            completion_tokens = 0
             pending_debit = 0
             last_flush_ms = now()
             t_last_content_yield = None
@@ -12347,6 +12364,11 @@ def create_app():
                     chunk_text = " ".join(words)
                     if not chunk_text:
                         continue
+                    try:
+                        chunk_tokens = int(count_tokens(chunk_text, model_id))
+                    except Exception:
+                        chunk_tokens = max(1, len(chunk_text) // 4)
+                    completion_tokens += chunk_tokens
                     # Buffer output debits and flush periodically
                     try:
                         chunk_cost_usd = float(calculate_price_for_text(chunk_text, "output", model_id))
@@ -12381,21 +12403,25 @@ def create_app():
                                     return
                                 raise
                     full_parts.append(chunk_text)
-                    evt = {
-                        "id": resp_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_id,
-                        "choices": [
-                            {
-                                "index": 0,
-                                "delta": {"content": chunk_text + " "},
-                                "finish_reason": None,
-                            }
-                        ],
-                    }
-                    yield f"data: {json.dumps(evt)}\n\n"
-                    t_last_content_yield = time.time()
+                    restored_chunk = restorer.feed(chunk_text)
+                    if not restorer.has_pending:
+                        restored_chunk += restorer.feed(" ")
+                    if restored_chunk:
+                        evt = {
+                            "id": resp_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_id,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {"content": restored_chunk},
+                                    "finish_reason": None,
+                                }
+                            ],
+                        }
+                        yield f"data: {json.dumps(evt)}\n\n"
+                        t_last_content_yield = time.time()
                 # Final flush
                 if pending_debit > 0:
                     if FAST_STREAM_CLOSE_SSE:
@@ -12445,8 +12471,39 @@ def create_app():
                                 yield "data: [DONE]\n\n"
                                 return
                             raise
+                tail_chunk = restorer.flush()
+                if tail_chunk:
+                    tail_evt = {
+                        "id": resp_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"content": tail_chunk},
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                    yield f"data: {json.dumps(tail_evt)}\n\n"
+                    t_last_content_yield = time.time()
                 # final
                 yield f"data: {json.dumps({'id': resp_id,'object':'chat.completion.chunk','created': created,'model': model_id,'choices':[{'index':0,'delta':{},'finish_reason':'stop'}]})}\n\n"
+                if normalized.get("include_usage"):
+                    usage_evt = {
+                        "id": resp_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": int(prompt_tokens),
+                            "completion_tokens": int(completion_tokens),
+                            "total_tokens": int(prompt_tokens) + int(completion_tokens),
+                        },
+                    }
+                    yield f"data: {json.dumps(usage_evt)}\n\n"
                 yield "data: [DONE]\n\n"
                 t_done_yield = time.time()
                 try:
@@ -12471,8 +12528,9 @@ def create_app():
 
         if stream:
             resp = Response(stream_with_context(_stream_sse()), mimetype="text/event-stream")
-            resp.headers["Cache-Control"] = "no-cache"
+            resp.headers["Cache-Control"] = "no-store, no-cache"
             resp.headers["X-Accel-Buffering"] = "no"
+            resp.headers["X-Request-Id"] = request_id
             return _attach_rate_headers(resp, info)
 
         # Non-stream: collect full response (best-effort)
@@ -12525,6 +12583,10 @@ def create_app():
                 return _openai_error("Billing error", "billing_error", 500)
         clean_message = " ".join(parts).strip()
         message_with_pii = multireplace(text=clean_message, rep=pii_parameters)
+        try:
+            completion_tokens = int(count_tokens(clean_message, model_id)) if clean_message else 0
+        except Exception:
+            completion_tokens = max(1, len(clean_message) // 4) if clean_message else 0
 
         resp = jsonify(
             {
@@ -12539,9 +12601,15 @@ def create_app():
                         "finish_reason": "stop",
                     }
                 ],
-                "usage": {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None},
+                "usage": {
+                    "prompt_tokens": int(prompt_tokens),
+                    "completion_tokens": int(completion_tokens),
+                    "total_tokens": int(prompt_tokens) + int(completion_tokens),
+                },
             }
         )
+        resp.headers["Cache-Control"] = "no-store"
+        resp.headers["X-Request-Id"] = request_id
         return _attach_rate_headers(resp, info)
 
     @app.post("/v1/pii/preview")
@@ -12936,6 +13004,7 @@ def create_app():
         attachment_ids = built.get("attachment_ids")
         urls = built.get("urls")
         context2 = built.get("context") or context2
+        pii_parameters = built.get("pii_parameters") or {}
         clean_prompt = built.get("clean_prompt", user_text)
         request_id = request.headers.get("X-Request-Id") or generate_uuid()
         _mpp_runtime_log(
@@ -12974,6 +13043,9 @@ def create_app():
             stream_started_at = time.monotonic()
             delta_count = 0
             first_delta_logged = False
+            restorer = StreamingPiiRestorer(pii_parameters)
+            pending_delta_tokens = 0
+            pending_delta_microusd = 0
             _mpp_runtime_log(
                 "mpp.chat.stream.start",
                 {
@@ -13029,7 +13101,18 @@ def create_app():
                         output_microusd = 0
                     completion_tokens += int(chunk_tokens)
                     total_output_microusd += int(output_microusd)
+                    pending_delta_tokens += int(chunk_tokens)
+                    pending_delta_microusd += int(output_microusd)
+                    restored_chunk = restorer.feed(chunk_text)
+                    if not restorer.has_pending:
+                        restored_chunk += restorer.feed(" ")
+                    if not restored_chunk:
+                        continue
                     delta_count += 1
+                    emit_tokens = pending_delta_tokens
+                    emit_microusd = pending_delta_microusd
+                    pending_delta_tokens = 0
+                    pending_delta_microusd = 0
                     if not first_delta_logged:
                         first_delta_logged = True
                         _mpp_runtime_log(
@@ -13037,9 +13120,9 @@ def create_app():
                             {
                                 "principal_ref": compact_id(auth_meta["principal_id"], 12, 4),
                                 "model_id": model_id,
-                                "delta_chars": len(chunk_text),
-                                "delta_tokens": int(chunk_tokens),
-                                "delta_microusd": int(output_microusd),
+                                "delta_chars": len(restored_chunk),
+                                "delta_tokens": int(emit_tokens),
+                                "delta_microusd": int(emit_microusd),
                                 "elapsed_ms": int((time.monotonic() - stream_started_at) * 1000),
                             },
                             level="WARNING" if (time.monotonic() - stream_started_at) * 1000 >= 5000 else "INFO",
@@ -13048,11 +13131,26 @@ def create_app():
                         {
                             "type": "delta",
                             "request_id": request_id,
-                            "text": chunk_text + " ",
-                            "output_tokens": int(chunk_tokens),
-                            "output_microusd": int(output_microusd),
+                            "text": restored_chunk,
+                            "output_tokens": int(emit_tokens),
+                            "output_microusd": int(emit_microusd),
                         }
                     ) + "\n"
+
+                tail_chunk = restorer.flush()
+                if tail_chunk or pending_delta_tokens or pending_delta_microusd:
+                    delta_count += 1
+                    yield json.dumps(
+                        {
+                            "type": "delta",
+                            "request_id": request_id,
+                            "text": tail_chunk,
+                            "output_tokens": int(pending_delta_tokens),
+                            "output_microusd": int(pending_delta_microusd),
+                        }
+                    ) + "\n"
+                    pending_delta_tokens = 0
+                    pending_delta_microusd = 0
 
                 usage_event_kwargs = {
                     "principal_id": auth_meta["principal_id"],
