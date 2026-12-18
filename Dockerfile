@@ -1,8 +1,10 @@
-FROM python:3.11-slim-bullseye
+ARG PYTHON_BASE_IMAGE=python:3.12-slim-trixie
+FROM ${PYTHON_BASE_IMAGE}
 WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     NITRO_ENCLAVE_MODE=1 \
+    OPENSSL_CONF=/app/deployment/nitro/tls/compatibility.cnf \
     SPACY_MODEL_NAME=en_core_web_md
 
 # Keep the enclave image lean so Nitro builds can fit on the small parent host.
@@ -11,16 +13,19 @@ RUN apt-get update && \
         ffmpeg \
         iproute2 \
         libimage-exiftool-perl \
+        openssl \
         tesseract-ocr \
-        libglib2.0-0 && \
+        libglib2.0-0t64 && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
+
+RUN python -c "import ssl, sys; sys.exit(ssl.OPENSSL_VERSION_INFO < (3, 5))"
 
 COPY requirements-enclave.txt requirements-enclave-redactor.txt ./
 RUN pip install --upgrade pip
 RUN pip install --no-cache-dir -r requirements-enclave.txt
 RUN pip install --no-cache-dir -r requirements-enclave-redactor.txt
-RUN pip install --no-cache-dir --no-deps presidio_image_redactor==0.0.57
+RUN pip install --no-cache-dir --no-deps presidio_image_redactor==0.0.62
 RUN python -m spacy download "${SPACY_MODEL_NAME}"
 COPY . .
 RUN install -m 0755 /app/deployment/nitro/release/kmstool_enclave_cli /usr/local/bin/kmstool_enclave_cli && \

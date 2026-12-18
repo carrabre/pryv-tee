@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import secrets
 from typing import Any
 
@@ -35,15 +36,32 @@ def _require_pynacl() -> None:
         raise RuntimeError("PyNaCl is required for XChaCha20-Poly1305 helpers")
 
 
+_BASE64URL_UNPADDED_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
 def _b64u_encode(value: bytes) -> str:
     return base64.urlsafe_b64encode(value).decode("ascii").rstrip("=")
 
 
 def _b64u_decode(value: str) -> bytes:
-    if not isinstance(value, str) or not value:
-        raise ValueError("Expected non-empty base64url string")
+    if not isinstance(value, str) or not value or not _BASE64URL_UNPADDED_RE.fullmatch(value):
+        raise ValueError("Expected non-empty canonical unpadded base64url string")
+    if len(value) % 4 == 1:
+        raise ValueError("Invalid base64url length")
     padding = "=" * ((4 - (len(value) % 4)) % 4)
-    return base64.urlsafe_b64decode((value + padding).encode("ascii"))
+    decoded = base64.urlsafe_b64decode((value + padding).encode("ascii"))
+    if _b64u_encode(decoded) != value:
+        raise ValueError("Non-canonical base64url encoding")
+    return decoded
+
+
+def _validate_cipher_key(key: bytes) -> bytes:
+    if not isinstance(key, (bytes, bytearray)) or len(key) != crypto_aead_xchacha20poly1305_ietf_KEYBYTES:
+        raise ValueError("Invalid XChaCha20-Poly1305 key length")
+    key_bytes = bytes(key)
+    if key_bytes == b"\x00" * crypto_aead_xchacha20poly1305_ietf_KEYBYTES:
+        raise ValueError("All-zero XChaCha20-Poly1305 key is forbidden")
+    return key_bytes
 
 
 def hkdf_sha256(
@@ -93,14 +111,15 @@ def _encrypt_bytes(
     nonce: bytes | None = None,
 ) -> dict[str, str]:
     _require_pynacl()
-    if not isinstance(key, (bytes, bytearray)) or len(key) != crypto_aead_xchacha20poly1305_ietf_KEYBYTES:
-        raise ValueError("Invalid XChaCha20-Poly1305 key length")
+    key_bytes = _validate_cipher_key(key)
     if not isinstance(plaintext, (bytes, bytearray)):
         raise ValueError("plaintext must be bytes")
+    if not isinstance(aad, bytes) or not aad:
+        raise ValueError("Explicit AAD bytes are required")
     actual_nonce = nonce if isinstance(nonce, bytes) else secrets.token_bytes(crypto_aead_xchacha20poly1305_ietf_NPUBBYTES)
     if len(actual_nonce) != crypto_aead_xchacha20poly1305_ietf_NPUBBYTES:
         raise ValueError("Invalid XChaCha20-Poly1305 nonce length")
-    ciphertext = crypto_aead_xchacha20poly1305_ietf_encrypt(bytes(plaintext), aad, actual_nonce, bytes(key))
+    ciphertext = crypto_aead_xchacha20poly1305_ietf_encrypt(bytes(plaintext), aad, actual_nonce, key_bytes)
     return {
         "algorithm": "xchacha20poly1305",
         "nonce": _b64u_encode(actual_nonce),
@@ -113,13 +132,22 @@ def _decrypt_bytes(envelope: dict[str, Any], *, key: bytes, aad: bytes) -> bytes
     _require_pynacl()
     if not isinstance(envelope, dict):
         raise ValueError("envelope must be a dict")
+    key_bytes = _validate_cipher_key(key)
     if envelope.get("algorithm") != "xchacha20poly1305":
         raise ValueError("Unsupported algorithm")
     if not isinstance(aad, bytes) or not aad:
         raise ValueError("Explicit AAD bytes are required")
+    if "aad" in envelope and envelope.get("aad") is not None:
+        envelope_aad = envelope.get("aad")
+        if not isinstance(envelope_aad, str) or not envelope_aad:
+            raise ValueError("Invalid encrypted envelope AAD")
+        if not hmac.compare_digest(_b64u_decode(envelope_aad), aad):
+            raise ValueError("Unexpected encrypted field context")
     ciphertext = _b64u_decode(str(envelope.get("ciphertext") or ""))
     nonce = _b64u_decode(str(envelope.get("nonce") or ""))
-    return crypto_aead_xchacha20poly1305_ietf_decrypt(ciphertext, aad, nonce, bytes(key))
+    if len(nonce) != crypto_aead_xchacha20poly1305_ietf_NPUBBYTES:
+        raise ValueError("Invalid XChaCha20-Poly1305 nonce length")
+    return crypto_aead_xchacha20poly1305_ietf_decrypt(ciphertext, aad, nonce, key_bytes)
 
 
 def wrap_chat_key(chat_key: bytes, user_wrap_key: bytes, *, aad: bytes = DEFAULT_WRAP_AAD) -> dict[str, str]:

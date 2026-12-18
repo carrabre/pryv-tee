@@ -10,6 +10,7 @@ import httpx
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 import os
 import re
+import ssl
 import time
 from typing import Iterable
 from urllib.parse import urlparse
@@ -254,6 +255,40 @@ def _request_with_retry_and_tracing(
     raise last_exc  # type: ignore[misc]
 
 
+def build_outbound_ssl_context() -> ssl.SSLContext:
+    """Build a hardened outbound TLS context enforcing TLS 1.3 minimum and PQ-ready defaults."""
+    raw_min = os.environ.get("PRYV_OUTBOUND_MIN_TLS_VERSION", "TLSv1.3").strip()
+    if raw_min == "TLSv1.3":
+        minimum_version = ssl.TLSVersion.TLSv1_3
+    elif raw_min == "TLSv1.2":
+        minimum_version = ssl.TLSVersion.TLSv1_2
+    else:
+        raise ValueError("PRYV_OUTBOUND_MIN_TLS_VERSION must be TLSv1.3 or TLSv1.2")
+
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = minimum_version
+    ctx.options |= ssl.OP_NO_COMPRESSION
+    if (
+        os.environ.get("NITRO_TLS_PROFILE") == "strict"
+        or os.environ.get("PRYV_TLS_MODE") == "require"
+    ):
+        ctx.options |= ssl.OP_NO_TICKET
+    return ctx
+
+
+def _resolve_verified_ssl_param(kwargs: dict) -> None:
+    verify = kwargs.get("verify", True)
+    if verify is False:
+        if (
+            os.environ.get("NITRO_ENCLAVE_MODE") == "1"
+            or os.environ.get("PRYV_TLS_MODE") == "require"
+        ):
+            raise ValueError("Disabling TLS verification is forbidden in Nitro or strict TLS mode")
+        return
+    if verify is True and not kwargs.get("transport"):
+        kwargs["verify"] = build_outbound_ssl_context()
+
+
 class SecureHTTPXClient(httpx.Client):
     """
     HTTPX client wrapper that implements secure headers based on our playbook
@@ -261,6 +296,7 @@ class SecureHTTPXClient(httpx.Client):
     """
 
     def __init__(self, *args, retries: int = 3, backoff_factor: float = 0.2, retry_on_methods: Iterable[str] | None = None, **kwargs):
+        _resolve_verified_ssl_param(kwargs)
         # A jar that accepts no cookies. httpx otherwise keeps Set-Cookie values
         # (such as Cloudflare's __cf_bm and _cfuvid) and replays them on later
         # requests from the same client, which links those requests together.

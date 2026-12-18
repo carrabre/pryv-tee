@@ -135,7 +135,7 @@ func TestEnclaveHandshake(t *testing.T) {
 				peer = tls.Client(conn, cfg)
 				err = peer.Handshake()
 			} else {
-				peer, err = handshake(conn, cfg, tc.expected)
+				peer, err = handshake(conn, cfg, tc.expected, tc.profile == "strict")
 			}
 			switch tc.failure {
 			case "":

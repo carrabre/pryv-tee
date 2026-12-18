@@ -9,6 +9,7 @@ services:
     environment:
       - FLASK_DEBUG=0
       - MPLCONFIGDIR=/tmp/matplotlib
+      - OPENSSL_CONF=/app/deployment/nitro/tls/${PRYV_TLS_PROFILE:-compatibility}.cnf
       - APPLE_IAP_PRIVATE_KEY_PATH=/run/secrets/apple/apple_iap_key.p8
       - APPLE_ROOT_CERT_DIR=/run/secrets/apple/root_certs
       - APPLE_IAP_ENABLE_ONLINE_CHECKS=${APPLE_IAP_ENABLE_ONLINE_CHECKS:-false}
@@ -23,4 +24,4 @@ services:
       - no-new-privileges:true
     command: ["gunicorn", "-w", "1", "--worker-class", "gthread", "--threads", "4", "--timeout", "300", "--graceful-timeout", "60", "--keep-alive", "75", "--max-requests", "1000", "--max-requests-jitter", "100", "--log-level", "critical", "--access-logfile", "/dev/null", "--error-logfile", "/dev/null", "-b", "0.0.0.0:5001", "wsgi:app"]
     ports:
-      - "${PRYV_LOCAL_HOST_PORT:-5001}:5001"
+      - "127.0.0.1:${PRYV_LOCAL_HOST_PORT:-5001}:5001"

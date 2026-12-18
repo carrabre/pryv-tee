@@ -592,8 +592,13 @@ def _b64url_decode(value: object) -> bytes:
     if not isinstance(value, str) or not value.strip():
         raise ValueError("missing base64url value")
     raw = value.strip()
-    raw += "=" * ((4 - (len(raw) % 4)) % 4)
-    return base64.urlsafe_b64decode(raw.encode("ascii"))
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", raw) or len(raw) % 4 == 1:
+        raise ValueError("invalid base64url value")
+    padded = raw + "=" * ((4 - (len(raw) % 4)) % 4)
+    decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
+    if _b64url_encode(decoded) != raw:
+        raise ValueError("non-canonical base64url value")
+    return decoded
 
 
 def _normalize_prompt_result_encryption(value: object) -> bytes | None:
@@ -608,6 +613,8 @@ def _normalize_prompt_result_encryption(value: object) -> bytes | None:
     key = _b64url_decode(value.get("key"))
     if len(key) != XCHACHA20POLY1305_KEY_BYTES:
         raise ValueError("invalid resultEncryption.key length")
+    if key == b"\x00" * XCHACHA20POLY1305_KEY_BYTES:
+        raise ValueError("invalid all-zero resultEncryption.key")
     return key
 
 

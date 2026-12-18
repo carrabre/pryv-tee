@@ -14,6 +14,7 @@ import httpx2
 from secure_openai_client import (
     _maybe_log_proxy_resolution,
     _request_with_retry_and_tracing,
+    _resolve_verified_ssl_param,
     resolve_proxy_url_from_env,
     strip_tracking_headers,
 )
@@ -30,6 +31,7 @@ class SecureAnthropicHTTPXClient(httpx2.Client):
         retry_on_methods: Iterable[str] | None = None,
         **kwargs,
     ):
+        _resolve_verified_ssl_param(kwargs)
         kwargs["cookies"] = CookieJar(policy=DefaultCookiePolicy(allowed_domains=[]))
         kwargs.setdefault("http2", False)
         kwargs.setdefault("trust_env", True)
