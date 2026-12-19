@@ -193,6 +193,65 @@ def test_release_verification_rejects_security_downgrades(tmp_path: Path, attack
         validate_manifest(manifest, eif_path=eif_path, describe_eif=described)
 
 
+def test_release_verification_enforces_required_mldsa65_signer_and_tls_profile(tmp_path: Path) -> None:
+    eif_path = tmp_path / "pryv-tee.eif"
+    eif_path.write_bytes(b"immutable-eif")
+    pq_key = "arn:aws:kms:us-east-1:123456789012:key/33333333-3333-3333-3333-333333333333"
+    manifest = _manifest(eif_path)
+    manifest["transport"]["profile"] = "strict"
+    manifest["kms"]["pqManifestSigner"] = {
+        "keyArn": pq_key,
+        "keySpec": "ML_DSA_65",
+        "algorithm": "ML_DSA_SHAKE_256",
+    }
+
+    validate_manifest(
+        manifest,
+        eif_path=eif_path,
+        describe_eif=_describe(),
+        expected_pq_signing_key_arn=pq_key,
+        expected_tls_profile="strict",
+    )
+
+    # Downgrading TLS profile from strict -> compatibility must fail.
+    compat_manifest = deepcopy(manifest)
+    compat_manifest["transport"]["profile"] = "compatibility"
+    with pytest.raises(ReleaseVerificationError, match="TLS profile"):
+        validate_manifest(
+            compat_manifest,
+            eif_path=eif_path,
+            describe_eif=_describe(),
+            expected_pq_signing_key_arn=pq_key,
+            expected_tls_profile="strict",
+        )
+
+    # Stripping the ML-DSA-65 secondary signer when required must fail.
+    stripped = deepcopy(manifest)
+    del stripped["kms"]["pqManifestSigner"]
+    with pytest.raises(ReleaseVerificationError, match="ML-DSA-65"):
+        validate_manifest(
+            stripped,
+            eif_path=eif_path,
+            describe_eif=_describe(),
+            expected_pq_signing_key_arn=pq_key,
+            expected_tls_profile="strict",
+        )
+
+    # Swapping the ML-DSA-65 signer ARN or algorithm must fail.
+    wrong_pq = deepcopy(manifest)
+    wrong_pq["kms"]["pqManifestSigner"]["keyArn"] = (
+        "arn:aws:kms:us-east-1:123456789012:key/44444444-4444-4444-4444-444444444444"
+    )
+    with pytest.raises(ReleaseVerificationError, match="ML-DSA-65"):
+        validate_manifest(
+            wrong_pq,
+            eif_path=eif_path,
+            describe_eif=_describe(),
+            expected_pq_signing_key_arn=pq_key,
+            expected_tls_profile="strict",
+        )
+
+
 def _strict_kms_policy() -> dict:
     return {
         "Version": "2012-10-17",

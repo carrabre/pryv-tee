@@ -177,6 +177,10 @@ verify_release_artifacts() {
   source "$REPO_ROOT/scripts/nitro/manifest_signatures.sh"
   verify_manifest_signatures "$EIF_MANIFEST_PATH" "$EIF_MANIFEST_SIGNATURE_PATH"
 
+  local verify_extra_args=(--expected-tls-profile "$EXPECTED_NITRO_TLS_PROFILE")
+  if [[ -n "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" ]]; then
+    verify_extra_args+=(--expected-pq-signing-key-arn "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN")
+  fi
   TLS_SPKI_PIN_SHA256="$("$DEPLOY_PYTHON" "$REPO_ROOT/scripts/nitro/verify_release_artifact.py" \
     --manifest "$EIF_MANIFEST_PATH" \
     --eif "$EIF_ARTIFACT_PATH" \
@@ -185,6 +189,7 @@ verify_release_artifacts() {
     --expected-recipient-key-arn "$ENCLAVE_CONFIG_KMS_KEY_ARN" \
     --expected-signing-key-arn "$EIF_SIGNING_KMS_KEY_ARN" \
     --expected-build-role-arn "$EIF_BUILD_ROLE_ARN" \
+    "${verify_extra_args[@]}" \
     --print-field tlsSpkiSha256)" || die "Release artifact verification failed."
   [[ "$(jq -er '.transport.profile' "$EIF_MANIFEST_PATH")" == "$EXPECTED_NITRO_TLS_PROFILE" ]] || \
     die "Signed TLS profile differs from EXPECTED_NITRO_TLS_PROFILE."

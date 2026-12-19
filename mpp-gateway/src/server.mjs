@@ -1,6 +1,6 @@
 import crypto from 'node:crypto'
 import process from 'node:process'
-
+import tls from 'node:tls'
 import Database from 'better-sqlite3'
 import express from 'express'
 import { Credential } from 'mppx'
@@ -10,6 +10,52 @@ import { Json } from 'ox'
 import { createClient, createWalletClient, http } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { tempo as tempoChain, tempoModerato } from 'viem/chains'
+
+// Enforce post-quantum hybrid TLS 1.3 and 256-bit ciphers for outbound RPC/billing calls.
+if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') {
+  throw new Error('MPP gateway requires TLS certificate verification')
+}
+const PRYV_TLS_MODE = (process.env.PRYV_TLS_MODE || 'prefer').trim().toLowerCase()
+if (PRYV_TLS_MODE !== 'prefer' && PRYV_TLS_MODE !== 'require') {
+  throw new Error('PRYV_TLS_MODE must be prefer or require')
+}
+const STRICT_TLS =
+  PRYV_TLS_MODE === 'require' ||
+  (process.env.NITRO_TLS_PROFILE || '').trim().toLowerCase() === 'strict'
+const PQ_TLS13_CIPHERS = 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256'
+const INITIAL_DEFAULT_CIPHERS = tls.DEFAULT_CIPHERS
+const CLASSICAL_CURVES = 'X25519:prime256v1:secp384r1'
+const PREFERRED_CURVES = STRICT_TLS ? 'X25519MLKEM768' : `X25519MLKEM768:${CLASSICAL_CURVES}`
+const TLS_CIPHERS = STRICT_TLS
+  ? PQ_TLS13_CIPHERS
+  : `${PQ_TLS13_CIPHERS}:${INITIAL_DEFAULT_CIPHERS}`
+let activeCurves = PREFERRED_CURVES
+try {
+  tls.createSecureContext({
+    minVersion: 'TLSv1.3',
+    maxVersion: 'TLSv1.3',
+    ecdhCurve: activeCurves,
+    ciphers: TLS_CIPHERS,
+  })
+} catch (error) {
+  if (STRICT_TLS) {
+    throw error
+  }
+  activeCurves = CLASSICAL_CURVES
+  tls.createSecureContext({
+    minVersion: 'TLSv1.3',
+    maxVersion: 'TLSv1.3',
+    ecdhCurve: activeCurves,
+    ciphers: TLS_CIPHERS,
+  })
+  console.warn(
+    `[mpp-gateway] X25519MLKEM768 unavailable in OpenSSL ${process.versions.openssl}; upgrade to Node 24+/OpenSSL 3.5+ for hybrid PQ TLS`,
+  )
+}
+tls.DEFAULT_ECDH_CURVE = activeCurves
+tls.DEFAULT_MIN_VERSION = 'TLSv1.3'
+tls.DEFAULT_MAX_VERSION = 'TLSv1.3'
+tls.DEFAULT_CIPHERS = TLS_CIPHERS
 
 const config = {
   port: Number.parseInt(process.env.MPP_GATEWAY_PORT || '3001', 10),
@@ -437,6 +483,7 @@ async function fetchInternal({ path, method = 'POST', body = Buffer.alloc(0), pa
       method,
       headers,
       body: ['GET', 'HEAD'].includes(method.toUpperCase()) ? undefined : body,
+      redirect: 'error',
       signal: controller.signal,
     })
     debugLog('internal-fetch-response', {

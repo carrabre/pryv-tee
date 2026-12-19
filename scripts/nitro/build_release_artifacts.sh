@@ -281,14 +281,20 @@ if [[ -n "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" ]]; then
   sign_manifest "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" ML_DSA_SHAKE_256 "$PQ_SIGNATURE_PATH" "$MANIFEST_PATH" "$BUILD_TMP_DIR/signer.der"
 fi
 
-python3 "$REPO_ROOT/scripts/nitro/verify_release_artifact.py" \
-  --manifest "$MANIFEST_PATH" \
-  --eif "$EIF_PATH" \
-  --describe-eif-json "$DESCRIBE_PATH" \
-  --expected-source-commit "$SOURCE_COMMIT" \
-  --expected-recipient-key-arn "$ENCLAVE_CONFIG_KMS_KEY_ARN" \
-  --expected-signing-key-arn "$EIF_SIGNING_KMS_KEY_ARN" \
+verify_args=(
+  --manifest "$MANIFEST_PATH"
+  --eif "$EIF_PATH"
+  --describe-eif-json "$DESCRIBE_PATH"
+  --expected-source-commit "$SOURCE_COMMIT"
+  --expected-recipient-key-arn "$ENCLAVE_CONFIG_KMS_KEY_ARN"
+  --expected-signing-key-arn "$EIF_SIGNING_KMS_KEY_ARN"
   --expected-build-role-arn "$EIF_BUILD_ROLE_ARN"
+  --expected-tls-profile "$NITRO_TLS_PROFILE"
+)
+if [[ -n "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" ]]; then
+  verify_args+=(--expected-pq-signing-key-arn "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN")
+fi
+python3 "$REPO_ROOT/scripts/nitro/verify_release_artifact.py" "${verify_args[@]}"
 
 chmod 0444 "$EIF_PATH" "$DESCRIBE_PATH" "$SBOM_PATH" "$MANIFEST_PATH" "$SIGNATURE_PATH"
 log "Release artifacts are ready in ${ARTIFACT_OUTPUT_DIR}"

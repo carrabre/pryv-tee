@@ -125,7 +125,9 @@ def validate_manifest(
     expected_source_commit: str | None = None,
     expected_recipient_key_arn: str | None = None,
     expected_signing_key_arn: str | None = None,
+    expected_pq_signing_key_arn: str | None = None,
     expected_build_role_arn: str | None = None,
+    expected_tls_profile: str | None = None,
 ) -> dict[str, str]:
     if manifest.get("schemaVersion") != 2:
         raise ReleaseVerificationError("Unsupported release manifest schemaVersion.")
@@ -200,15 +202,22 @@ def validate_manifest(
         raise ReleaseVerificationError("Unexpected isolated build role ARN in release manifest.")
     if _required_string(kms, "manifestSigningAlgorithm") != "ECDSA_SHA_384":
         raise ReleaseVerificationError("Only ECDSA_SHA_384 manifest signatures are accepted.")
+    pq_signer_arn = ""
     if "pqManifestSigner" in kms:
         signer = _required_object(kms, "pqManifestSigner")
+        pq_signer_arn = _required_string(signer, "keyArn")
         if (
-            not KMS_KEY_ARN_RE.fullmatch(_required_string(signer, "keyArn"))
-            or signer["keyArn"] == signing_key
+            not KMS_KEY_ARN_RE.fullmatch(pq_signer_arn)
+            or pq_signer_arn == signing_key
             or signer.get("keySpec") != "ML_DSA_65"
             or signer.get("algorithm") != "ML_DSA_SHAKE_256"
         ):
             raise ReleaseVerificationError("Invalid secondary release-manifest signer.")
+    if expected_pq_signing_key_arn:
+        if not pq_signer_arn or pq_signer_arn != expected_pq_signing_key_arn:
+            raise ReleaseVerificationError(
+                "Missing or unexpected ML-DSA-65 PQ manifest signing key ARN."
+            )
     _normalize_pcr(
         _required_string(kms, "signingCertificateSha384"),
         name="kms.signingCertificateSha384",
@@ -234,6 +243,8 @@ def validate_manifest(
 
     if transport.get("profile") not in ("compatibility", "strict"):
         raise ReleaseVerificationError("Missing or invalid measured TLS profile.")
+    if expected_tls_profile and transport.get("profile") != expected_tls_profile:
+        raise ReleaseVerificationError("Signed TLS profile does not match expected policy.")
     if transport.get("preferredGroup") != "X25519MLKEM768":
         raise ReleaseVerificationError("The release must prefer X25519MLKEM768.")
 
@@ -280,7 +291,9 @@ def main() -> int:
     parser.add_argument("--expected-source-commit")
     parser.add_argument("--expected-recipient-key-arn")
     parser.add_argument("--expected-signing-key-arn")
+    parser.add_argument("--expected-pq-signing-key-arn")
     parser.add_argument("--expected-build-role-arn")
+    parser.add_argument("--expected-tls-profile", choices=("compatibility", "strict"))
     parser.add_argument(
         "--print-field",
         choices=("tlsSpkiSha256", "sourceCommit", "releaseSecurityEpoch"),
@@ -300,7 +313,9 @@ def main() -> int:
         expected_source_commit=args.expected_source_commit,
         expected_recipient_key_arn=args.expected_recipient_key_arn,
         expected_signing_key_arn=args.expected_signing_key_arn,
+        expected_pq_signing_key_arn=args.expected_pq_signing_key_arn,
         expected_build_role_arn=args.expected_build_role_arn,
+        expected_tls_profile=args.expected_tls_profile,
     )
     if args.print_field:
         print(verified[args.print_field])
