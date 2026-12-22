@@ -32,6 +32,7 @@ All of them are released versions, not previews. The input is in tokens.
 
 - **Levels** are `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. A level that a model does not have is refused with the list of those it has.
 - **`none`, or no value, does not turn thinking off.** It sends no setting, and the model uses the level in the last column. Most of these models cannot stop thinking, and those that can (GPT-6.1 Terra, GPT-6 Luna, Claude Haiku 5.5 and Grok 4.3) are not asked to. For a fast answer name `low`, or `minimal` where it exists.
+- **`grok-4.3` above `medium`:** xAI's pages disagree. The model's page lists `high` and `xhigh`, the guide on reasoning does not. Pryv follows the model's page, so these two levels may not make it think more.
 - **What the server sends** is less than a model can hold: about the last 240,000 tokens of the earlier messages (`CONTEXT_TOKEN_BUDGET`), and the new one. Claude's thinking and answer together get 16,384 tokens, or 64,000 from the level `high` on. Claude can refuse, or think until that limit is reached. Then the request fails: an empty answer never looks like a finished one.
 - **Which model sees what.** A chat goes only to the model its user chose. Titles are the first 80 characters of the message, and video frames are described by the chosen model, so nothing goes to another provider.
 - **Only Gemini models open links** (`urls`).
