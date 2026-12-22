@@ -8,6 +8,7 @@ import pathlib
 import re
 
 import cv2
+import matplotlib
 import numpy as np
 import pytesseract
 import pytest
@@ -161,7 +162,7 @@ def test_qr_codes_and_barcodes_cannot_be_scanned_afterwards():
 @pytest.fixture
 def portrait() -> Image.Image:
     """The public-domain portrait that comes with matplotlib."""
-    folder = pathlib.Path(pytest.importorskip("matplotlib").__file__).parent
+    folder = pathlib.Path(matplotlib.__file__).parent
     return Image.open(folder / "mpl-data/sample_data/grace_hopper.jpg").convert("RGB")
 
 
