@@ -5,10 +5,11 @@ Run it after changing requirements-enclave.txt, then review the difference like 
 
     python3 scripts/nitro/lock_requirements.py
 
-It keeps the versions of the current lock wherever they still fit (--constraint names another list), asks
-pip which packages Python 3.12 needs on both Linux architectures, and takes the hashes of their wheels from
-PyPI. It reads package metadata only and installs nothing. pip judges conditions such as "only on Linux" for
-the machine it runs on, so run this on Linux, or let `pip check` in the image build find a missing package.
+It keeps the versions of the current lock for the packages that requirements-enclave.txt does not name
+(--constraint names another list), asks pip which packages Python 3.12 needs on both Linux architectures,
+and takes the hashes of their wheels from PyPI. It reads package metadata only and installs nothing. pip
+judges conditions such as "only on Linux" for the machine it runs on, so run this on Linux, or let
+`pip check` in the image build find a missing package.
 The language model is not on PyPI, so its line,
 address and hash included, is copied from requirements-enclave.txt."""
 
@@ -30,6 +31,10 @@ MACHINES = ("x86_64", "aarch64")
 WHEEL = re.compile(r"-(cp312-cp312|cp3\d+-abi3|py3-none|py2\.py3-none|cp312-none)-(any|[\w.]*manylinux[\w.]*_(?:x86_64|aarch64))\.whl$")
 
 
+def normalized(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
 def resolve(machine: str, requirements: Path, constraint: Path) -> dict[str, tuple[str, str]]:
     """Package -> version and the hash of the wheel that pip would install on this machine."""
     platforms = [f"--platform=manylinux_{glibc}_{machine}" for glibc in ("2_41", "2_39", "2_35", "2_34", "2_31", "2_28", "2_27", "2_24", "2_17")]
@@ -44,7 +49,7 @@ def resolve(machine: str, requirements: Path, constraint: Path) -> dict[str, tup
         )
         packages = json.loads(report.read_text())["install"]
     return {
-        re.sub(r"[-_.]+", "-", package["metadata"]["name"]).lower():
+        normalized(package["metadata"]["name"]):
             (package["metadata"]["version"], package["download_info"]["archive_info"]["hashes"]["sha256"])
         for package in packages
     }
@@ -63,7 +68,9 @@ def main() -> None:
     source = [line for line in SOURCE.read_text().splitlines() if line and not line.startswith("#")]
     models = {line.split(" @ ")[0].lower(): line for line in source if " @ " in line}
     keep = arguments.constraint or LOCK
-    versions = re.findall(r"^[\w.-]+==[\w.!+-]+", keep.read_text() if keep.exists() else "", re.M)
+    named = {normalized(re.split(r"==| @ ", line)[0]) for line in source}
+    versions = [version for version in re.findall(r"^[\w.-]+==[\w.!+-]+", keep.read_text() if keep.exists() else "", re.M)
+                if normalized(version.split("==")[0]) not in named]
     with tempfile.TemporaryDirectory() as directory:
         requirements, constraint = Path(directory) / "requirements.txt", Path(directory) / "constraint.txt"
         requirements.write_text("\n".join(line for line in source if line not in models.values()))

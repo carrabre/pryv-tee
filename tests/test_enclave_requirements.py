@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 import sys
 
+from scripts.nitro import lock_requirements
+
 ROOT = Path(__file__).resolve().parents[1]
 # Detectors that an operator has to add to the image on purpose; the code works without them.
 OPTIONAL = {"face_recognition", "gliner", "onnxruntime", "tokenizers", "torch", "transformers", "huggingface_hub"}
@@ -48,6 +50,27 @@ def test_the_lock_is_up_to_date():
         elif line and not line.startswith("#"):
             name, version = line.split("==")
             assert lock[_name(name)][0] == version, "run scripts/nitro/lock_requirements.py"
+
+
+def test_the_lock_script_takes_new_versions_from_the_requirements(tmp_path, monkeypatch):
+    """The old lock must not hold back a package whose version was just changed."""
+    source, lock = tmp_path / "requirements-enclave.txt", tmp_path / "requirements-enclave.lock"
+    source.write_text("Named_Package==2.0\n")
+    lock.write_text(f"named-package==1.0 \\\n    --hash=sha256:{'0' * 64}\nindirect==1.5 \\\n    --hash=sha256:{'b' * 64}\n")
+    constraints = []
+
+    def resolve(_machine, _requirements, constraint):
+        constraints.append(constraint.read_text().splitlines())
+        return {"named-package": ("2.0", "a" * 64), "indirect": ("1.5", "b" * 64)}
+
+    monkeypatch.setattr(lock_requirements, "SOURCE", source)
+    monkeypatch.setattr(lock_requirements, "LOCK", lock)
+    monkeypatch.setattr(lock_requirements, "resolve", resolve)
+    monkeypatch.setattr(lock_requirements, "wheel_hashes", lambda name, _version: ["a" * 64 if name == "named-package" else "b" * 64])
+    monkeypatch.setattr(sys, "argv", ["lock_requirements.py"])
+    lock_requirements.main()
+    assert constraints == [["indirect==1.5"]] * 2
+    assert "named-package==2.0" in lock.read_text() and "indirect==1.5" in lock.read_text()
 
 
 def test_the_image_has_every_package_that_the_app_imports():
