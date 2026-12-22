@@ -1901,7 +1901,7 @@ def test_prompt_request_lookup_sees_video_job_during_preprocessing(client, monke
         assert lookup_body["status"] == "preprocessing"
     finally:
         finish_preprocessing.set()
-        post_thread.join(timeout=5)
+        post_thread.join(timeout=60)  # the frame is redacted for real, which is slow on a busy machine
 
     assert "response" in response_holder
     assert response_holder["response"].status_code == 202

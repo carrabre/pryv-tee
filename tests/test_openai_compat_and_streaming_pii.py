@@ -67,7 +67,8 @@ def _fake_anonymize_prompt(prompt, entities=None):
 
 
 @pytest.fixture
-def client(monkeypatch):
+def client(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRYV_WALLET_AUTH_STATE_DIR", str(tmp_path))
     monkeypatch.setenv("PNT_GATEWAY_HOST", "http://pinata.local")
     monkeypatch.setenv("PNT_JWT", "pinata-jwt")
     monkeypatch.setenv("OPENAI_API_KEY", "openai-test")
@@ -93,7 +94,7 @@ def client(monkeypatch):
     monkeypatch.setattr(
         app_module,
         "apply_api_balance_delta",
-        lambda **kwargs: ({"balance_microusd": 1_000_000}, {"id": "ledger_1"}),
+        lambda **kwargs: ({"balance_microusd": 1_000_000}, {"id": "ledger_1", "amount_microusd": kwargs["delta_microusd"]}),
     )
 
     def fake_require_api_key(fn):

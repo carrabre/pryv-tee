@@ -388,6 +388,8 @@ def test_outbound_httpx_clients_enforce_tls13_and_block_downgrade(tmp_path: Path
         monkeypatch.setenv("SSL_CERT_FILE", str(cert_path))
         openai_http = soc.SecureHTTPXClient(retries=0, proxy=None)
         anthropic_http = sac.SecureAnthropicHTTPXClient(retries=0, proxy=None)
+        # This client reaches only Anthropic, so let the local server stand in for it.
+        monkeypatch.setattr(sac, "provider_host", lambda _url: "localhost")
         try:
             with pytest.raises(httpx.ConnectError):
                 openai_http.get(f"https://localhost:{port}/")
