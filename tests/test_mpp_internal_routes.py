@@ -257,7 +257,7 @@ def test_internal_mpp_chat_streams_ndjson_events(client, monkeypatch):
     monkeypatch.setattr(
         app_module,
         "calculate_price_for_text",
-        lambda text, io_type, model_id: 0.000002 if io_type == "output" else 0.000001,
+        lambda text, io_type, model_id, **_: 0.000002 if io_type == "output" else 0.000001,
     )
     monkeypatch.setattr(
         app_module,
@@ -306,7 +306,7 @@ def test_internal_mpp_chat_accepts_regular_v1_option_surface(client, monkeypatch
     monkeypatch.setattr(
         app_module,
         "calculate_price_for_text",
-        lambda text, io_type, model_id: 0.000002 if io_type == "output" else 0.000001,
+        lambda text, io_type, model_id, **_: 0.000002 if io_type == "output" else 0.000001,
     )
 
     def fake_stream_ai_response(
@@ -385,7 +385,7 @@ def test_internal_mpp_chat_applies_text_redaction_when_enabled(client, monkeypat
     monkeypatch.setattr(
         app_module,
         "calculate_price_for_text",
-        lambda text, io_type, model_id: 0.000002 if io_type == "output" else 0.000001,
+        lambda text, io_type, model_id, **_: 0.000002 if io_type == "output" else 0.000001,
     )
 
     def fake_anonymize_prompt(prompt, entities=None):
@@ -450,7 +450,7 @@ def test_internal_mpp_chat_rejects_text_redaction_bypass(client, monkeypatch):
     monkeypatch.setattr(
         app_module,
         "calculate_price_for_text",
-        lambda text, io_type, model_id: 0.000002 if io_type == "output" else 0.000001,
+        lambda text, io_type, model_id, **_: 0.000002 if io_type == "output" else 0.000001,
     )
 
     def fake_anonymize_prompt(prompt, entities=None):
@@ -534,7 +534,7 @@ def test_strict_preview_receipt_before_mpp_inference(client, monkeypatch):
     monkeypatch.setattr(app_module, "append_direct_paid_usage_event", lambda **kwargs: {"id": "test"})
     monkeypatch.setattr(app_module, "stream_ai_response", lambda *args, **kw: calls.append(args) or iter([["ok"]]))
     monkeypatch.setattr(app_module, "count_tokens", lambda *args: 1)
-    monkeypatch.setattr(app_module, "calculate_price_for_text", lambda *args: 0.00001)
+    monkeypatch.setattr(app_module, "calculate_price_for_text", lambda *args, **_: 0.00001)
     payload = {"model": next(iter(app_module.models)), "messages": [{"role": "user", "content": "hello world"}]}
 
     def post(route, **fields):

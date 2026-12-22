@@ -768,7 +768,7 @@ def test_prompt_encrypted_chat_v2_async_accept_includes_pii_parameters_and_stays
     payload["previewReceipt"] = preview.get_json()["previewReceipt"]
     wrong_chat = client.post("/prompt", json={**payload, "chatId": "other-chat-1234567890"})
     assert wrong_chat.get_json()["code"] == "PREVIEW_RECEIPT_INVALID"
-    changed = client.post("/prompt", json={**payload, "modelId": "gpt-5.5"})
+    changed = client.post("/prompt", json={**payload, "modelId": "gpt-6.3-astra"})
     assert changed.status_code == 409
     assert changed.get_json()["code"] == "PREVIEW_DIGEST_MISMATCH"
     assert not saved_prompt_jobs

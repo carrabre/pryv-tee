@@ -5,7 +5,7 @@ What the server and the services around it learn besides the content of a messag
 ## What providers get
 
 - **Model providers** see the server's address, not the user's. The clients send no forwarded addresses, cookies or tracking headers, check certificates and follow no redirects.
-- OpenAI and xAI calls set `store: false`, so neither provider keeps its default 30-day copy of prompts and answers. What a provider keeps for abuse checks follows its own terms.
+- OpenAI, Google and xAI calls set `store: false`, so these providers do not keep prompts and answers for later use. xAI is also asked for its reasoning in encrypted form, because it would otherwise keep that. What each provider still keeps, mostly for abuse checks, is [listed by provider](SUPPORTED_MODELS.md#what-each-provider-keeps).
 - **Pictures and PDFs** are new files made from the pixels only. No EXIF, GPS, XMP, ICC, comment, thumbnail, hidden text, attachment or erased transparent area of the original is copied. What a picture shows is not metadata: see [what is missed](IMAGE_PII_REDACTION_README.md#what-is-missed).
 - **File names never reach providers.** PDFs are named `document-1.pdf`, `document-2.pdf` and so on, and a table is sent without its name.
 - **Links** in `urls` go to Google only if [redaction hid nothing in them](TEXT_PII_REDACTION_README.md#links). Google then opens the link itself, so the website sees Google's request, not the user's.

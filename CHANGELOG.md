@@ -48,8 +48,17 @@ This round follows an internal review of security, accuracy, billing and documen
 - A failed read is never taken for "nothing there", so it cannot overwrite a chat, a balance or a profile.
 - Payment records and logs no longer name wallets or addresses.
 
+### Models
+
+- New: Claude Opus 5.6 and Sonnet 5.6, Gemini Helium and Gemini 3.5 Flash-Lite. Prices and levels are compared with the providers' own pages, and a test pins them.
+- Levels are those the provider has: `max` for all OpenAI models, `minimal` for Gemini Helium and Flash-Lite. `none` is no longer listed, because most models then think at `medium` or `high`. It is still accepted.
+- [Older ids](docs/SUPPORTED_MODELS.md#older-ids) no longer lead to more expensive models: `gpt-5.5` and `gpt-5.6` become GPT-6.2 Sol, and older Gemini ids Helium or Flash-Lite.
+- Google and xAI are told not to keep prompts, answers and reasoning for later use. [What each provider still keeps](docs/SUPPORTED_MODELS.md#what-each-provider-keeps) is documented.
+- Grok gets pictures and PDF pages in the form that its API documents. A Claude answer has room for the thinking before it, a refusal is an error instead of an empty answer, and Gemini may think for longer than a minute.
+
 ### Billing
 
+- Long requests count at the provider's higher price: Claude Haiku 5.5 above 100,000 tokens and Grok from 200,000.
 - Balances, monthly use and purchases stay exact when many requests, workers or repeated payment events arrive at once.
 - A call without an answer costs nothing. When credits run out, the answer ends and what was paid for is delivered.
 - MCP and video count towards the monthly cap. The sandbox never asks a real model.

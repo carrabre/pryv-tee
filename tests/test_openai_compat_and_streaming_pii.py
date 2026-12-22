@@ -115,7 +115,7 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setattr(
         app_module,
         "calculate_price_for_text",
-        lambda _text, _io_type, _model_id: 0.000002,
+        lambda _text, _io_type, _model_id, **_: 0.000002,
     )
 
     app = app_module.create_app()

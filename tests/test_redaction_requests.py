@@ -84,7 +84,7 @@ def service(monkeypatch, tmp_path):
     monkeypatch.setattr(app_module, "_require_user_auth", lambda user_id, expected_action=None, **_: (user_id, None))
     monkeypatch.setattr(app_module, "get_chat", lambda *_: ({"messages": [], "pii_parameters": {}}, None))
     monkeypatch.setattr(app_module, "count_tokens", lambda text, _model_id: len(str(text).split()))
-    monkeypatch.setattr(app_module, "calculate_price_for_text", lambda *_: 0.000002)
+    monkeypatch.setattr(app_module, "calculate_price_for_text", lambda *_, **__: 0.000002)
     monkeypatch.setattr(app_module, "stream_ai_response", service.stream)
     app = app_module.create_app()
     app.config["TESTING"] = True
@@ -350,7 +350,7 @@ def provider_requests(service, monkeypatch):
 
     class Stream:
         status_code = 200
-        text_stream = ()
+        text_stream = ("ok",)
 
         def __init__(self, **body):
             collect(body)

@@ -246,7 +246,7 @@ Answer: Local stub reply (gpt-6.2-sol): I am Ada Lovelace. Write to ada@example.
 | `modelId` | yes | See [Supported models](SUPPORTED_MODELS.md) |
 | `message` | yes | `id` (at least 10 characters), `role` (`user`), `content` (1 to 4,000 characters), `createdAt` (milliseconds) |
 | `context` | no | Earlier messages as one text, at most 1,000,000 characters. It is redacted too |
-| `reasoning` | no | `{"effort": "none"}` up to `"max"`, depending on the model |
+| `reasoning` | no | `{"effort": "low"}` or another level that [the model has](SUPPORTED_MODELS.md#models). Without it the provider decides |
 | `tools` | no | Only web search: `["web_search"]` or `[{"type": "web_search"}]`. xAI models then also search X |
 | `images` | no | Up to 5 of `{url, detail?}`. `url` is a `data:` address, or an `https://` address on a Pinata gateway. Any other host is refused, today with a plain `500` |
 | `pdfs` | no | Up to 3 of `{base64, fileName?}` |

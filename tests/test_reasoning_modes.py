@@ -142,7 +142,7 @@ def test_private_pii_preview_rejects_invalid_gpt_reasoning(client):
     assert response.status_code == 400
     data = response.get_json()
     assert data["code"] == "INVALID_REASONING"
-    assert data["details"]["supportedEfforts"] == ["high", "low", "medium", "none", "xhigh"]
+    assert data["details"]["supportedEfforts"] == ["high", "low", "max", "medium", "none", "xhigh"]
 
 
 def test_private_pii_preview_normalizes_legacy_opus46_and_rejects_unknown_model(client):
@@ -269,13 +269,14 @@ def test_private_prompt_logs_request_acceptance_and_invalid_reasoning(client, mo
     assert rejection_event["payload"]["supported_efforts"] == [
         "high",
         "low",
+        "max",
         "medium",
         "none",
         "xhigh",
     ]
 
 
-@pytest.mark.parametrize("model_id", ["gpt-6.3-astra", "gpt-6.2-sol", "claude-sonnet-5-5", "gemini-4-neon", "grok-4.7"])
+@pytest.mark.parametrize("model_id", ["gpt-6.3-astra", "gpt-6.2-sol", "claude-sonnet-5-6", "gemini-helium", "grok-4.7"])
 @pytest.mark.parametrize("effort", ["low", "medium", "high"])
 def test_private_prompt_forwards_reasoning_across_models(client, monkeypatch, model_id, effort):
     captured = {}
@@ -319,7 +320,7 @@ def test_private_prompt_forwards_reasoning_across_models(client, monkeypatch, mo
     assert captured["reasoning"] == {"effort": effort}
 
 
-@pytest.mark.parametrize("model_id", ["gpt-6.3-astra", "gpt-6.2-sol", "claude-sonnet-5-5", "gemini-4-neon", "grok-4.3"])
+@pytest.mark.parametrize("model_id", ["gpt-6.3-astra", "gpt-6.2-sol", "claude-sonnet-5-6", "gemini-helium", "grok-4.3"])
 def test_private_prompt_treats_none_reasoning_as_no_reasoning(client, monkeypatch, model_id):
     captured = {}
 

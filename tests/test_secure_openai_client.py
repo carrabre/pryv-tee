@@ -92,7 +92,7 @@ def test_stream_ai_response_logs_openai_provider_status_and_body(monkeypatch):
     )
     assert provider_event["level"] == "ERROR"
     assert provider_event["payload"]["request_id"] == "req-openai-provider-error"
-    assert provider_event["payload"]["model_id"] == "gpt-6.3-astra"
+    assert provider_event["payload"]["model_id"] == "gpt-6.2-sol"
     assert provider_event["payload"]["reasoning_effort"] == "xhigh"
     assert provider_event["payload"]["upstream_status"] == 400
     assert provider_event["payload"]["upstream_request_id"] == "openai_req_123"

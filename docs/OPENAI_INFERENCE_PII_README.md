@@ -12,7 +12,7 @@ A short account for reviewers. It names OpenAI because that is the default provi
 | Web search | If the user turns it on, the provider searches with words from the redacted text |
 | File names, wallet, account id, IP address | Nothing |
 
-The key to the labels (`piiParameters`) stays in the server and goes back to the user. Requests use TLS with certificate checks, no cookies and no forwarded addresses (`secure_openai_client.py`, `secure_anthropic_client.py`), and each client can reach only its own provider's host. OpenAI and xAI calls set `store: false`.
+The key to the labels (`piiParameters`) stays in the server and goes back to the user. Requests use TLS with certificate checks, no cookies and no forwarded addresses (`secure_openai_client.py`, `secure_anthropic_client.py`), and each client can reach only its own provider's host. OpenAI, Google and xAI calls set `store: false` ([what each provider still keeps](SUPPORTED_MODELS.md#what-each-provider-keeps)).
 
 `/pii/preview`, `/v1/pii/preview` and `/v1/pii/redact` ask no provider. Titles and summaries of chats are made without one.
 

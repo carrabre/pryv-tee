@@ -12056,7 +12056,9 @@ def create_app():
             None,
         )
 
-    def _execute_nonstream_chat_completion(execution: dict, *, request_id: str, usd_left: float = math.inf) -> dict:
+    def _execute_nonstream_chat_completion(
+        execution: dict, *, request_id: str, usd_left: float = math.inf, prompt_tokens: int = 0
+    ) -> dict:
         """`usd_left` is what the answer may cost. It ends there, with finishReason "length" and limitReached."""
         parts: list[str] = []
         for words in stream_ai_response(
@@ -12073,7 +12075,11 @@ def create_app():
             if chunk_text:
                 parts.append(chunk_text)
                 if usd_left < math.inf:
-                    usd_left -= float(calculate_price_for_text(chunk_text, "output", execution["model_id"]))
+                    usd_left -= float(
+                        calculate_price_for_text(
+                            chunk_text, "output", execution["model_id"], prompt_tokens=prompt_tokens
+                        )
+                    )
                     if usd_left <= 0:
                         break
 
@@ -13058,8 +13064,12 @@ def create_app():
         # Charge input cost upfront (approximate provider cost based on context + clean_prompt text)
         request_id = getattr(request, "_runtime_request_id", None) or generate_uuid()  # the one the answer names
         billed_input_text = f"{context2}\n\n{clean_prompt}" if context2 else clean_prompt
+        billed_prompt_tokens = 0
         try:
-            input_cost_usd = float(calculate_price_for_text(billed_input_text, "input", model_id))
+            billed_prompt_tokens = int(count_tokens(billed_input_text, model_id))
+            input_cost_usd = float(
+                calculate_price_for_text(billed_input_text, "input", model_id, token_count=billed_prompt_tokens)
+            )
         except Exception:
             input_cost_usd = 0.0
         input_debit_microusd = _microusd_from_usd(input_cost_usd, margin_multiplier=margin_f)
@@ -13194,7 +13204,9 @@ def create_app():
                         continue
                     # Buffer output debits and flush periodically
                     try:
-                        chunk_cost_usd = float(calculate_price_for_text(chunk_text, "output", model_id))
+                        chunk_cost_usd = float(
+                            calculate_price_for_text(chunk_text, "output", model_id, prompt_tokens=billed_prompt_tokens)
+                        )
                     except Exception:
                         chunk_cost_usd = 0.0
                     pending_debit += _microusd_from_usd(chunk_cost_usd, margin_multiplier=margin_f)
@@ -13316,7 +13328,11 @@ def create_app():
                     parts.append(chunk_text)
                     try:
                         output_debit_microusd += _microusd_from_usd(
-                            float(calculate_price_for_text(chunk_text, "output", model_id)),
+                            float(
+                                calculate_price_for_text(
+                                    chunk_text, "output", model_id, prompt_tokens=billed_prompt_tokens
+                                )
+                            ),
                             margin_multiplier=margin_f,
                         )
                     except Exception:
@@ -13864,7 +13880,7 @@ def create_app():
                         chunk_tokens = max(1, int(len(chunk_text) / 4))
                     try:
                         output_microusd = _microusd_from_usd(
-                            float(calculate_price_for_text(chunk_text, "output", model_id)),
+                            float(calculate_price_for_text(chunk_text, "output", model_id, prompt_tokens=prompt_tokens)),
                             margin_multiplier=1.0,
                         )
                     except Exception:
@@ -14093,7 +14109,13 @@ def create_app():
             if execution.get("context")
             else (execution.get("clean_prompt") or "")
         )
-        input_price_usd = float(calculate_price_for_text(billed_input_text, "input", execution["model_id"]))
+        try:
+            prompt_tokens = int(count_tokens(billed_input_text, execution["model_id"])) if billed_input_text else 0
+        except Exception:
+            prompt_tokens = max(1, int(len(billed_input_text) / 4)) if billed_input_text else 0
+        input_price_usd = float(
+            calculate_price_for_text(billed_input_text, "input", execution["model_id"], token_count=prompt_tokens)
+        )
         try:
             _check_plan_cap(input_price_usd, usd_left, time_until_reset)
         except _PromptBuildError as exc:
@@ -14103,14 +14125,11 @@ def create_app():
                 execution,
                 request_id=mcp_request_id,
                 usd_left=usd_left - input_price_usd,
+                prompt_tokens=prompt_tokens,
             )
         except Exception as e:
             return _provider_error(e)
         assistant_text = result.get("assistantText") or ""
-        try:
-            prompt_tokens = int(count_tokens(billed_input_text, execution["model_id"])) if billed_input_text else 0
-        except Exception:
-            prompt_tokens = max(1, int(len(billed_input_text) / 4)) if billed_input_text else 0
         try:
             completion_tokens = int(count_tokens(assistant_text, execution["model_id"])) if assistant_text else 0
         except Exception:
@@ -14121,10 +14140,14 @@ def create_app():
             "totalTokens": prompt_tokens + completion_tokens,
         }
         try:
-            mcp_price_usd = float(
-                calculate_price_for_text(billed_input_text, "input", execution["model_id"], token_count=prompt_tokens)
-            ) + float(
-                calculate_price_for_text(assistant_text, "output", execution["model_id"], token_count=completion_tokens)
+            mcp_price_usd = input_price_usd + float(
+                calculate_price_for_text(
+                    assistant_text,
+                    "output",
+                    execution["model_id"],
+                    token_count=completion_tokens,
+                    prompt_tokens=prompt_tokens,
+                )
             )
         except Exception:
             mcp_price_usd = 0.0

@@ -144,6 +144,7 @@ Balances and prices are counted in microusd: 1 USD is 1,000,000.
 
 - The input is charged before the model is asked, the output while it arrives. A call that the balance cannot start gets `402 insufficient_credits`.
 - **Tokens are estimated** from the redacted text of the messages and of the answer, so the numbers differ from what the provider counts.
+- **Long requests cost more** for some models, in input and output, as they do at the provider: Claude Haiku 5.5 above 100,000 tokens and Grok from 200,000 ([list](SUPPORTED_MODELS.md#current-server-pricing)).
 - **No answer, no charge.** If the provider fails before any text arrived, the whole charge comes back as a `refund` entry in the ledger. Refunds also count for the key's daily cap. If a stream breaks later, or the client hangs up, the text sent until then is charged.
 - **Charges of one account are booked one after the other,** so many calls at the same moment wait for each other. A call that waits longer than 30 seconds gets `500 billing_error`. It was not charged and no model was asked: send it again.
 - **When the balance runs out,** the answer ends. A stream sends an `insufficient_credits` error. Without streaming, the answer is `402 insufficient_credits` with the text that was paid for in `error.details.partialContent`. An answer that finishes for a little more than what is left is delivered, and takes the rest.
@@ -152,7 +153,7 @@ A preview and a redaction are charged only if they succeed.
 
 ## Models
 
-`GET /v1/models` and `GET /v1/models/<id>` return OpenAI's list format with ids only. [Supported models](SUPPORTED_MODELS.md) has prices, abilities and reasoning levels. Older names such as `gpt-5.5` still work and are replaced by their successors, which can cost more: name the model you want.
+`GET /v1/models` and `GET /v1/models/<id>` return OpenAI's list format with ids only. [Supported models](SUPPORTED_MODELS.md) has prices, abilities and reasoning levels. Older names such as `gpt-5.5` still work and are replaced by [their successors](SUPPORTED_MODELS.md#older-ids). The answer names the model that was used.
 
 ## `POST /v1/chat/completions`
 
@@ -181,7 +182,7 @@ curl -sS "$PRYV_API/v1/chat/completions" \
   -H "Authorization: Bearer $PRYV_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "claude-sonnet-5-5",
+    "model": "claude-sonnet-5-6",
     "reasoning_effort": "low",
     "tools": ["web_search"],
     "messages": [

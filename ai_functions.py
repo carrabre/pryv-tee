@@ -180,6 +180,13 @@ def _anthropic_thinking_kwargs(reasoning: ReasoningConfig | None) -> dict[str, o
     }
 
 
+def _anthropic_max_tokens(reasoning: ReasoningConfig | None) -> int:
+    """Output limit of a streamed Claude answer. Claude also thinks without a setting, and its
+    thinking counts: Anthropic advises a large limit from `high` on, 64,000 at `xhigh` and `max`."""
+    effort = (reasoning or {}).get("effort")
+    return 64_000 if effort in ("high", "xhigh", "max") else 16_384
+
+
 def _gemini_thinking_config(model_id: str, reasoning: ReasoningConfig | None) -> dict[str, object] | None:
     if not reasoning:
         return None
@@ -187,6 +194,7 @@ def _gemini_thinking_config(model_id: str, reasoning: ReasoningConfig | None) ->
     if not effort or effort == "none":
         return None
     level_map = {
+        "minimal": "MINIMAL",
         "low": "LOW",
         "medium": "MEDIUM",
         "high": "HIGH",
@@ -196,7 +204,7 @@ def _gemini_thinking_config(model_id: str, reasoning: ReasoningConfig | None) ->
     level = level_map.get(effort)
     if not level:
         return None
-    if normalize_model_id(model_id) == "gemini-4-carbon" and level == "XHIGH":
+    if level == "XHIGH" and "xhigh" not in models[normalize_model_id(model_id)]["reasoning_efforts"]:
         level = "HIGH"
     return {"thinkingLevel": level}
 
@@ -857,6 +865,15 @@ def _grok_search_tools(tools: list[dict] | None) -> list[dict] | None:
     return [{"type": "web_search"}, {"type": "x_search"}]
 
 
+# With store=False alone xAI does not keep the response, but it still keeps the model's reasoning.
+# Asking for it in encrypted form is what turns that off.
+_XAI_PRIVACY: dict[str, object] = {"store": False, "include": ["reasoning.encrypted_content"]}
+
+
+def _xai_image_part(url: str) -> dict[str, str]:
+    return {"type": "input_image", "image_url": url, "detail": "auto"}
+
+
 def validate_and_compress_image_for_xai(base64_image: str, max_size_bytes: int = 20 * 1024 * 1024) -> str:
     """
     Validate and compress a base64-encoded image for xAI API.
@@ -1266,6 +1283,13 @@ def _extract_responses_stream_final_text(stream) -> str:
             return text
 
     return ""
+
+
+def _anthropic_stop_reason(stream) -> str:
+    try:
+        return str(getattr(stream.get_final_message(), "stop_reason", None) or "unknown")
+    except Exception:
+        return "unknown"
 
 
 def _extract_anthropic_final_text(stream) -> str:
@@ -1811,7 +1835,7 @@ def stream_ai_response(
         # True streaming with Anthropic
         stream_kwargs: dict[str, object] = {
             "model": model["id"],
-            "max_tokens": 16384 if thinking_kwargs else 8192,
+            "max_tokens": _anthropic_max_tokens(reasoning),
             "system": SYSTEM_PROMPT,
             "messages": [{"role": "user", "content": content_blocks}],
         }
@@ -1848,6 +1872,10 @@ def stream_ai_response(
                         )
                     except Exception:
                         pass
+                else:
+                    # Claude's safety checks refuse with HTTP 200 and no text, and thinking can use up
+                    # max_tokens. An empty answer would look like a complete one.
+                    raise RuntimeError(f"Claude ended without an answer: {_anthropic_stop_reason(stream)}")
 
     elif model["provider"] == "google":
         # Google Gemini (REST) via SSE streaming with multimodal support
@@ -1998,6 +2026,9 @@ def stream_ai_response(
             parts = [{"text": final_text or ""}]
 
         body: dict[str, object] = {
+            # Overrides the project's logging setting, which keeps prompts and answers for up to
+            # 55 days and is on by default in projects created since 26 October 2026.
+            "store": False,
             "systemInstruction": {
                 "parts": [{"text": SYSTEM_PROMPT}],
             },
@@ -2037,7 +2068,9 @@ def stream_ai_response(
         except Exception:
             pass
         try:
-            with ai_httpx.stream("POST", sse_url, json=body, headers=headers, timeout=60.0) as resp:
+            # Nothing arrives while Gemini thinks, so wait for the first bytes as long as for the others.
+            timeout = httpx.Timeout(60.0, read=600.0)
+            with ai_httpx.stream("POST", sse_url, json=body, headers=headers, timeout=timeout) as resp:
                 try:
                     resp.raise_for_status()
                 except Exception as e:
@@ -2235,7 +2268,7 @@ def stream_ai_response(
             api_key=model["api_key"],
             base_url=model["base_url"],
         )
-        # Build messages array for Chat Completions API
+        # Build the input messages
         msgs: list[ChatCompletionMessageParam] = [
             {"role": "system", "content": SYSTEM_PROMPT},
         ]
@@ -2257,21 +2290,15 @@ def stream_ai_response(
                         b64 = part.get("base64")
                         if isinstance(b64, str) and b64:
                             jpeg_images_b64 = _pdf_pages_for_xai(b64)
-                            # Append each page as an image_url part (Chat Completions API format)
+                            # Append each page as a picture
                             for img_b64 in jpeg_images_b64:
                                 # Validate and compress if needed for xAI's 20 MiB limit
                                 validated_b64 = validate_and_compress_image_for_xai(img_b64)
-                                xai_content.append({
-                                    "type": "image_url",
-                                    "image_url": {
-                                        "url": f"data:image/jpeg;base64,{validated_b64}",
-                                        "detail": "auto"
-                                    }
-                                })
+                                xai_content.append(_xai_image_part(f"data:image/jpeg;base64,{validated_b64}"))
                             pdf_count += 1
                             dbg("xai_pdf_to_images", {"pages_converted": len(jpeg_images_b64)})
                     elif ptype == "input_image":
-                        # Convert input_image to Chat Completions API format
+                        # Keep the picture within xAI's limits
                         image_url = part.get("image_url")
                         url = image_url.get("url") if isinstance(image_url, dict) else image_url
                         if isinstance(url, str) and url:
@@ -2286,28 +2313,15 @@ def stream_ai_response(
                                         validated_url = f"data:{image_media_type(validated_b64)};base64,{validated_b64}"
                                 except Exception:
                                     pass  # Use original URL on error
-                            xai_content.append({
-                                "type": "image_url",
-                                "image_url": {
-                                    "url": validated_url,
-                                    "detail": "auto"
-                                }
-                            })
+                            xai_content.append(_xai_image_part(validated_url))
                     elif ptype == "input_text":
-                        # Convert input_text to text format
                         text_content = part.get("text", "")
                         if text_content:
-                            xai_content.append({
-                                "type": "text",
-                                "text": text_content
-                            })
+                            xai_content.append({"type": "input_text", "text": text_content})
                     elif ptype == "input_csv":
                         csv_text = part.get("text")
                         if isinstance(csv_text, str) and csv_text:
-                            xai_content.append({
-                                "type": "text",
-                                "text": csv_text,
-                            })
+                            xai_content.append({"type": "input_text", "text": csv_text})
                     else:
                         xai_content.append(_strip_internal_keys_from_part(part))
                 if pdf_count > 0:
@@ -2339,17 +2353,16 @@ def stream_ai_response(
                     for part in content:
                         if isinstance(part, dict):
                             ptype = part.get("type", "unknown")
-                            if ptype == "image_url":
-                                img_url = part.get("image_url", {})
-                                url = img_url.get("url", "") if isinstance(img_url, dict) else str(img_url)
+                            if ptype == "input_image":
+                                url = str(part.get("image_url", ""))
                                 url_len = len(url)
                                 total_content_size += url_len
                                 url_preview = url[:100] + "..." if len(url) > 100 else url
-                                parts_info.append({"type": "image_url", "url_length": url_len, "url_preview": url_preview, "detail": img_url.get("detail") if isinstance(img_url, dict) else "unknown"})
-                            elif ptype == "text":
+                                parts_info.append({"type": ptype, "url_length": url_len, "url_preview": url_preview, "detail": part.get("detail")})
+                            elif ptype == "input_text":
                                 text_len = len(part.get("text", ""))
                                 total_content_size += text_len
-                                parts_info.append({"type": "text", "length": text_len})
+                                parts_info.append({"type": ptype, "length": text_len})
                             else:
                                 part_str = str(part)
                                 total_content_size += len(part_str)
@@ -2372,7 +2385,7 @@ def stream_ai_response(
         stream_kwargs: dict[str, object] = {
             "model": model["id"],
             "input": msgs,
-            "store": False,
+            **_XAI_PRIVACY,
         }
         if reasoning:
             stream_kwargs["reasoning"] = reasoning
@@ -2631,21 +2644,15 @@ def get_ai_response(
                             b64 = part.get("base64")
                             if isinstance(b64, str) and b64:
                                 jpeg_images_b64 = _pdf_pages_for_xai(b64)
-                                # Append each page as image_url part
+                                # Append each page as a picture
                                 for img_b64 in jpeg_images_b64:
                                     validated_b64 = validate_and_compress_image_for_xai(img_b64)
-                                    converted_content.append({
-                                        "type": "image_url",
-                                        "image_url": {
-                                            "url": f"data:image/jpeg;base64,{validated_b64}",
-                                            "detail": "auto"
-                                        }
-                                    })
+                                    converted_content.append(_xai_image_part(f"data:image/jpeg;base64,{validated_b64}"))
                                 dbg("xai_pdf_to_images_nonstream", {"pages_converted": len(jpeg_images_b64)})
                             else:
                                 converted_content.append(_strip_internal_keys_from_part(part))
                         elif isinstance(part, dict) and part.get("type") == "input_image":
-                            # Convert input_image to Chat Completions-compatible format
+                            # Keep the picture within xAI's limits
                             image_url = part.get("image_url")
                             url = image_url.get("url") if isinstance(image_url, dict) else image_url
                             if isinstance(url, str) and url:
@@ -2658,27 +2665,15 @@ def get_ai_response(
                                             validated_url = f"data:{image_media_type(validated_b64)};base64,{validated_b64}"
                                     except Exception:
                                         pass
-                                converted_content.append({
-                                    "type": "image_url",
-                                    "image_url": {
-                                        "url": validated_url,
-                                        "detail": "auto"
-                                    }
-                                })
+                                converted_content.append(_xai_image_part(validated_url))
                         elif isinstance(part, dict) and part.get("type") == "input_text":
                             text_content = part.get("text", "")
                             if text_content:
-                                converted_content.append({
-                                    "type": "text",
-                                    "text": text_content
-                                })
+                                converted_content.append({"type": "input_text", "text": text_content})
                         elif isinstance(part, dict) and part.get("type") == "input_csv":
                             csv_text = part.get("text")
                             if isinstance(csv_text, str) and csv_text:
-                                converted_content.append({
-                                    "type": "text",
-                                    "text": csv_text,
-                                })
+                                converted_content.append({"type": "input_text", "text": csv_text})
                         else:
                             converted_content.append(_strip_internal_keys_from_part(part))
                     converted_msgs.append({**msg, "content": converted_content})
@@ -2705,7 +2700,7 @@ def get_ai_response(
         create_kwargs: dict[str, object] = {
             "model": model["id"],
             "input": msgs,
-            "store": False,
+            **_XAI_PRIVACY,
         }
         if reasoning:
             create_kwargs["reasoning"] = reasoning
@@ -2762,6 +2757,7 @@ def get_ai_response(
             "x-goog-api-key": model.get("api_key") or "",
         }
         body: dict[str, object] = {
+            "store": False,  # as in stream_ai_response
             "systemInstruction": {
                 "parts": [{"text": system_text or SYSTEM_PROMPT}],
             },
@@ -2893,7 +2889,7 @@ def get_ai_response(
         thinking_kwargs = _anthropic_thinking_kwargs(reasoning)
         create_kwargs_anthropic: dict[str, object] = {
             "model": model["id"],
-            "max_tokens": 16384 if thinking_kwargs else 8192,
+            "max_tokens": 16_384,  # the SDK refuses more than 21,333 without streaming
             "system": system_text or SYSTEM_PROMPT,
             "messages": [{"role": "user", "content": content_blocks}],
         }
@@ -2949,14 +2945,20 @@ def calculate_price_for_text(
     model_id: ModelId,
     *,
     token_count: int | None = None,
+    prompt_tokens: int = 0,
 ):
+    """`prompt_tokens` is the input that an output answers: a long request costs more in both directions."""
     if type not in ("input", "output"):
         raise ValueError(f'Incorrect value given for "type": {type}')
 
     model_id = normalize_model_id(model_id)  # type: ignore[assignment]
     model = models[model_id]
     resolved_tokens = count_tokens(text, model_id) if token_count is None else max(0, int(token_count))
-    price = model["input_price" if type == "input" else "output_price"]
+    # No more than CONTEXT_TOKEN_BUDGET is sent, whatever the caller holds.
+    request_tokens = min(resolved_tokens if type == "input" else prompt_tokens, CONTEXT_TOKEN_BUDGET)
+    long_context = model["long_context"]
+    prices = long_context if long_context and request_tokens > long_context["over_tokens"] else model
+    price = prices["input_price" if type == "input" else "output_price"]
 
     # Price is per 1M tokens
     total_price = resolved_tokens / 1_000_000 * price

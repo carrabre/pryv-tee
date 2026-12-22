@@ -25,25 +25,37 @@ ModelId = Literal[
     "gpt-6-luna",
     # Anthropic Claude 5.x identifiers
     "claude-fable-5-2",
+    "claude-opus-5-6",
     "claude-opus-5-5",
+    "claude-sonnet-5-6",
     "claude-sonnet-5-5",
     "claude-haiku-5-5",
-    # Google Gemini 4 identifiers
+    # Google Gemini identifiers
     "gemini-4-carbon",
     "gemini-4-neon",
+    "gemini-helium",
     "gemini-4-hydrogen",
+    "gemini-3.5-flash-lite",
     # xAI Grok identifiers
     "grok-4.7",
     "grok-4.3",
 ]
 
 Provider = Literal["openai", "xai", "anthropic", "google"]
-ReasoningEffort = Literal["none", "low", "medium", "high", "xhigh", "max"]
+ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 Gpt54ReasoningEffort = ReasoningEffort
 
 
 class ReasoningConfig(TypedDict):
     effort: ReasoningEffort
+
+
+class LongContext(TypedDict):
+    """Prices of a whole request whose input is longer than `over_tokens`."""
+
+    over_tokens: int
+    input_price: float
+    output_price: float
 
 
 class Model(TypedDict):
@@ -55,18 +67,24 @@ class Model(TypedDict):
     api_key: str | None
     input_price: float
     output_price: float
+    long_context: LongContext | None
     supports_web_search: bool
     supports_vision: bool
     supports_pdf: bool
     supports_csv: bool
     supports_video: bool
     supports_reasoning: bool
+    # The levels to choose from, as the provider has them. A client may also send "none". It means no
+    # setting, and the provider then uses default_reasoning_effort: most models cannot stop thinking.
     reasoning_efforts: list[str]
     default_reasoning_effort: ReasoningEffort
 
 
 # Client applications should derive their visible model catalog from this
 # service rather than maintaining a private, duplicated source of truth.
+#
+# Prices are USD per million tokens. They feed billing: tests/test_model_catalog.py pins them, the
+# levels and the defaults to the providers' own pages, with the date of the last check.
 models: dict[ModelId, Model] = {
     "gpt-6.3-astra": {
         "id": "gpt-6.3-astra",
@@ -77,6 +95,7 @@ models: dict[ModelId, Model] = {
         "api_key": OPENAI_API_KEY,
         "input_price": 8.0,
         "output_price": 40.0,
+        "long_context": {"over_tokens": 272_000, "input_price": 16.0, "output_price": 60.0},
         "supports_web_search": True,
         "supports_vision": True,
         "supports_pdf": True,
@@ -95,13 +114,14 @@ models: dict[ModelId, Model] = {
         "api_key": OPENAI_API_KEY,
         "input_price": 2.0,
         "output_price": 10.0,
+        "long_context": {"over_tokens": 272_000, "input_price": 4.0, "output_price": 15.0},
         "supports_web_search": True,
         "supports_vision": True,
         "supports_pdf": True,
         "supports_csv": False,
         "supports_video": True,
         "supports_reasoning": True,
-        "reasoning_efforts": ["none", "low", "medium", "high", "xhigh"],
+        "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
         "default_reasoning_effort": "medium",
     },
     "gpt-6.1-terra": {
@@ -113,13 +133,14 @@ models: dict[ModelId, Model] = {
         "api_key": OPENAI_API_KEY,
         "input_price": 1.0,
         "output_price": 5.0,
+        "long_context": {"over_tokens": 272_000, "input_price": 2.0, "output_price": 7.50},
         "supports_web_search": True,
         "supports_vision": True,
         "supports_pdf": True,
         "supports_csv": False,
         "supports_video": True,
         "supports_reasoning": True,
-        "reasoning_efforts": ["none", "low", "medium", "high", "xhigh"],
+        "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
         "default_reasoning_effort": "medium",
     },
     "gpt-6-luna": {
@@ -131,13 +152,14 @@ models: dict[ModelId, Model] = {
         "api_key": OPENAI_API_KEY,
         "input_price": 0.10,
         "output_price": 0.50,
+        "long_context": {"over_tokens": 272_000, "input_price": 0.20, "output_price": 0.75},
         "supports_web_search": True,
         "supports_vision": True,
         "supports_pdf": True,
         "supports_csv": False,
         "supports_video": True,
         "supports_reasoning": True,
-        "reasoning_efforts": ["none", "low", "medium", "high", "xhigh"],
+        "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
         "default_reasoning_effort": "medium",
     },
     "claude-fable-5-2": {
@@ -149,50 +171,91 @@ models: dict[ModelId, Model] = {
         "api_key": CLAUDE_API_KEY,
         "input_price": 8.0,
         "output_price": 40.0,
+        "long_context": None,
         "supports_web_search": True,
         "supports_vision": True,
         "supports_pdf": True,
         "supports_csv": False,
         "supports_video": True,
         "supports_reasoning": True,
-        "reasoning_efforts": ["none", "low", "medium", "high", "xhigh", "max"],
-        "default_reasoning_effort": "medium",
+        "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
+        "default_reasoning_effort": "high",
     },
-    "claude-opus-5-5": {
-        "id": "claude-opus-5-5",
-        "name": "Claude Opus 5.5",
-        "description": "Anthropic Opus 5.5 reasoning and vision model",
+    "claude-opus-5-6": {
+        "id": "claude-opus-5-6",
+        "name": "Claude Opus 5.6",
+        "description": "Anthropic Opus 5.6 for long and demanding work",
         "provider": "anthropic",
         "base_url": ANTHROPIC_BASE_URL,
         "api_key": CLAUDE_API_KEY,
         "input_price": 4.0,
         "output_price": 20.0,
+        "long_context": None,
         "supports_web_search": True,
         "supports_vision": True,
         "supports_pdf": True,
         "supports_csv": False,
         "supports_video": True,
         "supports_reasoning": True,
-        "reasoning_efforts": ["none", "low", "medium", "high", "xhigh", "max"],
+        "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
         "default_reasoning_effort": "medium",
     },
-    "claude-sonnet-5-5": {
-        "id": "claude-sonnet-5-5",
-        "name": "Claude Sonnet 5.5",
-        "description": "Anthropic Sonnet 5.5 balanced speed and intelligence model",
+    "claude-opus-5-5": {
+        "id": "claude-opus-5-5",
+        "name": "Claude Opus 5.5",
+        "description": "Anthropic Opus 5.5, the previous Opus",
+        "provider": "anthropic",
+        "base_url": ANTHROPIC_BASE_URL,
+        "api_key": CLAUDE_API_KEY,
+        "input_price": 4.0,
+        "output_price": 20.0,
+        "long_context": None,
+        "supports_web_search": True,
+        "supports_vision": True,
+        "supports_pdf": True,
+        "supports_csv": False,
+        "supports_video": True,
+        "supports_reasoning": True,
+        "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
+        "default_reasoning_effort": "medium",
+    },
+    "claude-sonnet-5-6": {
+        "id": "claude-sonnet-5-6",
+        "name": "Claude Sonnet 5.6",
+        "description": "Anthropic Sonnet 5.6 balanced speed and intelligence model",
         "provider": "anthropic",
         "base_url": ANTHROPIC_BASE_URL,
         "api_key": CLAUDE_API_KEY,
         "input_price": 2.0,
         "output_price": 10.0,
+        "long_context": None,
         "supports_web_search": True,
         "supports_vision": True,
         "supports_pdf": True,
         "supports_csv": False,
         "supports_video": True,
         "supports_reasoning": True,
-        "reasoning_efforts": ["none", "low", "medium", "high", "xhigh", "max"],
+        "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
         "default_reasoning_effort": "medium",
+    },
+    "claude-sonnet-5-5": {
+        "id": "claude-sonnet-5-5",
+        "name": "Claude Sonnet 5.5",
+        "description": "Anthropic Sonnet 5.5, the previous Sonnet",
+        "provider": "anthropic",
+        "base_url": ANTHROPIC_BASE_URL,
+        "api_key": CLAUDE_API_KEY,
+        "input_price": 2.0,
+        "output_price": 10.0,
+        "long_context": None,
+        "supports_web_search": True,
+        "supports_vision": True,
+        "supports_pdf": True,
+        "supports_csv": False,
+        "supports_video": True,
+        "supports_reasoning": True,
+        "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
+        "default_reasoning_effort": "high",
     },
     "claude-haiku-5-5": {
         "id": "claude-haiku-5-5",
@@ -203,13 +266,14 @@ models: dict[ModelId, Model] = {
         "api_key": CLAUDE_API_KEY,
         "input_price": 0.10,
         "output_price": 0.50,
+        "long_context": {"over_tokens": 100_000, "input_price": 0.50, "output_price": 2.50},
         "supports_web_search": True,
         "supports_vision": True,
         "supports_pdf": True,
         "supports_csv": False,
         "supports_video": True,
         "supports_reasoning": True,
-        "reasoning_efforts": ["none", "low", "medium", "high", "xhigh", "max"],
+        "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
         "default_reasoning_effort": "medium",
     },
     "gemini-4-carbon": {
@@ -221,13 +285,14 @@ models: dict[ModelId, Model] = {
         "api_key": GOOGLE_API_KEY,
         "input_price": 4.0,
         "output_price": 20.0,
+        "long_context": None,
         "supports_web_search": True,
         "supports_vision": True,
         "supports_pdf": True,
         "supports_csv": True,
         "supports_video": True,
         "supports_reasoning": True,
-        "reasoning_efforts": ["none", "low", "medium", "high"],
+        "reasoning_efforts": ["low", "medium", "high"],
         "default_reasoning_effort": "medium",
     },
     "gemini-4-neon": {
@@ -239,32 +304,72 @@ models: dict[ModelId, Model] = {
         "api_key": GOOGLE_API_KEY,
         "input_price": 3.0,
         "output_price": 15.0,
+        "long_context": None,
         "supports_web_search": True,
         "supports_vision": True,
         "supports_pdf": True,
         "supports_csv": True,
         "supports_video": True,
         "supports_reasoning": True,
-        "reasoning_efforts": ["none", "low", "medium", "high", "xhigh"],
-        "default_reasoning_effort": "medium",
+        "reasoning_efforts": ["low", "medium", "high", "xhigh"],
+        "default_reasoning_effort": "high",
     },
-    "gemini-4-hydrogen": {
-        "id": "gemini-4-hydrogen",
-        "name": "Gemini 4 Hydrogen",
-        "description": "Google Gemini 4 fast multimodal model",
+    "gemini-helium": {
+        "id": "gemini-helium",
+        "name": "Gemini Helium",
+        "description": "Google Gemini Helium fast multimodal reasoning model",
         "provider": "google",
         "base_url": GOOGLE_BASE_URL,
         "api_key": GOOGLE_API_KEY,
         "input_price": 1.50,
         "output_price": 7.50,
+        "long_context": None,
         "supports_web_search": True,
         "supports_vision": True,
         "supports_pdf": True,
         "supports_csv": True,
         "supports_video": True,
         "supports_reasoning": True,
-        "reasoning_efforts": ["none", "low", "medium", "high", "xhigh"],
-        "default_reasoning_effort": "medium",
+        "reasoning_efforts": ["minimal", "low", "medium", "high", "xhigh"],
+        "default_reasoning_effort": "high",
+    },
+    "gemini-4-hydrogen": {
+        "id": "gemini-4-hydrogen",
+        "name": "Gemini 4 Hydrogen",
+        "description": "Google Gemini 4 Hydrogen, the previous fast model",
+        "provider": "google",
+        "base_url": GOOGLE_BASE_URL,
+        "api_key": GOOGLE_API_KEY,
+        "input_price": 1.50,
+        "output_price": 7.50,
+        "long_context": None,
+        "supports_web_search": True,
+        "supports_vision": True,
+        "supports_pdf": True,
+        "supports_csv": True,
+        "supports_video": True,
+        "supports_reasoning": True,
+        "reasoning_efforts": ["low", "medium", "high", "xhigh"],
+        "default_reasoning_effort": "high",
+    },
+    "gemini-3.5-flash-lite": {
+        "id": "gemini-3.5-flash-lite",
+        "name": "Gemini 3.5 Flash-Lite",
+        "description": "Google Gemini 3.5 Flash-Lite lowest-cost multimodal model",
+        "provider": "google",
+        "base_url": GOOGLE_BASE_URL,
+        "api_key": GOOGLE_API_KEY,
+        "input_price": 0.30,
+        "output_price": 2.50,
+        "long_context": None,
+        "supports_web_search": True,
+        "supports_vision": True,
+        "supports_pdf": True,
+        "supports_csv": True,
+        "supports_video": True,
+        "supports_reasoning": True,
+        "reasoning_efforts": ["minimal", "low", "medium", "high"],
+        "default_reasoning_effort": "minimal",
     },
     "grok-4.7": {
         "id": "grok-4.7",
@@ -275,14 +380,15 @@ models: dict[ModelId, Model] = {
         "api_key": XAI_API_KEY,
         "input_price": 2.0,
         "output_price": 6.0,
+        "long_context": {"over_tokens": 199_999, "input_price": 4.0, "output_price": 12.0},
         "supports_web_search": True,
         "supports_vision": True,
         "supports_pdf": True,
         "supports_csv": True,
         "supports_video": True,
         "supports_reasoning": True,
-        "reasoning_efforts": ["none", "low", "medium", "high", "xhigh"],
-        "default_reasoning_effort": "medium",
+        "reasoning_efforts": ["low", "medium", "high", "xhigh"],
+        "default_reasoning_effort": "high",
     },
     "grok-4.3": {
         "id": "grok-4.3",
@@ -293,14 +399,15 @@ models: dict[ModelId, Model] = {
         "api_key": XAI_API_KEY,
         "input_price": 1.25,
         "output_price": 2.50,
+        "long_context": {"over_tokens": 199_999, "input_price": 2.50, "output_price": 5.0},
         "supports_web_search": True,
         "supports_vision": True,
         "supports_pdf": True,
         "supports_csv": True,
         "supports_video": True,
         "supports_reasoning": True,
-        "reasoning_efforts": ["none", "low", "medium", "high", "xhigh"],
-        "default_reasoning_effort": "medium",
+        "reasoning_efforts": ["low", "medium", "high", "xhigh"],
+        "default_reasoning_effort": "low",
     },
 }
 
@@ -317,14 +424,17 @@ GPT_5_4_MODEL_ID: ModelId = GPT_6_2_SOL_MODEL_ID
 LEGACY_GPT_5_4_PRO_MODEL_ID = "gpt-5.4-pro"
 LEGACY_GPT_5_5_PRO_MODEL_ID = "gpt-5.5-pro"
 
-ALL_REASONING_EFFORTS = {"none", "low", "medium", "high", "xhigh", "max"}
+ALL_REASONING_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 GPT_5_4_REASONING_EFFORTS = {"none", "low", "medium", "high", "xhigh"}
 GPT_REASONING_MODEL_IDS = set(models.keys())
 
+# Ids that Pryv offered before. An older id must not lead to a model that costs more than it did, unless
+# the provider itself has named that successor (tests/test_model_catalog.py, docs/SUPPORTED_MODELS.md).
+# Older Opus ids stay on Opus 5.5: Anthropic requires 30 days of retention for Opus 5.6.
 LEGACY_MODEL_ALIASES: dict[str, ModelId] = {
-    "gpt-5.6": "gpt-6.3-astra",
-    "gpt-5.6-sol": "gpt-6.3-astra",
-    "gpt-5.5": "gpt-6.3-astra",
+    "gpt-5.6": "gpt-6.2-sol",
+    "gpt-5.6-sol": "gpt-6.2-sol",
+    "gpt-5.5": "gpt-6.2-sol",
     "gpt-5.5-pro": "gpt-6.3-astra",
     "gpt-5.6-terra": "gpt-6.2-sol",
     "gpt-5.4": "gpt-6.2-sol",
@@ -341,16 +451,15 @@ LEGACY_MODEL_ALIASES: dict[str, ModelId] = {
     "claude-opus-4-5": "claude-opus-5-5",
     "claude-sonnet-5": "claude-sonnet-5-5",
     "claude-sonnet-4-6": "claude-sonnet-5-5",
-    "claude-sonnet-4-5": "claude-sonnet-5-5",
+    "claude-sonnet-4-5": "claude-sonnet-5-6",
     "claude-fable-5": "claude-fable-5-2",
-    "gemini-3.1-pro-preview": "gemini-4-neon",
-    "gemini-3.1-pro": "gemini-4-neon",
-    "gemini-3-pro-preview": "gemini-4-neon",
-    "gemini-2.5-pro": "gemini-4-neon",
-    "gemini-3.8-flash": "gemini-4-hydrogen",
-    "gemini-3-flash-preview": "gemini-4-hydrogen",
-    "gemini-3.5-flash-lite": "gemini-4-hydrogen",
-    "gemini-2.5-flash": "gemini-4-hydrogen",
+    "gemini-3.1-pro-preview": "gemini-helium",
+    "gemini-3.1-pro": "gemini-helium",
+    "gemini-3-pro-preview": "gemini-helium",
+    "gemini-2.5-pro": "gemini-helium",
+    "gemini-3.8-flash": "gemini-helium",
+    "gemini-3-flash-preview": "gemini-3.5-flash-lite",
+    "gemini-2.5-flash": "gemini-3.5-flash-lite",
     "grok-4.6": "grok-4.7",
     "grok-4.5": "grok-4.7",
     "grok-4-1-fast-reasoning": "grok-4.3",
