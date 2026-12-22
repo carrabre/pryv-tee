@@ -27,9 +27,10 @@ jobs:
         run: python -m pip install --upgrade pip && python -m pip install -r requirements.txt -r requirements-dev.txt
       - name: Audit Python dependency manifests
         run: |
-          for manifest in requirements.txt requirements-enclave.txt requirements-enclave-redactor.txt requirements-mcp.txt requirements-dev.txt; do
+          for manifest in requirements.txt requirements-mcp.txt requirements-dev.txt; do
             python -m pip_audit -r "$manifest"
           done
+          python -m pip_audit --disable-pip --require-hashes -r requirements-enclave.lock
       - name: Install spaCy model
         run: python -m spacy download en_core_web_md
       - name: Compile Python sources
@@ -59,13 +60,29 @@ jobs:
         run: bash scripts/pqtls/test_manifest_signatures.sh
       - name: Check negotiation and peer identity
         working-directory: scripts/pqtls
-        # The container runs as a different user from the checkout's owner, so git
-        # refuses the repository and Go's VCS stamping fails the build.
         run: |
           go test -v ./...
           go build -buildvcs=false -trimpath -o /tmp/tlscheck .
       - name: Exercise Gunicorn through the enclave startup configuration
         run: PYTHONPATH="$GITHUB_WORKSPACE" python scripts/pqtls/image_smoke.py
+
+  enclave-release:
+    name: Nitro release from the guide
+    runs-on: ubuntu-latest
+    container: python:3.12-trixie
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the image's packages from its lock
+        run: |
+          apt-get update && apt-get install -y --no-install-recommends \
+            ffmpeg file jq libglib2.0-0t64 libimage-exiftool-perl openssl tesseract-ocr
+          python -m pip install --no-deps --only-binary=:all: --require-hashes -r requirements-enclave.lock
+          python -m pip check
+      - name: Build, deploy and start an enclave as the guide says, and test its outgoing connections
+        run: |
+          python -m pip install -r requirements-dev.txt
+          python -m pytest -q -rs tests/test_nitro_guide.py tests/test_enclave_requirements.py tests/test_outbound_tls.py
 
   gateway:
     name: MPP gateway
@@ -88,4 +105,5 @@ jobs:
           node ../scripts/test_encrypted_chat_e2e.mjs --skipBackend
           node --test ../scripts/test_archive_v3.mjs
       - run: node --check src/server.mjs
+      - run: node --test test/start.test.mjs
       - run: node --check scripts/session-smoke.mjs

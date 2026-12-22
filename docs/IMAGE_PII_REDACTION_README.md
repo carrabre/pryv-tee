@@ -1,87 +1,78 @@
-# Image PII Redaction
+# Picture redaction
 
-Image redaction is a server-side preprocessing step for model requests that include images.
+What the server hides in pictures before a model sees them. All image-capable models (OpenAI, Anthropic, Gemini, xAI) get the same redacted file. [PDF pages](PDF_PII_REDACTION_README.md) go through the same steps. The types that count as private, and how they are chosen, are in the [text guide](TEXT_PII_REDACTION_README.md#types); pictures without `piiEntities` always use the 29 default types.
 
-## Supported providers
+## What happens to a picture
 
-Current image-capable routing exists for:
+1. Check number, address, size and type. Pictures on Pinata gateways are fetched by the server.
+2. Run `exiftool`. If it is missing or fails, the request stops with `METADATA_SCRUB_FAILED`.
+3. Decode the picture as a viewer shows it: turned upright, with transparent parts on white, so that erased parts stay erased. Pictures above 9.4 megapixels are scaled down to that size.
+4. Cover faces with their average colour.
+5. Read the text with Tesseract. Skewed lines are straightened first. If little can be read, the picture is also read turned by 90, 180 and 270 degrees. Small, faint and coloured parts get a second look.
+6. Find private values with the text rules, once as running text and once with lines and columns kept apart, and black out every word a value touches.
+7. Black out QR codes and one-dimensional barcodes.
+8. Write a new file from the pixels: PNG, or JPEG above 5 MB. No metadata of the original survives.
 
-- OpenAI
-- xAI
-- Anthropic
-- Gemini
+The code is in `utils.py` (`redact_base64_image`, `apply_face_blur`) and `image_ocr.py`. If a step fails, the request fails, and nothing is sent.
 
-## Accepted input
+## Measured accuracy
 
-Per image:
+Measured in December 2026 with Tesseract 5.5 on synthetic pictures: chats, forms, receipts, ID cards, tables, photos of paper, small print, skewed and turned pages. A value counts as readable if a second, stronger text recognition (Apple Vision) can still read it in the redacted picture.
 
-- `data:` URL
-- `https://` URL
-- optional `detail` of `low`, `high`, or `auto`
+| Pictures | Private values still readable | Pictures with a readable value | Harmless words still readable |
+| --- | --- | --- | --- |
+| 39 pictures with layouts that were not used during development | 11 of 263 (4.2%) | 10 of 39 | 87% |
+| 87 pictures used during development | 8 of 614 (1.3%), all in other scripts than Latin | 5 of 87 | 89% |
 
-Current request cap: 5 images.
+One picture takes about 0.7 to 1.3 CPU seconds, a photo of 12 megapixels up to 5.
 
-## Pipeline
+## What is missed
 
-1. validate count, scheme, and size
-2. fetch and normalize remote `https://` images server-side
-3. convert any image that isn't PNG, JPEG, or WebP (a GIF, for example) to a PNG of its first frame, and reject one that can't be decoded with `UNSUPPORTED_IMAGE_TYPE`
-4. scrub editable image metadata with `exiftool`
-5. OCR the image with Tesseract-backed helpers
-6. run Presidio entity detection
-7. mask detected text regions
-8. optionally apply face blur tuning from `piiConfig.image.faces`
-9. re-encode the redacted image before provider dispatch
+- **Other scripts.** Only Tesseract's English data is installed. Chinese, Japanese, Korean, Cyrillic, Thai and other non-Latin text is mostly not read. Names in it stay visible, and numbers next to it can too.
+- **Hard text:** real handwriting, text on busy photos, and very faint or blurred text.
+- **Faces.** The detector is made for frontal faces. It also finds tilted, sideways and upside-down ones, but can miss profiles, masks, very small faces (below about 2.4% of the longer side of the picture) and faces in the dark. It was tested on variants of one public-domain portrait, not on a set of different people. Bodies, tattoos, clothes and places are not covered.
+- **Codes:** PDF417 (boarding passes, driver licences), Aztec and Data Matrix codes stay scannable.
+- **Meaning:** a house front, a uniform or a screen without names can still identify someone.
 
-Main helpers live in `utils.py`.
+Show people the redacted picture before it is sent.
 
-## Runtime dependency
+## Limits
 
-The image metadata scrub step depends on the `exiftool` CLI. In the repo image this is provided by Debian bullseye's `libimage-exiftool-perl` package.
+| What | Limit | Answer |
+| --- | --- | --- |
+| Address | `data:`, or `https://` on a Pinata gateway | other schemes `400 UNSUPPORTED_IMAGE_URL_SCHEME`, other hosts a plain `500` |
+| Number | 5 per request (`MAX_IMAGES_PER_REQUEST`) | `400 TOO_MANY_IMAGES` |
+| Size | 1.5 MiB (1,572,864 bytes) per `data:` address, for every provider, and 20 MiB on a Pinata gateway | `413 IMAGE_TOO_LARGE` |
+| Pixels | 40 megapixels, checked before decoding, because a small file can describe a picture of any size | `413 IMAGE_TOO_LARGE` |
+| Type | PNG, JPEG, WebP, GIF, BMP and TIFF. A GIF, BMP or TIFF becomes a PNG of its first frame | `400 UNSUPPORTED_IMAGE_TYPE` |
+| Time | 45 seconds for reading one picture (`PII_IMAGE_TIMEOUT_S`) | `503 IMAGE_REDACTION_TIMEOUT` |
+| At once | Two pictures per worker, because a large photo needs about 300 MB. One that waits longer than the time limit gets the same `503` | `503 IMAGE_REDACTION_TIMEOUT` |
 
-## Tuning
+Other failures: `500 IMAGE_REDACTION_FAILED`, `500 METADATA_SCRUB_FAILED` (also for a damaged file), and in the enclave `503 MEDIA_UNAVAILABLE`.
 
-Important inputs and flags:
+**Reuse.** The send of a picture that the same account previewed does not read it again if it reaches the same worker within an hour. The worker keeps where the black boxes go, not the picture.
 
-- `piiEntities`
-- `piiConfig.image`
-- `PII_IMAGE_REDACTION`
-- `PII_SCORE_THRESHOLD`
-- `PII_IMAGE_FAIL_OPEN`
+## Options
 
-## Failure mode
+| Option | Effect |
+| --- | --- |
+| `piiEntities` | Replaces the default types |
+| `piiConfig.image.scoreThreshold` | 0 to 1; the lower, the stricter. Default 0.35 (`PII_SCORE_THRESHOLD`). Values above 0.5 count as 0.5 |
+| `piiConfig.image.faces.blur` | `false` leaves faces visible. Text and codes are still covered |
+| `piiConfig.image.faces.detectionStrength` | 0 to 1: a higher value finds more faces and more false ones |
 
-The intended default is fail-closed. If image redaction fails, the request should error instead of sending the raw image upstream.
+`blurStrength` and the other blur settings are accepted for older clients but change nothing. A blurred face can still be recognized, so every face that is found is filled with one colour. `attachmentIds` are refused, because the server cannot look into a file that it only gets the name of.
 
-That now includes the metadata scrub step: if `exiftool` is unavailable or metadata removal fails, the request returns `METADATA_SCRUB_FAILED`.
+## Video
 
-When a client skips image redaction, PNG, JPEG, and WebP `data:` images still go through the `exiftool` scrub, which then keeps only the orientation tag so photos display upright. The same `METADATA_SCRUB_FAILED` error applies. Frames extracted from uploaded videos skip the scrub, because ffmpeg does not copy a video's metadata into them.
+A video can be sent only to `/prompt`, for older plaintext chats, and cannot be previewed. The server takes up to 24 frames (6 for xAI models), redacts each at up to 1,920 pixels wide, makes them smaller only afterwards, and lets the chosen model describe them. The description then goes along with the prompt as text. Sound is not used. The plan is checked before any frame is processed.
 
-However, there is still an explicit `PII_IMAGE_FAIL_OPEN=1` escape hatch in current code. Treat that as internal-only and risky.
+## What it needs
 
-## Request-level caveat
-
-Callers can still request `skipPiiRedaction.image` in the current shared builder. That is one of the hardening gaps noted by the security review.
-
-Opaque `attachmentIds` are also rejected while PII redaction is active because the current repo does not have an upload interception point that can scrub those bytes before provider dispatch.
-
-## Provider notes
-
-- xAI can require extra image normalization and compression work
-- OpenAI, Anthropic, and Gemini all receive already-processed media from the shared preprocessing path
-- video uploads use a separate frame-summarization path and are not the same as sending raw still images
+Tesseract 5 with its English data (`tesseract-ocr`), `exiftool` (Debian: `libimage-exiftool-perl`) and, for video, `ffmpeg`. Without `exiftool` every request with a picture fails, although the health check looks fine.
 
 ## Tests
 
 ```bash
-python -m pytest tests/test_basic_redaction.py
-python -m pytest tests/test_pii_validation.py
-python -m pytest tests/test_pii_preview_approval.py
+python -m pytest tests/test_image_redaction.py tests/test_pii_preview_image_timing.py
 ```
-
-## Related docs
-
-- `docs/TEXT_PII_REDACTION_README.md`
-- `docs/PDF_PII_REDACTION_README.md`
-- `docs/tests/README.md`
-- `docs/root/TEE_SERVER_SECURITY_REVIEW_2026-03-05.md`

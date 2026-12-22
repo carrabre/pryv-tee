@@ -53,6 +53,47 @@ def _load_json(path: Path) -> dict[str, Any]:
     return parsed
 
 
+MANIFEST_ECDSA_SIGNATURE = "release-manifest.sig"
+MANIFEST_MLDSA_SIGNATURE = "release-manifest.mldsa.sig"
+
+
+def verify_manifest_signatures(manifest_path: Path, signers: dict[str, Any]) -> dict[str, Any]:
+    """Check both detached signatures that build_release_artifacts.sh makes over the exact
+    manifest bytes, then parse those bytes: ECDSA P-384/SHA-384 (release-manifest.sig, DER) and
+    ML-DSA-65 (release-manifest.mldsa.sig; pure, empty context, as KMS ML_DSA_SHAKE_256 RAW),
+    both next to the manifest. `signers` pins the public keys in the format printed by
+    `sign_sealed_policy.py signers`. Local-key counterpart of verify_manifest_signatures in
+    manifest_signatures.sh, which asks AWS KMS.
+    """
+    # Imported here: deployment hosts run the rest of this script without cryptography.
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec, mldsa
+
+    try:
+        if not isinstance(signers, dict) or signers.keys() != {"mldsa65", "ecdsaP384"}:
+            raise ValueError("unexpected manifest signer fields")
+        data = manifest_path.read_bytes()
+        mldsa.MLDSA65PublicKey.from_public_bytes(
+            base64.b64decode(signers["mldsa65"], validate=True)
+        ).verify((manifest_path.parent / MANIFEST_MLDSA_SIGNATURE).read_bytes(), data)
+        ec.EllipticCurvePublicKey.from_encoded_point(
+            ec.SECP384R1(), base64.b64decode(signers["ecdsaP384"], validate=True)
+        ).verify(
+            (manifest_path.parent / MANIFEST_ECDSA_SIGNATURE).read_bytes(),
+            data,
+            ec.ECDSA(hashes.SHA384()),
+        )
+        parsed = json.loads(data, object_pairs_hook=_reject_duplicate_keys)
+    except (InvalidSignature, OSError, ValueError, TypeError) as exc:
+        raise ReleaseVerificationError(
+            f"Release manifest signatures did not verify: {manifest_path}"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise ReleaseVerificationError(f"Release metadata root must be an object: {manifest_path}")
+    return parsed
+
+
 def _required_object(parent: dict[str, Any], key: str) -> dict[str, Any]:
     value = parent.get(key)
     if not isinstance(value, dict):
@@ -125,9 +166,7 @@ def validate_manifest(
     expected_source_commit: str | None = None,
     expected_recipient_key_arn: str | None = None,
     expected_signing_key_arn: str | None = None,
-    expected_pq_signing_key_arn: str | None = None,
     expected_build_role_arn: str | None = None,
-    expected_tls_profile: str | None = None,
 ) -> dict[str, str]:
     if manifest.get("schemaVersion") != 2:
         raise ReleaseVerificationError("Unsupported release manifest schemaVersion.")
@@ -202,22 +241,14 @@ def validate_manifest(
         raise ReleaseVerificationError("Unexpected isolated build role ARN in release manifest.")
     if _required_string(kms, "manifestSigningAlgorithm") != "ECDSA_SHA_384":
         raise ReleaseVerificationError("Only ECDSA_SHA_384 manifest signatures are accepted.")
-    pq_signer_arn = ""
-    if "pqManifestSigner" in kms:
-        signer = _required_object(kms, "pqManifestSigner")
-        pq_signer_arn = _required_string(signer, "keyArn")
-        if (
-            not KMS_KEY_ARN_RE.fullmatch(pq_signer_arn)
-            or pq_signer_arn == signing_key
-            or signer.get("keySpec") != "ML_DSA_65"
-            or signer.get("algorithm") != "ML_DSA_SHAKE_256"
-        ):
-            raise ReleaseVerificationError("Invalid secondary release-manifest signer.")
-    if expected_pq_signing_key_arn:
-        if not pq_signer_arn or pq_signer_arn != expected_pq_signing_key_arn:
-            raise ReleaseVerificationError(
-                "Missing or unexpected ML-DSA-65 PQ manifest signing key ARN."
-            )
+    signer = _required_object(kms, "pqManifestSigner")
+    if (
+        not KMS_KEY_ARN_RE.fullmatch(_required_string(signer, "keyArn"))
+        or signer["keyArn"] == signing_key
+        or signer.get("keySpec") != "ML_DSA_65"
+        or signer.get("algorithm") != "ML_DSA_SHAKE_256"
+    ):
+        raise ReleaseVerificationError("Invalid secondary release-manifest signer.")
     _normalize_pcr(
         _required_string(kms, "signingCertificateSha384"),
         name="kms.signingCertificateSha384",
@@ -243,8 +274,6 @@ def validate_manifest(
 
     if transport.get("profile") not in ("compatibility", "strict"):
         raise ReleaseVerificationError("Missing or invalid measured TLS profile.")
-    if expected_tls_profile and transport.get("profile") != expected_tls_profile:
-        raise ReleaseVerificationError("Signed TLS profile does not match expected policy.")
     if transport.get("preferredGroup") != "X25519MLKEM768":
         raise ReleaseVerificationError("The release must prefer X25519MLKEM768.")
 
@@ -291,9 +320,7 @@ def main() -> int:
     parser.add_argument("--expected-source-commit")
     parser.add_argument("--expected-recipient-key-arn")
     parser.add_argument("--expected-signing-key-arn")
-    parser.add_argument("--expected-pq-signing-key-arn")
     parser.add_argument("--expected-build-role-arn")
-    parser.add_argument("--expected-tls-profile", choices=("compatibility", "strict"))
     parser.add_argument(
         "--print-field",
         choices=("tlsSpkiSha256", "sourceCommit", "releaseSecurityEpoch"),
@@ -313,9 +340,7 @@ def main() -> int:
         expected_source_commit=args.expected_source_commit,
         expected_recipient_key_arn=args.expected_recipient_key_arn,
         expected_signing_key_arn=args.expected_signing_key_arn,
-        expected_pq_signing_key_arn=args.expected_pq_signing_key_arn,
         expected_build_role_arn=args.expected_build_role_arn,
-        expected_tls_profile=args.expected_tls_profile,
     )
     if args.print_field:
         print(verified[args.print_field])

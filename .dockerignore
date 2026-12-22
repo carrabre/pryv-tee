@@ -35,6 +35,8 @@ docs
 *credentials*.json
 *service-account*.json
 apple-secrets
+# Apple's public root certificates, which the release builder puts here (APPLE_ROOT_CERTS_PATH).
+!deployment/nitro/release/apple-root-certs/*.cer
 
 *.db
 *.db-*

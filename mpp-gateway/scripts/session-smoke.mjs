@@ -41,20 +41,7 @@ function parsePiiEntities() {
     .filter(Boolean)
 }
 
-function parseSkipPiiRedaction() {
-  const raw = process.env.MPP_SMOKE_SKIP_PII_REDACTION
-  if (!raw) return undefined
-  const lowered = raw.trim().toLowerCase()
-  if (lowered === 'true') return true
-  if (lowered === 'false') return false
-  const parsed = parseJsonEnv('MPP_SMOKE_SKIP_PII_REDACTION')
-  if (typeof parsed === 'boolean') return parsed
-  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed
-  throw new Error('MPP_SMOKE_SKIP_PII_REDACTION must be true, false, or a JSON object')
-}
-
 const piiEntities = parsePiiEntities()
-const skipPiiRedaction = parseSkipPiiRedaction()
 const piiConfig = parseJsonEnv('MPP_SMOKE_PII_CONFIG')
 
 if (!rpcUrl) throw new Error('Missing RPC_URL or MPP_TEMPO_RPC_URL')
@@ -79,7 +66,6 @@ const iterable = await session.sse(url, {
     messages: [{ role: 'user', content: prompt }],
     stream: true,
     ...(piiEntities && piiEntities.length > 0 ? { piiEntities } : {}),
-    ...(skipPiiRedaction !== undefined ? { skipPiiRedaction } : {}),
     ...(piiConfig && typeof piiConfig === 'object' && !Array.isArray(piiConfig) ? { piiConfig } : {}),
   }),
   onReceipt: (receipt) => {

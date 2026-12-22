@@ -156,6 +156,10 @@ verify_parent_instance_role() {
 
 [[ -e /dev/nitro_enclaves ]] || die "Nitro Enclaves is not enabled on this instance."
 verify_parent_instance_role
+# A new parent has no Nitro CLI yet, and the checks below need it.
+if ! command -v nitro-cli >/dev/null 2>&1 || ! command -v vsock-proxy >/dev/null 2>&1; then
+  bash "$RUNTIME_SRC/scripts/nitro/bootstrap_parent.sh" --packages-only
+fi
 verify_release_inputs
 "$STAGING_DIR/parent-tlscheck" -h >/dev/null 2>&1 || die "The staged TLS client cannot run on this parent."
 
@@ -168,9 +172,7 @@ chmod 0755 "$RELEASE_DIR"/scripts/nitro/*.sh "$RELEASE_DIR"/scripts/nitro/*.py
 install -m 0444 "$EIF_STAGING_PATH" "$ARTIFACTS_DIR/$EIF_OUTPUT_NAME"
 install -m 0444 "$MANIFEST_STAGING_PATH" "$ARTIFACTS_DIR/release-manifest.json"
 install -m 0444 "$SIGNATURE_STAGING_PATH" "$ARTIFACTS_DIR/release-manifest.sig"
-if jq -e '.kms.pqManifestSigner' "$MANIFEST_STAGING_PATH" >/dev/null; then
-  install -m 0444 "$STAGING_DIR/release-manifest.mldsa.sig" "$ARTIFACTS_DIR/release-manifest.mldsa.sig"
-fi
+install -m 0444 "$STAGING_DIR/release-manifest.mldsa.sig" "$ARTIFACTS_DIR/release-manifest.mldsa.sig"
 install -m 0444 "$BUILDER_DESCRIBE_PATH" "$ARTIFACTS_DIR/describe-eif.builder.json"
 install -m 0444 "$SBOM_STAGING_PATH" "$ARTIFACTS_DIR/sbom.cdx.json"
 install -m 0400 "$SECRET_ENVELOPE_STAGING_PATH" "$RELEASE_DIR/enclave-secrets.envelope.json"
@@ -243,6 +245,8 @@ install_units() {
 configure_haproxy() {
   local candidate="/etc/haproxy/haproxy.cfg.pryv-new"
   install -d -m 0755 /etc/haproxy
+  # The operator's list of addresses without per-address limits. Created empty once, never changed.
+  [[ -e /etc/haproxy/pryv-trusted-sources.lst ]] || install -m 0644 /dev/null /etc/haproxy/pryv-trusted-sources.lst
   sed "s|__PARENT_PROXY_PORT__|${PARENT_PROXY_PORT}|g" \
     "$RELEASE_DIR/deployment/nitro/haproxy/pryv-tls-passthrough.cfg.tmpl" > "$candidate"
   chmod 0644 "$candidate"

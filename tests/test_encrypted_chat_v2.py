@@ -95,6 +95,9 @@ def client(monkeypatch, tmp_path):
         "_require_user_auth",
         lambda expected_user_id, expected_action=None, parsed_body=None: (expected_user_id, None),
     )
+    # These tests cover the unconditional legacy-epoch path with mocked storage; the storage-epoch
+    # rules (which read real storage and fail closed) are tested in test_account_keys_storage.py.
+    monkeypatch.setattr(app_module, "guard_encrypted_document_write", lambda *_args, **_kwargs: "legacy")
     app_module._pii_draft_reset_store_for_testing()
 
     app = app_module.create_app()
@@ -237,7 +240,7 @@ def test_v2_chat_export_returns_only_encrypted_documents_after_signed_auth(clien
         app_module,
         "get_encrypted_chat_document",
         lambda _user_id, next_chat_id: (
-            chat_document if next_chat_id == chat_id else None,
+            app_module.snakeize_json(chat_document) if next_chat_id == chat_id else None,
             "chat-file" if next_chat_id == chat_id else None,
         ),
     )
@@ -281,7 +284,7 @@ def test_v2_storage_routes_require_route_specific_wallet_actions(client, monkeyp
         app_module,
         "get_encrypted_chat_document",
         lambda _user_id, next_chat_id: (
-            chat_document if next_chat_id == chat_id else None,
+            app_module.snakeize_json(chat_document) if next_chat_id == chat_id else None,
             "chat-file" if next_chat_id == chat_id else None,
         ),
     )
@@ -344,7 +347,7 @@ def test_v2_storage_routes_require_route_specific_wallet_actions(client, monkeyp
         (user_id, "chat_read"),
         (user_id, "chat_history_write"),
         (user_id, "chat_history_read"),
-        (user_id, "chat_history_write"),
+        (user_id, "chat_mode_activate"),
     ]
 
 
@@ -542,6 +545,37 @@ def test_pii_preview_encrypted_chat_v2_is_stateless_and_uses_client_pii_paramete
     assert body["piiParameters"] == {"<EMAIL_1>": "ada@example.com", "<PERSON_2>": "Ada"}
 
 
+def test_preview_preserves_distinct_labels_across_reserved_history(client, monkeypatch):
+    monkeypatch.setattr(app_module, "is_user_encrypted_chat_v2_enabled", lambda _user_id: True)
+    monkeypatch.setattr(
+        app_module, "_anonymize_prompt_with_timeout",
+        lambda *args, **kwargs: {
+            "clean_prompt": "<EMAIL_1> then <EMAIL_2> and <EMAIL_1>",
+            "pii_parameters": {"<EMAIL_1>": "A@example.org", "<EMAIL_2>": "a@example.org"},
+        },
+    )
+    response = client.post("/pii/preview", json={
+        "userId": "user-encrypted-v2-1234567890",
+        "chatId": "chat-encrypted-v2-1234567890",
+        "modelId": "gpt-5.4",
+        "encryptedChatV2": True,
+        "privacyMode": "confidential_compute",
+        "chatPiiParameters": {"<EMAIL_1>": "<EMAIL_1>"},
+        "message": {
+            "id": "msg-encrypted-v2-1234567890",
+            "content": "A@example.org then a@example.org and A@example.org",
+            "role": "user",
+            "createdAt": app_module.now(),
+        },
+    })
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["preview"]["cleanPrompt"] == "<EMAIL_2> then <EMAIL_3> and <EMAIL_2>"
+    assert body["piiParameters"] == {
+        "<EMAIL_1>": "<EMAIL_1>", "<EMAIL_2>": "A@example.org", "<EMAIL_3>": "a@example.org",
+    }
+
+
 def test_prompt_encrypted_chat_v2_requires_no_save_and_skips_plaintext_chat_io(client, monkeypatch):
     user_record = {
         "tier": "basic",
@@ -651,7 +685,9 @@ def test_prompt_e2ee_private_archive_mode_rejects_plaintext_prompt_without_chat_
     assert save_chat_calls == []
 
 
-def test_prompt_encrypted_chat_v2_async_accept_includes_pii_parameters_and_stays_stateless(client, monkeypatch):
+@pytest.mark.parametrize("reserved_value", ["previous@example.com", "<EMAIL_ADDRESS_1>"])
+def test_prompt_encrypted_chat_v2_async_accept_includes_pii_parameters_and_stays_stateless(client, monkeypatch, reserved_value):
+    monkeypatch.setattr(app_module, "_lookup_existing_prompt_job", lambda **kwargs: (None, None))
     user_record = {
         "tier": "basic",
         "period_begin_time": app_module.now(),
@@ -700,7 +736,13 @@ def test_prompt_encrypted_chat_v2_async_accept_includes_pii_parameters_and_stays
             "pii_parameters": {"<EMAIL_ADDRESS_2>": "ada@example.com"},
         },
     )
-    monkeypatch.setattr(app_module, "stream_ai_response", lambda *args, **kwargs: iter([[sentinel, "reply"]]))
+    provider_calls = []
+
+    def record_provider(*args, **kwargs):
+        provider_calls.append(repr((args, kwargs)))
+        return iter([[sentinel, "reply"]])
+
+    monkeypatch.setattr(app_module, "stream_ai_response", record_provider)
 
     payload = {
         "userId": "user-encrypted-v2-1234567890",
@@ -708,7 +750,7 @@ def test_prompt_encrypted_chat_v2_async_accept_includes_pii_parameters_and_stays
         "modelId": "gpt-5.4",
         "noSave": True,
         "privacyMode": "confidential_compute",
-        "chatPiiParameters": {"<EMAIL_0>": "previous@example.com"},
+        "chatPiiParameters": {"<EMAIL_ADDRESS_1>": reserved_value},
         "resultEncryption": _result_encryption_payload(),
         "message": {
             "id": "msg-encrypted-v2-1234567890",
@@ -717,6 +759,19 @@ def test_prompt_encrypted_chat_v2_async_accept_includes_pii_parameters_and_stays
             "createdAt": app_module.now(),
         },
     }
+    payload["encryptedChatV2"] = True
+    preview = client.post("/pii/preview", json=payload)
+    assert preview.status_code == 200
+    assert preview.get_json()["previewDigestSupported"] is True
+    payload["previewDigest"] = preview.get_json()["draftDigest"]
+    assert client.post("/prompt", json=payload).get_json()["code"] == "PREVIEW_REQUIRED"
+    payload["previewReceipt"] = preview.get_json()["previewReceipt"]
+    wrong_chat = client.post("/prompt", json={**payload, "chatId": "other-chat-1234567890"})
+    assert wrong_chat.get_json()["code"] == "PREVIEW_RECEIPT_INVALID"
+    changed = client.post("/prompt", json={**payload, "modelId": "gpt-5.5"})
+    assert changed.status_code == 409
+    assert changed.get_json()["code"] == "PREVIEW_DIGEST_MISMATCH"
+    assert not saved_prompt_jobs
     app = client.application
     with app.test_request_context(
         "/prompt",
@@ -734,13 +789,17 @@ def test_prompt_encrypted_chat_v2_async_accept_includes_pii_parameters_and_stays
     assert body["encryptedChatV2"] is True
     assert body["privacyMode"] == "confidential_compute"
     assert body["piiParameters"] == {
-        "<EMAIL_0>": "previous@example.com",
+        "<EMAIL_ADDRESS_1>": reserved_value,
         "<EMAIL_ADDRESS_2>": "ada@example.com",
     }
     assert get_chat_calls == []
     assert save_chat_calls == []
     assert saved_prompt_jobs
     completed_jobs = [record for record in saved_prompt_jobs if record.get("status") == "completed"]
+    assert len(provider_calls) == 1
+    assert "<EMAIL_ADDRESS_2>" in provider_calls[0]
+    assert "ada@example.com" not in provider_calls[0]
+    assert "previous@example.com" not in provider_calls[0]
     assert completed_jobs
     assert isinstance(completed_jobs[-1].get("encryptedResult"), dict)
     assert all("outputPreview" not in record for record in saved_prompt_jobs)
@@ -832,24 +891,28 @@ def test_prompt_accepts_snake_case_encrypted_chat_aliases(client, monkeypatch):
     )
     monkeypatch.setattr(app_module, "stream_ai_response", lambda *args, **kwargs: iter([[sentinel, "reply"]]))
 
+    payload = {
+        "userId": "user-encrypted-v2-1234567890",
+        "chatId": "chat-encrypted-v2-1234567890",
+        "modelId": "gpt-5.4",
+        "no_save": True,
+        "encrypted_chat_v2": True,
+        "privacy_mode": "confidential_compute",
+        "chat_pii_parameters": {"<EMAIL_0>": "previous@example.com"},
+        "result_encryption": _result_encryption_payload(),
+        "message": {
+            "id": "msg-encrypted-v2-1234567890",
+            "content": f"hello {sentinel} Ada",
+            "role": "user",
+            "createdAt": app_module.now(),
+        },
+    }
+    preview = client.post("/pii/preview", json=payload).get_json()
+    payload["preview_digest"] = preview["draftDigest"]
+    payload["preview_receipt"] = preview["previewReceipt"]
     response = client.post(
         "/prompt",
-        json={
-            "userId": "user-encrypted-v2-1234567890",
-            "chatId": "chat-encrypted-v2-1234567890",
-            "modelId": "gpt-5.4",
-            "no_save": True,
-            "encrypted_chat_v2": True,
-            "privacy_mode": "confidential_compute",
-            "chat_pii_parameters": {"<EMAIL_0>": "previous@example.com"},
-            "result_encryption": _result_encryption_payload(),
-            "message": {
-                "id": "msg-encrypted-v2-1234567890",
-                "content": f"hello {sentinel} Ada",
-                "role": "user",
-                "createdAt": app_module.now(),
-            },
-        },
+        json=payload,
         headers={"Prefer": "respond-async", "X-Request-Id": "req-encrypted-v2-snake"},
     )
 
@@ -1020,28 +1083,25 @@ def test_indexed_export_validates_every_reference_and_rechecks_storage(client, m
         chat["chat_id"] = "another-chat-id"
     counts = {"history": 0, "chat": 0}
 
-    def get_file(kind, user_id, bypass_cache):
-        assert user_id == user and bypass_cache is True
+    def list_files(_config_key, keyvalues):
+        # The export lists the history and the account's chat versions through the strict, uncached
+        # lister: once for the page and once more for the final consistency check.
+        kind = "history" if keyvalues["type"] == "encrypted_chat_history_v2" else "chat"
+        assert keyvalues["user_id"] == user and keyvalues.get("chat_id", chat_id) == chat_id
         counts[kind] += 1
         if kind == "chat" and state == "missing":
-            return None
+            return []
         cid = kind + "-cid"
         if state == "changed_" + kind and counts[kind] > 1:
             cid += "-new"
-        return {"id": kind + "-file", "cid": cid}
-
-    def get_chat_file(user_id, requested_chat, bypass_cache):
-        assert requested_chat == chat_id
-        return get_file("chat", user_id, bypass_cache)
+        return [{"id": kind + "-file", "cid": cid, "keyvalues": {"chat_id": chat_id}}]
 
     def authorize(user_id, expected_action):
         assert (user_id, expected_action) == (user, "chat_export")
         return user, None
 
     monkeypatch.setattr(app_module, "_require_user_auth", authorize)
-    monkeypatch.setattr(pinata_module, "get_encrypted_chat_file", get_chat_file)
-    monkeypatch.setattr(pinata_module, "get_encrypted_chat_history_file",
-                        lambda user_id, bypass_cache: get_file("history", user_id, bypass_cache))
+    monkeypatch.setattr(pinata_module, "_list_storage_files", list_files)
     monkeypatch.setattr(pinata_module, "get_json_from_cid", {"history-cid": history, "chat-cid": chat}.__getitem__)
     response = client.get("/v2/chat-export", query_string={"userId": user, "inventory": "indexed"})
     if state == "complete":
@@ -1051,6 +1111,10 @@ def test_indexed_export_validates_every_reference_and_rechecks_storage(client, m
         assert body["format"] == "pryv.indexed_encrypted_chat_export.v1"
         assert body["history"]["cid"] == "history-cid"
         assert [(entry["chatId"], entry["cid"]) for entry in body["chats"]] == [(chat_id, "chat-cid")]
+    elif state == "missing":
+        # A listed chat with no stored object (a deleted one) is reported, not fatal.
+        assert response.status_code == 200
+        assert response.get_json()["chats"] == [] and response.get_json()["missingChatIds"] == [chat_id]
     else:
         assert response.status_code == 409
         assert "chats" not in response.get_json()
@@ -1067,3 +1131,106 @@ def test_capabilities_distinguish_strict_tls_from_verified_inference(client, mon
     assert body["archive"]["writeVersions"] == [2]
     monkeypatch.setenv("NITRO_ENCLAVE_MODE", "0")
     assert client.get("/.well-known/pryv-capabilities").get_json()["configuredTlsProfile"] is None
+
+
+@pytest.mark.parametrize("route", ["/prompt", "/pii/preview", "/v1/chat/completions", "/v1/pii/preview",
+                                   "/v1/pii/redact", "/internal/mcp/chat", "/internal/mpp/chat"])
+def test_inference_boundaries_reject_unavailable_guarantees(client, route):
+    for payload, status in [
+        ({"privacyMode": "e2ee_private_archive"}, 409),
+        ({"privacyMode": "local_only"}, 400),
+        ({"require_client_verified_inference": True}, 409),
+        ({"privacyMode": "confidential_compute", "privacy_mode": "private_archive"}, 409),
+    ]:
+        response = client.post(route, json=payload)
+        assert response.status_code == status
+    assert client.post(route + "?privacyMode=e2ee", json={"privacyMode": "confidential_compute"}).status_code == 409
+
+
+def test_protected_video_is_rejected_before_processing(client):
+    import io
+
+    response = client.post("/prompt", data={
+        "payload": json.dumps({"privacyMode": "confidential_compute"}),
+        "file": (io.BytesIO(b"synthetic"), "clip.mp4"),
+    })
+    assert response.status_code == 409
+    assert response.get_json()["code"] == "PROTECTED_VIDEO_UNSUPPORTED"
+
+
+def test_public_model_catalog_has_only_display_fields(client):
+    catalog = client.get("/.well-known/pryv-models").get_json()
+    assert catalog["version"] == 1
+    assert {model["id"] for model in catalog["models"]} == set(app_module.models)
+    assert set(catalog["aliases"].values()) <= set(app_module.models)
+    for model in catalog["models"]:
+        assert set(model) == {"id", "name", "provider", "supportsVision", "supportsPdf",
+                              "supportsCsvNative", "supportsWebSearch", "supportsVideo",
+                              "reasoningEfforts", "defaultReasoningEffort"}
+
+
+def test_verified_only_policy_stops_all_server_inference_before_parsing(client, monkeypatch):
+    monkeypatch.setenv("PRYV_REQUIRE_VERIFIED_INFERENCE", "true")
+    assert client.get("/.well-known/pryv-capabilities").get_json()["requiresVerifiedInference"] is True
+    for route in (
+        "/prompt", "/pii/preview", "/pii/approve", "/v1/chat/completions", "/v1/pii/preview",
+        "/v1/pii/redact", "/internal/mpp/preview", "/internal/mpp/chat",
+        "/internal/mcp/preview", "/internal/mcp/chat", "/internal/mcp/agent-command",
+    ):
+        # Plaintext inference is refused; the sealed channel is the only path (tests/test_sealed_channel.py).
+        response = client.post(route, json={"requireClientVerifiedInference": False})
+        assert response.status_code == 403
+        assert response.get_json()["code"] == "VERIFIED_INFERENCE_REQUIRED"
+
+
+def test_nitro_probe_binds_nonce_epoch_and_pinned_tls_key(client, monkeypatch, tmp_path):
+    import hashlib
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import Mock
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    import nitro_attestation
+
+    now = datetime.now(timezone.utc)
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "local.test")])
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+            .public_key(key.public_key()).serial_number(1)
+            .not_valid_before(now).not_valid_after(now + timedelta(days=1))
+            .sign(key, hashes.SHA256()))
+    path = tmp_path / "tls.pem"
+    path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    spki = key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    pin = "sha256//" + base64.b64encode(hashlib.sha256(spki).digest()).decode()
+    monkeypatch.setenv("NITRO_TLS_CERT_PATH", str(path))
+    monkeypatch.setenv("PRYV_RELEASE_SECURITY_EPOCH", "1" * 32)
+    monkeypatch.setenv("NITRO_ENCLAVE_MODE", "1")
+    monkeypatch.setenv("NITRO_TLS_PROFILE", "compatibility")
+    monkeypatch.setenv("EXPECTED_TLS_SPKI_SHA256", "invalid")
+    nsm = Mock(return_value=b"synthetic")
+    monkeypatch.setattr(nitro_attestation, "_attest", nsm)
+    nonce = bytes(range(32))
+
+    def post(body=nonce):
+        return client.post("https://localhost/.well-known/pryv-attestation",
+                           data=body, content_type="application/octet-stream")
+
+    assert post().status_code == 404
+    monkeypatch.setenv("NITRO_TLS_PROFILE", "strict")
+    assert post(b"short").status_code == 400
+    assert post().status_code == 503
+    nsm.assert_not_called()
+    monkeypatch.setenv("EXPECTED_TLS_SPKI_SHA256", pin)
+    response = post()
+    assert response.status_code == 200
+    assert response.data == b"synthetic"
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.mimetype == "application/cose"
+    nsm.assert_called_once_with(b"pryv.strict-tls.v1:" + b"1" * 32, nonce, spki)
+    nsm.side_effect = OSError("sensitive diagnostic")
+    failure = post()
+    assert failure.status_code == 503 and not failure.data
+    assert client.get("/.well-known/pryv-capabilities").get_json()["clientVerifiedInference"] is False

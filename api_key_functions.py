@@ -1,11 +1,27 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import os
 import secrets
 
 
 API_KEY_PREFIX = "pryv_"
+_TAG_CHARS = 8
+
+
+def _api_key_tag(random_part: str) -> str:
+    pepper = os.environ.get("API_KEY_INDEX_PEPPER")
+    if not pepper:
+        raise RuntimeError("API_KEY_INDEX_PEPPER not configured")
+    return hmac.new(pepper.encode("utf-8"), f"api-key-tag:{random_part}".encode("utf-8"), hashlib.sha256).hexdigest()[:_TAG_CHARS]
+
+
+def is_tagged_api_key(key: str) -> bool:
+    """True for a key this server issued: nobody else can compute the last characters. Keys issued
+    before there was a tag are False too, so False only means that storage has to tell."""
+    random_part, tag = key[len(API_KEY_PREFIX) : -_TAG_CHARS], key[-_TAG_CHARS:]
+    return key.startswith(API_KEY_PREFIX) and hmac.compare_digest(tag.encode("utf-8"), _api_key_tag(random_part).encode("utf-8"))
 
 
 def generate_api_key() -> tuple[str, str, str | None]:
@@ -13,7 +29,8 @@ def generate_api_key() -> tuple[str, str, str | None]:
     Generate an API key and return (plain_key, key_index_hash, key_bcrypt_hash).
     The bcrypt hash is optional and may be None (if bcrypt isn't installed).
     """
-    plain = f"{API_KEY_PREFIX}{secrets.token_hex(32)}"  # 64 hex chars
+    random_part = secrets.token_hex(28)
+    plain = f"{API_KEY_PREFIX}{random_part}{_api_key_tag(random_part)}"  # 64 hex chars
     index_hash = compute_api_key_index_hash(plain)
     bcrypt_hash = None
     try:

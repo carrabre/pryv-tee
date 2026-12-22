@@ -18,6 +18,8 @@ sign_manifest() {
 
 verify_manifest_signatures() {
   local manifest="$1" signature="$2"
+  [[ -n "${PQ_MANIFEST_SIGNING_KMS_KEY_ARN:-}" && "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" != "$EIF_SIGNING_KMS_KEY_ARN" ]] || \
+    die "An independent ML-DSA-65 signer is required."
   local manifest_signer manifest_algorithm
   manifest_signer="$(jq -er '.kms.artifactSigningKeyArn' "$manifest")"
   manifest_algorithm="$(jq -er '.kms.manifestSigningAlgorithm' "$manifest")"
@@ -38,12 +40,10 @@ verify_manifest_signatures() {
   local signed_pq_key pq_signature
   signed_pq_key="$(jq -er '.kms.pqManifestSigner.keyArn // ""' "$manifest")"
   [[ "$signed_pq_key" == "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" ]] || die "PQ manifest signer differs from operator policy."
-  if [[ -n "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" ]]; then
-    pq_signature="$(dirname "$manifest")/release-manifest.mldsa.sig"
-    require_file "$pq_signature"
-    aws kms verify --region "$AWS_REGION" --key-id "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" \
-      --message "fileb://${manifest}" --message-type RAW --signature "fileb://${pq_signature}" \
-      --signing-algorithm ML_DSA_SHAKE_256 --query SignatureValid --output text \
-      | grep -qx 'True' || die "KMS rejected the required ML-DSA-65 manifest signature."
-  fi
+  pq_signature="$(dirname "$manifest")/release-manifest.mldsa.sig"
+  require_file "$pq_signature"
+  aws kms verify --region "$AWS_REGION" --key-id "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" \
+    --message "fileb://${manifest}" --message-type RAW --signature "fileb://${pq_signature}" \
+    --signing-algorithm ML_DSA_SHAKE_256 --query SignatureValid --output text \
+    | grep -qx 'True' || die "KMS rejected the required ML-DSA-65 manifest signature."
 }

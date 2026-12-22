@@ -44,14 +44,14 @@ class InternalAPIClient:
             await self._client.aclose()
         self._client = None
 
-    def _headers(self, *, method: str, path: str, body: bytes, user_id: str) -> dict[str, str]:
+    def _headers(self, *, method: str, url: httpx.URL, body: bytes, user_id: str) -> dict[str, str]:
         ts_ms = str(int(time.time() * 1000))
         nonce = str(uuid.uuid4())
         body_sha256 = hashlib.sha256(body).hexdigest()
         canonical = "\n".join(
             [
                 method.upper(),
-                path,
+                url.raw_path.decode("ascii"),  # with the query
                 ts_ms,
                 nonce,
                 body_sha256,
@@ -88,22 +88,21 @@ class InternalAPIClient:
             if json_body is not None
             else b""
         )
-        headers = self._headers(method=method, path=path, body=body, user_id=user_id)
+        url = httpx.URL(f"{self.base_url}{path}", params=query)
+        headers = self._headers(method=method, url=url, body=body, user_id=user_id)
         pooled = self._get_pooled_client()
         req_kwargs = {
-            "params": query,
             "content": body if method.upper() not in {"GET", "HEAD"} else None,
             "headers": headers,
             "timeout": timeout_s,
         }
         if pooled is not None:
-            response = await pooled.request(method.upper(), f"{self.base_url}{path}", **req_kwargs)
+            response = await pooled.request(method.upper(), url, **req_kwargs)
         else:
             async with httpx.AsyncClient(timeout=timeout_s) as client:
                 response = await client.request(
                     method.upper(),
-                    f"{self.base_url}{path}",
-                    params=query,
+                    url,
                     content=body if method.upper() not in {"GET", "HEAD"} else None,
                     headers=headers,
                 )

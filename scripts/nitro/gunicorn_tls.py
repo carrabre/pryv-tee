@@ -21,7 +21,6 @@ def ssl_context(conf, default_ssl_context_factory):
     if ssl.OPENSSL_VERSION_INFO < (3, 5):
         raise RuntimeError("Hybrid TLS requires Python linked to OpenSSL 3.5 or newer")
     context = default_ssl_context_factory()
-    context.options |= ssl.OP_NO_COMPRESSION
     if profile == "strict":
         context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.maximum_version = ssl.TLSVersion.TLSv1_3

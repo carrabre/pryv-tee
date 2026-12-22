@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +62,21 @@ def verify_policy(
             "The recipient key policy permits a grant, re-encryption, or replication "
             "path that could bypass measured decryption."
         )
+
+    # Whoever may replace this policy may decrypt after all. Named administrators only, and never the
+    # enclave role, whose credentials the parent holds.
+    for item in statements:
+        if not isinstance(item, dict) or not _allows_action(item, "kms:PutKeyPolicy"):
+            continue
+        principal = item.get("Principal")
+        administrators = _values(principal.get("AWS")) if isinstance(principal, dict) else []
+        if (
+            not administrators
+            or set(principal) != {"AWS"}
+            or enclave_role_arn in administrators
+            or not all(re.fullmatch(r"arn:[a-z-]+:iam::[0-9]{12}:(role|user)/[^*?]+", arn) for arn in administrators)
+        ):
+            raise PolicyVerificationError("Only named KMS administrators may change the key policy.")
 
     decrypt_statements = [
         item for item in statements if isinstance(item, dict) and _allows_decrypt(item)

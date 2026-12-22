@@ -206,12 +206,12 @@ def main(argv: list[str] | None = None) -> int:
 
     eval_parser = subparsers.add_parser("eval", help="Evaluate model redaction and reinsertion")
     eval_parser.add_argument("--cases", help="JSON cases file. Defaults to generated 1000+ PII cases plus mixed seed cases.")
-    eval_parser.add_argument("--model", help="Model name or local path. Defaults to PII_MODEL_NAME or recommended model.")
+    eval_parser.add_argument("--model", help="Absolute local checkpoint path. Defaults to PII_MODEL_NAME and requires PII_MODEL_SHA256.")
     eval_parser.set_defaults(func=command_eval)
 
     loop_parser = subparsers.add_parser("train-loop", help="Evaluate, train, and repeat until all tested PII passes")
     loop_parser.add_argument("--cases", help="JSON cases file. Defaults to generated 1000+ PII cases plus mixed seed cases.")
-    loop_parser.add_argument("--model", help="Model name or local path. Defaults to PII_MODEL_NAME or recommended model.")
+    loop_parser.add_argument("--model", help="Absolute local checkpoint path. Defaults to PII_MODEL_NAME and requires PII_MODEL_SHA256.")
     loop_parser.add_argument("--train-command", help="Command to run after a failed evaluation round")
     loop_parser.add_argument("--max-rounds", type=int, default=3)
     loop_parser.set_defaults(func=command_train_loop)

@@ -1,66 +1,48 @@
-# PDF PII Redaction
+# PDF redaction
 
-PDFs are accepted by the shared prompt builder and are redacted before provider dispatch by default.
+A PDF never reaches a model as it was. The server draws every page, redacts it like a [picture](IMAGE_PII_REDACTION_README.md) and builds a new PDF from the pictures.
 
-## Supported providers
+## What happens to a PDF
 
-- OpenAI
-- xAI
-- Anthropic
-- Gemini
+1. Read the complete document with pypdf and PDFium. Malformed, encrypted, empty and oversized documents, and those with too many pages, are refused before any page is processed.
+2. Draw every page at a resolution that the server sets, with the answers typed into its form fields.
+3. Redact every page, scanned, sideways and mixed ones included: text, faces, QR codes and barcodes.
+4. Build a new PDF from the pictures. No text layer, object, annotation, metadata, JavaScript, form or attachment of the original is copied.
+5. Check that every page is there and that nothing is embedded.
+
+If any page fails, the whole request fails. No setting returns the original or a part of it. The code is `redact_pdf_base64` in `utils.py`.
+
+**What the models get:** OpenAI, Anthropic and Gemini models the new PDF, named `document-1.pdf`. xAI models read no PDFs, so they get every page as a JPEG picture.
+
+## Accuracy
+
+Everything that [picture redaction misses](IMAGE_PII_REDACTION_README.md#what-is-missed) applies to every page, above all text that is not in the Latin script. In December 2026, 17 test documents with the same six private values, among them sideways and upside-down scans, filled forms, annotations, hidden layers and 6-point print, came out with no readable value. A page full of text takes about 3.5 CPU seconds, 7-point print about 8.
 
 ## Limits
 
-Current common limits:
+| What | Limit | Answer |
+| --- | --- | --- |
+| Number | 3 per request | `400 TOO_MANY_PDFS` |
+| Size | 35 MiB together; 32 MiB per file for Claude models, 15 MiB for Gemini models | `413 PDFS_TOO_LARGE`, `413 PDF_TOO_LARGE` |
+| Pages | 20 per document (`PII_PDF_MAX_PAGES`). A longer one is refused, never cut | `400 PDF_TOO_MANY_PAGES` |
+| Pixels | 9.4 megapixels per page and 100 megapixels per document. Larger pages are drawn at a lower resolution | |
+| Time | 240 seconds per document (`PII_PDF_TIMEOUT_S`) | `503 PDF_REDACTION_TIMEOUT` |
+| At once | Two documents per worker. The others wait, and their waiting time counts | `503 PDF_REDACTION_TIMEOUT` |
 
-- up to 3 PDFs per request
-- combined PDF payload limit of 35 MiB
+A damaged or encrypted document gets `500 PDF_REDACTION_FAILED`.
 
-Additional provider checks apply for Anthropic and Gemini, and xAI converts PDFs into page images before provider calls.
+## Options
 
-## Pipeline
+| Option | Effect |
+| --- | --- |
+| `piiEntities` | Replaces the 29 default types |
+| `piiConfig.pdf.maxPages` | Lowers the page limit, never raises it |
+| `piiConfig.pdf.scoreThreshold` | 0 to 1; the lower, the stricter. Default 0.45 (`PII_SCORE_THRESHOLD`). A value above `PII_PDF_MAX_SCORE_THRESHOLD` (0.5) is lowered to it. Outside 0 to 1: `400 INVALID_PDF_REDACTION_CONFIG` |
 
-Primary helper: `redact_pdf_base64(...)` in `utils.py`.
-
-1. Decode the complete PDF with pypdf and PDFium.
-2. Reject malformed, encrypted, empty, oversized, or over-page-limit documents before redacting any page.
-3. Render every page to an RGB image at the server-controlled DPI.
-4. Run OCR/image redaction on every rendered page, including scanned and mixed-content pages.
-5. Rebuild a new raster-only PDF without copying source text, objects, annotations, metadata, JavaScript, forms, or attachments.
-6. Verify the page count, and check that no embedded file or text layer survived, before returning the result.
-
-The returned PDF has no text layer, so providers read each page as an image.
-
-Any page or verification failure rejects the whole request with `PDF_REDACTION_FAILED`; no original or partially processed PDF is returned. A PDF over the page limit is rejected with `PDF_TOO_MANY_PAGES`, and an invalid `max_pages` or `score_threshold` with `INVALID_PDF_REDACTION_CONFIG`.
-
-## Skipped redaction
-
-When a client sets `skipPiiRedaction.pdf`, the pages are not redacted, but `strip_pdf_metadata_base64(...)` in `utils.py` still removes the document information, every XMP metadata stream, private application data (`/PieceInfo`), and the file identifier. Pages, text, and attached files are kept. A PDF encrypted only to restrict printing or copying is opened with its empty password and sent unencrypted. A PDF that needs a password to open, or that pypdf cannot read, is rejected with `PDF_METADATA_SCRUB_FAILED`.
-
-## Request controls
-
-- `piiEntities`
-- `piiConfig.pdf` (`max_pages`, `score_threshold`)
-- `skipPiiRedaction.pdf`
-
-Caller `max_pages` can only lower the server cap. A caller `score_threshold` must be between 0 and 1, and a value above the server maximum is lowered to it, so callers can make PDF redaction stricter but never looser. The server controls `PII_PDF_MAX_PAGES` (default 20), `PII_PDF_REDACTION_DPI` (default 144), `PII_PDF_MAX_BYTES` (default 35 MiB), and `PII_PDF_MAX_SCORE_THRESHOLD` (default 0.5).
-
-As with other PII controls, the skip path still exists in current code and should not be treated as a strong external guarantee.
-
-## Failure mode
-
-The PDF path is designed to fail closed and has no fail-open switch of its own. Every page goes through image redaction, though, so setting `PII_IMAGE_FAIL_OPEN=1` would let a page through unredacted if its image redaction fails. Keep that setting off outside local development.
+The operator sets `PII_PDF_MAX_PAGES`, `PII_PDF_REDACTION_DPI`, `PII_PDF_MAX_BYTES`, `PII_PDF_MAX_SCORE_THRESHOLD` and `PII_PDF_TIMEOUT_S` ([Configuration](CONFIGURATION.md)).
 
 ## Tests
 
 ```bash
-python -m pytest tests/test_pdf_redaction_security.py
-python -m pytest tests/test_pii_redact_api.py tests/test_pii_preview.py
+python -m pytest tests/test_pdf_redaction_security.py tests/test_pdf_redaction_deterministic.py tests/test_image_redaction.py
 ```
-
-## Related docs
-
-- `docs/TEXT_PII_REDACTION_README.md`
-- `docs/IMAGE_PII_REDACTION_README.md`
-- `docs/OPENAI_INFERENCE_PII_README.md`
-- `docs/root/TEE_SERVER_SECURITY_REVIEW_2026-03-05.md`

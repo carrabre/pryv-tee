@@ -90,7 +90,6 @@ def client(monkeypatch):
     monkeypatch.setattr(app_module, "detect_spacy_model_name", lambda: "en_core_web_sm")
     monkeypatch.setattr(app_module, "build_rate_limiter", lambda: _FakeRateLimiter())
     monkeypatch.setattr(app_module, "anonymize_prompt", _fake_anonymize_prompt)
-    monkeypatch.setattr(app_module, "_MPP_NONCE_CACHE", {})
     monkeypatch.setattr(
         app_module,
         "apply_api_balance_delta",
@@ -157,6 +156,7 @@ def test_v1_chat_completions_supports_top_level_reasoning_effort_and_usage(clien
         urls,
         request_id,
         reasoning=None,
+        **_kwargs,
     ):
         captured["reasoning"] = reasoning
         return iter([["Reach", "<EMAIL_ADDRESS_1>"], ["today"]])

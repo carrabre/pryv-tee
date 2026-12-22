@@ -1,58 +1,53 @@
-# Pryv TEE Docs
+# Documentation
 
-This is the curated docs index for the current codebase. Legacy Marlin, minting, duplicate frontend-auth, and one-off troubleshooting guides were removed so the remaining docs map cleanly to active runtime paths.
+Every current document of this repository, in one line each.
 
 ## Start here
 
-- `docs/root/README.md`: backend overview, architecture, auth, billing, jobs, deployment, and security caveats.
-- `docs/NITRO_DEPLOYMENT.md`: direct AWS Nitro Enclaves deployment from scratch and repeat deploys.
-- `deployment/nitro/README.md`: operator-focused AWS Nitro deployment README tied to the actual deployment assets and scripts.
-- `docs/PRYV_TEE_API.md`: route-level API reference for the current server surface.
-- `docs/PUBLIC_API_README.md`: public API keys, prepaid credits, and OpenAI-compatible endpoints.
+- [README](../README.md): what this is, a local server that needs no accounts, and how to run the real one.
+- [Architecture](ARCHITECTURE.md): the parts, the way of a prompt, and who is trusted with what.
+- [API reference](PRYV_TEE_API.md): every route, who may call it, limits, errors, the prompt stream, and what is stored.
+- [Public API](PUBLIC_API_README.md): the paid `/v1/*` routes, keys and credits.
+- [Configuration](CONFIGURATION.md): every setting with its default, and how the enclave gets it.
 
-## Frontend and client integration
+## Build a client
 
-- `docs/guides/FRONTEND_ACCOUNT_GUIDE.md`: canonical account, wallet-auth, chat, subscription, billing, and account-deletion flow for frontend clients.
-- `docs/guides/TEMPO_WALLET_SETUP.md`: Tempo wallet adapter pattern for Pryv's existing EVM wallet-auth flow.
-- `docs/guides/NEXTJS_SIGNIN_CONFIRMATION_FIX.md`: focused Next.js/TypeScript fix for frontend flows that treat successful `/user-hash` auth as an unconfirmed session.
-- `docs/api/FRONTEND_API_GUIDE.md`: canonical frontend integration for the main app routes.
-- `docs/api/RESPONSES_API_IMPLEMENTATION_GUIDE.md`: provider mapping and Responses API behavior.
-- `docs/guides/EXPO_MOBILE_AUTH_GUIDE.md`: current mobile wallet-auth contract.
-- `docs/guides/EXPO_REACT_NATIVE_SUBSCRIPTIONS.md`: Expo mobile subscription flow.
-- `docs/guides/APPLE_IAP_SERVER_INTEGRATION.md`: Apple IAP server-side integration notes.
-- `docs/STRIPE_BILLING_FRONTEND.md`: Stripe checkout and portal integration.
-- `docs/ENCRYPTED_CHAT_V2.md`: encrypted chat storage, export, signing, and plaintext exposure notes.
-- `docs/CROSS_DEVICE_CHAT_HISTORY.md`: desktop/mobile chat-history sync contract and verification steps.
+- [Account, billing and chat](guides/FRONTEND_ACCOUNT_GUIDE.md): a small TypeScript module for signed requests, sign-in, plans and older chats.
+- [Account deletion](guides/ACCOUNT_DELETION_GUIDE.md): what is deleted, what stays, and what to tell the user.
+- [Sign-in in a React Native app](guides/EXPO_MOBILE_AUTH_GUIDE.md): what differs on a phone, and how Clerk sign-in works.
+- [Subscriptions in a mobile app](guides/EXPO_REACT_NATIVE_SUBSCRIPTIONS.md): Apple purchases, restore, and plans bought elsewhere.
+- [Tempo wallet](guides/TEMPO_WALLET_SETUP.md): connects such a wallet to the client module.
+- [Stripe billing](STRIPE_BILLING_FRONTEND.md): prices, checkout, portal and webhook.
+- [Encrypted chat V2](ENCRYPTED_CHAT_V2.md): storage of encrypted chats, account keys, export and the offline archive.
 
-## Model and redaction behavior
+## Redaction and models
 
-- `docs/SUPPORTED_MODELS.md`: active model catalog and expectations.
-- `docs/TEXT_PII_REDACTION_README.md`: text redaction behavior.
-- `docs/IMAGE_PII_REDACTION_README.md`: image redaction behavior.
-- `docs/PDF_PII_REDACTION_README.md`: PDF redaction behavior.
-- `docs/OPENAI_INFERENCE_PII_README.md`: OpenAI-path privacy controls and caveats.
-- `docs/PRIVATE_AGENT_SECURITY.md`: private MCP agent command security boundaries and proxy requirements.
-- `docs/guides/WEB_SEARCH_GUIDE.md`: web-search behavior across supported providers.
+- [Text, tables and links](TEXT_PII_REDACTION_README.md): what is hidden, measured accuracy, what is missed, options and optional models.
+- [Pictures](IMAGE_PII_REDACTION_README.md) and [PDFs](PDF_PII_REDACTION_README.md): the same for files.
+- [What a model provider receives](OPENAI_INFERENCE_PII_README.md): a short account for reviewers, with wording to use and to avoid.
+- [Metadata privacy](METADATA_PRIVACY.md): what providers, storage, logs and the network learn besides the content.
+- [Supported models](SUPPORTED_MODELS.md): ids, reasoning levels, older names and prices.
 
-## Testing and operations
+## Operate
 
-- `docs/tests/README.md`: current automated test surface.
-- `docs/test_data/README.md`: test fixtures and the rules for adding them.
-- `docs/guides/network-hardening-playbook.md`: current parent/proxy transport hardening notes.
+- [Deployment in an enclave](NITRO_DEPLOYMENT.md): keys, secrets, build, approval, deployment and the work afterwards.
+- [Files of the deployment](../deployment/nitro/README.md): the security boundary and what each template is for.
+- [Sealed inference](SEALED_INFERENCE.md): the attested post-quantum channel, its keys, limits and release policy.
+- [Apple trust material](../apple-secrets/README.md): where certificates and keys for Apple purchases go.
+- [Third-party notices](../THIRD_PARTY_NOTICES.md): licenses of the dependencies.
 
-## Security review
+## Not available in production
 
-Before making strong privacy or TEE claims, read `docs/root/TEE_SERVER_SECURITY_REVIEW_2026-03-05.md`.
+- [MCP sidecar](MCP_REMOTE_SIDECAR.md): the enclave deployment disables it.
+- [Coding agent](PRIVATE_AGENT_SECURITY.md): a tool of that sidecar, and its security boundary.
+- [Machine-payment gateway](MPP_README.md): not ready for real payments, and disabled in the enclave deployment.
 
-## Local development
+## Work on this repository
 
-```bash
-python -m venv venv
-source venv/bin/activate
-pip install --upgrade pip
-pip install -r requirements.txt
-python -m spacy download en_core_web_lg
-python run_local.py
-```
+- [Tests](tests/README.md): what the suite covers and how to run it.
+- [Test data](test_data/README.md): rules for fixtures.
+- [Contributing](../CONTRIBUTING.md), [code of conduct](../CODE_OF_CONDUCT.md), [support](../SUPPORT.md), [trademarks](../TRADEMARKS.md).
+- [Security policy](../SECURITY.md): how to report a vulnerability, and what is promised.
+- [Changelog](../CHANGELOG.md) and the [release checklist](../OPEN_SOURCE_RELEASE.md) for the open-source repository.
 
-If you work on image/PDF redaction, install Tesseract locally as well.
+The protocols that clients and server share are specified in the `pryv-chat-ui` repository: `docs/SEALED_INFERENCE.md` and `docs/ACCOUNT_KEYS.md`.

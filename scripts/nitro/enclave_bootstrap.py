@@ -38,7 +38,7 @@ DEFAULT_APP_COMMAND = [
     "-w",
     "4",
     "--worker-class",
-    "gthread",
+    "scripts.nitro.gunicorn_worker.DeadlineThreadWorker",
     "--threads",
     "16",
     "--timeout",
@@ -59,6 +59,7 @@ DEFAULT_APP_COMMAND = [
 ]
 
 DEFAULT_RUNTIME_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+NSM_DEVICE = "/dev/nsm"
 
 
 @dataclass
@@ -115,10 +116,12 @@ def main() -> int:
                 expected_source_commit=os.environ["PRYV_BUILD_COMMIT"],
                 expected_tls_spki_pin=os.environ["EXPECTED_TLS_SPKI_SHA256"],
                 expected_release_security_epoch=os.environ["PRYV_RELEASE_SECURITY_EPOCH"],
+                runtime_env=dict(os.environ),  # the measured runtime config, loaded at start
             )
         finally:
             secure_unlink(plaintext_path)
-        os.environ.update(env)
+        os.environ.update(env)  # allowlisted secrets and the paths of the bundle's files only
+        create_sealed_state_dir(secret_root)
         ensure_runtime_path()
         configure_outbound_proxy_env()
         os.environ.setdefault("APP_PORT", "5000")
@@ -149,6 +152,10 @@ def require_production_security_invariants() -> None:
     ):
         if not os.environ.get(key, "").strip():
             raise RuntimeError(f"Required immutable enclave build value is missing: {key}")
+    # A request's Host or headers must never select sandbox storage in the enclave.
+    for key in ("PNT_SANDBOX_STORAGE_ENABLED", "PNT_ALLOW_CLIENT_SANDBOX_HEADER", "PNT_SANDBOX_HOSTS"):
+        if os.environ.get(key, "").strip():
+            raise RuntimeError(f"Sandbox storage cannot be enabled in the enclave: {key}")
 
 
 def load_bootstrap_credentials() -> dict[str, str]:
@@ -209,7 +216,17 @@ def maybe_drop_privileges() -> None:
         return
 
     passwd_entry = pwd.getpwnam(target_user)
-    os.initgroups(target_user, passwd_entry.pw_gid)
+    # The NSM driver creates /dev/nsm with mode 0666. Only root and the app group may request
+    # attestation documents (the app, kmstool), never the media user; the app checks this at start.
+    os.chown(NSM_DEVICE, 0, passwd_entry.pw_gid)
+    os.chmod(NSM_DEVICE, 0o660)
+    media_user = os.environ.get("NITRO_MEDIA_USER", "").strip()
+    if media_user:
+        # The media group is the only supplementary group (the workers share media job directories
+        # through it); parsers run as the media user with its own groups (utils.media_command).
+        os.setgroups([pwd.getpwnam(media_user).pw_gid])
+    else:
+        os.initgroups(target_user, passwd_entry.pw_gid)
     os.setgid(passwd_entry.pw_gid)
     os.setuid(passwd_entry.pw_uid)
     os.environ["HOME"] = passwd_entry.pw_dir
@@ -685,6 +702,7 @@ def run_supervised_app(
             if rc is not None:
                 return rc
             forwarders[:] = ensure_forwarders_running(specs, forwarders)
+            maintain_sealed_key()
             time.sleep(float(os.environ.get("NITRO_FORWARDER_WATCHDOG_SEC", "1")))
     finally:
         if app_process.poll() is None:
@@ -694,6 +712,24 @@ def run_supervised_app(
             except subprocess.TimeoutExpired:
                 app_process.kill()
                 app_process.wait(timeout=5)
+
+
+def create_sealed_state_dir(secret_root: str) -> None:
+    """Sealed-inference state starts empty on every boot, in a directory created after the secret
+    bundle and outside its root, bound to NITRO_SEALED_BOOT_ID. Startup fails if it exists."""
+    from sealed_inference import create_enclave_state_dir
+
+    create_enclave_state_dir(secret_root)
+
+
+def maintain_sealed_key() -> None:
+    """Rotate and retire the sealed-inference key on time even when no request arrives."""
+    try:
+        from sealed_inference import maintain_enclave_key
+
+        maintain_enclave_key()
+    except Exception:  # Workers also maintain the key on use; never stop supervision.
+        pass
 
 
 def wait_for_local_tcp_listener(*, host: str, port: int, timeout_seconds: float) -> None:

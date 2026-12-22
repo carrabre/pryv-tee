@@ -3,4 +3,4 @@
 # Caddy must not terminate TLS for the Nitro deployment. Public port 443 is
 # configured by deployment/nitro/haproxy/pryv-tls-passthrough.cfg.tmpl as an
 # opaque TCP stream to the enclave. Reintroducing a Caddy site block or an HTTP
-# reverse_proxy here would restore parent plaintext access (C-01).
+# reverse_proxy here would give the parent access to plaintext again.

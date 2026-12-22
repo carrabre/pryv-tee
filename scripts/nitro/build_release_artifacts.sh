@@ -25,11 +25,24 @@ BUILD_IDENTITY="${BUILD_IDENTITY:-${GITHUB_WORKFLOW_REF:-}}"
 SOURCE_REPOSITORY="${SOURCE_REPOSITORY:-$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null || true)}"
 DOMAIN_NAME="${DOMAIN_NAME:-}"
 APP_PORT="${APP_PORT:-5000}"
-NITRO_TLS_PROFILE="${NITRO_TLS_PROFILE:-compatibility}"
+NITRO_TLS_PROFILE="${NITRO_TLS_PROFILE:-strict}"
 PARENT_EGRESS_PROXY_PORT="${PARENT_EGRESS_PROXY_PORT:-3128}"
 PARENT_CREDENTIALS_VSOCK_PORT="${PARENT_CREDENTIALS_VSOCK_PORT:-7000}"
 PARENT_SECRET_BUNDLE_VSOCK_PORT="${PARENT_SECRET_BUNDLE_VSOCK_PORT:-7001}"
 KMS_PROXY_PORT="${KMS_PROXY_PORT:-8000}"
+# Measured settings: the secret bundle carries only secrets, so every endpoint, price, limit and
+# behaviour setting is fixed here and becomes part of the image (enclave-runtime.json).
+PNT_GATEWAY_HOST="${PNT_GATEWAY_HOST:-}"
+STRIPE_PRICE_ID_BASIC="${STRIPE_PRICE_ID_BASIC:-}"
+STRIPE_PRICE_ID_PRO="${STRIPE_PRICE_ID_PRO:-}"
+PLAN_MAX_USD_SPENT_FREE="${PLAN_MAX_USD_SPENT_FREE:-}"
+PLAN_MAX_USD_SPENT_BASIC="${PLAN_MAX_USD_SPENT_BASIC:-}"
+PLAN_MAX_USD_SPENT_PRO="${PLAN_MAX_USD_SPENT_PRO:-}"
+# JSON object of further non-secret settings (string values): the web app's address and origins, and
+# optional ones such as RPC_URL or Apple IAP (validate_release_settings in secret_bundle.py).
+ENCLAVE_SETTINGS_FILE="${ENCLAVE_SETTINGS_FILE:-}"
+# Directory with Apple's public root certificates (.cer), measured into the image. Required for Apple IAP.
+APPLE_ROOT_CERTS_PATH="${APPLE_ROOT_CERTS_PATH:-}"
 
 log() { printf '[nitro-build] %s\n' "$*"; }
 die() { printf '[nitro-build] error: %s\n' "$*" >&2; exit 1; }
@@ -65,6 +78,7 @@ for variable_name in \
   KMSTOOL_ENCLAVE_CLI_PATH \
   LIBNSM_SO_PATH \
   EIF_SIGNING_CERT_PATH \
+  PQ_MANIFEST_SIGNING_KMS_KEY_ARN \
   EIF_SIGNING_KMS_KEY_ARN \
   EIF_BUILD_ROLE_ARN \
   ENCLAVE_CONFIG_KMS_KEY_ARN \
@@ -73,9 +87,35 @@ for variable_name in \
   BUILD_WORKFLOW_URI \
   BUILD_IDENTITY \
   SOURCE_REPOSITORY \
-  DOMAIN_NAME; do
+  DOMAIN_NAME \
+  PNT_GATEWAY_HOST \
+  STRIPE_PRICE_ID_BASIC \
+  STRIPE_PRICE_ID_PRO \
+  PLAN_MAX_USD_SPENT_FREE \
+  PLAN_MAX_USD_SPENT_BASIC \
+  PLAN_MAX_USD_SPENT_PRO \
+  ENCLAVE_SETTINGS_FILE; do
   require_value "$variable_name"
 done
+ENCLAVE_SETTINGS_JSON="$(python3 - "$REPO_ROOT" "$ENCLAVE_SETTINGS_FILE" <<'PY'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from scripts.nitro.secret_bundle import SecretBundleError, validate_release_settings
+try:
+    print(json.dumps(validate_release_settings(json.load(open(sys.argv[2], encoding="utf-8")))))
+except (OSError, ValueError, SecretBundleError) as exc:
+    raise SystemExit(f"[nitro-build] {exc}")
+PY
+)" || die "ENCLAVE_SETTINGS_FILE is invalid."
+if jq -e '(.APPLE_IAP_ENABLED // "") | test("^\\s*(1|true|yes|on)\\s*$"; "i")' <<<"$ENCLAVE_SETTINGS_JSON" >/dev/null; then
+  require_value APPLE_ROOT_CERTS_PATH
+fi
+if [[ -n "$APPLE_ROOT_CERTS_PATH" ]]; then
+  for apple_root in "$APPLE_ROOT_CERTS_PATH"/*.cer; do
+    openssl x509 -inform DER -in "$apple_root" -noout -checkend 2592000 >/dev/null || die "Invalid Apple root certificate: $apple_root"
+  done
+  ENCLAVE_SETTINGS_JSON="$(jq -c '. + {APPLE_ROOT_CERT_DIR: "/app/deployment/nitro/release/apple-root-certs"}' <<<"$ENCLAVE_SETTINGS_JSON")"
+fi
 
 [[ "$NITRO_TLS_PROFILE" =~ ^(compatibility|strict)$ ]] || die "Unsupported NITRO_TLS_PROFILE."
 [[ "$PYTHON_BASE_IMAGE" =~ @sha256:[0-9a-f]{64}$ ]] || die "PYTHON_BASE_IMAGE must be pinned by sha256 digest."
@@ -111,13 +151,11 @@ SIGNING_KEY_METADATA="$(aws kms describe-key --region "$AWS_REGION" --key-id "$E
 [[ "$(jq -r '.KeyMetadata.Origin' <<<"$SIGNING_KEY_METADATA")" != "EXTERNAL" ]] || die "EIF signing key must be non-exportable AWS KMS/HSM material."
 [[ "$(jq -r '.KeyMetadata.Enabled' <<<"$SIGNING_KEY_METADATA")" == "true" ]] || die "EIF signing key is disabled."
 
-if [[ -n "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" ]]; then
-  pq_metadata="$(aws kms describe-key --region "$AWS_REGION" --key-id "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" --output json)"
-  jq -e --arg arn "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" '
-    .KeyMetadata | .Arn == $arn and .Enabled and .KeyUsage == "SIGN_VERIFY" and
-      .KeySpec == "ML_DSA_65" and .Origin == "AWS_KMS"
-  ' <<<"$pq_metadata" >/dev/null || die "Expected an enabled KMS-generated ML-DSA-65 signing key ARN."
-fi
+pq_metadata="$(aws kms describe-key --region "$AWS_REGION" --key-id "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" --output json)"
+jq -e --arg arn "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" '
+  .KeyMetadata | .Arn == $arn and .Enabled and .KeyUsage == "SIGN_VERIFY" and
+    .KeySpec == "ML_DSA_65" and .Origin == "AWS_KMS"
+' <<<"$pq_metadata" >/dev/null || die "Expected an enabled KMS-generated ML-DSA-65 signing key ARN."
 
 RECIPIENT_KEY_METADATA="$(aws kms describe-key --region "$AWS_REGION" --key-id "$ENCLAVE_CONFIG_KMS_KEY_ARN" --output json)"
 [[ "$(jq -r '.KeyMetadata.KeyUsage' <<<"$RECIPIENT_KEY_METADATA")" == "ENCRYPT_DECRYPT" ]] || die "Recipient key must have ENCRYPT_DECRYPT usage."
@@ -134,6 +172,10 @@ git -C "$REPO_ROOT" archive --format=tar "$SOURCE_COMMIT" | tar -xf - -C "$CONTE
 find "$CONTEXT_DIR" -type f \( -name '.env' -o -name '.env.*' -o -name '*.pem' -o -name '*.key' -o -name '*.p8' -o -name '*.p12' -o -name '*.secret' \) -delete
 install -m 0755 "$KMSTOOL_ENCLAVE_CLI_PATH" "$CONTEXT_DIR/deployment/nitro/release/kmstool_enclave_cli"
 install -m 0644 "$LIBNSM_SO_PATH" "$CONTEXT_DIR/deployment/nitro/release/libnsm.so"
+if [[ -n "$APPLE_ROOT_CERTS_PATH" ]]; then
+  install -d -m 0755 "$CONTEXT_DIR/deployment/nitro/release/apple-root-certs"
+  install -m 0644 "$APPLE_ROOT_CERTS_PATH"/*.cer "$CONTEXT_DIR/deployment/nitro/release/apple-root-certs/"
+fi
 
 jq -n \
   --arg aws_region "$AWS_REGION" \
@@ -144,10 +186,19 @@ jq -n \
   --arg parent_secret_bundle_vsock_port "$PARENT_SECRET_BUNDLE_VSOCK_PORT" \
   --arg kms_proxy_port "$KMS_PROXY_PORT" \
   --arg source_commit "$SOURCE_COMMIT" \
+  --arg require_preview "${PRYV_REQUIRE_PREVIEW-false}" \
+  --arg require_verified "${PRYV_REQUIRE_VERIFIED_INFERENCE-false}" \
   --arg tls_profile "$NITRO_TLS_PROFILE" \
   --arg tls_pin "$TLS_SPKI_PIN_SHA256" \
   --arg release_security_epoch "$RELEASE_SECURITY_EPOCH" \
-  '{env: {
+  --arg pnt_gateway_host "$PNT_GATEWAY_HOST" \
+  --arg stripe_price_id_basic "$STRIPE_PRICE_ID_BASIC" \
+  --arg stripe_price_id_pro "$STRIPE_PRICE_ID_PRO" \
+  --arg plan_max_free "$PLAN_MAX_USD_SPENT_FREE" \
+  --arg plan_max_basic "$PLAN_MAX_USD_SPENT_BASIC" \
+  --arg plan_max_pro "$PLAN_MAX_USD_SPENT_PRO" \
+  --argjson settings "$ENCLAVE_SETTINGS_JSON" \
+  '{env: ($settings + {
     AWS_REGION: $aws_region,
     DOMAIN_NAME: $domain_name,
     APP_PORT: $app_port,
@@ -160,10 +211,18 @@ jq -n \
     NITRO_REQUIRE_ATTESTED_KMS: "1",
     NITRO_REQUIRE_ENCLAVE_TLS: "1",
     NITRO_TLS_PROFILE: $tls_profile,
+    PRYV_REQUIRE_PREVIEW: $require_preview,
+    PRYV_REQUIRE_VERIFIED_INFERENCE: $require_verified,
     PRYV_BUILD_COMMIT: $source_commit,
     PRYV_RELEASE_SECURITY_EPOCH: $release_security_epoch,
-    EXPECTED_TLS_SPKI_SHA256: $tls_pin
-  }}' > "$CONTEXT_DIR/deployment/nitro/release/enclave-runtime.json"
+    EXPECTED_TLS_SPKI_SHA256: $tls_pin,
+    PNT_GATEWAY_HOST: $pnt_gateway_host,
+    STRIPE_PRICE_ID_BASIC: $stripe_price_id_basic,
+    STRIPE_PRICE_ID_PRO: $stripe_price_id_pro,
+    PLAN_MAX_USD_SPENT_FREE: $plan_max_free,
+    PLAN_MAX_USD_SPENT_BASIC: $plan_max_basic,
+    PLAN_MAX_USD_SPENT_PRO: $plan_max_pro
+  })}' > "$CONTEXT_DIR/deployment/nitro/release/enclave-runtime.json"
 
 IMAGE_TAG="${DOCKER_IMAGE_NAME}:${SOURCE_COMMIT}"
 log "Building the digest-pinned enclave container"
@@ -176,6 +235,13 @@ docker build \
   --label "org.opencontainers.image.source=${SOURCE_REPOSITORY}" \
   -t "$IMAGE_TAG" \
   "$CONTEXT_DIR"
+
+if [[ -n "$APPLE_ROOT_CERTS_PATH" ]]; then
+  # Without them the app would stop at its first start, after the cutover.
+  docker run --rm --network none --entrypoint python3 "$IMAGE_TAG" -c \
+    'import glob, sys; sys.exit(not glob.glob("/app/deployment/nitro/release/apple-root-certs/*.cer"))' || \
+    die "Apple's root certificates are not in the built image."
+fi
 
 log "Checking fresh hybrid TLS and fallback policy in the built image"
 (cd "$REPO_ROOT/scripts/pqtls" && CGO_ENABLED=0 go build -trimpath -o "$BUILD_TMP_DIR/tlscheck" .)
@@ -266,35 +332,27 @@ jq -n \
       artifactSigningKeyArn: $signing_key_arn,
       artifactBuildRoleArn: $build_role_arn,
       manifestSigningAlgorithm: "ECDSA_SHA_384",
+      pqManifestSigner: {keyArn: $pq_key_arn, keySpec: "ML_DSA_65", algorithm: "ML_DSA_SHAKE_256"},
       signingCertificateSha384: $signing_certificate_sha384
     },
     measurements: {PCR0: $pcr0, PCR1: $pcr1, PCR2: $pcr2, PCR8: $pcr8},
     transport: {termination: "enclave", tlsSpkiSha256: $tls_pin, profile: $tls_profile, preferredGroup: "X25519MLKEM768"}
-  } | if $pq_key_arn == "" then . else
-    .kms.pqManifestSigner = {keyArn: $pq_key_arn, keySpec: "ML_DSA_65", algorithm: "ML_DSA_SHAKE_256"} end' > "$MANIFEST_PATH"
+  }' > "$MANIFEST_PATH"
 
 [[ "$(stat -c %s "$MANIFEST_PATH")" -le 4096 ]] || die "Release manifest is too large for KMS RAW signing."
 source "$REPO_ROOT/scripts/nitro/manifest_signatures.sh"
 log "Signing and verifying the release manifest"
 sign_manifest "$EIF_SIGNING_KMS_KEY_ARN" ECDSA_SHA_384 "$SIGNATURE_PATH" "$MANIFEST_PATH" "$BUILD_TMP_DIR/signer.der"
-if [[ -n "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" ]]; then
-  sign_manifest "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" ML_DSA_SHAKE_256 "$PQ_SIGNATURE_PATH" "$MANIFEST_PATH" "$BUILD_TMP_DIR/signer.der"
-fi
+sign_manifest "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" ML_DSA_SHAKE_256 "$PQ_SIGNATURE_PATH" "$MANIFEST_PATH" "$BUILD_TMP_DIR/signer.der"
 
-verify_args=(
-  --manifest "$MANIFEST_PATH"
-  --eif "$EIF_PATH"
-  --describe-eif-json "$DESCRIBE_PATH"
-  --expected-source-commit "$SOURCE_COMMIT"
-  --expected-recipient-key-arn "$ENCLAVE_CONFIG_KMS_KEY_ARN"
-  --expected-signing-key-arn "$EIF_SIGNING_KMS_KEY_ARN"
+python3 "$REPO_ROOT/scripts/nitro/verify_release_artifact.py" \
+  --manifest "$MANIFEST_PATH" \
+  --eif "$EIF_PATH" \
+  --describe-eif-json "$DESCRIBE_PATH" \
+  --expected-source-commit "$SOURCE_COMMIT" \
+  --expected-recipient-key-arn "$ENCLAVE_CONFIG_KMS_KEY_ARN" \
+  --expected-signing-key-arn "$EIF_SIGNING_KMS_KEY_ARN" \
   --expected-build-role-arn "$EIF_BUILD_ROLE_ARN"
-  --expected-tls-profile "$NITRO_TLS_PROFILE"
-)
-if [[ -n "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" ]]; then
-  verify_args+=(--expected-pq-signing-key-arn "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN")
-fi
-python3 "$REPO_ROOT/scripts/nitro/verify_release_artifact.py" "${verify_args[@]}"
 
 chmod 0444 "$EIF_PATH" "$DESCRIBE_PATH" "$SBOM_PATH" "$MANIFEST_PATH" "$SIGNATURE_PATH"
 log "Release artifacts are ready in ${ARTIFACT_OUTPUT_DIR}"

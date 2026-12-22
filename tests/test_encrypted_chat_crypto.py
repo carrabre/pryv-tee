@@ -10,10 +10,13 @@ from encrypted_chat import (
     DEFAULT_HISTORY_AAD,
     DEFAULT_MESSAGE_AAD,
     DEFAULT_WRAP_INFO,
+    _b64u_decode,
+    _b64u_encode,
     decrypt_history_title,
     decrypt_json_value,
     decrypt_message_text,
     derive_user_wrap_key,
+    encrypt_history_title,
     encrypt_json_value,
     encrypt_message_text,
     generate_chat_key,
@@ -115,3 +118,52 @@ def test_shared_fixture_decrypts_for_wallet_a_and_fails_for_wallet_b():
 
     with pytest.raises(Exception):
         unwrap_chat_key(fixture["wrappedChatKeyEnvelope"], wrong_wrap_key)
+
+
+def test_all_zero_keys_and_other_spellings_of_a_value_are_refused():
+    """The cipher accepts 32 zero bytes, which is what a wiped key buffer holds: anyone could read that."""
+    zero_key, key = bytes(32), generate_chat_key()
+    message, title = encrypt_message_text("private", key), encrypt_history_title("Title", key)
+    for refused in (
+        lambda: encrypt_message_text("private", zero_key),
+        lambda: decrypt_message_text(message, zero_key),
+        lambda: wrap_chat_key(key, zero_key),
+    ):
+        with pytest.raises(ValueError, match="All-zero"):
+            refused()
+
+    assert decrypt_message_text(message, key) == "private"
+    for change, reason in (
+        ({"ciphertext": message["ciphertext"] + "="}, "canonical"),
+        ({"nonce": " " + message["nonce"]}, "canonical"),
+        ({"aad": ""}, "AAD"),
+        ({"aad": title["aad"]}, "context"),
+        ({"nonce": message["nonce"][:-4]}, "nonce length"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            decrypt_message_text({**message, **change}, key)
+    # 32 bytes need 43 characters. The last one carries 4 of its 6 bits, so four spellings decode alike.
+    spelling = _b64u_encode(key)
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    other = spelling[:-1] + alphabet[alphabet.index(spelling[-1]) + 1]
+    assert _b64u_decode(spelling) == key
+    with pytest.raises(ValueError, match="Non-canonical"):
+        _b64u_decode(other)
+
+
+def test_the_key_for_an_encrypted_result_is_checked_like_any_other():
+    import app as app_module
+
+    def normalize(key: str):
+        return app_module._normalize_prompt_result_encryption({
+            "version": app_module.PROMPT_RESULT_ENCRYPTION_VERSION,
+            "algorithm": app_module.PROMPT_RESULT_ENCRYPTION_ALGORITHM, "key": key})
+
+    key = generate_chat_key()
+    assert normalize(_b64u_encode(key)) == key
+    for refused, reason in (
+        (_b64u_encode(bytes(32)), "all-zero"), (_b64u_encode(key) + "=", "base64url"), ("é" * 43, "base64url"),
+        (_b64u_encode(key[:31]), "length"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            normalize(refused)

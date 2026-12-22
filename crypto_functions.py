@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import hashlib
 import os
+import threading
+import time
 from typing import Optional
 
 from eth_account.messages import defunct_hash_message, encode_defunct
 from eth_abi import encode as abi_encode
 from web3 import Web3
 from web3.auto import w3
+
+import clerk_auth
 
 _UNIVERSAL_VALIDATOR_BYTECODE = (
     "0x608060405234801561000f575f5ffd5b506040516106fb3803806106fb8339810160"
@@ -64,6 +68,13 @@ _UNIVERSAL_VALIDATOR_BYTECODE = (
     "6e6572"
 )
 _RPC_WEB3: Optional[Web3] = None
+# Anyone can send a signature that does not recover locally, and each one costs calls to the RPC node.
+# So a worker runs only a few of these checks at a time, without retries, and remembers addresses that
+# have no code. The other threads stay free for everybody else.
+_RPC_TIMEOUT_S = 3
+_RPC_CHECKS = threading.BoundedSemaphore(3)
+_NO_CODE_TTL_S = 300
+_NO_CODE_UNTIL: dict[str, float] = {}
 
 
 def _get_rpc_web3() -> Optional[Web3]:
@@ -73,7 +84,9 @@ def _get_rpc_web3() -> Optional[Web3]:
     rpc_url = os.environ.get("RPC_URL")
     if not rpc_url:
         return None
-    _RPC_WEB3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 10}))
+    _RPC_WEB3 = Web3(Web3.HTTPProvider(
+        rpc_url, request_kwargs={"timeout": _RPC_TIMEOUT_S}, exception_retry_configuration=None
+    ))
     return _RPC_WEB3
 
 
@@ -86,6 +99,18 @@ def _normalize_signature(signature: str) -> str | None:
 
 
 def verify_signature(message: str, signature: str, claimed_address: str) -> bool:
+    """Raises when a contract wallet's signature cannot be checked now, because too many others are."""
+    if isinstance(claimed_address, str) and clerk_auth.is_clerk_credential(signature):
+        credential = clerk_auth.split_credential(signature, claimed_address)
+        if credential is None:
+            return False
+        device_signature, devices = credential
+        try:
+            recovered = w3.eth.account.recover_message(encode_defunct(text=message), signature=device_signature)
+        except Exception:
+            return False
+        return recovered.lower() in devices
+
     normalized_sig = _normalize_signature(signature)
     if normalized_sig is None or not isinstance(claimed_address, str) or not claimed_address:
         return False
@@ -102,10 +127,20 @@ def verify_signature(message: str, signature: str, claimed_address: str) -> bool
     except Exception:
         pass
 
+    # Contract wallets only (EIP-1271, through the universal validator): an address without
+    # code is an externally owned account, whose signature must recover locally. This path
+    # trusts the RPC endpoint, which the measured runtime configuration pins (RPC_URL).
     rpc_web3 = _get_rpc_web3()
-    if rpc_web3 is not None:
+    if rpc_web3 is not None and _NO_CODE_UNTIL.get(claimed_address.lower(), 0.0) <= time.monotonic():
+        if not _RPC_CHECKS.acquire(blocking=False):
+            raise RuntimeError("too many contract wallet checks at once")
         try:
             checksum_address = rpc_web3.to_checksum_address(claimed_address)
+            if not rpc_web3.eth.get_code(checksum_address):
+                if len(_NO_CODE_UNTIL) >= 4096:
+                    _NO_CODE_UNTIL.clear()
+                _NO_CODE_UNTIL[claimed_address.lower()] = time.monotonic() + _NO_CODE_TTL_S
+                return False
             message_hash = defunct_hash_message(text=message)
             payload = abi_encode(
                 ["address", "bytes32", "bytes"],
@@ -116,6 +151,8 @@ def verify_signature(message: str, signature: str, claimed_address: str) -> bool
             return call_result in (b"\x01", (b"\x00" * 31) + b"\x01")
         except Exception:
             return False
+        finally:
+            _RPC_CHECKS.release()
 
     return False
 

@@ -16,16 +16,15 @@ python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt -r requirements-dev.txt
-python -m spacy download en_core_web_md
 ```
 
-Install Tesseract OCR, ExifTool, and FFmpeg separately. On macOS use `brew install tesseract exiftool ffmpeg`; on Debian or Ubuntu use `sudo apt-get install tesseract-ocr libimage-exiftool-perl ffmpeg`.
+Install Tesseract, ExifTool and FFmpeg separately. On macOS use `brew install tesseract exiftool ffmpeg`; on Debian or Ubuntu use `sudo apt-get install tesseract-ocr libimage-exiftool-perl ffmpeg`.
 
-Copy `.env.example` to `.env` only when you need to run the service. Use test or sandbox credentials and keep the file local.
+To try a change, start `python scripts/dev/sealed_local_server.py --stub-providers`: it needs no accounts or keys. Copy `.env.example` to `.env` only when you need the real integrations. Use test or sandbox credentials and keep the file local.
 
 ## Checks
 
-Before submitting a pull request, run the same checks as CI:
+Before submitting a pull request, run:
 
 ```bash
 python -m compileall -q -x 'venv|\.venv|node_modules' .
@@ -33,14 +32,15 @@ python scripts/check_docs.py
 python -m pytest -q
 cd mpp-gateway
 npm ci
-npm audit --omit=dev --audit-level=high
+npm audit --omit=dev
 node --check src/server.mjs
+node --test test/start.test.mjs
 ```
 
 Tests should not call live providers or production services. Add regression coverage for behavior changes, especially around authentication, payment state, PII handling, and persistence.
 
 ## Pull requests
 
-Describe the problem, the chosen approach, security or privacy implications, and how the change was verified. Update public documentation and `.env.example` when behavior or configuration changes.
+Describe the problem, the chosen approach, security or privacy implications, and how the change was verified. Update the documentation when behavior or configuration changes: a new route belongs into `docs/PRYV_TEE_API.md`, a new setting into `docs/CONFIGURATION.md` and, if people set it locally, into `.env.example`. Change `requirements-enclave.lock` only with `scripts/nitro/lock_requirements.py`.
 
 By contributing, you agree that your contribution is licensed under the repository's MIT License.

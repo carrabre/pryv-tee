@@ -14,6 +14,23 @@ defaults
 # cannot decode or modify HTTP messages carried through this connection.
 frontend pryv_enclave_tls
     bind :443
+    # Limits per address, about availability only. The enclave runs 64 request threads and sees every
+    # client as 127.0.0.1, so this is the only place that can keep one address from taking them all.
+    # - 32 open connections are half of the threads. A phone or browser opens fewer than ten, which
+    #   leaves room for people who share an address (mobile networks, offices).
+    # - 100 new connections in ten seconds: the enclave cuts a stalled connection after 15 seconds, so
+    #   an attacker has to keep opening new ones.
+    # A server that speaks for many people, such as the web app's own proxy, needs more. List its
+    # addresses in this file, one per line, and reload HAProxy. remote_deploy.sh only creates the file.
+    acl trusted_source src -f /etc/haproxy/pryv-trusted-sources.lst
+    stick-table type ipv6 size 100k expire 1m store conn_cur,conn_rate(10s)
+    tcp-request connection track-sc0 src unless trusted_source
+    tcp-request connection reject if { sc0_conn_cur gt 32 }
+    tcp-request connection reject if { sc0_conn_rate gt 100 }
+    # Reach the enclave only once a TLS client hello has arrived.
+    tcp-request inspect-delay 5s
+    tcp-request content accept if { req.ssl_hello_type 1 }
+    tcp-request content reject
     default_backend pryv_enclave_tls_backend
 
 backend pryv_enclave_tls_backend
@@ -23,4 +40,8 @@ backend pryv_enclave_tls_backend
 frontend pryv_http_redirect
     mode http
     bind :80
+    # Its own small share of the global maxconn, so it cannot use up the connections of port 443.
+    maxconn 256
+    timeout client 10s
+    timeout http-request 5s
     http-request redirect scheme https code 308

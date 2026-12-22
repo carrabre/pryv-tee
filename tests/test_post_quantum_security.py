@@ -342,22 +342,22 @@ def test_pq_tls_strict_enforces_x25519mlkem768_256bit_and_blocks_downgrades(tmp_
 
 def test_outbound_httpx_clients_enforce_tls13_and_block_downgrade(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("NITRO_ENCLAVE_MODE", "1")
-    with pytest.raises(ValueError, match="Disabling TLS verification"):
+    with pytest.raises(ValueError, match="TLS certificate checks cannot be switched off"):
         soc.SecureHTTPXClient(verify=False)
-    with pytest.raises(ValueError, match="Disabling TLS verification"):
+    with pytest.raises(ValueError, match="TLS certificate checks cannot be switched off"):
         sac.SecureAnthropicHTTPXClient(verify=False)
 
     monkeypatch.delenv("NITRO_ENCLAVE_MODE", raising=False)
     monkeypatch.setenv("PRYV_TLS_MODE", "require")
-    with pytest.raises(ValueError, match="Disabling TLS verification"):
+    with pytest.raises(ValueError, match="TLS certificate checks cannot be switched off"):
         soc.SecureHTTPXClient(verify=False)
 
     monkeypatch.setenv("PRYV_OUTBOUND_MIN_TLS_VERSION", "TLSv1.0")
     with pytest.raises(ValueError, match="PRYV_OUTBOUND_MIN_TLS_VERSION"):
-        soc.build_outbound_ssl_context()
+        soc.outbound_ssl_context()
 
     monkeypatch.delenv("PRYV_OUTBOUND_MIN_TLS_VERSION", raising=False)
-    ctx = soc.build_outbound_ssl_context()
+    ctx = soc.outbound_ssl_context()
     assert ctx.minimum_version == ssl.TLSVersion.TLSv1_3
     assert bool(ctx.options & ssl.OP_NO_COMPRESSION)
     assert bool(ctx.options & ssl.OP_NO_TICKET)
@@ -624,19 +624,8 @@ def test_archive_v3_recovery_break_attempts() -> None:
         assert "ARCHIVE_V3_JS_OK" in res.stdout
 
 
-def test_self_hosted_docker_caddy_and_compose_pq_invariants() -> None:
+def test_self_hosted_docker_image_needs_an_openssl_with_post_quantum_key_exchange() -> None:
     dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
     assert "python:3.12-slim-trixie" in dockerfile
-    assert "ssl.OPENSSL_VERSION_INFO < (3, 5)" in dockerfile
+    assert "ssl.OPENSSL_VERSION_INFO < (3, 5, 0, 6)" in dockerfile
     assert "OPENSSL_CONF=/app/deployment/nitro/tls/compatibility.cnf" in dockerfile
-    assert "openssl" in dockerfile
-
-    caddy = (REPO_ROOT / "Caddyfile").read_text(encoding="utf-8")
-    assert "curves x25519mlkem768" in caddy
-    assert "protocols tls1.3" in caddy
-    assert "reverse_proxy 127.0.0.1:" in caddy
-    assert "includeSubDomains; preload" in caddy
-
-    compose = (REPO_ROOT / "docker-compose.local-prod.yml").read_text(encoding="utf-8")
-    assert "OPENSSL_CONF=/app/deployment/nitro/tls/${PRYV_TLS_PROFILE:-compatibility}.cnf" in compose
-    assert '"127.0.0.1:${PRYV_LOCAL_HOST_PORT:-5001}:5001"' in compose

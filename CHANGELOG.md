@@ -1,26 +1,91 @@
 # Changelog
 
-## Unreleased
+## Unreleased: December 2026
 
-- Provider requests set `store: false` on OpenAI and xAI Responses API calls,
-  never include attachment file names, refuse cookies, and drop the SDKs'
-  `X-Stainless-*` host and version headers.
-- Images and PDFs lose their metadata even when a client skips PII
-  redaction: PNG, JPEG, and WebP images keep only their orientation tag, and
-  PDFs lose their document information, XMP metadata, private application
-  data, and file identifier.
-- Image redaction converts GIFs and other image types to PNG before
-  redacting them, and rejects images it cannot decode, instead of sending
-  them to the provider unredacted. A remote image is never forwarded by URL
-  while redaction is on.
-- PII redaction uses tldextract's bundled Public Suffix List instead of
-  downloading it.
-- PDF redaction uses pypdf and PDFium instead of PyMuPDF, and caps an
-  out-of-range score threshold instead of rejecting it.
-- Python and MPP gateway dependencies were upgraded to clear known
-  vulnerability advisories.
-- The MCP sidecar accepts request bodies up to 20 MiB.
-- Test fixtures that were not synthetic or licensed were removed.
-- Added license, security, contribution, support, third-party notice,
-  architecture, and configuration documentation, and moved the metadata
-  privacy notes to `docs/METADATA_PRIVACY.md`.
+This round follows an internal review of security, accuracy, billing and documentation. Many entries correct faults, not only add features. Clients and server have to be released together: see "What you have to change".
+
+### What you have to change
+
+**Clients**
+
+- Chat and history writes, branch, pin, unpin, activation, account keys, storage epochs and the `/v2` deletions also sign the request body. Pin and unpin have actions of their own (`chat_history_pin`, `chat_history_unpin`).
+- The signed text must match one of the documented forms exactly. Nonces hold only letters, digits and `-`.
+- API keys work on `/v1/*` only.
+- Encrypted prompts need the digest and the receipt of their preview.
+- Unknown names in `piiEntities` and thresholds outside 0 to 1 are refused, because they would leave values visible.
+- Storage trouble is `503`, not an empty chat, a `404` or a success. `429` and `503` ask for a retry.
+- `DELETE /account` returns `remaining`: deleting an account does not cancel a subscription.
+- A second subscription is refused with `409 ALREADY_SUBSCRIBED`.
+
+**Operators**
+
+- The release builder needs the web app's address and origins, and Apple's root certificates if Apple purchases are on. `deploy.sh` refuses key policies that others may replace.
+- Outgoing connections use TLS 1.3. `PRYV_OUTBOUND_MIN_TLS_VERSION=TLSv1.2` allows an old server, but never in a strict release. Stripe can be exempted from hybrid key exchange by name (`PRYV_CLASSICAL_TLS_HOSTS`), off by default.
+- The parent's HAProxy limits every address to 32 open connections. List the addresses of servers that speak for many users.
+- The release policy is signed only if every added and removed release is named.
+- Release the MCP sidecar and the payment gateway together with the backend: they sign more than before.
+- Customers whose Apple subscription has ended lose access with this version. Tell them before you release it.
+
+### Redaction
+
+- More private values are hidden and fewer ordinary words changed. On 501 new test prompts in 15 languages 94% of the values are hidden (before: 71%). [What is still missed](docs/TEXT_PII_REDACTION_README.md#often-missed) is documented.
+- New default types: `SECRET`, `USERNAME`, `NATIONAL_ID`, `VEHICLE_PLATE` and `MAC_ADDRESS`. Every advertised type has a detector.
+- Tables reach every provider in full, up to `PII_CSV_MAX_CHARS`, and are read column by column.
+- Pictures: sideways, skewed, small and faint text is read, faces are filled with one colour, and QR codes and barcodes are covered. PDF form answers are kept and redacted. New limits for pixels and time.
+- Links that redaction hides are no longer given to Gemini, and private values are not put back into link or picture addresses of an answer.
+- If redaction cannot run, the request fails, now also for JSON documents.
+- Titles and summaries ask no model any more, and video frames go only to the provider that the user chose.
+- Long conversations cost far less time and memory, and one user's long text no longer delays others. Text that people typed does not stay in the detector's caches.
+- The optional Nym model reads text of any length.
+
+### Accounts, storage and deletion
+
+- New: sign-in with Clerk for the mobile app, account keys with a recovery key, storage epochs, paged exports, and the attested sealed channel for previews and prompts.
+- Every signed request counts once across all worker processes.
+- Deleting a chat or an account also deletes prompt records, drafts and API keys. A prompt or payment message that is still under way cannot bring data back. `scripts/ops/clean_prompt_jobs.py` finds answers that earlier versions kept.
+- A revoked API key stays revoked, in every worker.
+- A failed read is never taken for "nothing there", so it cannot overwrite a chat, a balance or a profile.
+- Payment records and logs no longer name wallets or addresses.
+
+### Billing
+
+- Balances, monthly use and purchases stay exact when many requests, workers or repeated payment events arrive at once.
+- A call without an answer costs nothing. When credits run out, the answer ends and what was paid for is delivered.
+- MCP and video count towards the monthly cap. The sandbox never asks a real model.
+- `/v1/chat/completions` reports estimated token `usage`, accepts `reasoning_effort` and `stream_options.include_usage`, restores values in streams, and answers `502 upstream_error` when a provider fails.
+- An Apple subscription ends when Apple says so, and an event about another subscription cannot take a running plan away.
+
+### MCP and payment gateway
+
+- The approval page names who receives the access, and subscribers can end it at `/oauth/connections`. Codes and sessions are stored as hashes.
+- The payment gateway says why it does not start. It is [not ready for real payments](docs/MPP_README.md#not-ready-for-real-payments).
+- The enclave deployment runs neither.
+
+### Enclave
+
+- An enclave that is built by the guide starts, serves the web app and verifies Apple purchases. A test follows the guide with stand-ins. It has not been run on real Nitro hardware.
+- A strict release refuses TLS 1.2 in both directions. A stopped enclave is started again, and answers may stream for longer than five minutes.
+- Python packages come from a lock file with hashes. Debian packages are still chosen on the day of the build.
+- Slow, huge and oddly shaped requests are cut before they can hold memory or threads.
+- `GET /health/presidio` answers `503` when text redaction cannot run.
+
+### Documentation
+
+- New: a reference of all routes with their signatures, limits and errors; one table of all settings, compared with the code; runnable examples.
+- Shorter guides. Requests that the server refuses, tests that did not exist and claims that were not true are gone.
+
+### Known limits
+
+- Redaction still misses values, reads pictures in English only, and does not cover PDF417, Aztec and Data Matrix codes.
+- Libraries that decode pictures and PDFs run with the rights of the app.
+- A customer who pays for two plans at once is shown one of them.
+- Charges and monthly use are estimates made from the text, not the provider's own numbers.
+
+## Before: the open-source tree
+
+- Prepared a privacy-preserving initial open-source tree.
+- Removed private deployment material, incident notes, personal fixtures, non-redistributable brand assets, and generated artifacts.
+- Changed local defaults to loopback-only, placeholder-only configuration.
+- Made PII redaction and payment verification fail closed.
+- Replaced the strong-copyleft PDF runtime with permissively licensed PDF parsing and rendering dependencies.
+- Added public contribution, conduct, security, support, architecture, configuration, and release documentation.

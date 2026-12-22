@@ -1,5 +1,7 @@
+import base64
 import io
 import json
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -7,9 +9,16 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from PIL import Image
 
 import ai_functions
 import app as app_module
+
+
+def _synthetic_frame_data_url() -> str:
+    output = io.BytesIO()
+    Image.new("RGB", (64, 64), "white").save(output, format="JPEG")
+    return "data:image/jpeg;base64," + base64.b64encode(output.getvalue()).decode("ascii")
 
 
 class _FakeRateLimiter:
@@ -63,7 +72,6 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setattr(app_module, "setup_pinata", lambda: None)
     monkeypatch.setattr(app_module, "detect_spacy_model_name", lambda: "en_core_web_sm")
     monkeypatch.setattr(app_module, "build_rate_limiter", lambda: _FakeRateLimiter())
-    monkeypatch.setattr(app_module, "_MPP_NONCE_CACHE", {})
     monkeypatch.setitem(app_module.plans["basic"], "max_usd_spent", 6)
     monkeypatch.setitem(app_module.plans["pro"], "max_usd_spent", 19)
     app_module._pii_draft_reset_store_for_testing()
@@ -451,10 +459,12 @@ def test_prompt_stream_failure_returns_structured_job_error_without_chat_fallbac
     assert len(frames) == 2
     assert frames[0]["requestId"] == "req-stream-failed"
     job_id = frames[0]["jobId"]
-    assert frames[1] == {
+    assert frames[1] == {  # the class and status only: provider messages can quote the prompt
         "error": {
             "code": "UPSTREAM_GENERATION_FAILED",
-            "message": "upstream provider exploded",
+            "message": "Upstream generation failed",
+            "errorClass": "RuntimeError",
+            "status": None,
             "requestId": "req-stream-failed",
             "jobId": job_id,
         }
@@ -468,7 +478,7 @@ def test_prompt_stream_failure_returns_structured_job_error_without_chat_fallbac
     assert job_status.get_json()["status"] == "failed"
     assert job_status.get_json()["error"] == {
         "code": "UPSTREAM_GENERATION_FAILED",
-        "message": "upstream provider exploded",
+        "message": "Upstream generation failed",
     }
     assert job_status.get_json()["persistence"]["chatMessage"] == "skipped"
 
@@ -1112,8 +1122,11 @@ def test_prompt_stream_emits_still_working_before_first_token(client, monkeypatc
         saved_jobs[job_id] = json.loads(json.dumps(job))
         return "job-file"
 
+    progress_seen = threading.Event()
+
     def _stream_ai_response(*_args, **_kwargs):
-        time.sleep(0.07)
+        # Keep the provider idle until the consumer actually observes both frames.
+        assert progress_seen.wait(timeout=5)
         yield ["Delayed"]
 
     monkeypatch.setattr(app_module, "save_prompt_job", _save_prompt_job)
@@ -1146,8 +1159,16 @@ def test_prompt_stream_emits_still_working_before_first_token(client, monkeypatc
         )
 
         assert response.status_code == 200
-        raw = b"".join(response.response).decode("utf-8")
+        chunks = []
+        for chunk in response.response:
+            chunks.append(chunk)
+            if not progress_seen.is_set():
+                received = b"".join(chunks)
+                if b"stillWorking" in received and b"\n\n" in received:
+                    progress_seen.set()
+        raw = b"".join(chunks).decode("utf-8")
     finally:
+        progress_seen.set()
         executor.shutdown(wait=True)
 
     assert "\n\n" in raw
@@ -1533,7 +1554,7 @@ def test_prompt_job_routes_emit_lookup_logs(client, monkeypatch):
 
 def test_prompt_multipart_auth_accepts_header_only_fields(client, monkeypatch):
     saved_messages = []
-    wallet_address = "0x817312E75736A5301e44BbD1A5d5377729890a18"
+    wallet_address = "0x1111111111111111111111111111111111111111"
     user_record = {
         "tier": "basic",
         "period_begin_time": app_module.now(),
@@ -1558,7 +1579,7 @@ def test_prompt_multipart_auth_accepts_header_only_fields(client, monkeypatch):
     monkeypatch.setattr(app_module, "PROMPT_JOB_EXECUTOR", _ImmediateExecutor())
     monkeypatch.setattr(app_module, "stream_ai_response", lambda *args, **kwargs: iter([["MULTIPART_OK"]]))
     monkeypatch.setattr(app_module, "_run_ffprobe_json", lambda _video_path: {"format": {"duration": "1.0"}})
-    monkeypatch.setattr(app_module, "_extract_frame_data_url", lambda **kwargs: "data:image/jpeg;base64,ZmFrZQ==")
+    monkeypatch.setattr(app_module, "_extract_frame_data_url", lambda **kwargs: _synthetic_frame_data_url())
     monkeypatch.setattr(
         app_module,
         "verify_wallet_auth_message",
@@ -1579,7 +1600,6 @@ def test_prompt_multipart_auth_accepts_header_only_fields(client, monkeypatch):
                     "userId": wallet_address,
                     "chatId": "chat-1234567890",
                     "modelId": model_id,
-                    "skipPiiRedaction": {"image": True},
                     "message": {
                         "id": "msg-1234567890",
                         "content": "tell me what happens",
@@ -1606,7 +1626,7 @@ def test_prompt_multipart_auth_accepts_header_only_fields(client, monkeypatch):
 
 
 def test_prompt_multipart_auth_accepts_payload_fallback_fields(client, monkeypatch):
-    wallet_address = "0x817312E75736A5301e44BbD1A5d5377729890a18"
+    wallet_address = "0x1111111111111111111111111111111111111111"
     user_record = {
         "tier": "basic",
         "period_begin_time": app_module.now(),
@@ -1627,7 +1647,7 @@ def test_prompt_multipart_auth_accepts_payload_fallback_fields(client, monkeypat
     monkeypatch.setattr(app_module, "PROMPT_JOB_EXECUTOR", _ImmediateExecutor())
     monkeypatch.setattr(app_module, "stream_ai_response", lambda *args, **kwargs: iter([["PAYLOAD_OK"]]))
     monkeypatch.setattr(app_module, "_run_ffprobe_json", lambda _video_path: {"format": {"duration": "1.0"}})
-    monkeypatch.setattr(app_module, "_extract_frame_data_url", lambda **kwargs: "data:image/jpeg;base64,ZmFrZQ==")
+    monkeypatch.setattr(app_module, "_extract_frame_data_url", lambda **kwargs: _synthetic_frame_data_url())
     monkeypatch.setattr(
         app_module,
         "verify_wallet_auth_message",
@@ -1651,7 +1671,6 @@ def test_prompt_multipart_auth_accepts_payload_fallback_fields(client, monkeypat
                     "walletAddress": wallet_address,
                     "authMessage": "Pryv TEE | action=prompt | nonce=test | ts=2026-04-11T00:00:00.000Z",
                     "signature": "0xtest",
-                    "skipPiiRedaction": {"image": True},
                     "message": {
                         "id": "msg-1234567890",
                         "content": "tell me what happens",
@@ -1669,10 +1688,12 @@ def test_prompt_multipart_auth_accepts_payload_fallback_fields(client, monkeypat
     assert response.mimetype == "application/x-ndjson"
 
 
-def test_prompt_multipart_video_upload_appends_summary_to_context(client, monkeypatch):
+@pytest.mark.parametrize("model_id", [next(iter(app_module.models)), "grok-4.7"])
+def test_prompt_multipart_video_upload_appends_summary_to_context(client, monkeypatch, model_id):
     saved_messages = []
     seen_contexts = []
-    wallet_address = "0x817312E75736A5301e44BbD1A5d5377729890a18"
+    asked_models = []
+    wallet_address = "0x1111111111111111111111111111111111111111"
     user_record = {
         "tier": "basic",
         "period_begin_time": app_module.now(),
@@ -1706,16 +1727,20 @@ def test_prompt_multipart_video_upload_appends_summary_to_context(client, monkey
     )
     monkeypatch.setattr(app_module, "_get_upload_size", lambda _video_upload: 1024)
     monkeypatch.setattr(app_module, "_run_ffprobe_json", lambda _video_path: {"format": {"duration": "1.0"}})
-    monkeypatch.setattr(app_module, "_extract_frame_data_url", lambda **kwargs: "data:image/jpeg;base64,ZmFrZQ==")
-    monkeypatch.setattr(app_module, "get_ai_response", lambda **kwargs: "video summary from test")
+    monkeypatch.setattr(app_module, "_extract_frame_data_url", lambda **kwargs: _synthetic_frame_data_url())
+    monkeypatch.setattr(
+        app_module, "get_ai_response", lambda **kwargs: asked_models.append(kwargs["model_id"]) or "video summary from test"
+    )
 
     def _stream_ai_response(*args, **kwargs):
+        asked_models.append(args[1] if len(args) > 1 else kwargs["model_id"])
+        if isinstance(kwargs.get("clean_prompt"), list):  # the frames, for the providers that stream them
+            return iter([["video summary from test"]])
         seen_contexts.append(args[2] if len(args) > 2 else kwargs.get("context"))
         return iter([["VIDEO_OK"]])
 
     monkeypatch.setattr(app_module, "stream_ai_response", _stream_ai_response)
 
-    model_id = next(iter(app_module.models.keys()))
     response = client.post(
         "/prompt",
         data={
@@ -1724,7 +1749,6 @@ def test_prompt_multipart_video_upload_appends_summary_to_context(client, monkey
                     "userId": wallet_address,
                     "chatId": "chat-1234567890",
                     "modelId": model_id,
-                    "skipPiiRedaction": {"image": True},
                     "message": {
                         "id": "msg-1234567890",
                         "content": "tell me what happens",
@@ -1749,12 +1773,13 @@ def test_prompt_multipart_video_upload_appends_summary_to_context(client, monkey
     assert any("complete" in frame for frame in frames)
     assert saved_messages[0]["content"] == "tell me what happens"
     assert seen_contexts
-    assert seen_contexts[0].startswith("Video summary (10 frames over 1.0s):\n")
+    assert re.match(r"Video summary \(\d+ frames over 1\.0s\):\n", seen_contexts[0])
     assert "video summary from test" in seen_contexts[0]
+    assert set(asked_models) == {model_id}  # no other provider sees the frames
 
 
 def test_prompt_request_lookup_sees_video_job_during_preprocessing(client, monkeypatch):
-    wallet_address = "0x817312E75736A5301e44BbD1A5d5377729890a18"
+    wallet_address = "0x1111111111111111111111111111111111111111"
     user_hash = app_module.salt_wallet_address(wallet_address.lower())
     user_record = {
         "tier": "basic",
@@ -1819,7 +1844,7 @@ def test_prompt_request_lookup_sees_video_job_during_preprocessing(client, monke
         return {"format": {"duration": "1.0"}}
 
     monkeypatch.setattr(app_module, "_run_ffprobe_json", _run_ffprobe_json)
-    monkeypatch.setattr(app_module, "_extract_frame_data_url", lambda **kwargs: "data:image/jpeg;base64,ZmFrZQ==")
+    monkeypatch.setattr(app_module, "_extract_frame_data_url", lambda **kwargs: _synthetic_frame_data_url())
     monkeypatch.setattr(app_module, "get_ai_response", lambda **kwargs: "video summary from test")
     model_id = next(iter(app_module.models.keys()))
     request_id = "req-video-preprocessing"
@@ -1834,7 +1859,6 @@ def test_prompt_request_lookup_sees_video_job_during_preprocessing(client, monke
                             "userId": wallet_address,
                             "chatId": "chat-video-preprocessing",
                             "modelId": model_id,
-                            "skipPiiRedaction": {"image": True},
                             "message": {
                                 "id": "msg-video-preprocessing",
                                 "content": "tell me what happens",
@@ -1884,7 +1908,7 @@ def test_prompt_request_lookup_sees_video_job_during_preprocessing(client, monke
 
 
 def test_prompt_multipart_video_rejects_oversize_upload(client, monkeypatch):
-    wallet_address = "0x817312E75736A5301e44BbD1A5d5377729890a18"
+    wallet_address = "0x1111111111111111111111111111111111111111"
     user_record = {
         "tier": "basic",
         "period_begin_time": app_module.now(),
@@ -1923,7 +1947,6 @@ def test_prompt_multipart_video_rejects_oversize_upload(client, monkeypatch):
                     "userId": wallet_address,
                     "chatId": "chat-oversize-1234567890",
                     "modelId": model_id,
-                    "skipPiiRedaction": {"image": True},
                     "message": {
                         "id": "msg-oversize-1234567890",
                         "content": "tell me what happens",
@@ -1957,7 +1980,6 @@ def test_prompt_multipart_auth_requires_wallet_fields(client, monkeypatch):
                     "userId": "user-1234567890",
                     "chatId": "chat-1234567890",
                     "modelId": model_id,
-                    "skipPiiRedaction": {"image": True},
                     "message": {
                         "id": "msg-1234567890",
                         "content": "tell me what happens",

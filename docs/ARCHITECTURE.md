@@ -1,42 +1,60 @@
 # Architecture
 
-Pryv TEE is a Flask application with optional payment, storage, model-provider,
-Apple subscription, MCP, MPP, and Nitro Enclave adapters.
+What the parts are, how a prompt travels through them, and who is trusted with what.
 
-## Request flow
+## Parts
 
-1. The HTTP layer validates request shape, origin, authentication, and size.
-2. Text and supported attachments pass through the PII-redaction pipeline,
-   unless the client skips it (see below).
-3. The provider adapter sends the prepared request to the configured model
-   provider.
-4. Billing and storage adapters persist state when explicitly configured.
+| Part | What it does | Where it runs in production |
+| --- | --- | --- |
+| Flask app (`app.py` and its modules) | Sign-in, redaction, prompts, storage, billing | Four Gunicorn workers inside the enclave |
+| Sealed channel (`sealed_channel.py`, `sealed_inference.py`) | Decrypts requests that only an attested enclave can open | In every worker |
+| Enclave start-up (`scripts/nitro/`) | Gets the secret bundle, checks TLS, supervises the app | Inside the enclave |
+| Parent host | Passes encrypted bytes between the network and the enclave, and forwards outgoing connections | An EC2 instance that must not see plaintext |
+| MCP sidecar (`pryv_mcp/`), payment gateway (`mpp-gateway/`) | Other ways to use the backend | Nowhere: the enclave deployment disables both |
 
-Clients can ask to skip redaction for a request with `skipPiiRedaction`, for
-all content or per type. `noPiiRedaction` is an alias for it on the public
-chat-completions API and agent commands; on `/prompt` it skips only text and CSV
-redaction. Skipped content reaches the provider unredacted, though images and
-PDFs still lose most of their metadata (see the
-[metadata privacy notes](METADATA_PRIVACY.md)), so keep these flags away from
-untrusted callers.
+Outside services: OpenAI, Anthropic, Google and xAI (answers), Pinata (storage), Stripe and Apple (payments), Clerk (sign-in of the mobile app), AWS (enclave, keys), and an Ethereum RPC server (contract wallets).
 
-## Trust boundaries
+## How a prompt travels
 
-- The Flask process handles unredacted request data and is trusted.
-- Model providers receive redacted payloads unless redaction was skipped,
-  subject to the limitations in the [metadata privacy notes](METADATA_PRIVACY.md).
-- Storage and billing services are optional external systems and require
-  operator-supplied credentials.
-- `mpp-gateway/` is a separate Node.js process. Its internal calls use a shared
-  secret and replay-resistant request metadata.
-- Nitro deployment inputs are operator supplied. Apple's public root CA
-  certificates are included under `apple-secrets/root_certs/`.
+1. **Arrival.** The connection ends inside the enclave. Before anything else, size, speed and shape of the request are checked, then the signature and the plan.
+2. **Redaction.** Text, earlier messages, tables, pictures, PDFs and links go through one builder (`_build_redacted_payload`). The result is what the user sees in the preview and what the model gets.
+3. **Approval.** For encrypted chats, `/prompt` accepts only a request that was previewed and is unchanged.
+4. **The model.** The provider's client sends the redacted request. It can reach only that provider's host.
+5. **The answer.** The original values are put back, except inside link and picture addresses.
+6. **Storage.** Encrypted chats are stored by the client as ciphertext. Older plaintext chats are stored by the server as readable JSON.
 
-## Local defaults
+If redaction, a signature check or storage cannot do its job, the request stops with an error. No setting sends the original instead. A client can choose which types are hidden, and can leave faces visible.
 
-The container image runs Gunicorn bound to `127.0.0.1:5000`. Provider, billing,
-storage, and Apple integrations stay inactive until their credentials are
-configured.
+## Who is trusted with what
 
-See [configuration](CONFIGURATION.md), [deployment](NITRO_DEPLOYMENT.md), and
-[security policy](../SECURITY.md).
+| Party | Sees or controls | Protected by |
+| --- | --- | --- |
+| The app in the enclave | Everything in a request, in plaintext, while it runs | The image is measured, and secrets are released only to that measurement. Clients of the sealed channel check it themselves |
+| The parent host and its operator | Encrypted traffic, its size and time, the addresses of clients. Can stop the service, and answers for the host name | TLS inside the enclave, [the pin of its key](NITRO_DEPLOYMENT.md#2-store-the-enclave-secret-bundle), the sealed channel |
+| Whoever approves a release | Which code gets the secrets | Two signatures, KMS key policy, signed release policy |
+| Model providers | Redacted requests, which can still contain [values that were missed](TEXT_PII_REDACTION_README.md#often-missed) | Redaction and the preview |
+| Pinata | Ciphertext of encrypted chats, readable older chats, account and billing records. Can delete or withhold data | Encryption on the client. The server compares revisions |
+| Stripe and Apple | Who pays | Signed events, checked against a live answer |
+| Clerk | Signs in users of the mobile app. Whoever controls Clerk, or a user's account there, can enrol a device and act as that user | Cannot decrypt encrypted chats |
+| The RPC server | Says which addresses are contract wallets and whether their signatures are valid. Whoever controls it can sign in as any user | Cannot decrypt encrypted chats. Used only if `RPC_URL` is set. Run your own, or choose one that you trust with every account |
+
+**Limits to know**
+
+- Decoders for pictures and PDFs (Pillow, PDFium, OpenCV, Tesseract) run as the app's own user, so a memory-safety bug in one of them would reach what the app can reach. ExifTool and FFmpeg run in a sandbox. See [Media parsers](SEALED_INFERENCE.md#media-parsers).
+- Clients that do not use the sealed channel rely on TLS, not on attestation. A server can also check the pin of the enclave's key. Browsers and phones cannot, so without the sealed channel they trust the parent host not to pose as the enclave.
+- Wallet, WebPKI and AWS attestation signatures are classical, not post-quantum.
+- This version of the enclave deployment has been tested with stand-ins only, not on real Nitro hardware.
+
+## Processes and state
+
+A worker process has 16 request threads. The workers of one instance share, through files that never leave the enclave's memory: used nonces, rate limits, previews that wait for approval, storage locks and the sealing key. Several instances that serve the same users need sticky routing, because the locks work within one instance.
+
+Everything lasting is at Pinata. A restart of the enclave loses running requests and open previews, and makes a new sealing key.
+
+## Safe local default
+
+The default configuration listens on loopback, uses local addresses and has no credentials. Outside services stay off until you configure them.
+
+## Read on
+
+[API reference](PRYV_TEE_API.md) · [Configuration](CONFIGURATION.md) · [Deployment](NITRO_DEPLOYMENT.md) · [Metadata privacy](METADATA_PRIVACY.md) · [Security policy](../SECURITY.md)

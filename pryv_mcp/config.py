@@ -41,8 +41,8 @@ def _env_optional_str(name: str) -> str | None:
 
 def _default_mcp_domain(domain_name: str) -> str:
     host = str(domain_name or "").strip()
-    if not host:
-        return "mcp.pryv.ai"
+    if not host or host in {"localhost", "127.0.0.1"}:
+        return "127.0.0.1"
     if host.count(".") >= 2:
         return "mcp." + ".".join(host.split(".")[1:])
     return f"mcp.{host}"
@@ -76,12 +76,18 @@ class MCPConfig:
 
     @classmethod
     def from_env(cls) -> "MCPConfig":
-        domain_name = os.environ.get("DOMAIN_NAME", "api.pryv.ai")
+        domain_name = os.environ.get("DOMAIN_NAME", "localhost")
         mcp_domain = os.environ.get("MCP_DOMAIN_NAME") or _default_mcp_domain(domain_name)
-        public_base_url = os.environ.get("MCP_PUBLIC_BASE_URL") or f"https://{mcp_domain}"
+        public_base_url = os.environ.get("MCP_PUBLIC_BASE_URL") or (
+            "http://127.0.0.1:3002"
+            if mcp_domain == "127.0.0.1"
+            else f"https://{mcp_domain}"
+        )
         issuer_url = os.environ.get("MCP_ISSUER_URL") or public_base_url
         resource_server_url = os.environ.get("MCP_RESOURCE_SERVER_URL") or f"{public_base_url.rstrip('/')}/mcp"
-        sqlite_path = os.environ.get("MCP_SQLITE_PATH", "/var/lib/pryv/mcp/oauth.db")
+        # Local development uses a private file; production should set an
+        # application-owned persistent path.
+        sqlite_path = os.environ.get("MCP_SQLITE_PATH", "/tmp/pryv-mcp.db")  # nosec B108
         return cls(
             host=os.environ.get("MCP_HOST", "127.0.0.1"),
             port=_env_int("MCP_PORT", 3002),
@@ -97,7 +103,9 @@ class MCPConfig:
             browser_session_ttl_sec=_env_int("MCP_BROWSER_SESSION_TTL_SEC", 24 * 60 * 60),
             cookie_name=os.environ.get("MCP_COOKIE_NAME", "pryv_mcp_session"),
             cookie_secure=_env_bool("MCP_COOKIE_SECURE", True),
-            web_app_base_url=(os.environ.get("MCP_WEB_APP_BASE_URL") or "https://www.pryv.ai").rstrip("/"),
+            web_app_base_url=(
+                os.environ.get("MCP_WEB_APP_BASE_URL") or "http://127.0.0.1:8743"
+            ).rstrip("/"),
             pryv_auth_shared_secret=(
                 _env_optional_str("PRYV_AUTH_SHARED_SECRET")
                 or _env_optional_str("AUTH_SECRET")

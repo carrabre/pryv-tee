@@ -37,7 +37,7 @@ def _config(tmp_path: Path) -> MCPConfig:
         browser_session_ttl_sec=3600,
         cookie_name="pryv_mcp_session",
         cookie_secure=True,
-        web_app_base_url="https://www.pryv.ai",
+        web_app_base_url="https://www.example.com",
         pryv_auth_shared_secret="shared-auth-secret",
         enable_wallet_login_fallback=False,
         service_documentation_url=None,
@@ -140,51 +140,6 @@ def test_streamable_http_accepts_public_mcp_host_header(tmp_path: Path) -> None:
 
     assert response.status_code == 401
     assert response.json()["error"] == "invalid_token"
-
-
-@pytest.mark.parametrize(("padding_mib", "expected_status"), [(5, 200), (21, 413)])
-def test_streamable_http_accepts_request_bodies_up_to_20_mib(
-    tmp_path: Path, padding_mib: int, expected_status: int
-) -> None:
-    config = _config(tmp_path)
-    server = build_server(config=config, internal_client=DummyInternalClient())
-    server.pryv_store.save_grant(
-        grant_id="grant-body-limit",
-        user_id="user-body-limit",
-        client_id="client-body-limit",
-        scopes=[config.required_scope],
-        resource=config.resource_server_url,
-    )
-    access_token = server.pryv_provider._issue_access_token(
-        user_id="user-body-limit",
-        client_id="client-body-limit",
-        scopes=[config.required_scope],
-        resource=config.resource_server_url,
-        grant_id="grant-body-limit",
-    )["token"]
-
-    with TestClient(server.streamable_http_app(), base_url="https://mcp.example.com") as client:
-        response = client.post(
-            "/mcp",
-            headers={
-                "Accept": "application/json, text/event-stream",
-                "Authorization": f"Bearer {access_token}",
-            },
-            json={
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-03-26",
-                    "capabilities": {
-                        "experimental": {"padding": {"data": "x" * (padding_mib * 1024 * 1024)}}
-                    },
-                    "clientInfo": {"name": "pytest", "version": "1.0"},
-                },
-            },
-        )
-
-    assert response.status_code == expected_status
 
 
 def test_dynamic_registration_defaults_include_offline_access_for_codex_oauth(tmp_path: Path) -> None:
@@ -336,7 +291,7 @@ def test_oauth_interaction_redirects_to_pryv_login_without_shared_web_session(tm
 
     assert response.status_code == 302
     assert response.headers["location"] == (
-        "https://www.pryv.ai/login"
+        "https://www.example.com/login"
         f"?redirect=%2Fmcp%2Fcontinue%3Frequest_id%3D{request_id}"
     )
 
@@ -362,7 +317,7 @@ def test_oauth_interaction_redirects_to_pryv_login_for_expired_shared_web_sessio
 
     assert response.status_code == 302
     assert response.headers["location"] == (
-        "https://www.pryv.ai/login"
+        "https://www.example.com/login"
         f"?redirect=%2Fmcp%2Fcontinue%3Frequest_id%3D{request_id}"
     )
 
@@ -406,7 +361,7 @@ def test_oauth_interaction_clears_stale_mcp_session_cookie_on_web_login_redirect
 
     assert response.status_code == 302
     assert response.headers["location"] == (
-        "https://www.pryv.ai/login"
+        "https://www.example.com/login"
         f"?redirect=%2Fmcp%2Fcontinue%3Frequest_id%3D{request_id}"
     )
     set_cookie = response.headers.get("set-cookie") or ""
@@ -470,7 +425,7 @@ def test_switch_account_clears_local_mcp_session_and_redirects_to_pryv_logout(tm
 
     assert response.status_code == 302
     assert response.headers["location"] == (
-        "https://www.pryv.ai/logout"
+        "https://www.example.com/logout"
         f"?redirect=%2Fmcp%2Fcontinue%3Frequest_id%3D{request_id}"
     )
     assert server.pryv_store.get_browser_session(session_id) is None
@@ -499,7 +454,7 @@ def test_valid_shared_web_session_without_subscription_redirects_to_account_bill
 
     assert response.status_code == 302
     assert response.headers["location"] == (
-        "https://www.pryv.ai/account"
+        "https://www.example.com/account"
         f"?section=subscription&mcp_request_id={request_id}"
     )
 
@@ -566,6 +521,51 @@ def test_shared_web_session_preserves_consent_approve_and_deny_paths(tmp_path: P
     assert approve_parts.scheme in {"http", "https"}
     assert approve_query["state"] == ["oauth-state"]
     assert approve_query["code"][0].startswith("code_")
+
+
+@pytest.mark.parametrize(("padding_mib", "expected_status"), [(5, 200), (21, 413)])
+def test_streamable_http_accepts_request_bodies_up_to_20_mib(
+    tmp_path: Path, padding_mib: int, expected_status: int
+) -> None:
+    config = _config(tmp_path)
+    server = build_server(config=config, internal_client=DummyInternalClient())
+    server.pryv_store.save_grant(
+        grant_id="grant-body-limit",
+        user_id="user-body-limit",
+        client_id="client-body-limit",
+        scopes=[config.required_scope],
+        resource=config.resource_server_url,
+    )
+    access_token = server.pryv_provider._issue_access_token(
+        user_id="user-body-limit",
+        client_id="client-body-limit",
+        scopes=[config.required_scope],
+        resource=config.resource_server_url,
+        grant_id="grant-body-limit",
+    )["token"]
+
+    with TestClient(server.streamable_http_app(), base_url="https://mcp.example.com") as client:
+        response = client.post(
+            "/mcp",
+            headers={
+                "Accept": "application/json, text/event-stream",
+                "Authorization": f"Bearer {access_token}",
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {
+                        "experimental": {"padding": {"data": "x" * (padding_mib * 1024 * 1024)}}
+                    },
+                    "clientInfo": {"name": "pytest", "version": "1.0"},
+                },
+            },
+        )
+
+    assert response.status_code == expected_status
 
 
 def test_mcp_rejects_mismatched_token_resource(tmp_path: Path) -> None:

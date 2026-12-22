@@ -9,7 +9,9 @@ system_default = pryv_policy
 
 [pryv_policy]
 Groups = X25519MLKEM768
-Ciphersuites = TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256
 MinProtocol = TLSv1.3
 MaxProtocol = TLSv1.3
-Options = ServerPreference
+# Python and httpx lower MinProtocol to TLS 1.2 in every client context, and TLS 1.2 can agree on a key
+# without any group (static RSA, DHE). This switch survives that.
+Protocol = -TLSv1.2
+Ciphersuites = TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256

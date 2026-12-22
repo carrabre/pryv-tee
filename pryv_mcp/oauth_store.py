@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
-from pathlib import Path
 from typing import Any, Iterator
+
+from utils import ensure_private_db_file
 
 
 def _now_s() -> int:
@@ -28,6 +30,7 @@ def _json_loads(value: str | None, default: Any) -> Any:
 
 
 def refresh_token_hash(token: str) -> str:
+    """What is stored of a refresh token, an authorization code or a browser session."""
     return sha256(token.encode("utf-8")).hexdigest()
 
 
@@ -36,7 +39,8 @@ class SQLiteOAuthStore:
     path: str
 
     def __post_init__(self) -> None:
-        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        ensure_private_db_file(self.path)
+        os.chmod(self.path, 0o600)
         self.init_schema()
 
     @contextmanager
@@ -178,29 +182,29 @@ class SQLiteOAuthStore:
                   last_seen_at = excluded.last_seen_at,
                   expires_at = excluded.expires_at
                 """,
-                (session_id, user_id, wallet_address, now_s, now_s, expires_at),
+                (refresh_token_hash(session_id), user_id, wallet_address, now_s, now_s, expires_at),
             )
 
     def get_browser_session(self, session_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute(
                 "select * from oauth_browser_sessions where session_id = ?",
-                (session_id,),
+                (refresh_token_hash(session_id),),
             ).fetchone()
-        return dict(row) if row is not None else None
+        return {**dict(row), "session_id": session_id} if row is not None else None
 
     def delete_browser_session(self, session_id: str) -> None:
         with self._connect() as conn:
             conn.execute(
                 "delete from oauth_browser_sessions where session_id = ?",
-                (session_id,),
+                (refresh_token_hash(session_id),),
             )
 
     def touch_browser_session(self, session_id: str, *, expires_at: int) -> None:
         with self._connect() as conn:
             conn.execute(
                 "update oauth_browser_sessions set last_seen_at = ?, expires_at = ? where session_id = ?",
-                (_now_s(), expires_at, session_id),
+                (_now_s(), expires_at, refresh_token_hash(session_id)),
             )
 
     def save_consent_grant(self, *, grant_key: str, user_id: str, client_id: str, scopes: list[str]) -> None:
@@ -228,6 +232,35 @@ class SQLiteOAuthStore:
         payload = dict(row)
         payload["scopes"] = _json_loads(payload.pop("scopes_json", None), [])
         return payload
+
+    def list_connections(self, user_id: str) -> list[dict[str, Any]]:
+        """The apps this user approved and has not disconnected, newest first."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                select client_id, max(created_at) as approved_at from (
+                  select client_id, created_at from oauth_grants where user_id = ? and revoked_at is null
+                  union all
+                  select client_id, updated_at from oauth_consent_grants where user_id = ?
+                ) group by client_id order by approved_at desc
+                """,
+                (user_id, user_id),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def disconnect(self, *, user_id: str, client_id: str) -> None:
+        """End everything this app holds for this user. It has to ask again."""
+        now_s = _now_s()
+        with self._connect() as conn:
+            conn.execute(
+                "update oauth_grants set revoked_at = ?, updated_at = ? where user_id = ? and client_id = ? and revoked_at is null",
+                (now_s, now_s, user_id, client_id),
+            )
+            conn.execute(
+                "update oauth_auth_codes set used_at = ? where user_id = ? and client_id = ? and used_at is null",
+                (now_s, user_id, client_id),
+            )
+            conn.execute("delete from oauth_consent_grants where user_id = ? and client_id = ?", (user_id, client_id))
 
     def save_auth_request(self, payload: dict[str, Any]) -> None:
         with self._connect() as conn:
@@ -281,7 +314,7 @@ class SQLiteOAuthStore:
         with self._connect() as conn:
             conn.execute(
                 "update oauth_auth_requests set browser_session_id = ? where request_id = ?",
-                (browser_session_id, request_id),
+                (refresh_token_hash(browser_session_id), request_id),
             )
 
     def complete_auth_request(self, request_id: str) -> None:
@@ -301,7 +334,7 @@ class SQLiteOAuthStore:
                 ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    payload["code"],
+                    refresh_token_hash(payload["code"]),
                     payload["client_id"],
                     payload["user_id"],
                     payload["redirect_uri"],
@@ -319,11 +352,11 @@ class SQLiteOAuthStore:
         with self._connect() as conn:
             row = conn.execute(
                 "select * from oauth_auth_codes where code = ?",
-                (code,),
+                (refresh_token_hash(code),),
             ).fetchone()
         if row is None:
             return None
-        payload = dict(row)
+        payload = {**dict(row), "code": code}
         payload["scopes"] = _json_loads(payload.pop("scopes_json", None), [])
         payload["redirect_uri_provided_explicitly"] = bool(payload.get("redirect_uri_provided_explicitly"))
         return payload
@@ -332,7 +365,7 @@ class SQLiteOAuthStore:
         with self._connect() as conn:
             conn.execute(
                 "update oauth_auth_codes set used_at = ? where code = ?",
-                (_now_s(), code),
+                (_now_s(), refresh_token_hash(code)),
             )
 
     def consume_auth_code(self, code: str) -> bool:
@@ -340,7 +373,7 @@ class SQLiteOAuthStore:
         with self._connect() as conn:
             cur = conn.execute(
                 "update oauth_auth_codes set used_at = ? where code = ? and used_at is null and expires_at > ?",
-                (now_s, code, now_s),
+                (now_s, refresh_token_hash(code), now_s),
             )
             return cur.rowcount == 1
 
@@ -433,11 +466,3 @@ class SQLiteOAuthStore:
                 (new_hash, old_hash),
             )
             return cur.rowcount == 1
-
-    def revoke_refresh_token(self, token: str) -> None:
-        token_hash = refresh_token_hash(token)
-        with self._connect() as conn:
-            conn.execute(
-                "update oauth_refresh_tokens set revoked_at = ? where token_hash = ?",
-                (_now_s(), token_hash),
-            )

@@ -6,9 +6,12 @@ import contextlib
 import os
 import socket
 import threading
+import time
 from typing import Callable
 
-_SOCKET_IO_TIMEOUT_S = float(os.environ.get("VSOCK_SOCKET_TIMEOUT_S", "300"))
+# A connection that is silent in both directions for this long is closed. Longer than the 600 seconds
+# that a provider client waits for a byte (secure_openai_client).
+_SOCKET_IO_TIMEOUT_S = float(os.environ.get("VSOCK_SOCKET_TIMEOUT_S", "660"))
 _CONNECT_TIMEOUT_S = float(os.environ.get("VSOCK_CONNECT_TIMEOUT_S", "15"))
 
 
@@ -125,10 +128,12 @@ def _open_vsock(*, vsock_cid: int, vsock_port: int) -> socket.socket:
 
 
 def _pump_bidirectional(left: socket.socket, right: socket.socket) -> None:
-    stop_event = threading.Event()
+    # When a byte last moved, in either direction: while a long answer streams, the request direction is
+    # silent, and that must not end the connection.
+    last_byte = [time.monotonic()]
     threads = [
-        threading.Thread(target=_pipe_socket, args=(left, right, stop_event), daemon=True),
-        threading.Thread(target=_pipe_socket, args=(right, left, stop_event), daemon=True),
+        threading.Thread(target=_pipe_socket, args=(left, right, last_byte), daemon=True),
+        threading.Thread(target=_pipe_socket, args=(right, left, last_byte), daemon=True),
     ]
     for thread in threads:
         thread.start()
@@ -136,24 +141,29 @@ def _pump_bidirectional(left: socket.socket, right: socket.socket) -> None:
         thread.join()
 
 
-def _pipe_socket(source: socket.socket, target: socket.socket, stop_event: threading.Event) -> None:
+def _pipe_socket(source: socket.socket, target: socket.socket, last_byte: list[float]) -> None:
+    finished = False
     try:
-        while not stop_event.is_set():
+        while True:
             try:
                 data = source.recv(65536)
             except socket.timeout:
+                if time.monotonic() - last_byte[0] < _SOCKET_IO_TIMEOUT_S:
+                    continue
                 break
             if not data:
+                finished = True  # sending; the other direction may still be streaming
                 break
+            last_byte[0] = time.monotonic()
             target.sendall(data)
+            last_byte[0] = time.monotonic()
     except OSError:
         pass
     finally:
-        stop_event.set()
         with contextlib.suppress(OSError):
-            source.shutdown(socket.SHUT_RD)
+            target.shutdown(socket.SHUT_WR if finished else socket.SHUT_RDWR)
         with contextlib.suppress(OSError):
-            target.shutdown(socket.SHUT_WR)
+            source.shutdown(socket.SHUT_RD if finished else socket.SHUT_RDWR)
 
 
 if __name__ == "__main__":

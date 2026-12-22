@@ -1,6 +1,4 @@
 import json
-import threading
-import time
 
 import pytest
 
@@ -37,7 +35,6 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setattr(app_module, "setup_pinata", lambda: None)
     monkeypatch.setattr(app_module, "detect_spacy_model_name", lambda: "en_core_web_sm")
     monkeypatch.setattr(app_module, "build_rate_limiter", lambda: _FakeRateLimiter())
-    monkeypatch.setattr(app_module, "_MPP_NONCE_CACHE", {})
     monkeypatch.setitem(app_module.plans["basic"], "max_usd_spent", 6)
     monkeypatch.setitem(app_module.plans["pro"], "max_usd_spent", 19)
     app_module._pii_draft_reset_store_for_testing()
@@ -281,7 +278,6 @@ def test_prompt_job_stream_attach_replays_buffer_and_live_updates(client, monkey
     app_module._PROMPT_JOB_LISTENERS = {}
 
     def _emit_live_updates():
-        time.sleep(0.1)
         app_module._prompt_job_broadcast(
             job_id,
             json.dumps({"w": ["world"], "assistantMessageId": assistant_message_id}) + "\n",
@@ -306,9 +302,6 @@ def test_prompt_job_stream_attach_replays_buffer_and_live_updates(client, monkey
             + "\n",
         )
 
-    emitter = threading.Thread(target=_emit_live_updates, daemon=True)
-    emitter.start()
-
     response = client.get(
         f"/prompt/jobs/{job_id}/stream?userId={user_id}",
         buffered=False,
@@ -323,10 +316,10 @@ def test_prompt_job_stream_attach_replays_buffer_and_live_updates(client, monkey
         if not line:
             continue
         payloads.append(json.loads(line))
+        if len(payloads) == 2:
+            _emit_live_updates()
         if payloads[-1].get("complete") is True:
             break
-
-    emitter.join(timeout=2)
 
     assert payloads[0]["jobId"] == job_id
     assert payloads[0]["requestId"] == request_id

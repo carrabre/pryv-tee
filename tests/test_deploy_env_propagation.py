@@ -179,6 +179,54 @@ def test_remote_cutover_fails_closed_and_scrubs_legacy_material() -> None:
     assert 'rm -rf -- /var/lib/caddy /etc/caddy' in remote
 
 
+def _run_enclave_service(tmp_path: Path, answers: list[str]) -> tuple[subprocess.CompletedProcess, list[str]]:
+    """run_enclave.sh as systemd starts it. `answers` are what nitro-cli says about the enclave, in turn."""
+    (tmp_path / "answers").write_text("\n".join(answers) + "\n")
+    stand_ins = {
+        "nitro-cli": """[ "$1" = run-enclave ] && { echo '{"EnclaveID": "i-1-enc1"}'; exit; }
+line=$(head -n1 "$HERE/answers"); sed -i.old 1d "$HERE/answers"
+[ "$line" = failure ] && exit 1
+[ "$line" = running ] && echo '[{"EnclaveID": "i-1-enc1", "State": "RUNNING"}]' || echo '[]'""",
+        "systemd-notify": 'echo "notify $*" >> "$HERE/log"',
+        "sleep": 'echo "sleep $*" >> "$HERE/log"',
+    }
+    for name, body in stand_ins.items():
+        (tmp_path / name).write_text(f"#!/bin/bash\n{body}\n")
+        (tmp_path / name).chmod(0o755)
+    result = subprocess.run(
+        ["bash", str(REPO_ROOT / "scripts/nitro/run_enclave.sh")],
+        env={"PATH": f"{tmp_path}:{os.environ['PATH']}", "HERE": str(tmp_path), "NOTIFY_SOCKET": "/run/systemd/notify",
+             "PRYV_NITRO_ENV_FILE": str(tmp_path / "none"), "ENCLAVE_NAME": "pryv", "EIF_PATH": "eif",
+             "RUN_ENCLAVE_CONFIG_PATH": "config", "ENCLAVE_ID_FILE": str(tmp_path / "id")},
+        capture_output=True, text=True, timeout=30,
+    )
+    return result, (tmp_path / "log").read_text().splitlines()
+
+
+def test_a_stopped_enclave_ends_its_service_so_that_systemd_starts_a_new_one(tmp_path: Path) -> None:
+    result, log = _run_enclave_service(tmp_path, ["running", "running", "gone", "gone", "gone"])
+
+    assert result.returncode == 1 and "i-1-enc1 has stopped" in result.stderr
+    assert log == ["notify --ready"] + ["sleep 10"] * 5
+    unit = (REPO_ROOT / "deployment/nitro/systemd/pryv-enclave.service").read_text(encoding="utf-8").splitlines()
+    assert {"Type=notify", "Restart=on-failure"} <= set(unit)
+    assert "RemainAfterExit=yes" not in unit
+
+
+def test_a_failing_nitro_cli_does_not_stop_a_running_enclave(tmp_path: Path) -> None:
+    answers = ["running", "failure", "failure", "running", "failure", "gone", "running", "gone", "gone", "gone"]
+    result, log = _run_enclave_service(tmp_path, answers)
+
+    assert result.returncode == 1 and len(log) == 1 + len(answers)
+
+
+def test_the_parents_services_report_their_errors() -> None:
+    units = sorted((REPO_ROOT / "deployment/nitro/systemd").glob("*.service"))
+    assert len(units) == 4
+    for unit in units:
+        assert "StandardError=journal" in unit.read_text(encoding="utf-8").splitlines(), unit.name
+
+
 def test_caddy_template_cannot_terminate_or_proxy_tls() -> None:
     caddy = (REPO_ROOT / "deployment/nitro/caddy/pryv-nitro-proxy.caddy.tmpl").read_text(
         encoding="utf-8"
@@ -187,6 +235,24 @@ def test_caddy_template_cannot_terminate_or_proxy_tls() -> None:
         line.strip() for line in caddy.splitlines() if line.strip() and not line.lstrip().startswith("#")
     ]
     assert meaningful_lines == []
+
+
+def test_haproxy_limits_connections_per_address_below_the_enclaves_threads() -> None:
+    from scripts.nitro.enclave_bootstrap import DEFAULT_APP_COMMAND
+
+    config = (REPO_ROOT / "deployment/nitro/haproxy/pryv-tls-passthrough.cfg.tmpl").read_text(encoding="utf-8")
+    frontend = [line.strip() for line in config.split("frontend pryv_enclave_tls", 1)[1].split("backend ", 1)[0].splitlines()]
+    threads = int(DEFAULT_APP_COMMAND[DEFAULT_APP_COMMAND.index("-w") + 1]) * int(
+        DEFAULT_APP_COMMAND[DEFAULT_APP_COMMAND.index("--threads") + 1])
+    assert f"tcp-request connection reject if {{ sc0_conn_cur gt {threads // 2} }}" in frontend
+    assert frontend.index("tcp-request connection track-sc0 src unless trusted_source") < frontend.index(
+        "tcp-request connection reject if { sc0_conn_rate gt 100 }")
+    # HAProxy refuses a configuration that names a missing file, and the operator's entries must survive a deploy.
+    trusted = "/etc/haproxy/pryv-trusted-sources.lst"
+    assert f"acl trusted_source src -f {trusted}" in frontend
+    remote = (REPO_ROOT / "scripts/nitro/remote_deploy.sh").read_text(encoding="utf-8")
+    create = f"[[ -e {trusted} ]] || install -m 0644 /dev/null {trusted}"
+    assert remote.index(create) < remote.index("haproxy -c -f")
 
 
 def test_haproxy_is_tcp_pass_through_to_the_enclave_bridge() -> None:

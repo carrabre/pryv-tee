@@ -4,7 +4,9 @@ import hashlib
 import hmac
 import json
 import time
+from types import SimpleNamespace
 
+import httpx
 import pytest
 
 import app as app_module
@@ -54,7 +56,7 @@ def _sign_headers(
 
 
 @pytest.fixture
-def flask_app(monkeypatch):
+def flask_app(monkeypatch, tmp_path):
     monkeypatch.setenv("PNT_GATEWAY_HOST", "http://pinata.local")
     monkeypatch.setenv("PNT_JWT", "pinata-jwt")
     monkeypatch.setenv("OPENAI_API_KEY", "openai-test")
@@ -64,6 +66,7 @@ def flask_app(monkeypatch):
     monkeypatch.setenv("PLAN_MAX_USD_SPENT_FREE", "1")
     monkeypatch.setenv("PLAN_MAX_USD_SPENT_BASIC", "10")
     monkeypatch.setenv("PLAN_MAX_USD_SPENT_PRO", "100")
+    monkeypatch.setitem(app_module.plans["pro"], "max_usd_spent", 100)  # `plans` read the environment at import
     monkeypatch.setenv("WALLET_HASH_SALT", "wallet-salt")
     monkeypatch.setenv("PII_APPROVAL_HMAC_SECRET", "pii-secret")
     monkeypatch.setenv("API_KEY_INDEX_PEPPER", "pepper")
@@ -93,7 +96,7 @@ def flask_app(monkeypatch):
             "provider": "stripe",
         },
     )
-    monkeypatch.setattr(app_module, "_MCP_NONCE_CACHE", {})
+    monkeypatch.setenv("PRYV_WALLET_AUTH_STATE_DIR", str(tmp_path))
 
     app = app_module.create_app()
     app.config["TESTING"] = True
@@ -257,8 +260,6 @@ def test_internal_mcp_agent_command_cannot_bypass_redaction_by_default(client, m
 
     monkeypatch.setattr(app_module, "anonymize_prompt", fake_anonymize_prompt)
     monkeypatch.setattr(app_module, "stream_ai_response", fake_stream_ai_response)
-    monkeypatch.delenv("ALLOW_AGENT_NO_PII_REDACTION", raising=False)
-
     model_id = next(iter(app_module.models.keys()))
     payload = {
         "model": model_id,
@@ -277,12 +278,10 @@ def test_internal_mcp_agent_command_cannot_bypass_redaction_by_default(client, m
 
     response = client.post("/internal/mcp/agent-command", data=body, headers=headers)
 
-    assert response.status_code == 200
-    data = response.get_json()
-    assert data["piiParameters"] == {"<EMAIL_ADDRESS_1>": "secret@example.com"}
-    assert "<EMAIL_ADDRESS_1>" in captured["content_for_model"]
-    assert "secret@example.com" not in captured["content_for_model"]
-    assert len(calls) == 1
+    assert response.status_code == 400
+    assert response.get_json()["error"]["code"] == "pii_redaction_bypass_unsupported"
+    assert captured == {}
+    assert calls == []
 
 
 def test_internal_mcp_agent_command_requires_configured_proxy_when_policy_requires_it(client, monkeypatch):
@@ -414,7 +413,7 @@ def test_internal_mcp_account_status_supports_live_refresh(client, monkeypatch):
 
     body = b""
     headers = _sign_headers(
-        path="/internal/mcp/account-status",
+        path="/internal/mcp/account-status?refresh=live",
         body=body,
         secret="mcp-internal-secret",
         user_id="d" * 64,
@@ -428,3 +427,26 @@ def test_internal_mcp_account_status_supports_live_refresh(client, monkeypatch):
         "user_id": "d" * 64,
         "allow_live_refresh": True,
     }
+
+
+def test_the_sidecar_signs_what_it_asks_for(client, monkeypatch):
+    """The real client of pryv_mcp against the real check, with and without a query."""
+    pytest.importorskip("mcp", reason="the MCP sidecar's dependency")
+    from pryv_mcp.internal_client import InternalAPIClient
+
+    asked = []
+    monkeypatch.setattr(app_module, "check_user_has_active_subscription",
+                        lambda _user_id, allow_live_refresh=False: asked.append(allow_live_refresh) or {"has_subscription": True})
+    sidecar = InternalAPIClient(SimpleNamespace(parent_proxy_port=1, internal_shared_secret="mcp-internal-secret"))
+    user_id = "a" * 64
+
+    def signed(query):
+        url = httpx.URL(f"{sidecar.base_url}/internal/mcp/account-status", params=query)
+        return url.raw_path.decode(), sidecar._headers(method="GET", url=url, body=b"", user_id=user_id)
+
+    for query in (None, {"refresh": "live"}):
+        path, headers = signed(query)
+        assert client.get(path, headers=headers).status_code == 200
+    assert asked == [False, True]
+    path, headers = signed(None)
+    assert client.get(f"{path}?refresh=live", headers=headers).status_code == 401  # added by somebody else

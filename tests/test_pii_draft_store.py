@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 
 import pytest
 
@@ -297,3 +299,80 @@ def test_prompt_uses_shared_pii_draft_across_preview_approve_and_send(client):
         body = response.get_json()
         assert isinstance(body, dict)
         assert "error" not in body
+
+
+def test_unapproved_requests_neither_save_nor_infer(client, monkeypatch):
+    monkeypatch.setattr(app_module, "save_chat", lambda *a, **kw: pytest.fail("unapproved write"))
+    monkeypatch.setattr(app_module, "stream_ai_response", lambda *a, **kw: pytest.fail("unapproved send"))
+    payload = {**_base_prompt_payload(), "noSave": False, "privacyMode": "confidential_compute"}
+    assert client.post("/prompt", json=payload).get_json()["code"] == "PREVIEW_REQUIRED"
+    payload.pop("privacyMode")
+    monkeypatch.setenv("PRYV_REQUIRE_PREVIEW", "true")
+    assert client.post("/prompt", json=payload).get_json()["code"] == "PREVIEW_REQUIRED"
+    preview = client.post("/pii/preview", json=payload).get_json()
+    payload.update(piiDraftId=preview["draftId"], piiApprovalToken="invalid")
+    assert client.post("/prompt", json=payload).status_code == 403
+
+
+def _raw_bytes_on_disk() -> list[str]:
+    path = app_module._get_pii_draft_db_path()
+    return [
+        suffix for suffix in ("", "-wal", "-shm")
+        if os.path.exists(path + suffix) and b"ada.lovelace@example.com" in Path(path + suffix).read_bytes()
+    ]
+
+
+def _timer_tick(monkeypatch) -> None:
+    """What the timer thread of every worker does once a minute."""
+    ticks = iter([None])
+    monkeypatch.setattr(app_module.time, "sleep", lambda _seconds: next(ticks))
+    with pytest.raises(StopIteration):
+        app_module._prune_prompt_jobs_forever()
+
+
+def _approved_prompt(client, monkeypatch) -> dict:
+    monkeypatch.setitem(app_module.plans["basic"], "max_usd_spent", 10)
+    payload = _base_prompt_payload()
+    payload["message"]["content"] = "Please write to ada.lovelace@example.com today."
+    preview = client.post("/pii/preview", json=payload).get_json()
+    assert preview["piiParameters"] == {"<EMAIL_ADDRESS_1>": "ada.lovelace@example.com"}
+    approval = client.post(
+        "/pii/approve", json={"draftId": preview["draftId"], "clientDigest": preview["draftDigest"]}
+    ).get_json()
+    assert _raw_bytes_on_disk()
+    return {**payload, "piiDraftId": preview["draftId"], "piiApprovalToken": approval["approvalToken"]}
+
+
+def test_a_sent_draft_is_gone_and_a_retry_of_the_request_still_works(client, monkeypatch):
+    payload = _approved_prompt(client, monkeypatch)
+    first = client.post("/prompt", json=payload, headers={"X-Request-Id": "req-send-draft-1"}, buffered=True)
+    assert "draft store success" in first.get_data(as_text=True)
+    assert app_module._pii_draft_get_for_testing(payload["piiDraftId"]) is None
+    _timer_tick(monkeypatch)
+    assert _raw_bytes_on_disk() == []
+    # The client lost the answer and repeats the request: it gets the job, not "draft not found".
+    again = client.post("/prompt", json=payload, headers={"X-Request-Id": "req-send-draft-1"})
+    assert again.status_code == 202 and again.get_json()["duplicate"] is True
+
+
+def test_a_prompt_that_was_not_accepted_keeps_its_draft(client, monkeypatch):
+    payload = _approved_prompt(client, monkeypatch)
+
+    def full(*_args, **_kwargs):
+        raise RuntimeError("cannot start a thread")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(app_module, "PROMPT_JOB_EXECUTOR", type("Full", (), {"submit": staticmethod(full)}))
+        assert client.post("/prompt", json=payload).get_json()["code"] == "JOB_ENQUEUE_FAILED"
+    assert "draft store success" in client.post("/prompt", json=payload, buffered=True).get_data(as_text=True)
+
+
+def test_an_expired_draft_is_purged_without_another_preview(client, monkeypatch):
+    payload = _approved_prompt(client, monkeypatch)
+    real_now = app_module.now
+    monkeypatch.setattr(app_module, "now", lambda: real_now() + app_module._PII_DRAFT_TTL_MS - 5_000)
+    _timer_tick(monkeypatch)
+    assert app_module._pii_draft_get_for_testing(payload["piiDraftId"]) is not None
+    monkeypatch.setattr(app_module, "now", lambda: real_now() + app_module._PII_DRAFT_TTL_MS + 5_000)
+    _timer_tick(monkeypatch)
+    assert _raw_bytes_on_disk() == []

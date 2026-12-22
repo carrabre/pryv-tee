@@ -15,6 +15,7 @@ import time
 from typing import Iterable
 from urllib.parse import urlparse
 
+from models import ANTHROPIC_BASE_URL, GOOGLE_BASE_URL, OPENAI_BASE_URL, PROVIDER_BASE_URLS, XAI_BASE_URL  # noqa: F401
 from utils import runtime_log
 
 _SENSITIVE_URL_QUERY_RE = re.compile(
@@ -25,6 +26,58 @@ _SENSITIVE_URL_QUERY_RE = re.compile(
 
 def _redact_sensitive_url_params(text: str) -> str:
     return _SENSITIVE_URL_QUERY_RE.sub(r"\1[REDACTED]", text)
+
+class EgressNotAllowed(Exception):
+    """A provider client was asked to reach a host outside its allowlist."""
+
+
+def provider_host(base_url: str) -> str:
+    """The host of a pinned provider base URL (models.PROVIDER_BASE_URLS); refuses any other URL.
+    Provider clients reach only that host, an egress allowlist measured with the image."""
+    if base_url not in PROVIDER_BASE_URLS:
+        raise EgressNotAllowed("provider base URL is not one of the pinned endpoints")
+    return urlparse(base_url).hostname
+
+
+def check_egress(host: str | None, allowed_hosts: frozenset[str] | None) -> None:
+    if allowed_hosts is not None and host not in allowed_hosts:
+        raise EgressNotAllowed("egress to this host is not allowed for this client")
+
+
+# A strict release refuses every server without post-quantum key exchange. PRYV_CLASSICAL_TLS_HOSTS, a
+# measured setting that is empty by default, exempts a host of this list. Add only hosts that never
+# receive chats, files, search terms or keys, and add them in scripts/nitro/secret_bundle.py too.
+CLASSICAL_TLS_CANDIDATES = frozenset({"api.stripe.com"})
+
+
+def classical_tls_hosts() -> frozenset[str]:
+    hosts = frozenset(host.strip() for host in os.environ.get("PRYV_CLASSICAL_TLS_HOSTS", "").split(",") if host.strip())
+    if not hosts <= CLASSICAL_TLS_CANDIDATES:
+        raise ValueError(f"PRYV_CLASSICAL_TLS_HOSTS may name only {', '.join(sorted(CLASSICAL_TLS_CANDIDATES))}")
+    return hosts
+
+
+def outbound_ssl_context(host: str | None = None) -> ssl.SSLContext:
+    """TLS for the provider, storage and billing clients: certificates are always checked, and TLS 1.3 is
+    the minimum unless PRYV_OUTBOUND_MIN_TLS_VERSION=TLSv1.2 allows an old server. A strict release never
+    speaks TLS 1.2 (deployment/nitro/tls/strict.cnf). `host` is for a client of that host only."""
+    minimum = os.environ.get("PRYV_OUTBOUND_MIN_TLS_VERSION") or "TLSv1.3"
+    if minimum not in ("TLSv1.2", "TLSv1.3"):
+        raise ValueError("PRYV_OUTBOUND_MIN_TLS_VERSION must be TLSv1.3 or TLSv1.2")
+    context = httpx.create_ssl_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2 if minimum == "TLSv1.2" else ssl.TLSVersion.TLSv1_3
+    context.options |= ssl.OP_NO_TICKET
+    if host in classical_tls_hosts() and os.environ.get("NITRO_TLS_PROFILE") == "strict":
+        # Python can offer a single group here, so this connection is always classical.
+        context.set_ecdh_curve("X25519")
+    return context
+
+
+def _outbound_verify(verify: object) -> object:
+    if verify is False:
+        raise ValueError("TLS certificate checks cannot be switched off")
+    return outbound_ssl_context() if verify is True else verify
+
 
 DEFAULT_OPENAI_CONNECT_TIMEOUT_S = 10.0
 DEFAULT_OPENAI_READ_TIMEOUT_S = 600.0
@@ -255,52 +308,21 @@ def _request_with_retry_and_tracing(
     raise last_exc  # type: ignore[misc]
 
 
-def build_outbound_ssl_context() -> ssl.SSLContext:
-    """Build a hardened outbound TLS context enforcing TLS 1.3 minimum and PQ-ready defaults."""
-    raw_min = os.environ.get("PRYV_OUTBOUND_MIN_TLS_VERSION", "TLSv1.3").strip()
-    if raw_min == "TLSv1.3":
-        minimum_version = ssl.TLSVersion.TLSv1_3
-    elif raw_min == "TLSv1.2":
-        minimum_version = ssl.TLSVersion.TLSv1_2
-    else:
-        raise ValueError("PRYV_OUTBOUND_MIN_TLS_VERSION must be TLSv1.3 or TLSv1.2")
-
-    ctx = ssl.create_default_context()
-    ctx.minimum_version = minimum_version
-    ctx.options |= ssl.OP_NO_COMPRESSION
-    if (
-        os.environ.get("NITRO_TLS_PROFILE") == "strict"
-        or os.environ.get("PRYV_TLS_MODE") == "require"
-    ):
-        ctx.options |= ssl.OP_NO_TICKET
-    return ctx
-
-
-def _resolve_verified_ssl_param(kwargs: dict) -> None:
-    verify = kwargs.get("verify", True)
-    if verify is False:
-        if (
-            os.environ.get("NITRO_ENCLAVE_MODE") == "1"
-            or os.environ.get("PRYV_TLS_MODE") == "require"
-        ):
-            raise ValueError("Disabling TLS verification is forbidden in Nitro or strict TLS mode")
-        return
-    if verify is True and not kwargs.get("transport"):
-        kwargs["verify"] = build_outbound_ssl_context()
-
-
 class SecureHTTPXClient(httpx.Client):
     """
     HTTPX client wrapper that implements secure headers based on our playbook
     and adds simple retries for transient transport errors.
     """
 
-    def __init__(self, *args, retries: int = 3, backoff_factor: float = 0.2, retry_on_methods: Iterable[str] | None = None, **kwargs):
-        _resolve_verified_ssl_param(kwargs)
+    def __init__(self, *args, retries: int = 3, backoff_factor: float = 0.2, retry_on_methods: Iterable[str] | None = None,
+                 allowed_hosts: Iterable[str] | None = None, **kwargs):
+        # None: any host (storage and billing clients). Provider clients pass their pinned host.
+        self._allowed_hosts = None if allowed_hosts is None else frozenset(allowed_hosts)
         # A jar that accepts no cookies. httpx otherwise keeps Set-Cookie values
         # (such as Cloudflare's __cf_bm and _cfuvid) and replays them on later
         # requests from the same client, which links those requests together.
         kwargs["cookies"] = CookieJar(policy=DefaultCookiePolicy(allowed_domains=[]))
+        kwargs["verify"] = _outbound_verify(kwargs.get("verify", True))
 
         # Prefer HTTP/1.1 by default; many third-party APIs have flaky HTTP/2
         kwargs.setdefault("http2", False)
@@ -308,7 +330,7 @@ class SecureHTTPXClient(httpx.Client):
         # Sane connection pooling limits by default
         kwargs.setdefault("limits", httpx.Limits(max_connections=100, max_keepalive_connections=20))
 
-        if not kwargs.get("proxy") and not kwargs.get("proxies") and not kwargs.get("mounts") and not kwargs.get("transport"):
+        if not any(kwargs.get(name) for name in ("proxy", "proxies", "mounts", "transport")):
             proxy_url, proxy_source = resolve_proxy_url_from_env()
             if proxy_url:
                 kwargs["proxy"] = proxy_url
@@ -325,6 +347,11 @@ class SecureHTTPXClient(httpx.Client):
     def _merge_headers(self, headers):
         """Override to ensure no tracking headers are added"""
         return strip_tracking_headers(super()._merge_headers(headers))
+
+    def send(self, request, **kwargs):  # type: ignore[override]
+        # Every request passes here, including the OpenAI SDK's, which calls send() directly.
+        check_egress(request.url.host, self._allowed_hosts)
+        return super().send(request, **kwargs)
 
     def request(self, method, url, **kwargs):  # type: ignore[override]
         return _request_with_retry_and_tracing(
@@ -356,16 +383,12 @@ def create_secure_openai_client(api_key: str, base_url: str = None):
     Returns:
         OpenAI client configured with secure HTTP transport
     """
-    # Create secure HTTPX client
+    # A pinned endpoint only: without an explicit base_url the SDK would read OPENAI_BASE_URL.
+    base_url = base_url or OPENAI_BASE_URL
     http_client = SecureHTTPXClient(
         timeout=build_openai_timeout(),
         verify=True,  # Always verify SSL certificates
         follow_redirects=False,  # Don't follow redirects automatically
+        allowed_hosts={provider_host(base_url)},
     )
-
-    # Create OpenAI client with secure HTTP client
-    client_kwargs = {"api_key": api_key, "http_client": http_client}
-
-    if base_url:
-        client_kwargs["base_url"] = base_url
-    return OpenAI(**client_kwargs)
+    return OpenAI(api_key=api_key, http_client=http_client, base_url=base_url)

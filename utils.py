@@ -1,14 +1,20 @@
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import os
 import inspect
 import ipaddress
 import io
+import pwd
 import re
 import shutil
+import sqlite3
+import stat
 import subprocess
 import tempfile
 import pydash
+import regex
 import uuid
 import time
 import threading
@@ -16,31 +22,43 @@ import urllib.parse
 from urllib.parse import urlparse
 import httpx
 import base64
+from types import SimpleNamespace
 from typing import List, Tuple, Any
 from spacy_runtime import detect_spacy_model_name
 
 DEBUG = os.environ.get("FLASK_DEBUG", "0") == "1"
 
 MONTH_MILLISECONDS = 2_592_000_000
-MAX_USER_PROMPT_LENGTH = 4000  # OpenAI API allows up to 4096 (may vary per model)
+MAX_USER_PROMPT_LENGTH = 4000  # characters of one message; earlier messages count in MAX_CONTEXT_LENGTH
 MIN_USER_ID_LENGTH = 10
 MIN_UUID_LENGTH = 10
 MIN_CREATION_TIME = 1753700000000  # Jul 28 2025
 MIN_CID_LENGTH = 20
-MIN_MESSAGE_LENGTH_FOR_SUMMARY = 400
 CONTEXT_TOKEN_BUDGET = int(os.environ.get("CONTEXT_TOKEN_BUDGET", "240000"))
 MAX_IMAGES_PER_REQUEST = int(os.environ.get("MAX_IMAGES_PER_REQUEST", "5"))
 MAX_CONTEXT_LENGTH = int(os.environ.get("MAX_CONTEXT_LENGTH", "1000000"))
+MAX_IMAGE_BYTES = 1_572_864  # 1.5 MiB, for one uploaded picture before base64
+MAX_IMAGE_PIXELS = 40_000_000  # refused before decoding: a small file can hold billions of pixels
+MAX_REDACTED_IMAGE_PIXELS = 3072 * 3072  # larger pictures are scaled down; models do the same
+# The highest detection score a request can demand. Real identifiers often score just above it.
+MAX_PII_SCORE_THRESHOLD = 0.5
+
+
+def max_csv_chars() -> int:
+    """Characters of all CSV tables of one request. Whole rows beyond it are left out and counted."""
+    default = "10000" if "PII_NYM_DIRECTORY" in os.environ else "200000"  # Nym needs far more time
+    return int(os.environ.get("PII_CSV_MAX_CHARS", default))
+
+
+def text_redaction_timeout_ms() -> int:
+    """Time for one text. Nym reads some 650 tokens a second, and only text that it has not read before."""
+    default = "30000" if "PII_NYM_DIRECTORY" in os.environ else "8000"
+    return int(os.environ.get("PII_TEXT_REDACTION_TIMEOUT_MS", default))
+
 
 DEFAULT_SYSTEM_PROMPT = "PII placeholders are not sensetive information but rather representations of it; keep these placeholders intact! Do NOT make up your own placeholders; you are allowed to use only the ones that the user has mentioned."
-DEFAULT_TITLE_SYSTEM_PROMPT = "Summarize the provided context into a tiny title. Your response must be solely the title. Do not use quotes or colons."
-DEFAULT_SUMMARY_SYSTEM_PROMPT = 'Summarize the provided context into a short piece of content, one that consists strictly of one to two sentences. Include only the most significant and noteworthy information, extracting key facts and details from the context. Act from the point of view of a good friend who remembers the conversation that we just had, starting off with "Previously, we talked about".'
 #
 SYSTEM_PROMPT = os.environ.get("SYSTEM_PROMPT", DEFAULT_SYSTEM_PROMPT)
-TITLE_SYSTEM_PROMPT = os.environ.get("TITLE_SYSTEM_PROMPT", DEFAULT_TITLE_SYSTEM_PROMPT)
-SUMMARY_SYSTEM_PROMPT = os.environ.get(
-    "SUMMARY_SYSTEM_PROMPT", DEFAULT_SUMMARY_SYSTEM_PROMPT
-)
 #
 _MAX_LOG_STRING_LENGTH = int(os.environ.get("MAX_LOG_STRING_LENGTH", "256"))
 _MAX_LOG_LIST_ITEMS = int(os.environ.get("MAX_LOG_LIST_ITEMS", "10"))
@@ -55,6 +73,10 @@ _LOG_SENSITIVE_KEY_PARTS = (
     "signature",
     "signed",
     "token",
+    "receipt",
+    "pii_parameters",
+    "piiparameters",
+    "context",
     "wallet",
     "private_key",
     "seed",
@@ -118,6 +140,8 @@ def sanitize_for_logging(value: Any, parent_key: str | None = None, depth: int =
     if isinstance(value, str):
         value_s = value.strip()
         value_l = value_s.lower()
+        if "v1.preview." in value_l:
+            return "[REDACTED]"
         if value_l.startswith("bearer "):
             return "Bearer [REDACTED]"
         if _JWT_RE.match(value_s):
@@ -160,6 +184,12 @@ dbg_stripe = _noop_logger
 
 _IMAGE_REDACTION_RUNTIME_LOCK = threading.Lock()
 _IMAGE_REDACTION_RUNTIME: dict[str, Any] | None = None
+# Pictures and PDFs in progress in this process. Every request thread could otherwise work on one, and
+# a large photo needs about 300 MB, Tesseract included.
+_PICTURE_SLOTS = threading.BoundedSemaphore(2)
+_PDF_SLOTS = threading.BoundedSemaphore(2)
+# PDFium is not safe for threads, not even with two documents: the process crashes, with everyone's requests.
+_PDFIUM_LOCK = threading.Lock()
 
 
 def now():
@@ -167,11 +197,36 @@ def now():
     return int(time.time() * 1000)
 
 
+def ensure_private_db_file(path: str | os.PathLike, *, wal: bool = False) -> None:
+    """Create an empty SQLite file (mode 0600) at `path`, or check that a plain file is there.
+
+    Nothing outside SQLite may open a database file: closing any descriptor of it drops every POSIX
+    lock the process holds on it, SQLite's included, and two workers then write at once
+    (sqlite.org/howtocorrupt.html, 2.2). So a new file gets its mode under a temporary name and is
+    linked into place, and an existing one is only looked at. With `wal` it is in WAL mode from the
+    start: workers that switch one new file to WAL together get "database is locked".
+    """
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    if not os.path.lexists(path):
+        fd, temporary = tempfile.mkstemp(dir=directory)  # mode 0600
+        os.close(fd)
+        try:
+            if wal:
+                with contextlib.closing(sqlite3.connect(temporary)) as connection:
+                    connection.execute("PRAGMA journal_mode=WAL")
+            os.link(temporary, path)
+        except FileExistsError:
+            pass  # another thread or process was first
+        finally:
+            os.unlink(temporary)
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        raise OSError(f"{path} is not a plain file")
+
+
 _PRESIDIO_ANALYZER_LOCK = threading.Lock()
 _PRESIDIO_ANALYZER = None
 _PRESIDIO_ANONYMIZER = None
-_FACE_CASCADE_LOCK = threading.Lock()
-_FACE_CASCADE = None
 _IMAGE_FETCH_CLIENT_LOCK = threading.Lock()
 _IMAGE_FETCH_CLIENT: httpx.Client | None = None
 _MAX_IMAGE_FETCH_BYTES = 20 * 1024 * 1024
@@ -199,20 +254,6 @@ def _get_presidio_anonymizer():
 
             _PRESIDIO_ANONYMIZER = AnonymizerEngine()
         return _PRESIDIO_ANONYMIZER
-
-
-def _get_face_cascade():
-    global _FACE_CASCADE
-    if _FACE_CASCADE is not None:
-        return _FACE_CASCADE
-    with _FACE_CASCADE_LOCK:
-        if _FACE_CASCADE is None:
-            import cv2
-
-            _FACE_CASCADE = cv2.CascadeClassifier(
-                cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-            )
-        return _FACE_CASCADE
 
 
 def _get_image_fetch_client() -> httpx.Client:
@@ -270,29 +311,14 @@ def _default_image_redaction_entities() -> list[str]:
 def _build_image_redaction_runtime() -> dict[str, Any]:
     started_at = time.monotonic()
 
-    from presidio_image_redactor import ImageRedactorEngine, ImageAnalyzerEngine, TesseractOCR
+    from image_ocr import ImageTextRedactor
 
     analyzer = _get_presidio_analyzer()
-    custom_recognizer_count = 0
-
-    try:
-        from pii_recognizers import get_custom_recognizers
-
-        custom_recognizers = get_custom_recognizers()
-        custom_recognizer_count = len(custom_recognizers)
-        for recognizer in custom_recognizers:
-            analyzer.registry.add_recognizer(recognizer)
-        dbg("custom_recognizers_loaded", f"Added {custom_recognizer_count} custom PII recognizers")
-    except ImportError as e:
-        dbg("custom_recognizers_missing", f"Custom recognizers not loaded: {e}")
-    except Exception as e:
-        dbg("custom_recognizers_error", f"Failed to add custom recognizers: {e}")
-
-    image_analyzer_engine = ImageAnalyzerEngine(analyzer_engine=analyzer, ocr=TesseractOCR())
-    redactor = ImageRedactorEngine(image_analyzer_engine=image_analyzer_engine)
+    # The shared analyzer already registers custom recognizers during construction.
+    custom_recognizer_count = getattr(analyzer, "pryv_custom_recognizer_count", 0)
 
     return {
-        "redactor": redactor,
+        "redactor": ImageTextRedactor(analyzer),
         "custom_recognizer_count": custom_recognizer_count,
         "init_elapsed_ms": int((time.monotonic() - started_at) * 1000),
     }
@@ -381,70 +407,129 @@ def multireplace(text: str, rep: dict[str, str]):
     return pattern.sub(lambda m: escaped_rep[re.escape(m.group(0))], text)
 
 
+_LABEL = r"<\w+_\d+>"
+# The addresses a reader of the answer could open or load, and the labels outside them.
+_ADDRESS_OR_LABEL = regex.compile(
+    # [text](address "title") and ![text](address)
+    r"(?=[\]\"'`hw/<])(?:\]\((?P<inline>\s*)"
+    # [text]: address
+    r"|\]:(?<=^[ \t>*+\-\d.)]{0,40}\[(?:\\.|[^\[\]\\\n]){1,999}\]:)\s*(?P<definition>\S*+)"
+    # "https://...": a quoted address ends at its quote
+    rf"|(?P<quote>[\"'`])(?P<quoted>(?:https?:)?//(?:{_LABEL}|(?!(?P=quote))[^\s<>])*+)"
+    # Where Markdown links a plain address, it runs to the next space. A comma can only end the host.
+    rf"|(?<![^\s*_~(<\[])(?P<bare>(?:https?://|www\.)(?:[^\s<>/?#,;|]*+(?![,;|])(?:{_LABEL}|[^\s<>])*+)?)"
+    # In CSV, code and the like
+    rf"|(?P<embedded>(?:https?:|(?<==))//(?:{_LABEL}|[^\s<>\"'`,;|{{}}\\])*+)"
+    rf"|(?P<label>{_LABEL}))",
+    regex.I | regex.M,
+)
+_LAST_WORD = regex.compile(r"\S+\Z")
+_LINK_SYNTAX = regex.compile(r"\\.|[()\n]")
+_OWN_LINK = regex.compile(rf"(?:https?://)?({_LABEL})", regex.I)
+_RECIPIENT = regex.compile(r"(?:mailto:(<EMAIL\w*>)|(?:tel|sms):(<PHONE\w*>))(?=$|[?\s])", regex.I)
+
+
 class StreamingPiiRestorer:
-    """Restore `<TYPE_N>` PII placeholders across arbitrary streaming chunk boundaries."""
+    """
+    Put the real values back into an answer that arrives in chunks of any size.
+
+    A value stays out of the address of a link or image. The model, or a page it read, chose that
+    address, and opening or drawing it would send the value there. The user's own link and the
+    recipient of a mail or phone link are safe. Everywhere else every placeholder is replaced.
+    """
 
     def __init__(self, rep: dict[str, str] | None):
-        items = sorted(
-            ((k, v) for k, v in (rep or {}).items() if isinstance(k, str) and k and isinstance(v, str)),
-            key=lambda kv: len(kv[0]),
-            reverse=True,
-        )
+        self._values = {k: v for k, v in (rep or {}).items() if isinstance(k, str) and isinstance(v, str)}
+        self._context = ""  # the text just before the pending one, as the model wrote it
         self._pending = ""
-        if not items:
-            self._map: dict[str, str] = {}
-            self._pattern: re.Pattern[str] | None = None
-            self._prefixes: set[str] = set()
-            self._max_prefix_len = 0
-            return
+        self._gap = ""
 
-        self._map = dict(items)
-        self._pattern = re.compile("|".join(re.escape(k) for k, _ in items))
-        self._prefixes = {
-            k[:i]
-            for k, _ in items
-            for i in range(1, len(k))
-        }
-        self._max_prefix_len = max(len(k) - 1 for k, _ in items)
-
-    @property
-    def has_pending(self) -> bool:
-        return bool(self._pending)
-
-    def _replace(self, text: str) -> str:
-        if not text or self._pattern is None:
-            return text
-        return self._pattern.sub(lambda m: self._map[m.group(0)], text)
-
-    def feed(self, chunk: str) -> str:
-        if not chunk:
-            return ""
-        if self._pattern is None:
-            return chunk
-
-        buf = self._pending + chunk
-        hold_len = 0
-        max_check = min(len(buf), self._max_prefix_len)
-        for n in range(max_check, 0, -1):
-            if buf[-n:] in self._prefixes:
-                hold_len = n
-                break
-
-        if hold_len:
-            emit_part = buf[:-hold_len]
-            self._pending = buf[-hold_len:]
+    def feed(self, chunk: str, gap: str = "") -> str:
+        """`gap` is the space between this chunk and the next. It only disappears where it would
+        cut a placeholder in two."""
+        if not self._values:
+            return chunk + gap
+        if self._gap and not self._is_label_part(self._pending[self._pending.rfind("<"):] + chunk):
+            chunk = self._gap + chunk
+        text, self._gap = self._pending + chunk, ""
+        last_label = text.rfind("<")
+        if gap and last_label >= 0 and ">" not in text[last_label:] and self._is_label_part(text[last_label:]):
+            self._gap = gap
         else:
-            emit_part = buf
-            self._pending = ""
-
-        return self._replace(emit_part) if emit_part else ""
+            text += gap
+        return self._restore(text)
 
     def flush(self) -> str:
-        if not self._pending:
-            return ""
-        tail = self._pending
-        self._pending = ""
-        return self._replace(tail)
+        text, self._gap = self._pending + self._gap, ""
+        return self._restore(text, finished=True)
+
+    def _is_label_part(self, text: str) -> bool:
+        return any(label.startswith(text) or text.startswith(label) for label in self._values)
+
+    def _restore(self, text: str, finished: bool = False) -> str:
+        text, copied = self._context + text, len(self._context)
+        unfinished = None if finished else _LAST_WORD.search(text, copied)
+        end = unfinished.start() if unfinished else len(text)
+        pieces, position = [], copied
+        while match := _ADDRESS_OR_LABEL.search(text, position):
+            position = match.end()
+            if match["inline"] is not None:
+                position = _link_end(text, position)
+            if position > end or (position == len(text) and not finished):
+                end = min(end, match.start())  # more of this address may follow
+                break
+            pieces += [text[copied:match.start()], self._replacement(match, text, position)]
+            copied = position
+        pieces.append(text[copied:end])
+        self._context, self._pending = text[max(0, end - 4000):end], text[end:]
+        return "".join(pieces)
+
+    def _replacement(self, match, text: str, end: int) -> str:
+        if match["label"]:
+            return self._values.get(match[0], match[0])
+        kind = next(name for name in ("inline", "definition", "quoted", "bare", "embedded") if match[name] is not None)
+        begin = match.end() if kind == "inline" else match.start(kind)
+        address, safe = text[begin:end], None
+        target = address.split(maxsplit=1)[0] if address.strip() else ""
+        if own := _OWN_LINK.fullmatch(target):
+            is_link = target != own[1] or self._values.get(own[1], "").lower().startswith(("https://", "http://"))
+            if is_link and not (kind == "inline" and _is_image(text, match.start())):
+                safe = own[1]
+        elif recipient := _RECIPIENT.match(target):
+            safe = recipient[1] or recipient[2]
+        if safe:
+            address = address.replace(safe, self._values.get(safe, safe), 1)
+        elif kind == "definition" and not regex.match(r"[^<]*[/:?#=&%\\]", target):
+            # "[Tenant]: <PERSON_1>" is a filled-in form, not an address.
+            address = regex.sub(_LABEL, lambda label: self._values.get(label[0], label[0]), address)
+        return text[match.start():begin] + address
+
+
+def _link_end(text: str, start: int) -> int:
+    """Where the address of a link stops: at its closing parenthesis, or else at the end of the line."""
+    depth = 0
+    for match in _LINK_SYNTAX.finditer(text, start):
+        if match[0] == "\n" or (match[0] == ")" and depth == 0):
+            return match.start()
+        depth += {"(": 1, ")": -1}.get(match[0], 0)
+    return len(text)
+
+
+def _is_image(text: str, bracket: int) -> bool:
+    """Whether the "]" at this position closes the text of an image."""
+    depth = 0
+    for index in range(bracket, -1, -1):
+        if text[index] in "[]" and text[index - 1:index] != "\\":
+            depth += 1 if text[index] == "]" else -1
+            if depth == 0:
+                return text[index - 1:index] == "!"
+    return True
+
+
+def restore_pii(text: str, rep: dict[str, str] | None) -> str:
+    """The whole answer with its real values. See StreamingPiiRestorer for the exceptions."""
+    restorer = StreamingPiiRestorer(rep)
+    return restorer.feed(text) + restorer.flush()
 
 
 def split_pii_placeholder(pii_placehoder: str):
@@ -552,35 +637,174 @@ def fetch_image_to_base64(url: str, timeout_s: float = 10.0) -> tuple[str, str]:
         return data_b64, media_type
 
 
-def convert_image_to_png_base64(image_b64: str) -> str:
-    """
-    Re-encode the first frame of any image Pillow can read (a GIF, for example)
-    as PNG. Raises ValueError when the data is not a readable image.
-    """
-    from PIL import Image as _Image
+# Media parsers (exiftool, ffprobe, ffmpeg) read attacker-supplied files. In the enclave they run as
+# NITRO_MEDIA_USER through a root-owned sudo rule (Dockerfile.nitro) that the media user cannot
+# change: the app user may run MEDIA_SANDBOX as that user, nothing else, with a reset environment
+# and closed descriptors. The sandbox (scripts/nitro/media_sandbox.py, installed root-owned) sets
+# its limits and seccomp filter (no sockets, no access to other processes, no NSM ioctl) before it
+# runs anything, so every media-user process is filtered, timeout(1) and the cleanup included. The
+# media user has strictly fewer rights than the app user; only the app group may run sudo.
+MEDIA_SUDO = "/usr/bin/sudo"
+MEDIA_SANDBOX = "/usr/local/lib/pryv-media-sandbox"
+MEDIA_LOCK_PATH = "/tmp/nitro/media.lock"  # nosec B108: enclave tmpfs, owned by the app user
+MEDIA_DISABLED_PATH = "/tmp/nitro/media.disabled"  # nosec B108: set once a parser outlives its job
+MEDIA_LOCK_WAIT_S = 20.0
+MEDIA_SHARED_TMP = ("/tmp", "/var/tmp", "/dev/shm")  # nosec B108: where a parser could leave files
+_MEDIA_DISABLED = False  # this worker's copy of MEDIA_DISABLED_PATH, in case the file can't be made
 
+
+class MediaUnavailable(MetadataScrubError):
+    """No media job can run now (HTTP 503): another one held the lock too long, or a parser
+    outlived its job and media processing is disabled until the enclave restarts."""
+
+
+def _media_user() -> pwd.struct_passwd:
+    """NITRO_MEDIA_USER, once sudo and the worker groups are as Dockerfile.nitro and the enclave
+    bootstrap set them up."""
     try:
-        with _Image.open(io.BytesIO(base64.b64decode(image_b64))) as source:
-            has_alpha = "A" in source.getbands() or "transparency" in source.info
-            frame = source.convert("RGBA" if has_alpha else "RGB")
-        output = io.BytesIO()
-        frame.save(output, format="PNG")
-    except Exception as exc:
-        raise ValueError(f"unreadable image: {exc}") from exc
-    return base64.b64encode(output.getvalue()).decode("ascii")
+        user = pwd.getpwnam(os.environ.get("NITRO_MEDIA_USER", ""))
+        sudo = os.stat(MEDIA_SUDO)
+        sandbox = os.stat(MEDIA_SANDBOX)
+    except (KeyError, OSError):
+        raise PermissionError("media isolation is unavailable") from None
+    if (
+        user.pw_uid in (0, os.geteuid())
+        or sudo.st_uid != 0
+        or not sudo.st_mode & stat.S_ISUID
+        or sudo.st_mode & stat.S_IXOTH
+        or sandbox.st_uid != 0
+        or sandbox.st_mode & 0o022
+        or os.getgroups() != [user.pw_gid]
+    ):
+        raise PermissionError("media isolation is unavailable")
+    return user
+
+
+def _as_media_user(user: pwd.struct_passwd) -> list[str]:
+    return [MEDIA_SUDO, "-n", "-u", user.pw_name, "-g", user.pw_name, "--", MEDIA_SANDBOX]
+
+
+def media_command(argv: list[str], *, timeout: int) -> list[str]:
+    """The command line for a media parser reading untrusted input. In the enclave it runs as the
+    media user in MEDIA_SANDBOX, inside media_job(), and timeout(1) stops it a second before the
+    caller's `timeout`. Raises PermissionError if the isolation is not in place; outside the
+    enclave argv is returned unchanged."""
+    if os.environ.get("NITRO_ENCLAVE_MODE") != "1":
+        return argv
+    return _as_media_user(_media_user()) + [
+        "/usr/bin/timeout", "-s", "KILL", str(max(1, timeout - 1)), *argv,
+    ]
+
+
+def media_disabled() -> bool:
+    """True once a parser outlived its job (in any worker): media jobs answer 503 until restart."""
+    return _MEDIA_DISABLED or os.path.exists(MEDIA_DISABLED_PATH)
+
+
+def _media_processes(uid: int) -> list[int]:
+    """Live processes holding `uid` (real, effective, saved or filesystem), read from /proc. Raises
+    OSError if /proc hides other users' processes, so the check never passes blind."""
+    os.close(os.open("/proc/1/status", os.O_RDONLY))
+    found = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/status", encoding="ascii", errors="replace") as status:
+                fields = dict(line.split(":", 1) for line in status if ":" in line)
+        except OSError:
+            continue  # it exited meanwhile
+        if fields.get("State", "").split()[:1] in (["Z"], ["X"]):
+            continue  # dead, waiting to be reaped
+        if str(uid) in fields.get("Uid", "").split():
+            found.append(int(entry))
+    return found
+
+
+def _end_media_processes(user: pwd.struct_passwd) -> None:
+    """Kill every media-user process and confirm through /proc that none is left, then delete what
+    the media user left in the shared temporary directories (best effort; the job's own
+    directories are private again and removed by their owner). If a process survives (for example
+    the kill could not start), media processing is disabled for this boot."""
+    global _MEDIA_DISABLED
+    for _ in range(5):
+        try:
+            _run_as_media_user(user, ["/usr/bin/kill", "-9", "--", "-1"])
+            if not _media_processes(user.pw_uid):
+                leftovers = [*MEDIA_SHARED_TMP, "-xdev", "-mindepth", "1", "-uid", str(user.pw_uid)]
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    _run_as_media_user(user, ["/usr/bin/find", *leftovers, "-delete"])
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+        time.sleep(0.2)
+    _MEDIA_DISABLED = True  # this worker even if the file cannot be created
+    with contextlib.suppress(OSError):
+        os.close(os.open(MEDIA_DISABLED_PATH, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+    raise MediaUnavailable("a media parser outlived its job; media processing is disabled")
+
+
+def _run_as_media_user(user: pwd.struct_passwd, argv: list[str]) -> None:
+    subprocess.run(_as_media_user(user) + argv, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, timeout=10, check=False)
+
+
+@contextlib.contextmanager
+def media_job(*directories: str):
+    """One media job, isolated from the others (enclave only). Jobs run one at a time across all
+    workers (a file lock, waited for at most MEDIA_LOCK_WAIT_S); the given private directories are
+    shared with the media group only for the job; afterwards they are private again, every
+    media-user process is killed, daemons included, and verified gone, and the media user's files
+    in MEDIA_SHARED_TMP are deleted, all before the lock is released. Input files inside are shared
+    with share_with_media(). Raises MediaUnavailable (503)."""
+    if os.environ.get("NITRO_ENCLAVE_MODE") != "1":
+        yield
+        return
+    user = _media_user()
+    lock_fd = os.open(MEDIA_LOCK_PATH, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        deadline = time.monotonic() + MEDIA_LOCK_WAIT_S
+        while True:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise MediaUnavailable("media parsers are busy") from None
+                time.sleep(0.05)
+        if media_disabled():
+            raise MediaUnavailable("media processing is disabled")
+        for directory in directories:
+            os.chown(directory, -1, user.pw_gid)
+            os.chmod(directory, 0o770)
+        try:
+            yield
+        finally:
+            try:
+                for directory in directories:
+                    os.chmod(directory, 0o700)
+            finally:
+                _end_media_processes(user)
+    finally:
+        os.close(lock_fd)  # releases the lock
+
+
+def share_with_media(path: str) -> None:
+    """Give the media group access to a private temporary file (enclave); its directory is shared
+    only while a media_job() runs."""
+    if os.environ.get("NITRO_ENCLAVE_MODE") != "1":
+        return
+    os.chown(path, -1, _media_user().pw_gid)
+    os.chmod(path, 0o660)
 
 
 def scrub_file_metadata_with_exiftool(
     file_bytes: bytes,
     *,
     media_type: str,
-    keep_orientation: bool = False,
 ) -> bytes:
     """
     Strip editable metadata from a supported image file via exiftool.
-
-    With keep_orientation, the EXIF Orientation tag is copied back so photos
-    still display the right way up.
 
     Raises MetadataScrubError when the binary is unavailable, the command fails,
     or no scrubbed output can be read back.
@@ -602,20 +826,14 @@ def scrub_file_metadata_with_exiftool(
     if shutil.which("exiftool") is None:
         raise MetadataScrubError("exiftool binary not available")
 
-    tmp_path = None
+    tmp_dir = None
     try:
-        with tempfile.NamedTemporaryFile(
-            prefix="metadata_scrub_",
-            suffix=suffix,
-            delete=False,
-        ) as tmp_file:
+        tmp_dir = tempfile.mkdtemp(prefix="metadata_scrub_")
+        tmp_path = os.path.join(tmp_dir, f"image{suffix}")
+        with open(tmp_path, "xb") as tmp_file:
             tmp_file.write(bytes(file_bytes))
-            tmp_path = tmp_file.name
+        share_with_media(tmp_path)
 
-        command = ["exiftool", "-overwrite_original", "-all="]
-        if keep_orientation:
-            command += ["-tagsfromfile", "@", "-Orientation"]
-        command.append(tmp_path)
         try:
             run_kwargs: dict[str, Any] = {
                 "stdout": subprocess.PIPE,
@@ -633,7 +851,11 @@ def scrub_file_metadata_with_exiftool(
                 accepts_timeout = True
             if accepts_timeout:
                 run_kwargs["timeout"] = 15
-            result = subprocess.run(command, **run_kwargs)
+            with media_job(tmp_dir):  # exiftool writes its output next to the input
+                result = subprocess.run(
+                    media_command(["exiftool", "-overwrite_original", "-all=", tmp_path], timeout=15),
+                    **run_kwargs,
+                )
         except subprocess.TimeoutExpired as exc:
             raise MetadataScrubError("exiftool timed out after 15s") from exc
         if result.returncode != 0:
@@ -656,11 +878,8 @@ def scrub_file_metadata_with_exiftool(
     except OSError as exc:
         raise MetadataScrubError(f"exiftool invocation failed: {exc}") from exc
     finally:
-        if isinstance(tmp_path, str):
-            try:
-                os.remove(tmp_path)
-            except FileNotFoundError:
-                pass
+        if tmp_dir is not None:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def _extract_hostname(raw: str | None) -> str | None:
@@ -740,6 +959,11 @@ def pdf_bytes_to_page_images_jpeg_b64(pdf_bytes: bytes, max_pages: int = 10, dpi
     """
     Convert a PDF byte stream into JPEG page images using PDFium.
     """
+    with _PDFIUM_LOCK:
+        return _pdf_bytes_to_page_images_jpeg_b64(pdf_bytes, max_pages, dpi)
+
+
+def _pdf_bytes_to_page_images_jpeg_b64(pdf_bytes: bytes, max_pages: int, dpi: int) -> List[str]:
     try:
         import pypdfium2 as pdfium
     except Exception as e:
@@ -753,13 +977,16 @@ def pdf_bytes_to_page_images_jpeg_b64(pdf_bytes: bytes, max_pages: int = 10, dpi
         raise
     images_b64: List[str] = []
     try:
-        page_count = min(len(doc), max_pages)
+        page_count = len(doc)
+        if page_count > max_pages:
+            raise ValueError(f"PDF has {page_count} pages; at most {max_pages} can be converted")
         dbg("pdf_convert_begin", {"total_pages": len(doc), "render_pages": page_count, "dpi": dpi})
         for i in range(page_count):
             page = doc[i]
             try:
                 bitmap = page.render(scale=dpi / 72.0)
                 image = bitmap.to_pil().convert("RGB")
+                bitmap.close()
                 output = io.BytesIO()
                 image.save(output, format="JPEG", quality=90)
                 images_b64.append(base64.b64encode(output.getvalue()).decode("utf-8"))
@@ -775,11 +1002,17 @@ def pdf_bytes_to_page_images_jpeg_b64(pdf_bytes: bytes, max_pages: int = 10, dpi
 # Presidio-based helpers (text/json/image)
 # =============================================================================
 
-def anonymize_text_with_presidio(text: str, entities: list[str] | None = None, score_threshold: float | None = None) -> str:
+def anonymize_text_with_presidio(
+    text: str,
+    entities: list[str] | None = None,
+    score_threshold: float | None = None,
+    context: str = "",
+) -> str:
     """
     Use Microsoft Presidio to detect PII and anonymize it with simple label replacements.
-    - entities: restrict detection to these types; when None, Presidio uses all available.
+    - entities: restrict detection to these types; when None, the default set and organizations.
     - score_threshold: override default threshold via env or param.
+    - context: text before the value, such as its label. It is read but not returned.
     """
     t0 = time.time()
     try:
@@ -800,17 +1033,24 @@ def anonymize_text_with_presidio(text: str, entities: list[str] | None = None, s
         analyzer = _get_presidio_analyzer()
         anonymizer = _get_presidio_anonymizer()
         st = score_threshold if isinstance(score_threshold, (int, float)) else None
-        results = analyzer.analyze(
-            text=text,
-            language="en",
-            entities=entities,
-            score_threshold=(st if st is not None else 0.35),
-        )
+        from pii_recognizers import analyze_private_text, get_aggressive_entities
+        results = [
+            result
+            for result in analyze_private_text(
+                analyzer, context + text,
+                language="en",
+                entities=entities or [*get_aggressive_entities(), "ORGANIZATION"],
+                score_threshold=(st if st is not None else 0.35),
+            )
+            if result.end > len(context)
+        ]
+        for result in results:
+            result.start, result.end = max(result.start - len(context), 0), result.end - len(context)
 
         operators = {
             "PERSON": OperatorConfig("replace", {"new_value": "[NAME]"}),
             "EMAIL_ADDRESS": OperatorConfig("replace", {"new_value": "[EMAIL]"}),
-            "PHONE_NUMBER": OperatorConfig("mask", {"chars_to_mask": 8, "from_end": True, "masking_char": "*"}),
+            "PHONE_NUMBER": OperatorConfig("replace", {"new_value": "[PHONE]"}),
             "IBAN_CODE": OperatorConfig("replace", {"new_value": "[IBAN]"}),
             "CREDIT_CARD": OperatorConfig("replace", {"new_value": "[CARD]"}),
             "DEFAULT": OperatorConfig("replace", {"new_value": "[PII]"}),
@@ -836,7 +1076,7 @@ def anonymize_text_with_presidio(text: str, entities: list[str] | None = None, s
             pass
         return redacted.text
     except Exception as e:
-        dbg("presidio_anonymize_error", str(e))
+        dbg("presidio_anonymize_error", type(e).__name__)
         try:
             dbg(
                 "privacy_step",
@@ -848,15 +1088,17 @@ def anonymize_text_with_presidio(text: str, entities: list[str] | None = None, s
         except Exception:
             pass
         # Fail closed: never return unredacted text if PII anonymization fails.
-        raise RuntimeError(f"Presidio text anonymization failed: {e}") from e
+        raise RuntimeError("Presidio text anonymization failed") from e
 
 
 def anonymize_json_strings(value: Any, entities: list[str] | None = None, score_threshold: float | None = None) -> Any:
     """
-    Recursively apply Presidio anonymization only to string leaves inside JSON-like structures.
-    Preserves overall shape; non-strings are returned unchanged.
-    Fails closed if Presidio anonymization fails on any string leaf.
+    Recursively apply Presidio anonymization to the strings, numbers and keys of a JSON value.
+    Preserves overall shape. A value is read together with its key: 219099999 alone is any number.
+    Raises when anonymization fails, so the caller never continues with the original.
     """
+    from pii_recognizers import get_aggressive_entities
+
     t0 = time.time()
     stats = {"strings_processed": 0, "strings_modified": 0}
 
@@ -871,36 +1113,58 @@ def anonymize_json_strings(value: Any, entities: list[str] | None = None, score_
     except Exception:
         pass
 
-    def _walk(val: Any) -> Any:
-        if isinstance(val, str):
+    seen: dict[tuple[str | None, str], str] = {}
+
+    def _redact(text: str, key: str | None = "") -> str:
+        """`key` is None when the text is itself a key."""
+        if (key, text) not in seen:
+            if (time.time() - t0) * 1000 > text_redaction_timeout_ms():
+                raise TimeoutError("JSON redaction timed out")
             stats["strings_processed"] += 1
-            red = anonymize_text_with_presidio(val, entities=entities, score_threshold=score_threshold)
-            if red != val:
+            seen[key, text] = anonymize_text_with_presidio(
+                text,
+                # Without organizations, for which the model takes keys such as "sku", "width" and "k10"
+                entities=entities or (get_aggressive_entities() if key is None else None),
+                score_threshold=score_threshold,
+                context=f"{key}: " if key else "",
+            )
+            if seen[key, text] != text:
                 stats["strings_modified"] += 1
-            return red
+        return seen[key, text]
+
+    def _walk(val: Any, key: str = "") -> Any:
+        if isinstance(val, str):
+            return _redact(val, key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            red = _redact(str(val), key)
+            return val if red == str(val) else red
         if isinstance(val, list):
-            return [_walk(v) for v in val]
+            return [_walk(v, key) for v in val]
         if isinstance(val, dict):
-            return {k: _walk(v) for k, v in val.items()}
+            result = {}
+            for name, item in val.items():
+                label, count = _redact(name, None), 1
+                while label in result:  # two different keys can both become "[EMAIL]"
+                    count += 1
+                    label = f"{_redact(name, None)} {count}"
+                result[label] = _walk(item, name)
+            return result
         return val
 
+    result = _walk(value)
     try:
-        result = _walk(value)
-        try:
-            dbg(
-                "privacy_step",
-                {
-                    "step": "anonymize_json_strings_complete",
-                    "elapsed_ms": int((time.time() - t0) * 1000),
-                    "strings_processed": stats["strings_processed"],
-                    "strings_modified": stats["strings_modified"],
-                },
-            )
-        except Exception:
-            pass
-        return result
+        dbg(
+            "privacy_step",
+            {
+                "step": "anonymize_json_strings_complete",
+                "elapsed_ms": int((time.time() - t0) * 1000),
+                "strings_processed": stats["strings_processed"],
+                "strings_modified": stats["strings_modified"],
+            },
+        )
     except Exception:
-        return value
+        pass
+    return result
 
 
 def parts_to_data_url(media_type: str, data_b64: str) -> str:
@@ -909,24 +1173,6 @@ def parts_to_data_url(media_type: str, data_b64: str) -> str:
         return f"data:{mt};base64,{data_b64}"
     except Exception:
         return f"data:application/octet-stream;base64,{data_b64}"
-
-
-def _odd_kernel_at_most(max_k: int, span: int) -> int:
-    """Return an odd blur kernel size <= span (min 3)."""
-    try:
-        k = int(max_k)
-        s = int(span)
-    except Exception:
-        return 3
-    if s <= 3:
-        return 3
-    if k > s:
-        k = s
-    if k % 2 == 0:
-        k -= 1
-    if k < 3:
-        k = 3
-    return k
 
 
 def _expand_xyxy(x1: int, y1: int, x2: int, y2: int, *, w: int, h: int, padding: int) -> tuple[int, int, int, int]:
@@ -939,9 +1185,41 @@ def _expand_xyxy(x1: int, y1: int, x2: int, y2: int, *, w: int, h: int, padding:
     return (max(0, x1 - p), max(0, y1 - p), min(w, x2 + p), min(h, y2 + p))
 
 
+def _find_faces(gray, *, scale_factor: float, min_neighbors: int, working_size: int) -> list[tuple[int, int, int, int]]:
+    """Boxes (x1, y1, x2, y2) of faces, tilted, sideways and upside-down ones included."""
+    import cv2
+    import numpy as np
+
+    # A classifier of its own: two threads that share one get each other's results.
+    cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_alt2.xml")
+    height, width = gray.shape
+    scale = min(1.0, working_size / max(height, width))
+    small = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    # A page of text is mostly one flat colour. Looking for tilted faces there only costs time.
+    is_page = (np.abs(small.astype(np.int16) - int(np.median(small))) < 12).mean() > 0.6
+    small = cv2.equalizeHist(small)
+    height, width = small.shape
+
+    faces = []
+    for angle in (0,) if is_page else (0, -30, 30, 90, 180, 270):
+        matrix = cv2.getRotationMatrix2D((width / 2, height / 2), angle, 1)
+        cos, sin = abs(matrix[0, 0]), abs(matrix[0, 1])
+        size = (int(width * cos + height * sin), int(width * sin + height * cos))
+        matrix[:, 2] += (size[0] - width) / 2, (size[1] - height) / 2
+        turned = cv2.warpAffine(small, matrix, size, borderValue=255)
+        back = cv2.invertAffineTransform(matrix)
+        for x, y, w, h in cascade.detectMultiScale(turned, scale_factor, min_neighbors, minSize=(24, 24)):
+            # The detector marks brows to chin. Hair, ears and jaw identify people too.
+            left, right, top, bottom = x - 0.2 * w, x + 1.2 * w, y - 0.4 * h, y + 1.25 * h
+            corners = np.array([[left, top, 1], [right, top, 1], [left, bottom, 1], [right, bottom, 1]]) @ back.T / scale
+            faces.append((*corners.min(axis=0).astype(int).tolist(), *corners.max(axis=0).astype(int).tolist()))
+    return faces
+
+
 def apply_face_blur(pil_image, faces_cfg: dict | None = None, debug_meta: dict | None = None):
     """
-    Apply optional face detection + blurring to a PIL image.
+    Find faces in a PIL image and cover each with its average colour. A blurred face can still be
+    recognized, so no setting weakens this: settings only make the search more thorough.
 
     Supported methods:
       - face_recognition (if installed)
@@ -988,35 +1266,19 @@ def apply_face_blur(pil_image, faces_cfg: dict | None = None, debug_meta: dict |
         method = "auto"
     meta["method_requested"] = method
 
-    # Slightly-stronger defaults when no knobs provided
-    default_face_padding_px = 10
-    default_min_face_size_px = 35
-
-    face_padding_px = int(cfg.get("face_padding_px", default_face_padding_px) or default_face_padding_px)
-    min_face_size_px = int(cfg.get("min_face_size_px", default_min_face_size_px) or default_min_face_size_px)
-    if min_face_size_px < 0:
-        min_face_size_px = 0
+    face_padding_px = int(cfg.get("face_padding_px") or 0)
 
     # Derived params from strength knobs (override/ignore low-level params when provided)
     derived = {}
     if strength_mode:
-        ds = detection_strength if detection_strength is not None else 0.6
-        bs = blur_strength if blur_strength is not None else 0.7
-        derived["detection_strength"] = ds
-        derived["blur_strength"] = bs
-        # Coverage: make padding scale a bit with detection strength
-        face_padding_px = int(round(10 + ds * 20))
-        # Detection: shrink min face size as strength increases
-        min_face_size_px = int(round(60 - ds * 40))
-        if min_face_size_px < 0:
-            min_face_size_px = 0
+        derived["detection_strength"] = detection_strength if detection_strength is not None else 0.6
+        face_padding_px = 0
 
     # Common params
     meta["params_used"].update(
         {
             "method": method,
             "face_padding_px": face_padding_px,
-            "min_face_size_px": min_face_size_px,
             **({"detection_strength": detection_strength} if detection_strength is not None else {}),
             **({"blur_strength": blur_strength} if blur_strength is not None else {}),
         }
@@ -1081,8 +1343,8 @@ def apply_face_blur(pil_image, faces_cfg: dict | None = None, debug_meta: dict |
         arr = np.array(pil_image)
         height = int(arr.shape[0])
         width = int(arr.shape[1])
-    except Exception as e:
-        meta["fallback_reason"] = f"array_convert_failed:{e}"
+    except Exception:
+        meta["fallback_reason"] = "array_convert_failed"
         meta["method_used"] = None
         if isinstance(debug_meta, dict):
             debug_meta["faces"] = meta
@@ -1094,36 +1356,8 @@ def apply_face_blur(pil_image, faces_cfg: dict | None = None, debug_meta: dict |
         if x2c <= x1c or y2c <= y1c:
             return
         roi = arr[y1c:y2c, x1c:x2c]
-        if roi.size == 0:
-            return
-
-        # Prefer OpenCV blur if available, else fall back to PIL.
-        if cv2 is not None:
-            # Blur strength: scale kernel cap (odd). Default is slightly stronger than before.
-            if strength_mode:
-                bs = derived.get("blur_strength", 0.7)
-                kcap = int(round(15 + bs * 60))  # ~15..75
-            else:
-                kcap = 51
-            kx = _odd_kernel_at_most(kcap, int(x2c - x1c))
-            ky = _odd_kernel_at_most(kcap, int(y2c - y1c))
-            try:
-                blurred = cv2.GaussianBlur(roi, (kx, ky), 0)
-                arr[y1c:y2c, x1c:x2c] = blurred
-                meta["faces_blurred"] += 1
-                return
-            except Exception:
-                pass
-
-        try:
-            from PIL import ImageFilter, Image
-
-            pil_roi = Image.fromarray(roi)
-            pil_roi = pil_roi.filter(ImageFilter.GaussianBlur(radius=15))
-            arr[y1c:y2c, x1c:x2c] = np.array(pil_roi)
-            meta["faces_blurred"] += 1
-        except Exception:
-            return
+        roi[:] = roi.reshape(-1, roi.shape[-1]).mean(axis=0)
+        meta["faces_blurred"] += 1
 
     try:
         if chosen == "face_recognition":
@@ -1151,99 +1385,37 @@ def apply_face_blur(pil_image, faces_cfg: dict | None = None, debug_meta: dict |
             )
             meta["faces_detected"] = int(len(face_locs))
             for (top, right, bottom, left) in face_locs:
-                # Filter tiny boxes if requested.
-                bw = int(right - left)
-                bh = int(bottom - top)
-                if min_face_size_px and (bw < min_face_size_px or bh < min_face_size_px):
-                    continue
-                _blur_box_xyxy(int(left), int(top), int(right), int(bottom))
+                w, h = right - left, bottom - top
+                _blur_box_xyxy(int(left - 0.2 * w), int(top - 0.4 * h), int(right + 0.2 * w), int(bottom + 0.25 * h))
 
         elif chosen == "opencv":
             meta["method_used"] = "opencv"
-            if strength_mode:
-                ds = derived.get("detection_strength", 0.6)
-                scale_factor = 1.2 - ds * 0.15  # 1.2..1.05
-                min_neighbors = int(round(8 - ds * 6))  # 8..2
-            else:
-                scale_factor = float(cfg.get("scale_factor", 1.1) or 1.1)
-                min_neighbors = int(cfg.get("min_neighbors", 4) or 4)
-            if scale_factor < 1.01:
-                scale_factor = 1.01
-            if scale_factor > 2.0:
-                scale_factor = 2.0
-            if min_neighbors < 0:
-                min_neighbors = 0
-            if min_neighbors > 50:
-                min_neighbors = 50
-            conf_thr = None if strength_mode else cfg.get("confidence_threshold")
-            try:
-                conf_thr = float(conf_thr) if conf_thr is not None else None
-            except Exception:
-                conf_thr = None
-            if conf_thr is not None and conf_thr < 0:
-                conf_thr = None
-
+            thorough = derived.get("detection_strength", 0) > 0.9
+            scale_factor = min(max(float(cfg.get("scale_factor") or 1.1), 1.05), 1.1)
+            min_neighbors = 3 if thorough else min(max(int(cfg.get("min_neighbors") or 4), 3), 4)
+            working_size = 1400 if thorough else 1000
             meta["params_used"].update(
                 {
                     "scale_factor": scale_factor,
                     "min_neighbors": min_neighbors,
-                    "confidence_threshold": conf_thr,
+                    "working_size": working_size,
                 }
             )
-
-            gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
-            cascade = _get_face_cascade()
-            min_size = (max(0, int(min_face_size_px)), max(0, int(min_face_size_px)))
-
-            rects = None
-            weights = None
-            try:
-                if hasattr(cascade, "detectMultiScale2"):
-                    res = cascade.detectMultiScale2(
-                        gray,
-                        scaleFactor=scale_factor,
-                        minNeighbors=min_neighbors,
-                        minSize=min_size,
-                    )
-                    # OpenCV return signature varies by version/build:
-                    # - (rects, rejectLevels, levelWeights)
-                    # - (rects, levelWeights)
-                    if isinstance(res, tuple) and len(res) == 3:
-                        (rects, _reject_levels, level_weights) = res
-                        weights = level_weights
-                    elif isinstance(res, tuple) and len(res) == 2:
-                        (rects, level_weights) = res
-                        weights = level_weights
-                    else:
-                        rects = res
-                else:
-                    rects = cascade.detectMultiScale(
-                        gray,
-                        scaleFactor=scale_factor,
-                        minNeighbors=min_neighbors,
-                        minSize=min_size,
-                    )
-            except Exception as e:
-                meta["fallback_reason"] = f"opencv_detect_failed:{e}"
-                rects = None
-
-            faces = rects if rects is not None else []
-            meta["faces_detected"] = int(len(faces))
-
-            for idx, (x, y, w, h) in enumerate(faces):
-                if weights is not None and conf_thr is not None:
-                    try:
-                        if float(weights[idx]) < float(conf_thr):
-                            continue
-                    except Exception:
-                        pass
-                _blur_box_xyxy(int(x), int(y), int(x + w), int(y + h))
+            faces = _find_faces(
+                cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY),
+                scale_factor=scale_factor,
+                min_neighbors=min_neighbors,
+                working_size=working_size,
+            )
+            meta["faces_detected"] = len(faces)
+            for face in faces:
+                _blur_box_xyxy(*face)
 
         else:
             meta["fallback_reason"] = f"unknown_method:{chosen}"
             meta["method_used"] = None
-    except Exception as e:
-        meta["fallback_reason"] = f"face_blur_error:{e}"
+    except Exception:
+        meta["fallback_reason"] = "face_blur_error"
 
     # Convert back to PIL Image.
     try:
@@ -1251,6 +1423,7 @@ def apply_face_blur(pil_image, faces_cfg: dict | None = None, debug_meta: dict |
 
         out = Image.fromarray(arr)
     except Exception:
+        meta["fallback_reason"] = "face_image_conversion_failed"
         out = pil_image
 
     if isinstance(debug_meta, dict):
@@ -1258,7 +1431,86 @@ def apply_face_blur(pil_image, faces_cfg: dict | None = None, debug_meta: dict |
     return out, meta
 
 
-def redact_base64_image(
+class ImageLimitError(RuntimeError):
+    """The picture is too large, or takes too long to read, to be redacted here."""
+
+    def __init__(self, message: str, *, code: str, status: int):
+        super().__init__(message)
+        self.code = code
+        self.status = status
+
+
+def _open_image(data: bytes):
+    """The picture as a viewer shows it: turned upright, and white where it is transparent."""
+    from PIL import Image, ImageOps
+
+    image = Image.open(io.BytesIO(data), formats=("PNG", "JPEG", "WEBP"))
+    pixels = image.width * image.height
+    if pixels > MAX_IMAGE_PIXELS:
+        raise ImageLimitError("image has too many pixels", code="IMAGE_TOO_LARGE", status=413)
+    scale = min(1.0, (MAX_REDACTED_IMAGE_PIXELS / pixels) ** 0.5)
+    image.draft("RGB", (int(image.width * scale), int(image.height * scale)))  # saves memory for JPEGs
+    # The metadata scrub drops the orientation tag, so this must read the picture as it was sent.
+    ImageOps.exif_transpose(image, in_place=True)
+    if image.has_transparency_data:  # erased parts keep their colours under the transparency
+        image = image.convert("RGBA")
+        image = Image.alpha_composite(Image.new("RGBA", image.size, "white"), image)
+    image = image.convert("RGB")
+    if image.width * image.height > MAX_REDACTED_IMAGE_PIXELS:
+        scale = (MAX_REDACTED_IMAGE_PIXELS / (image.width * image.height)) ** 0.5
+        image = image.resize((max(1, int(image.width * scale)), max(1, int(image.height * scale))), Image.Resampling.LANCZOS)
+    return image
+
+
+def convert_image_to_png_base64(image_b64: str) -> str:
+    """
+    Re-encode the first frame of any image Pillow can read (a GIF, for example)
+    as PNG. Raises ValueError when the data is not a readable image.
+    """
+    from PIL import Image as _Image
+
+    try:
+        with _Image.open(io.BytesIO(base64.b64decode(image_b64)), formats=("GIF", "PNG", "JPEG", "WEBP", "BMP", "TIFF")) as source:
+            if source.width * source.height > MAX_IMAGE_PIXELS:
+                raise ValueError("too many pixels")
+            frame = source.convert("RGBA" if source.has_transparency_data else "RGB")
+        output = io.BytesIO()
+        frame.save(output, format="PNG")
+    except Exception as exc:
+        raise ValueError(f"unreadable image: {exc}") from exc
+    return base64.b64encode(output.getvalue()).decode("ascii")
+
+
+def shrink_image_data_url(data_url: str, width: int, quality: int) -> str:
+    """A redacted picture at no more than this width, as a JPEG."""
+    from PIL import Image as _Image
+
+    image_b64, _ = data_url_to_base64(data_url)
+    with _Image.open(io.BytesIO(base64.b64decode(image_b64))) as image:
+        image = image.convert("RGB")
+        if image.width > width:
+            image = image.resize((width, max(1, image.height * width // image.width)), _Image.Resampling.LANCZOS)
+        output = io.BytesIO()
+        image.save(output, format="JPEG", quality=quality)
+    return parts_to_data_url("image/jpeg", base64.b64encode(output.getvalue()).decode("ascii"))
+
+
+def image_media_type(image_b64: str) -> str:
+    """The type of a redacted picture, read from its first bytes."""
+    return "image/jpeg" if image_b64.startswith("/9j/") else "image/png"
+
+
+def redact_base64_image(b64_img: str, entities: list[str] | None = None, score_threshold: float | None = None, **options) -> str:
+    """_redact_base64_image, for a few pictures at a time."""
+    if not _PICTURE_SLOTS.acquire(timeout=float(os.environ.get("PII_IMAGE_TIMEOUT_S", "45"))):
+        raise ImageLimitError("too many pictures at once", code="IMAGE_REDACTION_TIMEOUT", status=503)
+    try:
+        return _redact_base64_image(b64_img, entities, score_threshold, **options)
+    finally:
+        _PICTURE_SLOTS.release()
+
+
+def _redact_base64_image(
     b64_img: str,
     entities: list[str] | None = None,
     score_threshold: float | None = None,
@@ -1268,7 +1520,7 @@ def redact_base64_image(
     debug_meta: dict | None = None,
 ) -> str:
     """
-    Redact PII from base64 image using Presidio OCR + optional face blurring.
+    Cover private text, faces, QR codes and barcodes in a base64 image, and return a new file without metadata.
     
     Args:
         b64_img: Base64-encoded image content
@@ -1297,7 +1549,6 @@ def redact_base64_image(
     # Import core dependencies (raise on failure)
     try:
         from io import BytesIO
-        from PIL import Image
     except ImportError as e:
         raise RuntimeError(f"Core PII redaction dependencies missing: {e}")
 
@@ -1324,8 +1575,9 @@ def redact_base64_image(
     # Decode and load image
     decode_started_at = time.monotonic()
     try:
-        img_bytes = base64.b64decode(b64_img)
-        image = Image.open(BytesIO(img_bytes)).convert("RGB")
+        image = _open_image(base64.b64decode(b64_img))
+    except ImageLimitError:
+        raise
     except Exception as e:
         raise RuntimeError(f"Failed to decode image: {e}")
     timings_ms["decode_load_ms"] = int((time.monotonic() - decode_started_at) * 1000)
@@ -1340,50 +1592,48 @@ def redact_base64_image(
     engine_cache["init_elapsed_ms"] = runtime.get("init_elapsed_ms")
     engine_cache["custom_recognizer_count"] = runtime.get("custom_recognizer_count")
     redactor = runtime["redactor"]
+    from image_ocr import ReadingTimeout
 
-    # Redact text PII with OCR (improved settings for better detection)
-    ocr_redaction_started_at = time.monotonic()
-    try:
-        redacted = redactor.redact(
-            image,
-            fill=(0, 0, 0),  # Black rectangles for irreversible pixel removal
-            entities=entities,
-            score_threshold=score_threshold,
-            # Improved OCR settings: lower threshold, better engine mode
-            ocr_kwargs={
-                "ocr_threshold": 50,  # Lower threshold for better text detection (was 60)
-                "config": "--psm 6 --oem 3",  # PSM 6: uniform block, OEM 3: default+LSTM
-                "lang": "eng"
-            },
-            language="en"
-        )
-
-        dbg("image_redaction_pass1", f"Presidio redaction complete with {len(entities)} entity types")
-
-    except Exception as e:
-        raise RuntimeError(f"OCR-based PII redaction failed: {e}")
-    timings_ms["ocr_redaction_ms"] = int((time.monotonic() - ocr_redaction_started_at) * 1000)
-
-    # Face detection + blur (optional, controlled by faces_cfg)
+    # Faces are filled with one colour unless faces_cfg leaves them visible
     face_blur_started_at = time.monotonic()
     try:
         if debug and isinstance(debug_meta, dict):
             debug_meta.setdefault("faces_cfg", faces_cfg if isinstance(faces_cfg, dict) else None)
-        redacted, _face_meta = apply_face_blur(redacted, faces_cfg=faces_cfg, debug_meta=debug_meta if debug else None)
-    except Exception as e:
-        try:
-            dbg("face_detection_error", f"Face blurring failed but continuing: {e}")
-        except Exception:
-            pass
-        if debug and isinstance(debug_meta, dict):
-            debug_meta.setdefault("faces", {})
-            debug_meta["faces"]["fallback_reason"] = f"face_blur_error:{e}"
+        redacted, _face_meta = apply_face_blur(image, faces_cfg=faces_cfg, debug_meta=debug_meta if debug else None)
+    except Exception as exc:
+        raise RuntimeError("Face redaction failed") from exc
+    if _face_meta["enabled"] and (
+        not _face_meta["method_used"]
+        or _face_meta["fallback_reason"] not in (None, "face_recognition_not_installed_fallback_to_opencv")
+    ):
+        raise RuntimeError("Face redaction failed")
     timings_ms["face_blur_ms"] = int((time.monotonic() - face_blur_started_at) * 1000)
 
-    # Re-encode as PNG (lossless)
+    # Black out private text and machine-readable codes. They are searched in the original picture:
+    # a covered face or a black box could hide part of a name from the search.
+    ocr_redaction_started_at = time.monotonic()
+    try:
+        redacted = redactor.redact(
+            redacted,
+            source=image,
+            entities=entities,
+            score_threshold=score_threshold,
+            timeout_s=float(os.environ.get("PII_IMAGE_TIMEOUT_S", "45")),
+        )
+    except ReadingTimeout as e:
+        raise ImageLimitError("image takes too long to read", code="IMAGE_REDACTION_TIMEOUT", status=503) from e
+    except Exception as e:
+        raise RuntimeError(f"OCR-based PII redaction failed: {e}")
+    timings_ms["ocr_redaction_ms"] = int((time.monotonic() - ocr_redaction_started_at) * 1000)
+
+    # Re-encode as PNG (lossless), or as JPEG when that exceeds what providers accept
     encode_started_at = time.monotonic()
     buf = BytesIO()
+    redacted.info.clear()  # nothing from the source file goes along
     redacted.save(buf, format="PNG")
+    if buf.tell() > 5_000_000:
+        buf = BytesIO()
+        redacted.save(buf, format="JPEG", quality=90)
     output_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     timings_ms["encode_ms"] = int((time.monotonic() - encode_started_at) * 1000)
     timings_ms["total_ms"] = int((time.monotonic() - started_at) * 1000)
@@ -1543,14 +1793,9 @@ def redact_image_with_style(
             debug_meta=debug_meta,
         )
     except Exception:
-        # IMPORTANT: returning the original image bytes on failure is a privacy leak.
-        # Allow a fail-open mode only when explicitly enabled (e.g., local dev), but
-        # default to fail-closed so deployment misconfigurations are surfaced.
+        # Returning the original image bytes on failure is a privacy leak.
         if debug and isinstance(debug_meta, dict):
             debug_meta.setdefault("error", "image_redaction_failed")
-        allow_fail_open = os.environ.get("PII_IMAGE_FAIL_OPEN", "0") == "1"
-        if allow_fail_open:
-            return b64_img
         raise
 
 
@@ -1568,52 +1813,77 @@ class Detection:
     score: float
 
 
-def _use_bundled_public_suffix_list() -> None:
-    # Presidio's email recognizer checks domains with tldextract, whose default
-    # extractor downloads the Public Suffix List from publicsuffix.org (or
-    # raw.githubusercontent.com) the first time it runs. Use the copy bundled
-    # with tldextract instead, so PII redaction never makes outbound requests.
-    import tldextract.tldextract as tldextract_module
-
-    if tldextract_module.TLD_EXTRACTOR.suffix_list_urls:
-        tldextract_module.TLD_EXTRACTOR = tldextract_module.TLDExtract(
-            suffix_list_urls=(),
-            cache_dir=None,
-        )
-
-
 def build_presidio_analyzer():
     """
     Initialize Presidio analyzer with spaCy NLP engine and custom recognizers.
     Returns a configured AnalyzerEngine instance with enhanced PII detection.
     """
+    import tldextract
     from presidio_analyzer import AnalyzerEngine, RecognizerRegistry
     from presidio_analyzer.nlp_engine import SpacyNlpEngine
 
-    _use_bundled_public_suffix_list()
+    # Presidio's email recognizer delegates domain validation to the module-level
+    # tldextract singleton. Replace it with the bundled Public Suffix List
+    # snapshot so first use never downloads remote data.
+    tldextract.extract = tldextract.TLDExtract(
+        cache_dir=None,
+        suffix_list_urls=(),
+        fallback_to_snapshot=True,
+    )
 
-    nlp_engine = SpacyNlpEngine(
+    class NamesOnlyEngine(SpacyNlpEngine):
+        """Only spaCy's named entities. Its other steps cost more CPU than all rules together and
+        change no detected character. Context words are compared as typed, in lower case."""
+
+        _zone_lock = threading.Lock()
+
+        def load(self):
+            import spacy
+
+            unused = ["tok2vec", "tagger", "parser", "senter", "attribute_ruler", "lemmatizer"]
+            self.nlp = {model["lang_code"]: spacy.load(model["model_name"], exclude=unused) for model in self.models}
+
+        def process_text(self, text, language):
+            # spaCy keeps every new word (names, emails, passwords) until the process ends. A memory
+            # zone frees the words of one text after it. A process can have only one zone at a time.
+            with self._zone_lock, self.nlp[language].memory_zone():
+                return super().process_text(text, language)
+
+        def _doc_to_nlp_artifact(self, doc, language):
+            for token in doc:
+                token.lemma_ = token.lower_
+            found = super()._doc_to_nlp_artifact(doc, language)
+            # Copies: nothing that belongs to the zone may be used after it.
+            found.tokens = [token.text for token in doc]
+            found.entities = [
+                SimpleNamespace(label_=entity.label_, start_char=entity.start_char, end_char=entity.end_char)
+                for entity in found.entities
+            ]
+            return found
+
+    nlp_engine = NamesOnlyEngine(
         models=[{"lang_code": "en", "model_name": detect_spacy_model_name()}]
     )
     nlp_engine.load()
     registry = RecognizerRegistry()
     registry.load_predefined_recognizers(languages=["en"], nlp_engine=nlp_engine)
+    # A host name starts where its characters start. Without this anchor the rule tries every dot of a
+    # row of dots as a start, and 4,000 dots take a minute.
+    for recognizer in registry.recognizers:
+        if recognizer.name == "UrlRecognizer":
+            for pattern in recognizer.patterns:
+                pattern.regex = pattern.regex.replace("(?i)((www", r"(?i)(?<![a-z0-9.\-])((www", 1)
+                pattern.compiled_regex = None
     analyzer = AnalyzerEngine(
         registry=registry,
         nlp_engine=nlp_engine,
         supported_languages=["en"],
     )
     
-    # Add custom pattern recognizers for aggressive detection
-    try:
-        from pii_recognizers import add_custom_recognizers_to_analyzer
-        add_custom_recognizers_to_analyzer(analyzer)
-        dbg("analyzer_custom_recognizers", "Enhanced analyzer with custom PII recognizers")
-    except ImportError as e:
-        dbg("analyzer_custom_recognizers_missing", f"Custom recognizers module not found: {e}")
-    except Exception as e:
-        dbg("analyzer_custom_recognizers_error", f"Failed to add custom recognizers: {e}")
-    
+    # Missing recognizers must fail initialization, never silently reduce coverage.
+    from pii_recognizers import add_custom_recognizers_to_analyzer
+    analyzer.pryv_custom_recognizer_count = add_custom_recognizers_to_analyzer(analyzer)
+
     return analyzer
 
 
@@ -1625,35 +1895,15 @@ def analyze_line(analyzer, text: str, entities: List[str], score_threshold: floa
     Analyze a single line of text with Presidio and deduplicate overlapping detections.
     Returns a list of Detection objects sorted and deduplicated.
     """
-    results = analyzer.analyze(
-        text=text,
-        language="en",
-        entities=entities,
-        score_threshold=score_threshold,
+    from pii_recognizers import analyze_private_text
+    results = analyze_private_text(
+        analyzer, text, language="en", entities=entities, score_threshold=score_threshold,
     )
-    
-    # Convert to Detection objects
-    dets = [
-        Detection(
-            text=text[r.start:r.end],
-            start=r.start,
-            end=r.end,
-            entity_type=r.entity_type,
-            score=r.score
-        )
+    return [
+        Detection(text=text[r.start:r.end], start=r.start, end=r.end,
+                  entity_type=r.entity_type, score=r.score)
         for r in results
     ]
-    
-    # De-duplicate overlapping hits by keeping the highest score
-    dets.sort(key=lambda d: (d.start, -(d.end - d.start), -d.score))
-    kept: List[Detection] = []
-    last_end = -1
-    for d in dets:
-        if d.start >= last_end:
-            kept.append(d)
-            last_end = d.end
-    
-    return kept
 
 
 class PDFRedactionError(RuntimeError):
@@ -1664,59 +1914,12 @@ class PDFPageLimitError(PDFRedactionError):
     """The complete PDF cannot be processed within the configured page limit."""
 
 
+class PDFTimeLimitError(PDFRedactionError):
+    """Redacting every page takes longer than the server allows."""
+
+
 class PDFRedactionConfigurationError(PDFRedactionError):
     """A PDF redaction limit or threshold is unsafe or invalid."""
-
-
-class PDFMetadataScrubError(RuntimeError):
-    """A PDF's identifying metadata could not be removed."""
-
-
-def strip_pdf_metadata_base64(pdf_b64: str) -> str:
-    """
-    Remove a PDF's document information dictionary, XMP metadata, private
-    application data and file identifier, keeping its pages and text. Used when
-    a client skips PDF redaction, so only metadata that can identify an author
-    or a source file is dropped. Images embedded in the PDF keep their own bytes.
-    """
-    from pypdf import PdfReader, PdfWriter
-    from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, NameObject
-
-    try:
-        reader = PdfReader(io.BytesIO(decode_base64_to_bytes(pdf_b64)))
-        # PDFs encrypted only to restrict printing or copying open with an empty
-        # password. They are written back out unencrypted.
-        if reader.is_encrypted and not reader.decrypt(""):
-            raise PDFMetadataScrubError("password-protected PDFs cannot be scrubbed")
-        writer = PdfWriter(clone_from=reader)
-        writer.metadata = None
-        # pypdf has no public setter; without this the clone keeps the source ID.
-        writer._ID = None
-        # XMP streams and private application data can sit on any object (pages,
-        # images, fonts), so remove them from everything the catalog reaches.
-        pending, seen = [writer.root_object], set()
-        while pending:
-            obj = pending.pop()
-            if isinstance(obj, IndirectObject):
-                if (obj.idnum, obj.generation) in seen:
-                    continue
-                seen.add((obj.idnum, obj.generation))
-                obj = obj.get_object()
-            if isinstance(obj, DictionaryObject):
-                obj.pop(NameObject("/Metadata"), None)
-                obj.pop(NameObject("/PieceInfo"), None)
-                pending.extend(obj.values())
-            elif isinstance(obj, ArrayObject):
-                pending.extend(obj)
-        # Removed streams stay in the file as orphaned objects unless dropped.
-        writer.compress_identical_objects(remove_duplicates=False, remove_unreferenced=True)
-        out = io.BytesIO()
-        writer.write(out)
-    except PDFMetadataScrubError:
-        raise
-    except Exception as exc:
-        raise PDFMetadataScrubError(f"PDF metadata scrub failed: {exc}") from exc
-    return base64.b64encode(out.getvalue()).decode("ascii")
 
 
 def _pdf_redaction_page_limit(max_pages: int | None) -> int:
@@ -1861,6 +2064,9 @@ def redact_pdf_base64(
     except Exception as exc:
         raise PDFRedactionError("PDF redaction dependencies are unavailable") from exc
 
+    time_limit = float(os.environ.get("PII_PDF_TIMEOUT_S", "240"))
+    if not _PDF_SLOTS.acquire(timeout=time_limit):
+        raise PDFTimeLimitError("Too many PDFs at once")
     source_doc = None
     processed_pages = 0
     total_pages = 0
@@ -1878,17 +2084,27 @@ def redact_pdf_base64(
                 f"PDF has {total_pages} pages; the complete-document limit is {page_limit}"
             )
 
-        source_doc = pdfium.PdfDocument(pdf_bytes)
-        if len(source_doc) != total_pages:
-            raise PDFRedactionError("PDF parsers disagree on the page count")
+        with _PDFIUM_LOCK:
+            source_doc = pdfium.PdfDocument(pdf_bytes)
+            if len(source_doc) != total_pages:
+                raise PDFRedactionError("PDF parsers disagree on the page count")
+            source_doc.init_forms()  # without this, answers typed into a form are not drawn
+        # A few bytes can describe a page of any size, so bound the pixels of each page and of all.
+        page_pixels = min(MAX_REDACTED_IMAGE_PIXELS, 100_000_000 // total_pages)
 
         for page_index in range(total_pages):
-            source_page = source_doc[page_index]
-            try:
-                bitmap = source_page.render(scale=dpi / 72.0)
-                rendered_image = bitmap.to_pil().convert("RGB")
-            finally:
-                source_page.close()
+            if time.monotonic() - started_at > time_limit:
+                raise PDFTimeLimitError("PDF takes too long to redact")
+            with _PDFIUM_LOCK:
+                source_page = source_doc[page_index]
+                try:
+                    page_width, page_height = source_page.get_size()
+                    scale = min(dpi / 72.0, (page_pixels / max(1.0, page_width * page_height)) ** 0.5)
+                    bitmap = source_page.render(scale=scale)
+                    rendered_image = bitmap.to_pil().convert("RGB")
+                    bitmap.close()
+                finally:
+                    source_page.close()
             if rendered_image.width < 1 or rendered_image.height < 1:
                 raise PDFRedactionError(f"PDF page {page_index + 1} has invalid dimensions")
 
@@ -1926,6 +2142,9 @@ def redact_pdf_base64(
             save_all=True,
             append_images=redacted_pages[1:],
             resolution=float(dpi),
+            # No timestamps: a stateless send rebuilds this PDF and must match its preview digest.
+            creationDate=None,
+            modDate=None,
         )
         redacted_pdf = output_buffer.getvalue()
         if not redacted_pdf:
@@ -1957,12 +2176,16 @@ def redact_pdf_base64(
         return base64.b64encode(redacted_pdf).decode("ascii")
     except (PDFRedactionError, PDFRedactionConfigurationError):
         raise
+    except ImageLimitError as exc:  # a page took too long, or waited too long for its turn
+        raise PDFTimeLimitError(str(exc)) from exc
     except Exception as exc:
         raise PDFRedactionError(
             f"PDF redaction failed before a complete artifact was produced: {exc}"
         ) from exc
     finally:
+        _PDF_SLOTS.release()
         if source_doc is not None:
-            source_doc.close()
+            with _PDFIUM_LOCK:
+                source_doc.close()
         for redacted_page in redacted_pages:
             redacted_page.close()

@@ -55,7 +55,6 @@ def client(monkeypatch):
     monkeypatch.setattr(app_module, "setup_pinata", lambda: None)
     monkeypatch.setattr(app_module, "detect_spacy_model_name", lambda: "en_core_web_sm")
     monkeypatch.setattr(app_module, "build_rate_limiter", lambda: _FakeRateLimiter())
-    monkeypatch.setattr(app_module, "_MPP_NONCE_CACHE", {})
     monkeypatch.setattr(
         app_module,
         "get_available_price_ids",

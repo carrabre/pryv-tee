@@ -25,7 +25,7 @@ docs:
 	$(PYTHON) scripts/check_docs.py
 
 gateway-check:
-	cd mpp-gateway && npm ci && npm audit --omit=dev && node --check src/server.mjs && node --check scripts/session-smoke.mjs
+	cd mpp-gateway && npm ci && npm audit --omit=dev && node --check src/server.mjs && node --check scripts/session-smoke.mjs && node --test test/start.test.mjs
 
 check: docs
 	$(PYTHON) -m compileall -q -x 'venv|\.venv|node_modules' .
@@ -34,8 +34,7 @@ check: docs
 
 audit:
 	$(PYTHON) -m pip_audit -r requirements.txt
-	$(PYTHON) -m pip_audit -r requirements-enclave.txt
-	$(PYTHON) -m pip_audit -r requirements-enclave-redactor.txt
+	$(PYTHON) -m pip_audit --disable-pip --require-hashes -r requirements-enclave.lock
 	$(PYTHON) -m pip_audit -r requirements-mcp.txt
 	$(PYTHON) -m pip_audit -r requirements-dev.txt
 	cd mpp-gateway && npm audit --omit=dev

@@ -5,6 +5,7 @@ import json
 import logging
 import time
 from typing import Any
+from urllib.parse import urlparse
 from uuid import uuid4
 
 from crypto_functions import salt_wallet_address
@@ -18,11 +19,12 @@ from mcp.server.auth.routes import (
     create_protected_resource_routes,
 )
 from mcp.server.auth.provider import construct_redirect_uri
-from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
+from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.server import StreamableHTTPASGIApp
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.shared.experimental.tasks.in_memory_task_store import InMemoryTaskStore
 from mcp.types import CallToolResult, CreateTaskResult, TextContent, ToolExecution
 from pydantic import BaseModel, ConfigDict
 from starlette.applications import Starlette
@@ -42,8 +44,7 @@ from pryv_mcp.token_verifier import PryvTokenVerifier
 
 logger = logging.getLogger(__name__)
 
-# chat.run and agent.command accept inline PDFs, images and files, which can exceed
-# mcp's 4 MiB default request body limit.
+# chat.run and agent.command take pictures, PDFs and files in the request. The library allows 4 MiB.
 MAX_REQUEST_BODY_BYTES = 20 * 1024 * 1024
 
 
@@ -341,7 +342,12 @@ def _html_page(*, title: str, body: str) -> HTMLResponse:
     </main>
   </body>
 </html>"""
-    return HTMLResponse(markup)
+    # The approve and disconnect buttons must not be shown inside another site. With "no-referrer" a browser
+    # would send their forms with "Origin: null", which /oauth/connections refuses.
+    return HTMLResponse(markup, headers={
+        "Cache-Control": "no-store", "Content-Security-Policy": "frame-ancestors 'none'", "Referrer-Policy": "same-origin",
+        "X-Frame-Options": "DENY",
+    })
 
 
 def _mask_wallet_address(wallet_address: str | None) -> str | None:
@@ -353,6 +359,12 @@ def _mask_wallet_address(wallet_address: str | None) -> str | None:
     return f"{value[:6]}...{value[-4:]}"
 
 
+def _redirect_host(redirect_uri: str) -> str:
+    """Where an approved app receives its access."""
+    target = urlparse(redirect_uri)
+    return "this computer" if target.hostname in {"localhost", "127.0.0.1", "::1"} else target.netloc or redirect_uri
+
+
 class ChatRunInput(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -362,10 +374,9 @@ class ChatRunInput(BaseModel):
     tools: list[Any] | None = None
     urls: list[Any] | None = None
     pdfs: list[Any] | None = None
-    skipPiiRedaction: bool | dict[str, bool] | None = None
-    noPiiRedaction: bool | None = None
     piiEntities: list[str] | None = None
     piiConfig: dict[str, Any] | None = None
+    previewReceipt: str | None = None
     stream: bool = False
 
     def to_internal_payload(self) -> dict[str, Any]:
@@ -390,7 +401,6 @@ class AgentCommandInput(BaseModel):
     files: list[dict[str, Any]] | None = None
     reasoning: dict[str, Any] | None = None
     piiEntities: list[str] | None = None
-    skipPiiRedaction: bool | dict[str, bool] | None = None
 
     def to_internal_payload(self) -> dict[str, Any]:
         return self.model_dump(exclude_none=True)
@@ -444,6 +454,38 @@ class PryvRequireAuthMiddleware:
             }
         )
         await send({"type": "http.response.body", "body": body})
+
+
+class OwnTasksStore(InMemoryTaskStore):
+    """Background tasks, each visible only to the subscriber who started it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._owners: dict[str, str] = {}
+
+    @staticmethod
+    def _user() -> str | None:
+        token = get_access_token()
+        return token.user_id if isinstance(token, PryvAccessToken) else None
+
+    def _is_own(self, task_id: str) -> bool:
+        return self._owners.get(task_id) == self._user()
+
+    async def create_task(self, *args: Any, **kwargs: Any):
+        task = await super().create_task(*args, **kwargs)
+        self._owners = {task_id: owner for task_id, owner in self._owners.items() if task_id in self._tasks}
+        self._owners[task.taskId] = self._user()
+        return task
+
+    async def get_task(self, task_id: str):
+        return await super().get_task(task_id) if self._is_own(task_id) else None
+
+    async def get_result(self, task_id: str):
+        return await super().get_result(task_id) if self._is_own(task_id) else None
+
+    async def list_tasks(self, cursor: str | None = None):
+        tasks, next_cursor = await super().list_tasks(cursor)
+        return [task for task in tasks if self._is_own(task.taskId)], next_cursor
 
 
 class PryvFastMCP(FastMCP):
@@ -572,10 +614,11 @@ def build_server(
                 valid_scopes=config.allowed_registration_scopes(),
                 default_scopes=config.allowed_registration_scopes(),
             ),
+            revocation_options=RevocationOptions(enabled=True),
         ),
     )
     server._token_verifier = token_verifier
-    server._mcp_server.experimental.enable_tasks()
+    server._mcp_server.experimental.enable_tasks(store=OwnTasksStore())
     server.pryv_config = config
     server.pryv_provider = provider
     server.pryv_internal_client = internal_client
@@ -679,6 +722,7 @@ def build_server(
             )
         client = await provider.get_client(auth_request["client_id"])
         client_name = html.escape((client.client_name if client else None) or auth_request["client_id"])
+        access_goes_to = html.escape(_redirect_host(auth_request["redirect_uri"]))
         scope_items = "".join(
             f"<li><code>{html.escape(scope)}</code></li>"
             for scope in (auth_request.get("scopes") or [])
@@ -718,7 +762,8 @@ def build_server(
         body = f"""
         <h1>Approve Pryv MCP access</h1>
         {signed_in_block}
-        <p><strong>{client_name}</strong> wants to use your Pryv MCP subscription from the command line.</p>
+        <p>An app that calls itself <strong>{client_name}</strong> wants to run prompts on your Pryv plan and read your plan status, until you <a href="/oauth/connections">disconnect it</a>.</p>
+        <p>Access goes to <strong><code>{access_goes_to}</code></strong>. Approve only if you started this yourself and know that address. Anyone can choose the name above.</p>
         {error_block}
         <h2>Requested scopes</h2>
         <ul>{scope_items}</ul>
@@ -934,6 +979,44 @@ def build_server(
     @server.custom_route("/health", methods=["GET"])
     async def health(_: Request) -> Response:
         return JSONResponse({"ok": True})
+
+    @server.custom_route("/oauth/connections", methods=["GET", "POST"])
+    async def oauth_connections(request: Request) -> Response:
+        """The apps with access to the signed-in account, and a button for each that ends it."""
+        browser_session, _ = _browser_session_from_request(request)
+        wallet_address = _shared_web_auth_state_from_request(request).get("wallet_address")
+        if browser_session is not None:
+            user_id = browser_session["user_id"]
+        elif wallet_address:
+            user_id = salt_wallet_address(wallet_address.lower())
+        else:
+            return _html_page(
+                title="Connected apps",
+                body="<h1>Connected apps</h1><p>Sign in to Pryv in this browser, then open this page again.</p>",
+            )
+        if request.method == "POST":
+            if urlparse(request.headers.get("origin") or "").netloc != urlparse(config.public_base_url).netloc:
+                return JSONResponse({"error": "Cross-site request"}, status_code=403)
+            store.disconnect(user_id=user_id, client_id=str((await request.form()).get("client_id") or ""))
+            return RedirectResponse("/oauth/connections", status_code=303)
+        items = []
+        for connection in store.list_connections(user_id):
+            client = await provider.get_client(connection["client_id"])
+            name = html.escape((client.client_name if client else None) or connection["client_id"])
+            hosts = html.escape(", ".join(sorted({_redirect_host(str(uri)) for uri in (client.redirect_uris if client else None) or []})))
+            approved = time.strftime("%Y-%m-%d", time.gmtime(connection["approved_at"]))
+            items.append(f"""
+            <li><strong>{name}</strong> (<code>{hosts}</code>), approved on {approved}
+              <form method="post" action="/oauth/connections">
+                <input type="hidden" name="client_id" value="{html.escape(connection["client_id"])}" />
+                <button class="secondary" type="submit">Disconnect</button>
+              </form>
+            </li>""")
+        listing = f"<ul>{''.join(items)}</ul>" if items else "<p>No app has access to your plan.</p>"
+        return _html_page(
+            title="Connected apps",
+            body=f"<h1>Connected apps</h1><p>These apps can run prompts on your Pryv plan. A disconnected app has to ask you again.</p>{listing}",
+        )
 
     @server.custom_route("/oauth/switch-account", methods=["GET"])
     async def oauth_switch_account(request: Request) -> Response:

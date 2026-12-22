@@ -222,3 +222,77 @@ def test_anonymize_timeout_uses_model_engine_when_selected(monkeypatch):
             "score_threshold": 0.42,
         }
     ]
+
+
+def test_model_engine_never_downloads_or_silently_falls_back(monkeypatch, tmp_path):
+    import pytest
+
+    monkeypatch.setenv("PII_MODEL_FALLBACK_TO_PRESIDIO", "1")
+    monkeypatch.setenv("PII_MODEL_NAME", "some-org/remote")
+    monkeypatch.setenv("PII_MODEL_SHA256", "a" * 64)
+    monkeypatch.setattr(app_module, "_ensure_prompt_executors", lambda: None)
+    monkeypatch.setattr(app_module, "PROMPT_FETCH_EXECUTOR", None)
+    monkeypatch.setattr(app_module, "anonymize_prompt", lambda *_a, **_k: pytest.fail("downgrade"))
+    with pytest.raises(model_redaction.ModelPiiRedactionUnavailable):
+        app_module._anonymize_prompt_with_timeout("synthetic", redaction_engine="model")
+    (tmp_path / "config.json").write_text("{}")
+    with pytest.raises(model_redaction.ModelPiiRedactionUnavailable, match="digest mismatch"):
+        model_redaction._get_model(str(tmp_path))
+
+
+def test_model_checkpoint_is_pinned_and_loaded_offline(monkeypatch, tmp_path):
+    import sys
+    from types import SimpleNamespace
+
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "model.safetensors").write_bytes(b"synthetic")
+    monkeypatch.setenv("PII_MODEL_SHA256", model_redaction.model_directory_digest(tmp_path))
+    monkeypatch.setattr(model_redaction, "_MODEL_CACHE", {})
+    monkeypatch.setenv("HF_HUB_OFFLINE", "0")
+    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "0")
+    fake = SimpleNamespace(from_pretrained=lambda path, **kwargs: (path, kwargs))
+    monkeypatch.setitem(sys.modules, "gliner", SimpleNamespace(GLiNER=fake))
+    assert model_redaction._get_model(str(tmp_path)) == (
+        str(tmp_path), {"local_files_only": True, "trust_remote_code": False}
+    )
+
+
+def test_malformed_detector_output_is_rejected(monkeypatch):
+    import pytest
+    from types import SimpleNamespace
+
+    fake = SimpleNamespace(predict_entities=lambda *a, **kw: None)
+    monkeypatch.setattr(model_redaction, "_get_model", lambda *a: fake)
+    with pytest.raises(model_redaction.ModelPiiRedactionUnavailable):
+        model_redaction.anonymize_prompt_with_model("synthetic")
+    with pytest.raises(model_redaction.ModelPiiRedactionUnavailable):
+        model_redaction._normalize_predictions("synthetic", [{"start": 0, "end": 100}])
+
+
+def test_pinned_unsafe_checkpoint_format_is_rejected(monkeypatch, tmp_path):
+    import pytest
+
+    (tmp_path / "model.safetensors").write_bytes(b"synthetic")
+    (tmp_path / "pytorch_model.bin").write_bytes(b"synthetic")
+    monkeypatch.setenv("PII_MODEL_SHA256", model_redaction.model_directory_digest(tmp_path))
+    with pytest.raises(model_redaction.ModelPiiRedactionUnavailable, match="safetensors"):
+        model_redaction._get_model(str(tmp_path))
+
+
+def test_model_windows_union_partial_predictions_and_preserve_literal_placeholders(monkeypatch):
+    from types import SimpleNamespace
+
+    def predict(window, labels, threshold):
+        assert len(window) <= 256
+        hits = []
+        for value in ("qa@example", "example.org", "end@example.net"):
+            if value in window:
+                start = window.index(value)
+                hits.append({"start": start, "end": start + len(value), "label": "email", "score": 0.9})
+        return hits
+
+    monkeypatch.setattr(model_redaction, "_get_model", lambda *args: SimpleNamespace(predict_entities=predict))
+    text = "<EMAIL_1>".ljust(251) + "qa@example.org" + (" " * 510) + "end@example.net"
+    result = model_redaction.anonymize_prompt_with_model(text, labels=["email"])
+    assert result["pii_parameters"] == {"<EMAIL_2>": "qa@example.org", "<EMAIL_3>": "end@example.net"}
+    assert multireplace(result["clean_prompt"], result["pii_parameters"]) == text

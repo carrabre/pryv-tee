@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import base64
-from typing import Iterable, Literal, Optional
+from typing import Iterable, Literal
 import hashlib
 import json
 import os
@@ -11,41 +11,44 @@ import threading
 import time
 
 import httpx
+import regex
 import tiktoken
 from openai.types.chat import ChatCompletionMessageParam
 from presidio_analyzer import AnalyzerEngine
 
 from models import (
     GPT_REASONING_MODEL_IDS,
-    SUMMARY_MODEL_ID,
-    TITLE_MODEL_ID,
     XAI_API_KEY,
     ModelId,
     ReasoningConfig,
     models,
     normalize_model_id,
 )
-from secure_openai_client import SecureHTTPXClient, create_secure_openai_client, resolve_proxy_url_from_env
+from sealed_inference import sealed_request_active
+from secure_openai_client import (
+    GOOGLE_BASE_URL,
+    SecureHTTPXClient,
+    create_secure_openai_client,
+    provider_host,
+    resolve_proxy_url_from_env,
+)
 from secure_anthropic_client import create_secure_anthropic_client
 from utils import (
-    build_presidio_analyzer,
+    _get_presidio_analyzer,
     data_url_to_base64,
     fetch_image_to_base64,
+    image_media_type,
     decode_base64_to_bytes,
     pdf_bytes_to_page_images_jpeg_b64,
 )
 from utils import (
-    SUMMARY_SYSTEM_PROMPT,
     SYSTEM_PROMPT,
-    TITLE_SYSTEM_PROMPT,
     dbg,
     multireplace,
     runtime_log,
     swap_dict_keys_values,
     CONTEXT_TOKEN_BUDGET,
 )
-
-_analyzer: Optional[AnalyzerEngine] = None
 
 _DEFAULT_CREATE_SECURE_OPENAI_CLIENT = create_secure_openai_client
 _DEFAULT_CREATE_SECURE_ANTHROPIC_CLIENT = create_secure_anthropic_client
@@ -59,6 +62,27 @@ _TIKTOKEN_ENCODINGS: dict[str, object] = {}
 _ALLOWED_TEXT_DELTA_EVENT_TYPES = frozenset(
     {"response.output_text.delta", "output_text.delta", "response.text.delta"}
 )
+
+
+def requires_verified_inference() -> bool:
+    # Fail closed for unrecognized settings.
+    return os.environ.get("PRYV_REQUIRE_VERIFIED_INFERENCE", "false") != "false"
+
+
+def assert_inference_allowed() -> None:
+    """Verified-only releases send content to providers only for sealed (client-verified) requests."""
+    if requires_verified_inference() and not sealed_request_active():
+        raise RuntimeError("Client-verified inference is unavailable.")
+
+
+SANDBOX_ANSWER = "This is a sandbox answer. The sandbox does not ask a model."
+
+
+def _on_sandbox_host() -> bool:
+    """Purchases on the sandbox host are free (Stripe test cards), so they must not buy real model calls."""
+    from pinata import active_pinata_storage_environment
+
+    return active_pinata_storage_environment() == "sandbox"
 
 
 def _reset_provider_clients_for_testing() -> None:
@@ -197,10 +221,10 @@ def _gemini_tools_payload(
 
 
 ai_httpx = SecureHTTPXClient(
-    timeout=httpx.Timeout(connect=10.0, read=120.0, write=60.0, pool=30.0),
-    limits=httpx.Limits(max_connections=100, max_keepalive_connections=30),
+    timeout=30.0,
     verify=True,  # Always verify SSL certificates
     follow_redirects=False,  # Don't follow redirects automatically
+    allowed_hosts={provider_host(GOOGLE_BASE_URL)},  # Gemini only
 )
 
 
@@ -234,6 +258,12 @@ def _without_attachment_names(parts):
         else part
         for part in parts
     ]
+
+
+def _pdf_pages_for_xai(pdf_b64: str) -> list[str]:
+    """xAI reads no PDFs. The redactor has already refused documents over PII_PDF_MAX_PAGES."""
+    max_pages = int(os.environ.get("PII_PDF_MAX_PAGES", "20"))
+    return pdf_bytes_to_page_images_jpeg_b64(decode_base64_to_bytes(pdf_b64), max_pages=max_pages, dpi=144)
 
 
 def _provider_pdf_filename(index: int) -> str:
@@ -692,6 +722,8 @@ def _build_openai_responses_request_kwargs(
                             {"base64_type": type(b64).__name__, "is_empty": not b64},
                         )
                         pdf_skipped += 1
+                elif ptype == "input_csv":
+                    openai_content.append({"type": "input_text", "text": part.get("text") or ""})
                 else:
                     openai_content.append(_strip_internal_keys_from_part(part))
             if pdf_count > 0:
@@ -794,13 +826,9 @@ def _build_openai_responses_request_kwargs(
 
 
 def get_analyzer() -> AnalyzerEngine:
-    global _analyzer
-    if _analyzer is None:
-        # Use the repo-owned Presidio builder so Nitro workers load the
-        # installed spaCy model directly instead of falling back to Presidio's
-        # default analyzer initialization path.
-        _analyzer = build_presidio_analyzer()
-    return _analyzer
+    # Text, pictures and PDFs share one analyzer. A second copy of the language
+    # model costs every worker about 250 MB.
+    return _get_presidio_analyzer()
 
 
 def _grok_search_tools(tools: list[dict] | None) -> list[dict] | None:
@@ -933,6 +961,35 @@ def validate_and_compress_image_for_xai(base64_image: str, max_size_bytes: int =
         return base64_image
 
 
+# Han, kana and Thai are written without spaces and Korean particles join the word before them,
+# so only other letters and digits can make a longer word. Arabic writes "and Sara" as one word.
+_JOINED = r"[\p{L}\p{M}\p{N}--\p{Han}--\p{Hiragana}--\p{Katakana}--\p{Hangul}--\p{Thai}]"
+_INSIDE_WORD = regex.compile(rf"(?<={_JOINED})(?<!(?<!{_JOINED})[وفبلك])(?={_JOINED})", regex.V1)
+
+
+def _replace_hidden(text: str, spans: list[tuple[int, int]], labels: dict[str, str]) -> str:
+    """Replace the detected spans and every other whole-word repeat of a hidden value. Replacing
+    the value everywhere would also turn "STATUS" into "STAT<LOCATION_1>"."""
+    first_characters = {value[0] for value in labels}
+    lengths = sorted({len(value) for value in labels}, reverse=True)
+
+    pieces, copied = [], 0
+    for start, end in [*sorted(spans), (len(text), len(text))]:
+        index = copied
+        while index < start:
+            for length in lengths if text[index] in first_characters and not _INSIDE_WORD.match(text, index) else ():
+                value = text[index:index + length]
+                if value in labels and index + length <= start and not _INSIDE_WORD.match(text, index + length):
+                    pieces += [text[copied:index], labels[value]]
+                    index = copied = index + len(value)
+                    break
+            else:
+                index += 1
+        pieces += [text[copied:start], labels.get(text[start:end], "")]
+        copied = end
+    return "".join(pieces)
+
+
 def anonymize_prompt(prompt: str, entities: list[str] | None = None):
     """
     Anonymize PII in a text prompt using Microsoft Presidio.
@@ -987,11 +1044,14 @@ def anonymize_prompt(prompt: str, entities: list[str] | None = None):
             "ADDRESS",                       # Street addresses
             "CREDIT_CARD_LAST4",             # Card last 4 digits
             "RECEIPT_NUMBER",                # Invoice numbers
+            "SECRET",                        # API keys, tokens, private keys, passwords
             # fmt: on
         ]
     
-    results = get_analyzer().analyze(
-        text=prompt,
+    from pii_recognizers import analyze_private_text
+
+    results = analyze_private_text(
+        get_analyzer(), prompt,
         entities=entities,
         language="en",
     )
@@ -1003,6 +1063,7 @@ def anonymize_prompt(prompt: str, entities: list[str] | None = None):
     # for example, linking all instances of "Hagrid" to <PERSON_1>.
     text_replacements = {}
     entity_counts = {}
+    written_labels = set(regex.findall(r"<\w+_\d+>", prompt))
     for result in results:
         sensitive_text: str = prompt[result.start : result.end] or ""
 
@@ -1016,11 +1077,14 @@ def anonymize_prompt(prompt: str, entities: list[str] | None = None):
         curr_count = entity_counts.get(result.entity_type, 0)
         curr_count += 1
         new_label = f"<{result.entity_type}_{curr_count}>"
+        while new_label in written_labels:
+            curr_count += 1
+            new_label = f"<{result.entity_type}_{curr_count}>"
 
         text_replacements[sensitive_text] = new_label
         entity_counts[result.entity_type] = curr_count
 
-    clean_prompt = multireplace(text=prompt, rep=text_replacements)
+    clean_prompt = _replace_hidden(prompt, [(r.start, r.end) for r in results], text_replacements)
 
     pii_replacements = swap_dict_keys_values(text_replacements)
 
@@ -1248,6 +1312,10 @@ def stream_ai_response(
     reasoning: ReasoningConfig | None = None,
     owner_user_id: str | None = None,
 ):
+    assert_inference_allowed()
+    if _on_sandbox_host():
+        yield SANDBOX_ANSWER.split(" ")
+        return
     model_id = normalize_model_id(model_id)  # type: ignore[assignment]
     model = models[model_id]
     clean_prompt = _without_attachment_names(clean_prompt)
@@ -1290,12 +1358,11 @@ def stream_ai_response(
             return buf, None
         words = buf.split(" ")
         last_word = words.pop() or ""
-        buf = last_word
         if words and any(w.strip() for w in words):
             last_flush_ts = now_ts
             first_flush_pending = False
-            return buf, words
-        return buf, None
+            return last_word, words
+        return buf, None  # only spaces so far: keep them, they may be indentation
 
     # Determine if this is a multimodal input (parts) or plain text
     is_multimodal = isinstance(clean_prompt, list)
@@ -1331,11 +1398,11 @@ def stream_ai_response(
                         raise RuntimeError("Failed to fetch remote image securely")
                     if not part.get("_pryv_image_redacted"):
                         b64 = redact_base64_image(b64)
-                        media_type = "image/png"  # redact_base64_image always returns PNG
+                        media_type = image_media_type(b64)
                     # Compress for xAI to avoid 20 MiB limit (PNG can be 5-10x larger than JPEG)
                     if model["provider"] == "xai":
                         b64 = validate_and_compress_image_for_xai(b64)
-                        media_type = "image/jpeg"  # compression converts to JPEG
+                        media_type = image_media_type(b64)
                     data_url = f"data:{media_type};base64,{b64}"
                     detail = part.get("detail") or (iu.get("detail") if isinstance(iu, dict) else None) or "auto"
                     part = {
@@ -1691,14 +1758,14 @@ def stream_ai_response(
                         b64, media_type = data_url_to_base64(url)
                         if b64 and media_type and not already_redacted:
                             b64 = redact_base64_image(b64)
-                            media_type = "image/png"  # redact_base64_image always returns PNG
+                            media_type = image_media_type(b64)
                     elif isinstance(url, str) and url.startswith("https://"):
                         b64, media_type = fetch_image_to_base64(url)
                         if not b64 or not media_type:
                             raise RuntimeError("Failed to fetch remote image securely")
                         if not already_redacted:
                             b64 = redact_base64_image(b64)
-                            media_type = "image/png"  # redact_base64_image always returns PNG
+                            media_type = image_media_type(b64)
                     if b64 and media_type:
                         content_blocks.append({
                             "type": "image",
@@ -1825,7 +1892,7 @@ def stream_ai_response(
                             if b64 and media_type:
                                 if not already_redacted:
                                     b64 = redact_base64_image(b64)
-                                    media_type = "image/png"
+                                    media_type = image_media_type(b64)
                                 parts.append({
                                     "inline_data": {
                                         "mime_type": media_type,
@@ -1839,7 +1906,7 @@ def stream_ai_response(
                                 raise RuntimeError("Failed to fetch remote image securely")
                             if not already_redacted:
                                 b64 = redact_base64_image(b64)
-                                media_type = "image/png"
+                                media_type = image_media_type(b64)
                             parts.append({
                                 "inline_data": {
                                     "mime_type": media_type,
@@ -1945,7 +2012,7 @@ def stream_ai_response(
             body["tools"] = tools_payload
 
         # SSE endpoint (API key sent via x-goog-api-key header, never URL query param)
-        base_url = model.get("base_url") or "https://generativelanguage.googleapis.com"
+        base_url = model["base_url"]
         sse_url = f"{base_url}/v1beta/models/{model['id']}:streamGenerateContent?alt=sse"
 
         total_text = ""
@@ -2180,28 +2247,23 @@ def stream_ai_response(
                         continue
                     ptype = part.get("type")
                     if ptype == "input_pdf":
-                        # Convert PDF to JPEG images (one per page, max 8 pages at 144 DPI)
+                        # Convert PDF to JPEG images, one per page: all of them, or the request fails
                         b64 = part.get("base64")
                         if isinstance(b64, str) and b64:
-                            try:
-                                pdf_bytes = decode_base64_to_bytes(b64)
-                                # Convert first 8 pages to JPEG at 144 DPI
-                                jpeg_images_b64 = pdf_bytes_to_page_images_jpeg_b64(pdf_bytes, max_pages=8, dpi=144)
-                                # Append each page as an image_url part (Chat Completions API format)
-                                for img_b64 in jpeg_images_b64:
-                                    # Validate and compress if needed for xAI's 20 MiB limit
-                                    validated_b64 = validate_and_compress_image_for_xai(img_b64)
-                                    xai_content.append({
-                                        "type": "image_url",
-                                        "image_url": {
-                                            "url": f"data:image/jpeg;base64,{validated_b64}",
-                                            "detail": "auto"
-                                        }
-                                    })
-                                pdf_count += 1
-                                dbg("xai_pdf_to_images", {"pages_converted": len(jpeg_images_b64)})
-                            except Exception as e:
-                                dbg("xai_pdf_conversion_error", str(e))
+                            jpeg_images_b64 = _pdf_pages_for_xai(b64)
+                            # Append each page as an image_url part (Chat Completions API format)
+                            for img_b64 in jpeg_images_b64:
+                                # Validate and compress if needed for xAI's 20 MiB limit
+                                validated_b64 = validate_and_compress_image_for_xai(img_b64)
+                                xai_content.append({
+                                    "type": "image_url",
+                                    "image_url": {
+                                        "url": f"data:image/jpeg;base64,{validated_b64}",
+                                        "detail": "auto"
+                                    }
+                                })
+                            pdf_count += 1
+                            dbg("xai_pdf_to_images", {"pages_converted": len(jpeg_images_b64)})
                     elif ptype == "input_image":
                         # Convert input_image to Chat Completions API format
                         image_url = part.get("image_url")
@@ -2211,15 +2273,11 @@ def stream_ai_response(
                             validated_url = url
                             if url.startswith("data:"):
                                 try:
-                                    b64, media_type = data_url_to_base64(url)
+                                    b64, _ = data_url_to_base64(url)
                                     if b64:
                                         # Validate and compress if needed for xAI's 20 MiB limit
                                         validated_b64 = validate_and_compress_image_for_xai(b64)
-                                        # xAI only supports JPEG and PNG
-                                        if media_type and media_type.startswith("image/"):
-                                            validated_url = f"data:{media_type};base64,{validated_b64}"
-                                        else:
-                                            validated_url = f"data:image/jpeg;base64,{validated_b64}"
+                                        validated_url = f"data:{image_media_type(validated_b64)};base64,{validated_b64}"
                                 except Exception:
                                     pass  # Use original URL on error
                             xai_content.append({
@@ -2250,7 +2308,7 @@ def stream_ai_response(
                     dbg("xai_pdf_conversion", {"count": pdf_count})
             except Exception as e:
                 dbg("xai_pdf_conversion_error", str(e))
-                xai_content = clean_prompt  # type: ignore[assignment]
+                raise  # an answer without the document would look complete
             
             msgs.append({"role": "user", "content": xai_content})  # type: ignore[arg-type]
         else:
@@ -2412,6 +2470,9 @@ def get_ai_response(
     tools: list[dict] | None = None,
     reasoning: ReasoningConfig | None = None,
 ):
+    assert_inference_allowed()
+    if _on_sandbox_host():
+        return SANDBOX_ANSWER
     model_id = normalize_model_id(model_id)  # type: ignore[assignment]
     model = models[model_id]
     response_text = ""
@@ -2488,6 +2549,8 @@ def get_ai_response(
                                     converted_content.append(file_part)
                                 else:
                                     converted_content.append(part)
+                            elif isinstance(part, dict) and part.get("type") == "input_csv":
+                                converted_content.append({"type": "input_text", "text": part.get("text") or ""})
                             else:
                                 converted_content.append(_strip_internal_keys_from_part(part))
                         converted_msgs.append({**msg, "content": converted_content})
@@ -2561,23 +2624,18 @@ def get_ai_response(
                         if isinstance(part, dict) and part.get("type") == "input_pdf":
                             b64 = part.get("base64")
                             if isinstance(b64, str) and b64:
-                                try:
-                                    pdf_bytes = decode_base64_to_bytes(b64)
-                                    # Convert first 8 pages to JPEG at 144 DPI
-                                    jpeg_images_b64 = pdf_bytes_to_page_images_jpeg_b64(pdf_bytes, max_pages=8, dpi=144)
-                                    # Append each page as image_url part
-                                    for img_b64 in jpeg_images_b64:
-                                        validated_b64 = validate_and_compress_image_for_xai(img_b64)
-                                        converted_content.append({
-                                            "type": "image_url",
-                                            "image_url": {
-                                                "url": f"data:image/jpeg;base64,{validated_b64}",
-                                                "detail": "auto"
-                                            }
-                                        })
-                                    dbg("xai_pdf_to_images_nonstream", {"pages_converted": len(jpeg_images_b64)})
-                                except Exception as e:
-                                    dbg("xai_pdf_conversion_error_nonstream", str(e))
+                                jpeg_images_b64 = _pdf_pages_for_xai(b64)
+                                # Append each page as image_url part
+                                for img_b64 in jpeg_images_b64:
+                                    validated_b64 = validate_and_compress_image_for_xai(img_b64)
+                                    converted_content.append({
+                                        "type": "image_url",
+                                        "image_url": {
+                                            "url": f"data:image/jpeg;base64,{validated_b64}",
+                                            "detail": "auto"
+                                        }
+                                    })
+                                dbg("xai_pdf_to_images_nonstream", {"pages_converted": len(jpeg_images_b64)})
                             else:
                                 converted_content.append(_strip_internal_keys_from_part(part))
                         elif isinstance(part, dict) and part.get("type") == "input_image":
@@ -2588,13 +2646,10 @@ def get_ai_response(
                                 validated_url = url
                                 if url.startswith("data:"):
                                     try:
-                                        b64, media_type = data_url_to_base64(url)
+                                        b64, _ = data_url_to_base64(url)
                                         if b64:
                                             validated_b64 = validate_and_compress_image_for_xai(b64)
-                                            if media_type and media_type.startswith("image/"):
-                                                validated_url = f"data:{media_type};base64,{validated_b64}"
-                                            else:
-                                                validated_url = f"data:image/jpeg;base64,{validated_b64}"
+                                            validated_url = f"data:{image_media_type(validated_b64)};base64,{validated_b64}"
                                     except Exception:
                                         pass
                                 converted_content.append({
@@ -2623,8 +2678,9 @@ def get_ai_response(
                     converted_msgs.append({**msg, "content": converted_content})
                 else:
                     converted_msgs.append(msg)
-        except Exception:
-            converted_msgs = list(messages)
+        except Exception as e:
+            dbg("xai_pdf_conversion_error_nonstream", str(e))
+            raise  # an answer without the document would look complete
 
         # Ensure system prompt + context are present (match streaming path)
         msgs = [{"role": "system", "content": SYSTEM_PROMPT}]
@@ -2694,7 +2750,7 @@ def get_ai_response(
             system_text = None
             final_input = ""
 
-        base_url = model.get("base_url") or "https://generativelanguage.googleapis.com"
+        base_url = model["base_url"]
         url = f"{base_url}/v1beta/models/{model['id']}:generateContent"
         headers = {
             "x-goog-api-key": model.get("api_key") or "",
@@ -2790,14 +2846,14 @@ def get_ai_response(
                                 b64, media_type = data_url_to_base64(url)
                                 if b64 and media_type and not already_redacted:
                                     b64 = redact_base64_image(b64)
-                                    media_type = "image/png"
+                                    media_type = image_media_type(b64)
                             elif isinstance(url, str) and url.startswith("https://"):
                                 b64, media_type = fetch_image_to_base64(url)
                                 if not b64 or not media_type:
                                     raise RuntimeError("Failed to fetch remote image securely")
                                 if not already_redacted:
                                     b64 = redact_base64_image(b64)
-                                    media_type = "image/png"
+                                    media_type = image_media_type(b64)
                             if b64 and media_type:
                                 content_blocks.append({
                                     "type": "image",
@@ -2851,49 +2907,6 @@ def get_ai_response(
             response_text = ""
 
     return response_text
-
-
-def generate_title(clean_context: str, pii_parameters: dict[str, str]):
-    if not clean_context:
-        dbg('Gave empty "clean_context", returning placeholder title.')
-        return "New Chat"
-
-    title_text = get_ai_response(
-        model_id=TITLE_MODEL_ID,
-        messages=[
-            {
-                "role": "system",
-                "content": TITLE_SYSTEM_PROMPT,
-            },
-            {
-                "role": "user",
-                "content": clean_context,
-            },
-        ],
-    )
-
-    title_text_with_pii = multireplace(title_text, pii_parameters)
-
-    return title_text_with_pii
-
-
-def generate_summary(clean_context: str):
-    """Generate a summary of a longer piece of text, e.g. summarize AI response."""
-    summary_text = get_ai_response(
-        model_id=SUMMARY_MODEL_ID,
-        messages=[
-            {
-                "role": "system",
-                "content": SUMMARY_SYSTEM_PROMPT,
-            },
-            {
-                "role": "user",
-                "content": clean_context,
-            },
-        ],
-    )
-
-    return summary_text
 
 
 def count_tokens(text: str, model_id: ModelId):

@@ -1,0 +1,16 @@
+[extend]
+useDefault = true
+
+# One table, not [[allowlists]]: the version in the GitHub action reads only this form.
+[allowlist]
+description = "Synthetic fixtures, published test vectors, and three lines that only look like keys"
+paths = [
+  '''(?:^|/)test_data/encrypted_chat_e2e_fixture\.json$''',
+  '''(?:^|/)test_data/(?:account_keys_v1|sealed_v1|hpke_rfc9180_a21|xwing_draft11)_vectors\.json$''',
+]
+regexTarget = "line"
+regexes = [
+  '''"tokenizer\.json": "[0-9a-f]{64}"''',
+  '''ecdsa_key\.curve, ec\.SECP384R1''',
+  '''_KEY = "aB3dE6gH9jK2" \* 4''',
+]

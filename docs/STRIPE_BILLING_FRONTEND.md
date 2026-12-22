@@ -1,142 +1,71 @@
-# Stripe Billing Frontend Integration
+# Stripe billing
 
-This document describes the current billing path used by the `pryv-chat-ui-latest` web app, plus the raw Stripe-related endpoints exposed by this server.
+How a client sells and manages plans through this server. The browser never talks to Stripe's API and needs no Stripe key: the server creates the checkout page and the billing portal, and the client opens them.
 
-## Current frontend flow
+## Routes
 
-For the current Next.js web app, the browser should not call `https://api.pryv.ai/stripe/*` directly.
+| Route | Who | What it does |
+| --- | --- | --- |
+| `GET /stripe/prices` | anyone | Configured price ids: `{"prices": {"basic": "price_...", "pro": "price_..."}}` |
+| `GET /stripe/price-details` | anyone | The same with amount, currency and interval from Stripe |
+| `POST /stripe/create-checkout-session` | wallet, `stripe_create_checkout_session` | Address of a checkout page for `tier` or `priceId` |
+| `POST /stripe/create-portal-session` | wallet, `stripe_create_portal_session` | Address of the billing portal, to cancel or change the card |
+| `GET /subscription-status` | wallet, `subscription_status` | Whether the account has access. Also for Apple plans |
+| `POST /stripe/webhook` | Stripe | Renewals, cancellations and payments |
 
-The browser-facing routes are:
+The [client guide](guides/FRONTEND_ACCOUNT_GUIDE.md) has the code for all of them, and the [API reference](PRYV_TEE_API.md#account-and-plan-wallet) the fields.
 
-| Frontend route | Purpose |
-| --- | --- |
-| `GET /api/subscribe/prices` | Fetch configured Stripe price IDs for `basic` and `pro`. |
-| `GET /api/subscribe/price-details` | Fetch formatted pricing metadata for `basic` and `pro`. |
-| `POST /api/subscribe` | Create a Stripe Checkout session. |
-| `POST /api/subscribe/portal` | Create a Stripe Billing Portal session. |
-| `GET /api/subscribe/status` | Read the current subscription state for the signed-in user. |
+## Prices
 
-Those Next routes proxy to the raw TEE billing routes on this server:
+```bash
+curl -sS "$PRYV_API/stripe/price-details"
+```
 
-| Raw backend route | Purpose |
-| --- | --- |
-| `GET /stripe/prices` | Return `{ prices: { basic, pro } }` from env-configured plans. |
-| `GET /stripe/price-details` | Return Stripe price metadata plus UI-safe display fields and the configured plan usage cap. |
-| `POST /stripe/create-checkout-session` | Create Stripe Checkout session. |
-| `POST /stripe/create-portal-session` | Create Stripe Billing Portal session. |
-| `GET /subscription-status` | Return normalized entitlement state. |
-| `GET /subscription-details` | Return full subscription details. |
-
-## Correct local endpoints
-
-If you are testing the current web app locally, the endpoints you should hit in the browser are:
-
-- `http://127.0.0.1:8743/api/subscribe/prices`
-- `http://127.0.0.1:8743/api/subscribe/price-details`
-
-Those currently return configured values locally.
-
-The underlying local server endpoints are:
-
-- `http://127.0.0.1:5001/stripe/prices`
-- `http://127.0.0.1:5001/stripe/price-details`
-
-## Important local-development behavior
-
-In the current frontend, billing is resolved differently in development than in production.
-
-In development, the billing proxy prefers these upstream bases first:
-
-- `http://127.0.0.1:5001`
-- `http://localhost:5001`
-
-Only after that does it fall back to:
-
-- `TEE_ENCLAVE_URL`
-- `NEXT_PUBLIC_TEE_ENCLAVE_URL`
-- `NEXT_PUBLIC_TEE_ENDPOINT`
-
-This means local billing can work even when the broader frontend is otherwise configured against `api.pryv.ai`.
-
-## Required server configuration
-
-This server exposes billing plans only when these env vars are present:
-
-- `STRIPE_SECRET_KEY`
-- `STRIPE_WEBHOOK_SECRET`
-- `STRIPE_PRICE_ID_BASIC`
-- `STRIPE_PRICE_ID_PRO`
-- `STRIPE_PRODUCT_ID_BASIC`
-- `STRIPE_PRODUCT_ID_PRO`
-
-The price list served by `/stripe/prices` is built from the env-configured plans in `plans.py`. `GET /stripe/price-details` keeps Stripe's raw `unit_amount` in minor units and also returns `unit_amount_major`, `unit_amount_decimal`, `display_amount`, `display_price`, and `plan_max_usd_spent` so UIs do not have to guess how to format or compare pricing. Restart the backend process after changing Stripe env vars so the running app reloads them.
-
-## Required frontend configuration
-
-For the current Next.js app:
-
-- `NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY` is required in the browser.
-- One of `TEE_ENCLAVE_URL`, `NEXT_PUBLIC_TEE_ENCLAVE_URL`, or `NEXT_PUBLIC_TEE_ENDPOINT` must be set for production billing proxying.
-
-In local dev, billing can still resolve through `127.0.0.1:5001` even if the public TEE env points elsewhere.
-
-## Recommended frontend integration
-
-For the current web app, use the internal Next routes:
-
-```typescript
-async function getBillingPrices() {
-  const res = await fetch('/api/subscribe/prices', {
-    cache: 'no-store',
-    credentials: 'include',
-    headers: {Accept: 'application/json'},
-  })
-
-  if (!res.ok) throw new Error(`HTTP ${res.status}`)
-  return (await res.json()) as {
-    prices: Partial<Record<'basic' | 'pro', string>>
-    stripeConfigured?: boolean
-  }
-}
-
-async function getBillingPriceDetails() {
-  const res = await fetch('/api/subscribe/price-details', {
-    cache: 'no-store',
-    credentials: 'include',
-    headers: {Accept: 'application/json'},
-  })
-
-  if (!res.ok) throw new Error(`HTTP ${res.status}`)
-  return (await res.json()) as {
-    prices: Partial<Record<'basic' | 'pro', unknown>>
-    errors?: Partial<Record<'basic' | 'pro', string>> | null
-    stripeConfigured: boolean
+```json
+{
+  "prices": {
+    "basic": {
+      "id": "price_basic",
+      "unit_amount": 500,
+      "unit_amount_decimal": "5.00",
+      "unit_amount_major": 5.0,
+      "currency": "usd",
+      "display_amount": "$5.00",
+      "display_price": "$5.00/month",
+      "recurring": {"interval": "month", "interval_count": 1},
+      "nickname": null,
+      "product": "prod_x",
+      "plan_max_usd_spent": 6.0
+    }
   }
 }
 ```
 
-Use these routes for reads because they preserve the current frontend behavior, including:
+`unit_amount` is in the currency's smallest unit. Show `display_price`. Each worker keeps the answer for five minutes, so a price changed in Stripe shows up after that.
 
-- the shared billing upstream resolution
-- dev fallback to local `5001`
-- `no-store` behavior
-- normalized `stripeConfigured` and error payloads
+## Buying
 
-## When to call the raw backend directly
+1. Read `/subscription-status`. If `has_subscription` is `true`, offer the management instead.
+2. Create the checkout session and send the browser to its `url`.
+3. After the payment Stripe sends the customer to `/success` of this server, which links back to the web app. With `successRedirect` and `cancelRedirect` you choose other pages, on an origin in `PRYV_ALLOWED_REDIRECT_ORIGINS`.
+4. Read `/subscription-status` again, with `refresh=live`. Do not unlock anything because of an address like `?payment=success`: anyone can open it.
 
-Call the raw `/stripe/*` endpoints directly only if you are building a separate client that does not go through the current Next.js web app.
+A second plan is refused with `409 ALREADY_SUBSCRIBED`. The portal that the server sets up offers cancelling and a new card, but no change between Basic and Pro. That is a setting in Stripe.
 
-For the current web app, direct browser calls to the raw backend are stale guidance and should be avoided.
+## Settings
 
-## Quick verification checklist
+`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_ID_BASIC`, `STRIPE_PRICE_ID_PRO`, `PLAN_MAX_USD_SPENT_BASIC`, `PLAN_MAX_USD_SPENT_PRO` and `PUBLIC_WEB_APP_URL`. [Configuration](CONFIGURATION.md#plans-stripe-apple-and-api-credits) says what each does. Restart the server after a change.
 
-If local billing is expected to work, verify all four of these:
+**The webhook** must send `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `invoice.payment_succeeded` and `invoice.payment_failed` to `https://<DOMAIN_NAME>/stripe/webhook`, in the same mode (live or test) as the key. An event that could not be stored gets a 5xx, so failed deliveries in Stripe's dashboard after a storage problem are normal: Stripe sends them again.
 
-1. `GET http://127.0.0.1:8743/api/subscribe/prices`
-2. `GET http://127.0.0.1:8743/api/subscribe/price-details`
-3. `GET http://127.0.0.1:5001/stripe/prices`
-4. `GET http://127.0.0.1:5001/stripe/price-details`
+## Local tests
 
-If the first two fail but the second two work, the problem is in the frontend proxy layer.
+With the [settings of the README](../README.md#run-the-server-itself) and a Stripe test key:
 
-If the second two fail, the problem is in the billing backend configuration.
+```bash
+curl -sS http://127.0.0.1:5001/stripe/prices
+curl -sS http://127.0.0.1:5001/stripe/price-details
+stripe listen --forward-to http://127.0.0.1:5001/stripe/webhook
+```
+
+`stripe listen` prints the `STRIPE_WEBHOOK_SECRET` to use. If the first call works and the second does not, the key or the price ids are wrong.

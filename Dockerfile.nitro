@@ -4,6 +4,7 @@ WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     NITRO_ENCLAVE_MODE=1 \
+    RATE_LIMIT_DB_PATH=/tmp/nitro/rate-limits.sqlite3 \
     SPACY_MODEL_NAME=en_core_web_md
 
 RUN apt-get update && \
@@ -12,18 +13,22 @@ RUN apt-get update && \
         iproute2 \
         libimage-exiftool-perl \
         openssl \
+        procps \
+        sudo \
         tesseract-ocr \
         libglib2.0-0t64 && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 
-RUN python -c "import ssl, sys; sys.exit(ssl.OPENSSL_VERSION_INFO < (3, 5))"
+# OpenSSL 3.5.6 or newer: before it, a listener with DEFAULT in its groups could pick a classical one
+# (CVE-2026-2673). Python reports 3.5.6 as (3, 5, 0, 6, 0).
+RUN python -c "import ssl, sys; sys.exit(ssl.OPENSSL_VERSION_INFO < (3, 5, 0, 6))"
 
-COPY requirements-enclave.txt requirements-enclave-redactor.txt ./
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r requirements-enclave.txt && \
-    pip install --no-cache-dir -r requirements-enclave-redactor.txt && \
-    pip install --no-cache-dir --no-deps presidio_image_redactor==0.0.62
+# Exactly the wheels whose hashes were reviewed (scripts/nitro/lock_requirements.py), with the pip of the
+# digest-pinned base image.
+COPY requirements-enclave.lock ./
+RUN pip install --no-cache-dir --no-deps --only-binary=:all: --require-hashes -r requirements-enclave.lock && \
+    pip check
 
 COPY . .
 RUN test "$(od -An -t x1 -N4 /app/deployment/nitro/release/kmstool_enclave_cli | tr -d ' \n')" = "7f454c46" && \
@@ -32,8 +37,26 @@ RUN test "$(od -An -t x1 -N4 /app/deployment/nitro/release/kmstool_enclave_cli |
     ldconfig && \
     install -m 0755 /app/deployment/nitro/release/kmstool_enclave_cli /usr/local/bin/kmstool_enclave_cli && \
     chmod +x /app/scripts/nitro/entrypoint.sh /app/scripts/nitro/run_enclave.sh /app/scripts/nitro/run_parent_bridge.sh /app/scripts/nitro/terminate_enclave.sh
+# Media parsers (exiftool, ffprobe, ffmpeg) run as pryvmedia through a root-owned sudo rule that
+# pryvmedia cannot change (utils.media_command and media_job): the app user may run only the
+# root-owned media sandbox as pryvmedia, with a reset environment, and pryvmedia may run nothing.
+# The sandbox installs its seccomp filter, no_new_privs and limits before it runs anything (timeout,
+# the parser, the cleanup kill). Only the app group may run sudo, and no other file keeps a setuid
+# or setgid bit.
 RUN useradd -m -u 1000 appuser && \
+    useradd --system --user-group --no-create-home --shell /usr/sbin/nologin pryvmedia && \
+    printf '%s\n' \
+      'Defaults:appuser env_reset, !use_pty, !syslog, !lecture, secure_path="/usr/bin:/bin"' \
+      'appuser ALL=(pryvmedia : pryvmedia) NOPASSWD: /usr/local/lib/pryv-media-sandbox' \
+      > /etc/sudoers.d/pryv-media && \
+    chmod 0440 /etc/sudoers.d/pryv-media && \
+    visudo -cf /etc/sudoers.d/pryv-media && \
+    install -m 0755 /app/scripts/nitro/media_sandbox.py /usr/local/lib/pryv-media-sandbox && \
+    find / -xdev -type f -perm /6000 ! -path /usr/bin/sudo -exec chmod ug-s {} + && \
+    chown root:appuser /usr/bin/sudo && \
+    chmod 4750 /usr/bin/sudo && \
     chown -R appuser:appuser /app
-ENV NITRO_APP_USER=appuser
+ENV NITRO_APP_USER=appuser \
+    NITRO_MEDIA_USER=pryvmedia
 EXPOSE 5000
-CMD ["/usr/local/bin/python3", "/app/scripts/nitro/enclave_bootstrap.py", "/usr/local/bin/gunicorn", "--chdir", "/app", "-w", "4", "--worker-class", "gthread", "--threads", "16", "--timeout", "300", "--graceful-timeout", "60", "--keep-alive", "75", "--log-level", "warning", "--access-logfile", "/dev/null", "--error-logfile", "-", "-b", "127.0.0.1:5000", "wsgi:app"]
+CMD ["/usr/local/bin/python3", "/app/scripts/nitro/enclave_bootstrap.py", "/usr/local/bin/gunicorn", "--chdir", "/app", "-w", "4", "--worker-class", "scripts.nitro.gunicorn_worker.DeadlineThreadWorker", "--threads", "16", "--timeout", "300", "--graceful-timeout", "60", "--keep-alive", "75", "--log-level", "warning", "--access-logfile", "/dev/null", "--error-logfile", "-", "-b", "127.0.0.1:5000", "wsgi:app"]

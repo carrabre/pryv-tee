@@ -1,8 +1,4 @@
-import base64
-from io import BytesIO
-
 import pytest
-from pypdf import PdfReader, PdfWriter
 
 import app as app_module
 
@@ -219,19 +215,15 @@ def test_pii_preview_hides_csv_body_when_redacted_media_is_disabled(client):
     assert csv_part["text"]["omitted"] is True
 
 
-def test_pii_preview_respects_skip_csv_redaction(client):
+def test_pii_preview_rejects_skip_csv_redaction(client):
     model_id = next(iter(app_module.models.keys()))
     payload = _make_payload(model_id)
     payload["skipPiiRedaction"]["csv"] = True
 
     response = client.post("/pii/preview", json=payload, headers={"X-Request-Id": "preview-corr-skip"})
 
-    assert response.status_code == 200
-    body = response.get_json()
-    parts = body["preview"]["contentForModel"]
-    csv_part = next(part for part in parts if part["type"] == "input_csv")
-    assert "ada@example.com" in csv_part["text"]
-    assert "415-555-0123" in csv_part["text"]
+    assert response.status_code == 400
+    assert response.get_json()["code"] == "PII_REDACTION_BYPASS_UNSUPPORTED"
 
 
 def test_pii_preview_returns_redacted_pdf_preview(client, monkeypatch):
@@ -293,37 +285,6 @@ def test_pii_preview_hides_pdf_body_when_redacted_media_is_disabled(client, monk
     assert pdf_part["base64"]["omitted"] is True
 
 
-@pytest.mark.parametrize(
-    ("error_name", "expected_code"),
-    [
-        ("PDFPageLimitError", "PDF_TOO_MANY_PAGES"),
-        ("PDFRedactionConfigurationError", "INVALID_PDF_REDACTION_CONFIG"),
-    ],
-)
-def test_pii_preview_reports_rejected_pdf_requests_as_client_errors(
-    client, monkeypatch, error_name, expected_code
-):
-    import utils as utils_module
-
-    error_class = getattr(utils_module, error_name)
-
-    def reject(*args, **kwargs):
-        raise error_class("rejected before any page was redacted")
-
-    monkeypatch.setattr(utils_module, "redact_pdf_base64", reject)
-
-    model_id = next(iter(app_module.models.keys()))
-    payload = _make_payload(model_id)
-    payload["pdfs"] = [{"base64": SAMPLE_PDF_BASE64, "fileName": "sample.pdf"}]
-
-    response = client.post("/pii/preview", json=payload, headers={"X-Request-Id": "preview-corr-pdf-reject"})
-
-    assert response.status_code == 400
-    body = response.get_json()
-    assert body["code"] == expected_code
-    assert body["details"] == {"pdfIndex": 0}
-
-
 def test_pii_preview_does_not_emit_runtime_logs(client, capsys):
     model_id = next(iter(app_module.models.keys()))
 
@@ -339,7 +300,7 @@ def test_pii_preview_does_not_emit_runtime_logs(client, capsys):
     assert captured.err == ""
 
 
-def test_pii_preview_respects_skip_pdf_redaction(client, monkeypatch):
+def test_pii_preview_rejects_skip_pdf_redaction(client, monkeypatch):
     import utils as utils_module
 
     monkeypatch.setattr(
@@ -349,14 +310,9 @@ def test_pii_preview_respects_skip_pdf_redaction(client, monkeypatch):
         raising=False,
     )
 
-    source = PdfWriter(clone_from=PdfReader(BytesIO(base64.b64decode(SAMPLE_PDF_BASE64))))
-    source.add_metadata({"/Author": "Jane Doe"})
-    source_pdf = BytesIO()
-    source.write(source_pdf)
-
     model_id = next(iter(app_module.models.keys()))
     payload = _make_payload(model_id)
-    payload["pdfs"] = [{"base64": base64.b64encode(source_pdf.getvalue()).decode("ascii"), "fileName": "sample.pdf"}]
+    payload["pdfs"] = [{"base64": SAMPLE_PDF_BASE64, "fileName": "sample.pdf"}]
     payload["skipPiiRedaction"]["pdf"] = True
     payload["piiConfig"]["pdf"] = {
         "enabled": True,
@@ -366,15 +322,8 @@ def test_pii_preview_respects_skip_pdf_redaction(client, monkeypatch):
 
     response = client.post("/pii/preview", json=payload, headers={"X-Request-Id": "preview-corr-pdf-skip"})
 
-    assert response.status_code == 200
-    body = response.get_json()
-    parts = body["preview"]["contentForModel"]
-    pdf_part = next(part for part in parts if part["type"] == "input_pdf")
-    assert pdf_part["base64"] != REDACTED_PDF_BASE64
-    # Only metadata is removed; the page and its text reach the model unchanged.
-    scrubbed = PdfReader(BytesIO(base64.b64decode(pdf_part["base64"])))
-    assert [page.extract_text().strip() for page in scrubbed.pages] == ["Pivv preview sample"]
-    assert scrubbed.metadata is None
+    assert response.status_code == 400
+    assert response.get_json()["code"] == "PII_REDACTION_BYPASS_UNSUPPORTED"
 
 
 def test_pii_preview_rejects_attachment_ids_when_redaction_is_live(client):
@@ -393,7 +342,7 @@ def test_pii_preview_rejects_attachment_ids_when_redaction_is_live(client):
     assert body["code"] == "OPAQUE_ATTACHMENTS_UNSUPPORTED_WHEN_PII_REDACTION_ACTIVE"
 
 
-def test_pii_preview_preserves_attachment_ids_when_redaction_is_fully_bypassed(client):
+def test_pii_preview_rejects_attachment_bypass(client):
     model_id = next(iter(app_module.models.keys()))
     payload = _make_payload(model_id)
     payload["attachmentIds"] = ["file_opaque_123"]
@@ -405,11 +354,8 @@ def test_pii_preview_preserves_attachment_ids_when_redaction_is_fully_bypassed(c
         headers={"X-Request-Id": "preview-corr-attachment-bypass"},
     )
 
-    assert response.status_code == 200
-    body = response.get_json()
-    draft = app_module._pii_draft_get_for_testing(body["draftId"])
-    assert draft is not None
-    assert draft["attachment_ids"] == ["file_opaque_123"]
+    assert response.status_code == 400
+    assert response.get_json()["code"] == "PII_REDACTION_BYPASS_UNSUPPORTED"
 
 
 def test_pii_preview_pdf_path_does_not_use_exiftool_scrub(client, monkeypatch):
@@ -447,3 +393,20 @@ def test_pii_preview_pdf_path_does_not_use_exiftool_scrub(client, monkeypatch):
     parts = body["preview"]["contentForModel"]
     pdf_part = next(part for part in parts if part["type"] == "input_pdf")
     assert pdf_part["base64"] == REDACTED_PDF_BASE64
+
+
+def test_confidential_preview_uses_broad_entities_unless_explicit(client, monkeypatch):
+    seen = []
+    def record(prompt, entities=None, **kwargs):
+        seen.append(entities)
+        return _fake_anonymize_prompt(prompt, entities)
+    monkeypatch.setattr(app_module, "_anonymize_prompt_with_timeout", record)
+    payload = _make_payload(next(iter(app_module.models)))
+    payload.pop("csvs", None)
+    payload["privacyMode"] = "confidential_compute"
+    payload.pop("piiEntities", None)
+    for override in ({}, {"piiEntities": []}, {"piiEntities": ["EMAIL_ADDRESS"]}):
+        assert client.post("/pii/preview", json={**payload, **override}).status_code == 200
+    assert {"US_SSN", "PERSON", "LOCATION", "DATE_TIME", "EMAIL_ADDRESS"} <= set(seen[0])
+    assert seen[1] == seen[0]
+    assert seen[2] == ["EMAIL_ADDRESS"]

@@ -1,11 +1,10 @@
 from __future__ import annotations
 
 import base64
-import csv
+import contextlib
+import contextvars
 import html
-import io
 import json
-from collections import OrderedDict
 import math
 import os
 import re
@@ -15,6 +14,7 @@ import threading
 import queue
 import hashlib
 import hmac
+import itertools
 import secrets
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
@@ -25,13 +25,14 @@ import subprocess
 import sys
 import resource
 import traceback
-from urllib.parse import quote_plus, urlparse
+from urllib.parse import quote_plus, unquote_plus, urlparse
 
 try:
     from nacl import bindings as nacl_bindings
 except Exception:  # pragma: no cover - production deps include PyNaCl
     nacl_bindings = None
 
+from flask.json.provider import DefaultJSONProvider
 from flask import (
     Flask,
     Response,
@@ -40,50 +41,52 @@ from flask import (
     jsonify,
     render_template,
     request,
-    send_file,
     stream_with_context,
 )
 from flask_cors import CORS
 from datetime import datetime
 
 from ai_functions import (
+    _replace_hidden,
     anonymize_prompt,
     calculate_price_for_text,
     count_tokens,
     get_ai_response,
-    generate_summary,
     stream_ai_response,
     get_gemini_metadata,
+    requires_verified_inference,
 )
+import sealed_inference
+from pii_recognizers import REDACTION_ACCOUNT, REDACTION_DEADLINE
 from pii_model_redaction import (
     anonymize_prompt_with_model,
     model_pii_taxonomy_metadata,
     normalize_text_redaction_engine,
-    should_fallback_to_presidio_on_model_error,
 )
 from crypto_functions import salt_wallet_address, verify_signature
+from csv_redaction import parse_table, redact_rows, rows_within, write_table
 from models import (
     DEFAULT_MODEL_ID,
     GPT_5_4_REASONING_EFFORTS,
-    SUMMARY_MODEL_ID,
-    VIDEO_SUMMARY_MODEL_ID,
     get_supported_reasoning_efforts,
     models,
     normalize_model_id,
+    public_model_catalog,
     normalize_reasoning_for_request,
 )
 from api_auth import require_api_key
 from rate_limiter import build_rate_limiter
 from secure_openai_client import resolve_proxy_url_from_env
-from api_key_functions import (
-    compute_api_key_index_hash,
-    generate_api_key,
-    verify_api_key_bcrypt,
-)
-from wallet_auth import verify_wallet_auth_message, wallet_auth_diagnostics
+from api_key_functions import generate_api_key
+from wallet_auth import BODY_BOUND_ACTIONS, auth_state_directory, verify_wallet_auth_message, wallet_auth_diagnostics
 from httpx import HTTPError
+from werkzeug.exceptions import HTTPException
 from pinata import (
     MAX_PINNED_CHATS,
+    TTLCache,
+    begin_storage_request,
+    data_deleted_since,
+    storage_request_authenticated,
     ArchiveInventoryError,
     ChatHistoryItemNotFoundError,
     ChatHistoryNotFoundError,
@@ -103,14 +106,13 @@ from pinata import (
     get_api_account,
     get_api_ledger,
     get_api_keys_by_user,
-    get_api_key_by_index_hash,
     get_encrypted_chat_file,
     get_encrypted_chat_history_file,
+    has_legacy_chats,
     revoke_api_key,
     save_api_key,
     save_encrypted_chat_document,
     save_encrypted_chat_history_document,
-    touch_api_key_last_used,
     get_prompt_job,
     get_prompt_job_file,
     get_json_from_cid,
@@ -118,6 +120,7 @@ from pinata import (
     save_prompt_job,
     get_subscription_from_stripe,
     get_user,
+    get_user_file,
     get_user_subscription,
     is_user_encrypted_chat_v2_enabled,
     elog_on_pinata,
@@ -129,6 +132,28 @@ from pinata import (
     set_user_encrypted_chat_v2_enabled,
     validate_encrypted_chat_document,
     validate_encrypted_chat_history_document,
+    MAX_ENCRYPTED_CHAT_BYTES,
+    _account_format_data_exists,
+    MAX_ENCRYPTED_HISTORY_BYTES,
+    EXPORT_PAGE_MAX_CHATS,
+    ArchiveChangedError,
+    DataDeletedError,
+    ExportCursorError,
+    StorageEpochError,
+    UserLookupError,
+    check_export_size,
+    delete_all_chats_v2,
+    delete_chat_v2,
+    is_encrypted_chat_only,
+    guard_encrypted_document_write,
+    parse_expected_revision,
+    put_account_key_manifest,
+    put_encrypted_document_version,
+    read_storage_epoch,
+    storage_write_lock,
+    _invalidate_chat_read_caches,
+    account_deleted_at,
+    transition_storage_epoch,
     set_chat_history_pin_state,
     setup_pinata,
     update_chat_history,
@@ -142,25 +167,35 @@ from utils import (
     DEBUG,
     MAX_USER_PROMPT_LENGTH,
     MIN_CREATION_TIME,
-    MIN_MESSAGE_LENGTH_FOR_SUMMARY,
     MIN_USER_ID_LENGTH,
     MIN_UUID_LENGTH,
     MONTH_MILLISECONDS,
     MAX_CONTEXT_LENGTH,
+    MAX_IMAGE_BYTES,
     MAX_IMAGES_PER_REQUEST,
-    StreamingPiiRestorer,
+    MAX_PII_SCORE_THRESHOLD,
+    max_csv_chars,
+    MediaUnavailable,
     camelize_json,
     compact_id,
     dbg,
     dbg_stripe,
+    ensure_private_db_file,
     estimate_data_uri_bytes,
     generate_uuid,
     make_pii_placeholder,
-    multireplace,
+    media_command,
+    media_disabled,
+    media_job,
+    restore_pii,
+    StreamingPiiRestorer,
     now,
     runtime_log,
+    share_with_media,
+    shrink_image_data_url,
     snakeize_json,
     split_pii_placeholder,
+    text_redaction_timeout_ms,
 )
 
 if DEBUG:
@@ -171,9 +206,14 @@ if DEBUG:
 
 def check_tesseract():
     """Check if Tesseract OCR binary is available for image PII redaction."""
-    # Unit tests / local environments may not have Tesseract installed.
-    # Allow explicitly skipping this hard requirement.
     if os.environ.get("SKIP_TESSERACT_CHECK", "0") == "1":
+        if (
+            str(os.environ.get("PRYV_ENV") or "").strip().lower() == "production"
+            or os.environ.get("NITRO_ENCLAVE_MODE", "0") == "1"
+        ):
+            raise EnvironmentError(
+                "SKIP_TESSERACT_CHECK is not permitted in production."
+            )
         return
     try:
         subprocess.run(
@@ -197,6 +237,15 @@ class _VideoProcessingError(Exception):
 
 def _require_ffmpeg() -> None:
     if os.environ.get("SKIP_FFMPEG_CHECK", "0") == "1":
+        if (
+            str(os.environ.get("PRYV_ENV") or "").strip().lower() == "production"
+            or os.environ.get("NITRO_ENCLAVE_MODE", "0") == "1"
+        ):
+            raise _VideoProcessingError(
+                "Video processing dependency checks cannot be skipped in production.",
+                code="FFMPEG_CHECK_BYPASS_FORBIDDEN",
+                status=500,
+            )
         return
     missing = [name for name in ("ffmpeg", "ffprobe") if shutil.which(name) is None]
     if missing:
@@ -269,14 +318,19 @@ def _run_ffprobe_json(video_path: str) -> dict:
         video_path,
     ]
     try:
-        result = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-            timeout=10,
-        )
+        with media_job(os.path.dirname(video_path)):
+            result = subprocess.run(
+                media_command(cmd, timeout=10),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+    except MediaUnavailable:
+        raise _VideoProcessingError(
+            "Media processing is unavailable.", code="MEDIA_UNAVAILABLE", status=503
+        ) from None
     except subprocess.TimeoutExpired:
         raise _VideoProcessingError(
             "Timed out while probing video.",
@@ -376,21 +430,26 @@ def _extract_frame_data_url(
             "-frames:v",
             "1",
             "-vf",
-            f"scale={attempt_width}:-1",
+            f"scale='min({attempt_width},iw)':-1",
             "-q:v",
             str(attempt_quality),
             "-y",
             output_path,
         ]
         try:
-            result = subprocess.run(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                check=False,
-                timeout=15,
-            )
+            with media_job(os.path.dirname(video_path), os.path.dirname(output_path)):
+                result = subprocess.run(
+                    media_command(cmd, timeout=15),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    check=False,
+                    timeout=15,
+                )
+        except MediaUnavailable:
+            raise _VideoProcessingError(
+                "Media processing is unavailable.", code="MEDIA_UNAVAILABLE", status=503
+            ) from None
         except subprocess.TimeoutExpired:
             last_error = "ffmpeg timeout"
             continue
@@ -425,7 +484,8 @@ def _extract_frame_data_url(
         status=413,
         details={"error": last_error, "maxBytes": max_bytes},
     )
-PROMPT_FETCH_WORKERS = int(os.environ.get("PROMPT_FETCH_WORKERS", "4"))
+# As many as a worker has request threads, so that a few long redactions cannot make short ones wait.
+PROMPT_FETCH_WORKERS = int(os.environ.get("PROMPT_FETCH_WORKERS", "16"))
 PROMPT_POST_WORKERS = int(os.environ.get("PROMPT_POST_WORKERS", "2"))
 # Use a higher default to reduce “queued forever” when a couple upstream calls hang.
 PROMPT_JOB_WORKERS = int(os.environ.get("PROMPT_JOB_WORKERS", "8"))
@@ -438,18 +498,21 @@ PROMPT_JOB_EXECUTOR: ThreadPoolExecutor | None = None
 
 
 def _ensure_prompt_executors() -> None:
-    global PROMPT_FETCH_EXECUTOR, PROMPT_POST_EXECUTOR, PROMPT_JOB_EXECUTOR
+    global PROMPT_FETCH_EXECUTOR, PROMPT_POST_EXECUTOR, PROMPT_JOB_EXECUTOR, _PROMPT_JOB_PRUNER
     if PROMPT_FETCH_EXECUTOR is None:
         PROMPT_FETCH_EXECUTOR = ThreadPoolExecutor(max_workers=PROMPT_FETCH_WORKERS)
     if PROMPT_POST_EXECUTOR is None:
         PROMPT_POST_EXECUTOR = ThreadPoolExecutor(max_workers=PROMPT_POST_WORKERS)
     if PROMPT_JOB_EXECUTOR is None:
         PROMPT_JOB_EXECUTOR = ThreadPoolExecutor(max_workers=PROMPT_JOB_WORKERS)
+    if _PROMPT_JOB_PRUNER is None:  # an idle worker still drops finished jobs and their PII maps
+        _PROMPT_JOB_PRUNER = threading.Thread(target=_prune_prompt_jobs_forever, daemon=True, name="job-pruner")
+        _PROMPT_JOB_PRUNER.start()
 
 # In-memory job registry (best-effort, per-process).
 _PROMPT_JOBS_LOCK = threading.Lock()
 _PROMPT_JOBS: dict[str, dict] = {}
-_PROMPT_JOBS_BY_REQUEST_ID: dict[str, str] = {}
+_PROMPT_JOBS_BY_REQUEST_ID: dict[tuple, str] = {}  # _request_key(user, request id) -> job id
 _PROMPT_JOB_LISTENERS_LOCK = threading.Lock()
 _PROMPT_JOB_LISTENERS: dict[str, set[queue.Queue[bytes]]] = {}
 _PROMPT_JOB_QUEUE_MAXSIZE = int(os.environ.get("PROMPT_JOB_QUEUE_MAXSIZE", "1024"))
@@ -465,17 +528,31 @@ XCHACHA20POLY1305_NONCE_BYTES = 24
 
 def _prompt_job_queue_put_nowait(q: "queue.Queue[bytes] | None", line: str | bytes) -> None:
     """
-    Best-effort queue write: never block the producer.
-    If the stream consumer is gone or slow, we drop frames but still finish the job.
+    Never block the producer, and never drop a line silently. A listener whose queue is full is
+    marked overflowed and gets nothing more: its stream then ends as incomplete
+    (_prompt_stream_incomplete) once the lines before the gap are out, and the job still finishes.
     """
-    if q is None:
+    if q is None or getattr(q, "overflowed", False):
         return
     try:
         payload = line.encode("utf-8") if isinstance(line, str) else line
         q.put_nowait(payload)
     except Exception:
-        # queue.Full, shutdown, etc — drop
-        return
+        q.overflowed = True
+
+
+class PromptStreamIncomplete(Exception):
+    """A prompt stream lost lines (or its end): a sealed response ends without its final frame."""
+
+
+def _prompt_stream_incomplete(request_id: str | None, job_id: str) -> bytes:
+    """The end of a stream that lost lines or its terminal event. A sealed response is cut before
+    its final frame (the exception truncates it); a plaintext one ends with an error line. Either
+    way the client sees an unknown outcome and reads the job status."""
+    if sealed_inference.sealed_request_active():
+        raise PromptStreamIncomplete()
+    error = {"code": "STREAM_INCOMPLETE", "message": "Some output was not delivered. Read the job status."}
+    return (json.dumps({"error": error, "requestId": request_id, "jobId": job_id}) + "\n").encode("utf-8")
 
 
 def _prompt_job_register_listener(job_id: str, q: "queue.Queue[bytes]") -> None:
@@ -578,7 +655,8 @@ def _build_prompt_job_record(
         "error": None,
         "cancelRequested": False,
         "cancelRequestedAt": None,
-        # Privacy: do NOT store output by default. Only store counters/timestamps.
+        # Privacy: do NOT store output. Only counters/timestamps, an answer encrypted with the client's
+        # key (encryptedResult), or, while the chat itself could not be saved, the answer.
         "outputBytes": 0,
         "lastTokenAt": None,
     }
@@ -699,6 +777,77 @@ def _encrypt_prompt_result_payload(
     }
 
 
+# Finished jobs leave the in-memory registry (and their PII maps with it) after this long; the
+# durable job record answers later status reads.
+_PROMPT_JOB_MEMORY_TTL_MS = 30 * 60 * 1000
+
+
+_PROMPT_JOB_PRUNER: threading.Thread | None = None
+
+
+def _prune_prompt_jobs_forever() -> None:
+    while True:
+        time.sleep(60)
+        try:
+            _prune_prompt_jobs(now(), deleted=True)
+        except Exception:
+            pass
+        try:
+            _pii_drafts_purge()
+        except Exception:
+            pass
+
+
+def _prompt_job_deleted(rec: dict) -> bool:
+    """True when the job's chat or account was deleted after the job was created."""
+    user_id = rec.get("user_id")
+    return bool(user_id) and data_deleted_since(
+        user_id, rec.get("chat_id"), int(rec.get("created_at") or 0), encrypted=bool(rec.get("encrypted_chat_v2"))
+    )
+
+
+def _prune_prompt_jobs(now_ms: int, *, deleted: bool = False) -> None:
+    """Drop finished jobs after _PROMPT_JOB_MEMORY_TTL_MS and, with `deleted`, those whose chat or account
+    is gone."""
+    with _PROMPT_JOBS_LOCK:
+        stale = [
+            job_id
+            for job_id, rec in _PROMPT_JOBS.items()
+            if rec.get("status") in ("completed", "failed", "canceled")
+            and (
+                now_ms - int(rec.get("finished_at") or 0) > _PROMPT_JOB_MEMORY_TTL_MS
+                or (deleted and _prompt_job_deleted(rec))
+            )
+        ]
+        for job_id in stale:
+            rec = _PROMPT_JOBS.pop(job_id)
+            key = _request_key(rec.get("user_id"), rec.get("request_id"))
+            if _PROMPT_JOBS_BY_REQUEST_ID.get(key) == job_id:
+                _PROMPT_JOBS_BY_REQUEST_ID.pop(key, None)
+
+
+def _request_key(user_id, request_id) -> tuple:
+    """Clients choose request ids, so an id names a job only together with its user."""
+    return (_normalize_user_id(user_id) or user_id, request_id)
+
+
+_SEALED_ERROR_CODE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+def _sealed_error_payload(error) -> dict:
+    """An error for a sealed response: a short code, never a message read back from storage, which
+    the storage account holder could have written."""
+    code = error.get("code") if isinstance(error, dict) else None
+    if not isinstance(code, str) or not _SEALED_ERROR_CODE.fullmatch(code):
+        code = "UPSTREAM_GENERATION_FAILED"
+    return {"code": code, "message": "The request did not complete."}
+
+
+def _kib_ceiling(size: int) -> int:
+    """Output sizes kept in job records and logs, rounded up to 1 KiB like sealed frames."""
+    return -(-int(size) // 1024) * 1024
+
+
 def _persist_prompt_job_registration(
     job_record: dict,
     *,
@@ -710,6 +859,12 @@ def _persist_prompt_job_registration(
     streaming: bool,
     old_file_id: str | None = None,
 ) -> str | None:
+    # A sealed prompt runs only after a durable job record exists and its request id is still
+    # marked received; until then status reads see that mark, afterwards the record.
+    sealed = sealed_inference.sealed_request_active()
+    if sealed:
+        sealed_inference.sealed_request_received(user_id, request_id)
+    _prune_prompt_jobs(now())
     job_file_id = old_file_id
     try:
         job_file_id = save_prompt_job(
@@ -724,10 +879,13 @@ def _persist_prompt_job_registration(
         try:
             dbg(
                 "prompt_job_persist_failed",
-                {"request_id": request_id, "job_id": job_id, "error": str(e)},
+                {"request_id": request_id, "job_id": job_id, "error": type(e).__name__},
             )
         except Exception:
             pass
+    if sealed and not job_file_id:
+        sealed_inference.sealed_request_abandoned(user_id, request_id)  # it will not run: say so
+        raise RuntimeError("the prompt job could not be registered durably")
 
     with _PROMPT_JOBS_LOCK:
         rec = _PROMPT_JOBS.get(job_id) or {}
@@ -758,7 +916,7 @@ def _persist_prompt_job_registration(
         rec["job_file_id"] = job_file_id or rec.get("job_file_id")
         _PROMPT_JOBS[job_id] = rec
         if isinstance(request_id, str) and request_id:
-            _PROMPT_JOBS_BY_REQUEST_ID[request_id] = job_id
+            _PROMPT_JOBS_BY_REQUEST_ID[_request_key(user_id, request_id)] = job_id
 
     return job_file_id
 
@@ -775,7 +933,7 @@ def _lookup_existing_prompt_job(
     mem = None
     try:
         with _PROMPT_JOBS_LOCK:
-            existing_job_id = _PROMPT_JOBS_BY_REQUEST_ID.get(request_id)
+            existing_job_id = _PROMPT_JOBS_BY_REQUEST_ID.get(_request_key(user_id, request_id))
             if isinstance(existing_job_id, str) and existing_job_id:
                 mem = _PROMPT_JOBS.get(existing_job_id)
     except Exception:
@@ -786,12 +944,16 @@ def _lookup_existing_prompt_job(
         job, _ = get_prompt_job_by_request_id(request_id)
     except Exception:
         job = None
+    if isinstance(mem, dict) and isinstance(job, dict) and job.get("jobId") != mem.get("job_id"):
+        job = None  # a stored record for another job than this process's: ignored
 
     if not isinstance(job, dict) and not isinstance(mem, dict):
         return None, None
 
-    existing_user_id = (job or {}).get("userId") or (mem or {}).get("user_id")
-    existing_chat_id = (job or {}).get("chatId") or (mem or {}).get("chat_id")
+    # This process's memory, written from the authenticated request, decides who owns a job; a
+    # stored record, which the storage account holder can rewrite, only when memory has none.
+    existing_user_id = (mem or {}).get("user_id") or (job or {}).get("userId")
+    existing_chat_id = (mem or {}).get("chat_id") or (job or {}).get("chatId")
     if existing_user_id != user_id or existing_chat_id != chat_id:
         return None, None
 
@@ -857,19 +1019,19 @@ def _prompt_job_cancel_requested(job_id: str, last_checked_at: int | None = None
     Uses in-memory flags first, then durable job record (bypassing cache, throttled).
     """
     now_ms = now()
-    try:
-        with _PROMPT_JOBS_LOCK:
-            rec = _PROMPT_JOBS.get(job_id) or {}
-        if rec.get("cancel_requested") is True:
-            return True, now_ms
-    except Exception:
-        pass
+    with _PROMPT_JOBS_LOCK:
+        rec = _PROMPT_JOBS.get(job_id) or {}
+    if rec.get("cancel_requested") is True:
+        return True, now_ms
 
     if PROMPT_JOB_CANCEL_POLL_MS <= 0:
         return False, last_checked_at
 
     if last_checked_at is not None and (now_ms - last_checked_at) < PROMPT_JOB_CANCEL_POLL_MS:
         return False, last_checked_at
+
+    if _prompt_job_deleted(rec):
+        return True, now_ms
 
     try:
         f = get_prompt_job_file(job_id, bypass_cache=True)
@@ -911,6 +1073,8 @@ def _prompt_job_mark_cancel_requested(
 
     try:
         (job, job_file_id) = get_prompt_job(job_id)
+    except StorageEpochError:
+        raise  # a new record without the stored fields would replace the job
     except Exception:
         job, job_file_id = (None, None)
 
@@ -942,21 +1106,32 @@ def _prompt_job_mark_cancel_requested(
 
     return True, None
 
-# Feature flags for stream-close latency optimization.
-# When enabled, we emit terminal frames promptly and move slow persistence/billing
-# work off the streaming response critical path.
+# FAST_STREAM_CLOSE_SSE books the last charge of a streamed /v1 answer after its last event, not before it.
+# FAST_STREAM_CLOSE has no effect any more.
 FAST_STREAM_CLOSE = os.environ.get("FAST_STREAM_CLOSE", "1") == "1"
 FAST_STREAM_CLOSE_SSE = os.environ.get("FAST_STREAM_CLOSE_SSE", "1") == "1"
 PII_TEXT_REDACTION_TIMEOUT_MS = int(os.environ.get("PII_TEXT_REDACTION_TIMEOUT_MS", "8000"))
-_MPP_NONCE_LOCK = threading.Lock()
-_MPP_NONCE_CACHE: OrderedDict[str, int] = OrderedDict()
-_MPP_NONCE_TTL_MS = int(os.environ.get("MPP_INTERNAL_NONCE_TTL_MS", "300000"))
-_MPP_MAX_SKEW_MS = int(os.environ.get("MPP_INTERNAL_MAX_SKEW_MS", "300000"))
-_MCP_NONCE_LOCK = threading.Lock()
-_MCP_NONCE_CACHE: OrderedDict[str, int] = OrderedDict()
-_MCP_NONCE_TTL_MS = int(os.environ.get("MCP_INTERNAL_NONCE_TTL_MS", "300000"))
-_MCP_MAX_SKEW_MS = int(os.environ.get("MCP_INTERNAL_MAX_SKEW_MS", "300000"))
-_INTERNAL_NONCE_CACHE_MAX = 4096
+# At most five minutes: SealedReplayCache keeps a nonce for eleven, longer than its request stays valid.
+_MPP_MAX_SKEW_MS = min(int(os.environ.get("MPP_INTERNAL_MAX_SKEW_MS", "300000")), 300_000)
+_MCP_MAX_SKEW_MS = min(int(os.environ.get("MCP_INTERNAL_MAX_SKEW_MS", "300000")), 300_000)
+
+
+def _refuse_used_internal_nonce(service: str, nonce: str) -> tuple[dict, int] | None:
+    """Every signed request of the MCP and MPP sidecars runs once, whichever worker it reaches."""
+    try:
+        store = sealed_inference.SealedReplayCache(auth_state_directory() / "internal-nonces.sqlite3")
+        if store.accept(hashlib.sha256(f"{service}\0{nonce}".encode("utf-8")).hexdigest()[:32], now()):
+            return None
+    except sealed_inference.ReplayBusy:
+        return {"error": f"Too many {service} requests"}, 429
+    except (OSError, RuntimeError, sqlite3.Error):
+        return {"error": f"{service} nonce store unavailable"}, 503
+    return {"error": f"Replayed {service} nonce"}, 401
+
+
+def _signed_internal_path() -> str:
+    query = request.query_string.decode("latin-1")
+    return f"{request.path}?{query}" if query else request.path
 
 
 def resolve_pii_text_redaction_engine(pii_config: dict | None = None) -> str:
@@ -967,11 +1142,61 @@ def resolve_pii_text_redaction_engine(pii_config: dict | None = None) -> str:
     return normalize_text_redaction_engine(engine)
 
 
+def _over_limit(subject: str, length: int, limit: int) -> str:
+    """Clients show this text as it is, so it names the limit."""
+    return f"{subject} {length:,} characters. The limit is {limit:,}."
+
+
+def _plan_usage_left(user: dict, subscription_status: dict) -> tuple[float, int]:
+    """The dollars of model use that the plan's monthly cap leaves, and the milliseconds until it resets."""
+    tier = subscription_status.get("tier") or user.get("tier")
+    limit = plans[tier if tier in plans else "free"]["max_usd_spent"]
+    elapsed = now() - user["period_begin_time"]
+    if elapsed > MONTH_MILLISECONDS:
+        return limit, MONTH_MILLISECONDS
+    return limit - user["usd_spent_in_period"], MONTH_MILLISECONDS - elapsed
+
+
+def _when_storage_is_free(change):
+    """For bookings in the background. Many at once can each wait longer for their turn than a request
+    may (30 s), and STORAGE_BUSY means that nothing was written."""
+    for _ in range(5):
+        try:
+            return change()
+        except StorageEpochError as exc:
+            if exc.code != "STORAGE_BUSY":
+                raise
+            busy = exc
+    raise busy
+
+
 def _finalize_user_spend_best_effort(
     user_id: str,
     model_id: str,
     total_price: float,
     request_id: str | None = None,
+    requests: int = 1,
+) -> None:
+    """Add one request to the month's usage. One change at a time per user, in every worker: prompts that
+    run in parallel would otherwise overwrite each other's."""
+
+    def add() -> None:
+        with storage_write_lock(user_id):
+            get_user_file(user_id, bypass_cache=True)  # another worker may have written since this one cached it
+            _add_user_spend(user_id, model_id, total_price, request_id, requests)
+
+    try:
+        _when_storage_is_free(add)
+    except Exception as e:
+        dbg("async_user_spend_persist_failed", {"model_id": model_id, "request_id": request_id, "error": type(e).__name__})
+
+
+def _add_user_spend(
+    user_id: str,
+    model_id: str,
+    total_price: float,
+    request_id: str | None = None,
+    requests: int = 1,
 ) -> None:
     """
     Best-effort, background-only spend persistence.
@@ -1022,7 +1247,7 @@ def _finalize_user_spend_best_effort(
             prev_req = int(prev_req)
         except Exception:
             prev_req = 0
-        u["requests_by_model"][model_id] = prev_req + 1
+        u["requests_by_model"][model_id] = prev_req + requests
 
         save_user(u, user_id, old_u_file_id)
         try:
@@ -1054,14 +1279,15 @@ def _finalize_api_balance_delta_best_effort(
     Best-effort, background-only API credit debit flush.
     """
     try:
-        apply_api_balance_delta(
+        _when_storage_is_free(lambda: apply_api_balance_delta(
             user_id=user_id,
             delta_microusd=int(delta_microusd),
             reason=reason,
             request_id=request_id,
             key_id=key_id,
             model_id=model_id,
-        )
+            floor_at_zero=True,  # the customer has the output already
+        ))
         try:
             dbg("async_api_debit_ok", {"user_id": user_id[:16], "delta_microusd": int(delta_microusd), "request_id": request_id})
         except Exception:
@@ -1163,38 +1389,44 @@ def _preview_runtime_log(
         pass
 
 
+class _PromptBuildError(Exception):
+    def __init__(
+        self,
+        message: str,
+        code: str,
+        status: int = 400,
+        extra: dict | None = None,
+    ):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.status = status
+        self.extra = extra or {}
+
+
 def _anonymize_prompt_with_timeout(
     prompt: str,
     entities: list[str] | None = None,
     *,
     redaction_engine: str | None = None,
     model_score_threshold: float | None = None,
+    deadline: float | None = None,
 ):
+    """Redact a text within its own time limit and before the `deadline` of the caller."""
     started_at = time.monotonic()
     engine = normalize_text_redaction_engine(redaction_engine or os.environ.get("PII_TEXT_REDACTION_ENGINE"))
+    timeout_ms = text_redaction_timeout_ms() if "PII_NYM_DIRECTORY" in os.environ else PII_TEXT_REDACTION_TIMEOUT_MS
 
     def _run_anonymizer():
         if engine == "model":
-            try:
-                return anonymize_prompt_with_model(
-                    prompt,
-                    entities=entities,
-                    score_threshold=model_score_threshold,
-                )
-            except Exception as exc:
-                if should_fallback_to_presidio_on_model_error():
-                    _mpp_runtime_log(
-                        "pii.redaction.text.model_fallback",
-                        {
-                            "engine": engine,
-                            "entities_count": len(entities or []),
-                            "error": str(exc),
-                        },
-                        level="WARNING",
-                    )
-                    return anonymize_prompt(prompt, entities=entities)
-                raise
-        return anonymize_prompt(prompt, entities=entities)
+            result = anonymize_prompt_with_model(
+                prompt, entities=entities, score_threshold=model_score_threshold,
+            )
+        else:
+            result = anonymize_prompt(prompt, entities=entities)
+        if not isinstance(result, dict) or not isinstance(result.get("clean_prompt"), str):
+            raise _PromptBuildError("Invalid redaction result", code="PII_TEXT_REDACTION_FAILED", status=503)
+        return result
 
     _mpp_runtime_log(
         "pii.redaction.text.start",
@@ -1202,7 +1434,7 @@ def _anonymize_prompt_with_timeout(
             "engine": engine,
             "prompt_len": len(prompt) if isinstance(prompt, str) else None,
             "entities_count": len(entities or []),
-            "timeout_ms": int(PII_TEXT_REDACTION_TIMEOUT_MS),
+            "timeout_ms": int(timeout_ms),
         },
     )
     _ensure_prompt_executors()
@@ -1221,8 +1453,13 @@ def _anonymize_prompt_with_timeout(
         )
         return result
 
-    future = PROMPT_FETCH_EXECUTOR.submit(_run_anonymizer)
-    timeout_s = max(0.1, PII_TEXT_REDACTION_TIMEOUT_MS / 1000.0)
+    timeout_s = max(0.1, timeout_ms / 1000.0)
+    if deadline is not None:
+        timeout_s = max(0.0, min(timeout_s, deadline - started_at))
+    context = contextvars.Context()
+    context.run(REDACTION_ACCOUNT.set, REDACTION_ACCOUNT.get())
+    context.run(REDACTION_DEADLINE.set, started_at + timeout_s)  # the thread itself stops then, too
+    future = PROMPT_FETCH_EXECUTOR.submit(context.run, _run_anonymizer)
     try:
         result = future.result(timeout=timeout_s)
         elapsed_ms = int((time.monotonic() - started_at) * 1000)
@@ -1236,7 +1473,7 @@ def _anonymize_prompt_with_timeout(
                 "clean_prompt_len": len((result or {}).get("clean_prompt", prompt) or ""),
                 "executor": "thread_pool",
             },
-            level="WARNING" if elapsed_ms >= max(1500, int(PII_TEXT_REDACTION_TIMEOUT_MS * 0.5)) else "INFO",
+            level="WARNING" if elapsed_ms >= max(1500, int(timeout_ms * 0.5)) else "INFO",
         )
         return result
     except FutureTimeoutError as exc:
@@ -1247,7 +1484,7 @@ def _anonymize_prompt_with_timeout(
                 "engine": engine,
                 "elapsed_ms": int((time.monotonic() - started_at) * 1000),
                 "entities_count": len(entities or []),
-                "timeout_ms": int(PII_TEXT_REDACTION_TIMEOUT_MS),
+                "timeout_ms": int(timeout_ms),
             },
             level="WARNING",
         )
@@ -1255,7 +1492,7 @@ def _anonymize_prompt_with_timeout(
             "PII text redaction timed out",
             code="PII_REDACTION_TIMEOUT",
             status=503,
-            extra={"timeoutMs": int(PII_TEXT_REDACTION_TIMEOUT_MS)},
+            extra={"timeoutMs": int(timeout_ms)},
         ) from exc
     except Exception as exc:
         _mpp_runtime_log(
@@ -1264,7 +1501,7 @@ def _anonymize_prompt_with_timeout(
                 "engine": engine,
                 "elapsed_ms": int((time.monotonic() - started_at) * 1000),
                 "entities_count": len(entities or []),
-                "error": str(exc),
+                "error_type": type(exc).__name__,
             },
             level="WARNING",
         )
@@ -1277,6 +1514,7 @@ def _anonymize_prompt_with_timeout(
 _CHAT_OVERLAY_LOCK = threading.Lock()
 _CHAT_OVERLAY: dict[tuple[str, str], dict[str, dict]] = {}
 _CHAT_OVERLAY_TTL_MS = int(os.environ.get("CHAT_OVERLAY_TTL_MS", str(30 * 60 * 1000)))  # 30 minutes
+_PRICE_DETAILS_CACHE = TTLCache(ttl_seconds=300, max_size=4)  # anyone may ask, and Stripe limits calls
 
 # =============================================================================
 # PII preview/approval drafts (shared SQLite store)
@@ -1295,7 +1533,11 @@ def _get_pii_approval_secret() -> str:
 
 
 def _get_pii_draft_db_path() -> str:
-    return os.environ.get("PII_DRAFT_DB_PATH", "/tmp/nitro/runtime/pii_drafts.sqlite3")
+    # The enclave runtime mounts this private, ephemeral directory.
+    return os.environ.get(  # nosec B108
+        "PII_DRAFT_DB_PATH",
+        "/tmp/nitro/runtime/pii_drafts.sqlite3",
+    )
 
 
 _PII_DRAFT_DB_INITIALIZED: set[str] = set()
@@ -1340,23 +1582,26 @@ def _ensure_pii_draft_db(conn: sqlite3.Connection, path: str | None = None) -> N
             _PII_DRAFT_DB_INITIALIZED.add(path)
 
 
+class _PiiDraftConnection(sqlite3.Connection):
+    """Closes at the end of its `with` block. It would stay open until the garbage collector runs, and
+    the write-ahead log with the raw values as long."""
+
+    def __exit__(self, *exc_info):
+        try:
+            return super().__exit__(*exc_info)
+        finally:
+            self.close()
+
+
 def _pii_draft_db_connect() -> sqlite3.Connection:
     path = _get_pii_draft_db_path()
     already_initialized = path in _PII_DRAFT_DB_INITIALIZED and os.path.exists(path)
     if not already_initialized:
-        parent_dir = os.path.dirname(path)
-        if isinstance(parent_dir, str) and parent_dir:
-            os.makedirs(parent_dir, mode=0o700, exist_ok=True)
-        flags = os.O_WRONLY | os.O_CREAT
-        if hasattr(os, "O_CLOEXEC"):
-            flags |= os.O_CLOEXEC
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        fd = os.open(path, flags, 0o600)
-        os.close(fd)
+        ensure_private_db_file(path, wal=True)
         os.chmod(path, 0o600)
-    conn = sqlite3.connect(path, timeout=2.0)
+    conn = sqlite3.connect(path, timeout=2.0, factory=_PiiDraftConnection)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA secure_delete = ON")  # a deleted draft is overwritten, not just unlinked
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout = 2000")
     conn.execute("PRAGMA synchronous = NORMAL")
@@ -1428,6 +1673,37 @@ def _pii_drafts_cleanup(now_ms: int | None = None) -> int:
         deleted = _pii_drafts_cleanup_conn(conn, now_ms)
         conn.commit()
         return deleted
+
+
+def _pii_drafts_purge() -> None:
+    """Drop expired drafts, and what deleted ones left in the write-ahead log. The timer runs this."""
+    if not os.path.exists(_get_pii_draft_db_path()):
+        return
+    with _pii_draft_db_connect() as conn:
+        _pii_drafts_cleanup_conn(conn, now())
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+
+def _pii_draft_delete(draft_id: str) -> None:
+    with _pii_draft_db_connect() as conn:
+        conn.execute("DELETE FROM pii_drafts WHERE draft_id = ?", (draft_id,))
+
+
+def _pii_drafts_delete(user_id: str, chat_id: str | None = None) -> int:
+    """Delete a user's drafts, or those of one chat: they hold the prompt and the values it redacts."""
+    with _pii_draft_db_connect() as conn:
+        cursor = conn.execute(
+            "DELETE FROM pii_drafts WHERE user_id = ? AND (? IS NULL OR chat_id = ?)", (user_id, chat_id, chat_id)
+        )
+        return max(0, int(cursor.rowcount or 0))
+
+
+def _forget_deleted_data(user_id: str, chat_id: str | None = None) -> None:
+    """After storage deleted a chat, all chats or the account: drop what this instance still holds."""
+    _pii_drafts_delete(user_id, chat_id)
+    _prune_prompt_jobs(now(), deleted=True)
+    _chat_overlay_cleanup()
 
 
 def _pii_draft_store(draft_id: str, record: dict, *, now_ms: int | None = None) -> dict:
@@ -1600,6 +1876,19 @@ def _pii_draft_digest(payload: dict) -> str:
     return hashlib.sha256(b).hexdigest()
 
 
+def _preview_digest(model_id: str, reasoning: dict | None, built: dict) -> str:
+    return _pii_draft_digest({
+        "model_id": model_id,
+        "reasoning": reasoning,
+        "provider": built.get("provider"),
+        "content_for_model": built.get("content_for_model"),
+        "normalized_tools": built.get("normalized_tools"),
+        "attachment_ids": built.get("attachment_ids"),
+        "urls": built.get("urls"),
+        "context": built.get("context"),
+    })
+
+
 def _pii_approval_token_sign(draft_id: str, draft_digest: str, expires_at: int) -> str:
     """
     HMAC token bound to (draft_id, digest, expires_at).
@@ -1640,6 +1929,24 @@ def _pii_approval_token_verify(token: str, expected_digest: str, now_ms: int | N
         return (False, "TOKEN_VERIFY_ERROR")
 
 
+def _receipt_digest(scope: list, digest: str) -> str:
+    return _pii_draft_digest({"purpose": "preview-v1", "scope": scope, "digest": digest})
+
+
+def _preview_receipt(scope: list, digest: str) -> str:
+    return _pii_approval_token_sign("preview", _receipt_digest(scope, digest), now() + _PII_DRAFT_TTL_MS)
+
+
+def _receipt_valid(token: object, scope: list, digest: str) -> bool:
+    return (isinstance(token, str) and token.startswith("v1.preview.")
+            and _pii_approval_token_verify(token, _receipt_digest(scope, digest))[0])
+
+
+def _strict_preview() -> bool:
+    # Existing paid API clients must opt in explicitly to a separate billed preview.
+    return os.environ.get("PRYV_REQUIRE_PREVIEW", "false") != "false"
+
+
 def _chat_overlay_cleanup(now_ms: int | None = None) -> None:
     now_ms = int(now_ms if isinstance(now_ms, int) else now())
     with _CHAT_OVERLAY_LOCK:
@@ -1649,7 +1956,11 @@ def _chat_overlay_cleanup(now_ms: int | None = None) -> None:
             to_del: list[str] = []
             for mid, payload in items.items():
                 ts = payload.get("ts")
-                if not isinstance(ts, int) or (now_ms - ts) > _CHAT_OVERLAY_TTL_MS:
+                if (
+                    not isinstance(ts, int)
+                    or (now_ms - ts) > _CHAT_OVERLAY_TTL_MS
+                    or data_deleted_since(key[0], key[1], ts, encrypted=False)
+                ):
                     to_del.append(mid)
             for mid in to_del:
                 items.pop(mid, None)
@@ -1724,9 +2035,9 @@ def _persist_assistant_turn_with_retries(
     max_retries: int = 5,
     base_delay_s: float = 0.5,
     max_delay_s: float = 8.0,
-) -> None:
+) -> bool:
     """
-    Persist a completed assistant turn to Pinata in the background.
+    Persist a completed assistant turn to Pinata in the background. True once it is stored.
 
     Implementation notes:
     - We re-fetch the latest chat at save-time to avoid overwriting newer turns.
@@ -1735,7 +2046,7 @@ def _persist_assistant_turn_with_retries(
     """
     msg_id = assistant_message.get("id") if isinstance(assistant_message, dict) else None
     if not isinstance(msg_id, str) or not msg_id:
-        return
+        return False
 
     attempt = 0
     last_err: str | None = None
@@ -1793,7 +2104,10 @@ def _persist_assistant_turn_with_retries(
                 dbg("async_chat_persist_ok", {"user_id": user_id[:16], "chat_id": chat_id[:16], "assistantMessageId": msg_id, "attempt": attempt})
             except Exception:
                 pass
-            return
+            return True
+        except DataDeletedError:
+            _chat_overlay_remove(user_id, chat_id, msg_id)
+            return False
         except Exception as e:
             last_err = str(e)
             try:
@@ -1814,6 +2128,15 @@ def _persist_assistant_turn_with_retries(
         dbg("async_chat_persist_gave_up", {"user_id": user_id[:16], "chat_id": chat_id[:16], "assistantMessageId": msg_id, "error": last_err})
     except Exception:
         pass
+    return False
+
+
+def _drop_answer_from_job_record(job_id: str) -> None:
+    """The chat is stored now: its answer must not stay in the job record as well."""
+    job, job_file_id = get_prompt_job(job_id)
+    if isinstance(job, dict) and job.pop("assistantMessage", None) is not None:
+        save_prompt_job(job, job_id=job_id, user_id=job["userId"], chat_id=job["chatId"],
+                        request_id=job.get("requestId"), old_file_id=job_file_id)
 
 
 def _persist_assistant_turn_sync_best_effort(
@@ -1906,6 +2229,9 @@ def _persist_assistant_turn_sync_best_effort(
             except Exception:
                 pass
             return (True, None)
+        except DataDeletedError as e:
+            _chat_overlay_remove(user_id, chat_id, msg_id)
+            return (False, str(e))
         except Exception as e:
             last_err = str(e)
             try:
@@ -1949,20 +2275,45 @@ def _run_with_app_context(app, func, *args, **kwargs):
         return func(*args, **kwargs)
 
 
-ALLOWED_REDIRECT_PREFIXES = (
-    "pryvapp://",
-    "pryv://",
-    "com.pryv.xyz://",
-    "https://pryv.xyz",
-    "https://app.pryv.xyz",
-    "https://pryv.ai",
-    "https://app.pryv.ai",
-    "https://hostedapp.work",
-    "http://127.0.0.1",
-    "http://localhost",
-)
+LOCAL_WEB_APP_URL = "http://127.0.0.1:8743"
+ALLOWED_APP_REDIRECT_SCHEMES = frozenset({"pryvapp", "pryv", "com.example.pryvtee"})
 
-DEFAULT_PORTAL_RETURN_URL = "https://pryv.xyz/manage"
+
+def _configured_http_origins(env_name: str, defaults: tuple[str, ...]) -> set[str]:
+    candidates = list(defaults)
+    candidates.extend(
+        value.strip()
+        for value in str(os.environ.get(env_name) or "").split(",")
+        if value.strip()
+    )
+    origins: set[str] = set()
+    for candidate in candidates:
+        try:
+            parsed = urlparse(candidate)
+            if (
+                parsed.scheme not in {"http", "https"}
+                or not parsed.netloc
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.path not in {"", "/"}
+                or parsed.params
+                or parsed.query
+                or parsed.fragment
+            ):
+                continue
+            # Accessing port validates malformed values such as ":not-a-port".
+            parsed.port
+            origins.add(f"{parsed.scheme.lower()}://{parsed.netloc.lower()}")
+        except (TypeError, ValueError):
+            continue
+    return origins
+
+
+def _allowed_redirect_origins() -> set[str]:
+    return _configured_http_origins(
+        "PRYV_ALLOWED_REDIRECT_ORIGINS",
+        ("http://127.0.0.1:8743", "http://localhost:8743"),
+    )
 
 
 def validate_redirect_url(url: str | None) -> bool:
@@ -1970,19 +2321,21 @@ def validate_redirect_url(url: str | None) -> bool:
     if not url or not isinstance(url, str):
         return False
 
-    if any(url.startswith(prefix) for prefix in ALLOWED_REDIRECT_PREFIXES):
-        return True
-
     try:
-        parsed = urlparse(url)
+        candidate = url.strip()
+        if not candidate or len(candidate) > 2048 or any(char.isspace() for char in candidate):
+            return False
+        parsed = urlparse(candidate)
+        if parsed.scheme.lower() in ALLOWED_APP_REDIRECT_SCHEMES:
+            return bool(parsed.netloc or parsed.path) and parsed.username is None and parsed.password is None
         if parsed.scheme not in ("http", "https"):
             return False
-        host = parsed.hostname or ""
-        return any(
-            host == domain or host.endswith(f".{domain}")
-            for domain in ("pryv.xyz", "pryv.ai", "hostedapp.work")
-        )
-    except Exception:
+        if not parsed.netloc or parsed.username is not None or parsed.password is not None:
+            return False
+        parsed.port
+        origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+        return origin in _allowed_redirect_origins()
+    except (TypeError, ValueError):
         return False
 
 
@@ -1990,10 +2343,13 @@ def get_public_web_app_url() -> str:
     candidate = (
         os.environ.get("PUBLIC_WEB_APP_URL")
         or os.environ.get("PRYV_WEB_APP_URL")
-        or "https://www.pryv.ai"
+        or LOCAL_WEB_APP_URL
     )
-    if not isinstance(candidate, str) or not candidate.strip():
-        return "https://www.pryv.ai"
+    if not isinstance(candidate, str) or not validate_redirect_url(candidate):
+        return LOCAL_WEB_APP_URL
+    parsed = urlparse(candidate)
+    if parsed.scheme not in {"http", "https"}:
+        return LOCAL_WEB_APP_URL
     return candidate.rstrip("/")
 
 
@@ -2018,7 +2374,7 @@ def is_valid_eth_address(address: str | None) -> bool:
     Check if string is a valid Ethereum address format.
     
     Valid format: 0x followed by 40 hexadecimal characters (42 total).
-    Example: 0x817312E75736A5301e44BbD1A5d5377729890a18
+    Example: 0x1111111111111111111111111111111111111111
     """
     if not address or not isinstance(address, str):
         return False
@@ -2057,6 +2413,27 @@ def _get_json_alias(record: dict | None, *keys: str) -> object:
         if key in record:
             return record.get(key)
     return None
+
+
+def _pii_redaction_bypass_requested(record: dict | None) -> bool:
+    if not isinstance(record, dict):
+        return False
+    for key in (
+        "skip_pii_redaction",
+        "skipPiiRedaction",
+        "no_pii_redaction",
+        "noPiiRedaction",
+    ):
+        if key not in record:
+            continue
+        value = record.get(key)
+        if value is True:
+            return True
+        if isinstance(value, str) and value.strip().lower() in {"1", "true", "yes", "on"}:
+            return True
+        if isinstance(value, dict) and any(bool(item) for item in value.values()):
+            return True
+    return False
 
 
 def _normalize_chat_pii_parameters(value: object) -> dict[str, str] | None:
@@ -2098,48 +2475,6 @@ def _persist_account_diagnostic(event: str, payload: dict | None = None, *, leve
         elog_on_pinata(endpoint, {"event": event, "level": level, **payload}, keyvalues=keyvalues)
     except Exception:
         pass
-
-
-def _api_key_user_id_from_request():
-    auth_header = request.headers.get("Authorization")
-    if not auth_header:
-        return None, None
-    if not auth_header.startswith("Bearer "):
-        return None, ({"error": "Missing or invalid API key"}, 401)
-    api_key = auth_header[len("Bearer ") :].strip()
-    if not api_key:
-        return None, ({"error": "Missing or invalid API key"}, 401)
-    try:
-        index_hash = compute_api_key_index_hash(api_key)
-    except Exception:
-        return None, ({"error": "Missing or invalid API key"}, 401)
-    key_rec, _file_id = get_api_key_by_index_hash(index_hash)
-    if not key_rec or not key_rec.get("is_active"):
-        return None, ({"error": "Missing or invalid API key"}, 401)
-    expires_at = key_rec.get("expires_at") or key_rec.get("expiresAt")
-    if isinstance(expires_at, (int, float)) and int(expires_at) > 0:
-        if int(expires_at) <= now():
-            return None, ({"error": "API key expired", "code": "api_key_expired"}, 401)
-    bcrypt_hash = key_rec.get("key_bcrypt_hash")
-    if bcrypt_hash:
-        try:
-            if not verify_api_key_bcrypt(api_key, bcrypt_hash):
-                return None, ({"error": "Missing or invalid API key"}, 401)
-        except Exception:
-            return None, ({"error": "Missing or invalid API key"}, 401)
-    request.api_key_ctx = {
-        "key_id": key_rec.get("key_id"),
-        "user_id": key_rec.get("account_user_id"),
-        "rate_limit_rpm": key_rec.get("rate_limit_rpm"),
-        "rate_limit_tpm": key_rec.get("rate_limit_tpm"),
-        "daily_spend_limit_usd": key_rec.get("daily_spend_limit_usd"),
-        "model_allowlist": key_rec.get("metadata", {}).get("allowed_models"),
-    }
-    try:
-        touch_api_key_last_used(key_rec)
-    except Exception:
-        pass
-    return key_rec.get("account_user_id"), None
 
 
 def _extract_wallet_auth_fields(parsed_body: dict | None = None) -> tuple[str | None, str | None, str | None]:
@@ -2186,6 +2521,14 @@ def _extract_wallet_auth_fields(parsed_body: dict | None = None) -> tuple[str | 
     return wallet_address, message, signature
 
 
+def _wallet_auth_status(res) -> tuple[int, dict]:
+    """Status and headers for a refused signed request. Admission, a failing nonce store and a signature
+    that could not be checked are not authorization failures: the client may retry."""
+    if res.code == "RATE_LIMITED":
+        return 429, {"Retry-After": str(res.retry_after or 1)}
+    return (503 if res.code in ("NONCE_STORE_UNAVAILABLE", "SIGNATURE_VERIFY_ERROR") else 403), {}
+
+
 def _wallet_user_id_from_request(*, expected_action: str, parsed_body: dict | None = None):
     wallet_address, message, signature = _extract_wallet_auth_fields(parsed_body)
     auth_diag = wallet_auth_diagnostics(
@@ -2209,11 +2552,14 @@ def _wallet_user_id_from_request(*, expected_action: str, parsed_body: dict | No
             level="WARNING",
         )
         return None, ({"error": "Missing wallet auth fields"}, 401)
+    # Only body-bound JSON routes read the raw body here; multipart bodies are never touched.
+    bound = {"body": request.get_data(cache=True)} if expected_action in BODY_BOUND_ACTIONS else {}
     res = verify_wallet_auth_message(
         wallet_address=wallet_address,
         message=message,
         signature=signature,
         expected_action=expected_action,
+        **bound,
     )
     if not res.ok:
         runtime_log(
@@ -2227,7 +2573,12 @@ def _wallet_user_id_from_request(*, expected_action: str, parsed_body: dict | No
             },
             level="WARNING",
         )
-        return None, ({"error": "Invalid wallet auth", "code": res.code}, 403)
+        status, headers = _wallet_auth_status(res)
+        if status == 429:
+            wait = int(headers["Retry-After"])
+            body = {"error": "Too many signed requests. Retry later.", "code": res.code, "retryAfter": wait}
+            return None, (body, status, headers)
+        return None, ({"error": "Invalid wallet auth", "code": res.code}, status)
     runtime_log(
         "auth.request.accept",
         {
@@ -2240,54 +2591,18 @@ def _wallet_user_id_from_request(*, expected_action: str, parsed_body: dict | No
     return salt_wallet_address(wallet_address.lower()), None
 
 
-def _is_loopback_addr(addr: str | None) -> bool:
-    if not isinstance(addr, str) or not addr:
-        return False
-    return addr in ("127.0.0.1", "::1", "localhost")
-
-
-def _local_dev_auth_bypass(expected_user_id: str | None, parsed_body: dict | None = None) -> str | None:
-    """
-    Allow unauthenticated access in local DEBUG mode only.
-    Useful for local frontend dev where wallet auth headers are not wired.
-    """
-    if not DEBUG:
-        return None
-    if os.environ.get("LOCAL_DEV_AUTH_BYPASS", "1") != "1":
-        return None
-    try:
-        forwarded = request.headers.get("X-Forwarded-For", "")
-        addr = forwarded.split(",")[0].strip() if forwarded else request.remote_addr
-    except Exception:
-        addr = request.remote_addr
-    if not _is_loopback_addr(addr):
-        return None
+def _refuse_api_key_auth():
+    """API keys are for /v1/* only (api_auth.require_api_key). Everything of the account itself, such as
+    its chats, prompts, subscription and deletion, needs the wallet."""
     if request.headers.get("Authorization"):
-        return None
-    wallet_address, _message, signature = _extract_wallet_auth_fields(parsed_body)
-    # Only treat as wallet-auth when wallet/signature present (prompt payload also uses "message").
-    if wallet_address or signature:
-        return None
-    return _normalize_user_id(expected_user_id) or expected_user_id
+        return {"error": "This action requires wallet authentication.", "code": "WALLET_AUTH_REQUIRED"}, 403
+    return None
 
 
 def _require_user_auth(expected_user_id: str | None, *, expected_action: str | None = None, parsed_body: dict | None = None):
     normalized_expected = _normalize_user_id(expected_user_id)
-    bypass_user_id = _local_dev_auth_bypass(expected_user_id, parsed_body)
-    if bypass_user_id is not None:
-        runtime_log(
-            "auth.require.accept",
-            {
-                "route": request.path,
-                "method": request.method,
-                "mode": "local_dev_bypass",
-                "expected_action": expected_action,
-                "uid_ref": compact_id(bypass_user_id),
-            },
-        )
-        return bypass_user_id, None
-    api_user_id, api_err = _api_key_user_id_from_request()
-    if api_err is not None:
+    api_key_err = _refuse_api_key_auth()
+    if api_key_err is not None:
         runtime_log(
             "auth.require.reject",
             {
@@ -2295,38 +2610,11 @@ def _require_user_auth(expected_user_id: str | None, *, expected_action: str | N
                 "method": request.method,
                 "mode": "api_key",
                 "expected_action": expected_action,
-                "reason": api_err[0].get("error") if isinstance(api_err, tuple) and isinstance(api_err[0], dict) else "API_KEY_ERROR",
+                "reason": "WALLET_AUTH_REQUIRED",
             },
             level="WARNING",
         )
-        return None, api_err
-    if isinstance(api_user_id, str) and api_user_id:
-        if isinstance(normalized_expected, str) and normalized_expected and api_user_id != normalized_expected:
-            runtime_log(
-                "auth.require.reject",
-                {
-                    "route": request.path,
-                    "method": request.method,
-                    "mode": "api_key",
-                    "expected_action": expected_action,
-                    "reason": "USER_MISMATCH",
-                    "uid_ref": compact_id(api_user_id),
-                    "expected_uid_ref": compact_id(normalized_expected),
-                },
-                level="WARNING",
-            )
-            return None, ({"error": "Unauthorized"}, 403)
-        runtime_log(
-            "auth.require.accept",
-            {
-                "route": request.path,
-                "method": request.method,
-                "mode": "api_key",
-                "expected_action": expected_action,
-                "uid_ref": compact_id(api_user_id),
-            },
-        )
-        return api_user_id, None
+        return None, api_key_err
     if not expected_action:
         runtime_log(
             "auth.require.reject",
@@ -2381,15 +2669,71 @@ def _require_user_auth(expected_user_id: str | None, *, expected_action: str | N
             "uid_ref": compact_id(wallet_user_id),
         },
     )
+    storage_request_authenticated(wallet_user_id)
     return wallet_user_id, None
 
 
+def _json_keys_collide(value) -> bool:
+    """True if two keys of one JSON object become the same key under snakeize_json."""
+    if isinstance(value, list):
+        return any(_json_keys_collide(item) for item in value)
+    if not isinstance(value, dict):
+        return False
+    return len(snakeize_json({key: None for key in value})) != len(value) or any(
+        _json_keys_collide(item) for item in value.values()
+    )
+
+
+def _verified_only_endpoints(app) -> set[str]:
+    """Endpoints that verified-only releases serve only through /v3/sealed: inference, its results
+    and every legacy plaintext chat route (/chat*, /chat-history*, /chats). Matched by rule, so
+    /v2 storage routes, deletes included, never fall under it."""
+    return {
+        rule.endpoint
+        for rule in app.url_map.iter_rules()
+        if rule.rule.startswith(("/chat", "/prompt", "/jobs", "/pii/"))
+        or rule.rule in {
+            "/v1/chat/completions", "/v1/pii/preview", "/v1/pii/redact", "/internal/mpp/preview",
+            "/internal/mpp/chat", "/internal/mcp/preview", "/internal/mcp/chat",
+            "/internal/mcp/agent-command",
+        }
+    }
+
+
+# Parsed JSON can take 50 times the memory of its text, because every value is an object, and most bodies
+# are parsed before anybody is authenticated. A body may hold a quarter million values, and one more for
+# every 32 bytes. Pryv's own largest documents stay below that.
+_JSON_BASE_VALUES = 250_000
+# Matches once per comma, "[" or "{" outside strings. Possessive, so the time is linear for any input.
+_JSON_SEPARATOR = re.compile(rb'(?:"[^"\\]*+(?:\\.[^"\\]*+)*+"?|[^",\[{]++)*+[,\[{]?', re.S)
+
+
+class _BoundedJSONProvider(DefaultJSONProvider):
+    def loads(self, s, **kwargs):
+        data = s.encode("utf-8", "surrogatepass") if isinstance(s, str) else s
+        limit = _JSON_BASE_VALUES + len(data) // 32
+        if (
+            data.count(b",") + data.count(b"[") + data.count(b"{") > limit  # also counts those in strings
+            and sum(1 for _ in itertools.islice(_JSON_SEPARATOR.finditer(data), limit + 3)) > limit + 2
+        ):
+            raise ValueError("The JSON holds too many values")
+        return super().loads(s, **kwargs)
+
+
+# Why SealedChannelMiddleware did not read a body to its end.
+_BODY_REFUSED = {
+    "INVALID_BODY": "The request body is incomplete.",
+    "REQUEST_TOO_LARGE": "This request is too large. The limit is {limit_mib:g} MiB.",
+    "SERVER_BUSY": "The server is busy. Try again.",
+    "UPLOAD_TOO_SLOW": "The upload was too slow. Try again.",
+}
+
+
 def create_app():
-    os.environ.setdefault("TLDEXTRACT_CACHE", "/tmp/tldextract-cache")
-    os.environ.setdefault("TLDEXTRACT_CACHE_TIMEOUT", "1")
     # Verify Tesseract is available before starting app
     check_tesseract()
     app = Flask(__name__)
+    app.json = _BoundedJSONProvider(app)
     # Ensure background executors are created inside this process.
     _ensure_prompt_executors()
     # Keep the framework body limit above the per-file video cap so multipart
@@ -2397,30 +2741,39 @@ def create_app():
     video_max_mb = max(1, int(os.environ.get("VIDEO_MAX_MB", "100")))
     max_request_mb = max(40, video_max_mb + 5)
     app.config["MAX_CONTENT_LENGTH"] = max_request_mb * 1024 * 1024
-    logging.disable(logging.CRITICAL)
-    logging.getLogger("werkzeug").disabled = True
-    logging.getLogger("gunicorn.access").disabled = True
-    logging.getLogger("gunicorn.error").disabled = True
+    # The app logs nothing itself (utils.runtime_log). What is printed comes from libraries, and below
+    # WARNING that is every request address with user ids and signed download links, at DEBUG whole
+    # prompts and the values that redaction found.
+    configured_log_level = str(os.environ.get("LOG_LEVEL") or "WARNING").upper()
+    log_level = max(getattr(logging, configured_log_level, logging.WARNING), logging.WARNING)
+    logging.basicConfig(level=log_level)
+    logging.getLogger("werkzeug").setLevel(log_level)
 
-    # Validate critical environment variables
-    required_env_vars = [
+    # A production/enclave process must fail closed when security-critical
+    # configuration is absent. Local development remains feature-gated and
+    # does not contact external providers until credentials are supplied.
+    # Every name here must be one an enclave bundle or build carries (scripts/nitro/secret_bundle.py).
+    # The internal MCP and MPP routes answer 500 on their own while their secret is missing.
+    runtime_environment = str(os.environ.get("PRYV_ENV") or "development").strip().lower()
+    production_mode = (
+        runtime_environment == "production"
+        or os.environ.get("NITRO_ENCLAVE_MODE", "0") == "1"
+    )
+    required_production_env_vars = [
         "PNT_GATEWAY_HOST",
         "PNT_JWT",
-        "OPENAI_API_KEY",
-        "XAI_API_KEY",
-        "CLAUDE_API_KEY",
-        "GOOGLE_API_KEY",
-        "PLAN_MAX_USD_SPENT_FREE",
-        "PLAN_MAX_USD_SPENT_BASIC",
-        "PLAN_MAX_USD_SPENT_PRO",
         "WALLET_HASH_SALT",
         "PII_APPROVAL_HMAC_SECRET",
+        "API_KEY_INDEX_PEPPER",
     ]
 
-    missing_vars = [var for var in required_env_vars if not os.environ.get(var)]
-    if missing_vars:
-        if DEBUG:
-            raise EnvironmentError(f"Missing required environment variables: {missing_vars}")
+    missing_vars = [
+        var for var in required_production_env_vars if not os.environ.get(var)
+    ]
+    if production_mode and missing_vars:
+        raise EnvironmentError(
+            f"Missing required production environment variables: {missing_vars}"
+        )
 
     try:
         from apple_iap import APPLE_IAP_ENABLED, validate_apple_iap_configuration
@@ -2434,32 +2787,34 @@ def create_app():
         raise
 
     # Restrict CORS to trusted origins only and ensure preflight works for /prompt
-    allowed_origins = [
+    default_allowed_origins = (
         "http://localhost:8743",
         "http://127.0.0.1:8743",
         "http://localhost:8473",
         "http://127.0.0.1:8473",
         "http://localhost:1147",
-        "https://pryv.xyz",
-        "https://pryv.ai",
-    ]
-    allowed_origin_patterns = [
-        re.compile(r"^https://([a-zA-Z0-9-]+\.)*pryv\.xyz$"),
-        re.compile(r"^https://([a-zA-Z0-9-]+\.)*pryv\.ai$"),
-        re.compile(r"^https://([a-zA-Z0-9-]+\.)*hostedapp\.work$"),
-    ]
+    )
+    allowed_origins = _configured_http_origins(
+        "PRYV_ALLOWED_CORS_ORIGINS",
+        default_allowed_origins,
+    )
 
     def origin_is_allowed(origin: str | None) -> bool:
         if not origin or not isinstance(origin, str):
             return False
-        if origin in allowed_origins:
-            return True
-        return any(pattern.match(origin) for pattern in allowed_origin_patterns)
+        try:
+            parsed = urlparse(origin)
+            if parsed.path not in {"", "/"} or parsed.params or parsed.query or parsed.fragment:
+                return False
+            parsed.port
+            normalized = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+            return normalized in allowed_origins
+        except (TypeError, ValueError):
+            return False
 
-    allowed_cors_origins = allowed_origins + allowed_origin_patterns
     CORS(
         app,
-        origins=allowed_cors_origins,
+        origins=sorted(allowed_origins),
         methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
         allow_headers=[
             "Content-Type",
@@ -2471,8 +2826,6 @@ def create_app():
             "X-Pryv-Tee-Auth-Message",
             "X-Pryv-Tee-Auth-Signature",
             "X-Auth-Sig",
-            "X-Pryv-Storage-Environment",
-            "X-Pryv-Environment",
         ],
         expose_headers=["X-Accel-Buffering", "Cache-Control", "X-Error-Code", "X-Error-Details"],
         supports_credentials=False,
@@ -2481,13 +2834,25 @@ def create_app():
     )
 
     def _run_pinata_setup() -> None:
+        if not os.environ.get("PNT_JWT"):
+            return
         with app.app_context():
             setup_pinata()
 
+    text_redactor = {"ready": None, "checked_at": 0.0}  # for the health check; None until the first check ends
+
     def _warm_pii_text_redactor() -> None:
+        text_redactor["checked_at"] = time.monotonic()
+        sample = "warmup@example.com"
         try:
-            anonymize_prompt("warmup@example.com")
+            results = [anonymize_prompt(sample)]
+            if normalize_text_redaction_engine(os.environ.get("PII_TEXT_REDACTION_ENGINE")) == "model":
+                if "PII_NYM_DIRECTORY" in os.environ:
+                    raise RuntimeError("PII_NYM_DIRECTORY needs PII_TEXT_REDACTION_ENGINE=presidio")
+                results.append(anonymize_prompt_with_model(sample))
+            text_redactor["ready"] = not any(sample in str(result.get("clean_prompt")) for result in results)
         except Exception as e:
+            text_redactor["ready"] = False
             try:
                 dbg("pii_redaction_warmup_failed", str(e))
             except Exception:
@@ -2524,6 +2889,90 @@ def create_app():
         app.config["PRESIDIO_DEPS"] = pres_deps
     except Exception:
         app.config["PRESIDIO_DEPS"] = {"spacy_model": False, "tesseract": False}
+    verified_only_endpoints = set()  # filled at the end of create_app, once every route exists
+
+    app.before_request(begin_storage_request)
+
+    @app.before_request
+    def _enforce_inference_privacy():
+        sealed = request.environ.get(sealed_inference.SEALED_ENVIRON_KEY) is True
+        inference_post = request.method == "POST" and request.path in {
+            "/prompt", "/pii/preview", "/pii/approve", "/v1/chat/completions",
+            "/v1/pii/preview", "/v1/pii/redact", "/internal/mpp/preview",
+            "/internal/mpp/chat", "/internal/mcp/preview", "/internal/mcp/chat",
+            "/internal/mcp/agent-command",
+        }
+        # Verified-only releases serve inference, its results and legacy chats only through
+        # /v3/sealed. Matched by route endpoint, so every method (HEAD included) is covered.
+        verified_only = requires_verified_inference()
+        if verified_only and not sealed and request.endpoint in verified_only_endpoints:
+            return jsonify(error="Verified inference is required.", code="VERIFIED_INFERENCE_REQUIRED"), 403
+        # Inspect original aliases before snake_case conversion can merge them.
+        if not inference_post:
+            return None
+        if _strict_preview() and request.path == "/internal/mcp/agent-command":
+            return jsonify(error="Agent commands do not support preview.", code="PREVIEW_REQUIRED"), 409
+        body = request.get_json(silent=True)
+        if request.path == "/prompt" and request.mimetype == "multipart/form-data":
+            try:
+                body = json.loads(request.form.get("payload") or request.form.get("json") or "{}")
+            except ValueError:
+                return None  # The route rejects malformed multipart JSON.
+        fields = list(request.args.items(multi=True))
+        if isinstance(body, dict):
+            fields.extend(body.items())
+        modes = set()
+        for key, value in fields:
+            key = key.lower().replace("_", "").replace("-", "")
+            if key in ("requireclientverifiedinference", "clientverifiedinference"):
+                if not sealed and value is not False and value != "false":
+                    return jsonify(error="Client-verified inference is unavailable.",
+                                   code="CLIENT_VERIFIED_INFERENCE_UNAVAILABLE"), 409
+            if key in ("privacymode", "promptprivacymode", "chatprivacymode"):
+                try:
+                    mode = _normalize_prompt_privacy_mode(value)
+                except ValueError:
+                    return jsonify(error="Unsupported privacy mode.", code="INVALID_PROMPT_PRIVACY_MODE"), 400
+                if mode == PROMPT_PRIVACY_MODE_E2EE_PRIVATE_ARCHIVE:
+                    code = "E2EE_PREVIEW_UNSUPPORTED" if "preview" in request.path else "E2EE_PROMPT_UNSUPPORTED"
+                    return jsonify(error="Private archive cannot use server inference.", code=code), 409
+                if mode:
+                    modes.add(mode)
+        if len(modes) > 1:
+            return jsonify(error="Conflicting privacy modes.", code="INVALID_PROMPT_PRIVACY_MODE"), 400
+        if (request.mimetype == "multipart/form-data"
+                and PROMPT_PRIVACY_MODE_CONFIDENTIAL_COMPUTE in modes):
+            return jsonify(error="Video cannot be previewed for protected inference.",
+                           code="PROTECTED_VIDEO_UNSUPPORTED"), 409
+        # Verified-only sealed previews and prompts take only the encrypted chat v2 path, which
+        # stores no plaintext prompt, draft or answer. The flags are read exactly as the handlers
+        # read them (snake_case keys), and keys that collide once normalized are refused, so this
+        # check and the handler cannot see different values.
+        if verified_only and request.path in ("/prompt", "/pii/preview"):
+            if _json_keys_collide(body):
+                return jsonify(error="Conflicting JSON keys.", code="CONFLICTING_JSON_KEYS"), 400
+            json_data = snakeize_json(body) if isinstance(body, dict) else {}
+            try:
+                mode = _get_prompt_privacy_mode(json_data)
+            except ValueError:
+                mode = None
+            v2 = _get_json_alias(json_data, "encrypted_chat_v2", "encrypted_chat_v_2", "encryptedChatV2")
+            if not (
+                _coerce_encrypted_chat_v2_flag(v2) is True
+                and _get_json_alias(json_data, "no_save", "noSave") is True
+                and mode == PROMPT_PRIVACY_MODE_CONFIDENTIAL_COMPUTE
+            ):
+                return jsonify(error="Verified inference requires encrypted chat v2 with noSave.",
+                               code="ENCRYPTED_CHAT_V2_REQUIRED"), 409
+        return None
+
+    @app.before_request
+    def _refuse_unread_body():
+        if sealed_inference.BODY_REFUSED_KEY in request.environ:
+            status, code = request.environ[sealed_inference.BODY_REFUSED_KEY]
+            limit_mib = request.environ[sealed_inference.BODY_LIMIT_KEY] / 2**20
+            return {"error": _BODY_REFUSED[code].format(limit_mib=limit_mib), "code": code}, status
+
     # Basic request timing for visibility
     @app.before_request
     def _req_timing_start():
@@ -2590,7 +3039,7 @@ def create_app():
                 # Hint intermediaries/clients to flush early
                 if response.mimetype == "application/x-ndjson":
                     response.headers["X-Accel-Buffering"] = "no"
-                    response.headers["Cache-Control"] = "no-cache, no-transform"
+                    response.headers["Cache-Control"] = "no-store, no-transform"
                     response.headers["Content-Encoding"] = "identity"
                     response.headers.pop("Content-Length", None)
         except Exception:
@@ -2613,7 +3062,7 @@ def create_app():
                     "Access-Control-Request-Headers",
                     "Content-Type, Authorization, X-Request-Id, Cache-Control, Prefer, X-Pryv-Storage-Environment, X-Pryv-Environment",
                 )
-                response.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
+                response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
                 response.headers["Access-Control-Allow-Headers"] = requested_headers
                 response.headers["Access-Control-Max-Age"] = "600"
         except Exception:
@@ -2625,18 +3074,17 @@ def create_app():
     def request_entity_too_large(e):
         return {"error": "Request entity too large"}, 413
 
-    # Log loaded Stripe signing secret(s) and verification mode (presence only)
+    # Log loaded Stripe signing secret(s) (presence only).
     try:
         from pinata import get_active_stripe_webhook_secret
 
         secret_env = get_active_stripe_webhook_secret() or ""
         parts = [p.strip() for p in secret_env.split(",") if p and p.strip()]
-        enforce_verification = not DEBUG
         dbg_stripe(
             "🔐 Stripe webhook startup config",
             {
                 "debug": DEBUG,
-                "enforce_verification": enforce_verification,
+                "enforce_verification": True,
                 "secret_present": bool(secret_env),
                 "secret_count": len(parts),
             },
@@ -2669,7 +3117,8 @@ def create_app():
             # Re-raise so Flask's debugger renders the error page properly in development
             raise err
 
-        code = getattr(err, "code", 500)
+        # Provider exceptions have a "code" too, such as "context_length_exceeded" or None.
+        code = (err.code if isinstance(err, HTTPException) else None) or 500
         try:
             runtime_log(
                 "http.request.exception",
@@ -2695,10 +3144,18 @@ def create_app():
             code,
         )
 
-    @app.route("/network-hardening-playbook.md")
-    def serve_playbook():
-        """Serve the network hardening playbook documentation"""
-        return send_file("network-hardening-playbook.md", mimetype="text/markdown")
+    @app.post("/.well-known/pryv-attestation")
+    def pryv_attestation():
+        from nitro_attestation import attest_tls
+        return attest_tls()
+
+    @app.post("/.well-known/pryv-sealed-key")
+    def pryv_sealed_key():
+        return sealed_inference.sealed_key_response()
+
+    @app.get("/.well-known/pryv-models")
+    def pryv_models():
+        return jsonify(public_model_catalog()), 200, {"Cache-Control": "no-store"}
 
     @app.get("/.well-known/pryv-capabilities")
     def pryv_capabilities():
@@ -2706,21 +3163,26 @@ def create_app():
         return {
             "version": 1,
             "configuredTlsProfile": profile if profile in ("compatibility", "strict") else None,
-            "clientVerifiedInference": False,
+            "clientVerifiedInference": sealed_inference.available(app),
+            "requiresVerifiedInference": requires_verified_inference(),
+            "statelessPreviewDigest": True,
             "archive": {"writeVersions": [2], "indexedExportFormat": "pryv.indexed_encrypted_chat_export.v1"},
         }, 200, {"Cache-Control": "no-store"}
 
     @app.get("/health/presidio")
     def health_presidio():
-        """Report availability of spaCy model and Tesseract for PII redaction."""
-        try:
-            deps = app.config.get("PRESIDIO_DEPS") or {"spacy_model": False, "tesseract": False}
-            return {
-                "spacyModel": bool(deps.get("spacy_model")),
-                "tesseract": bool(deps.get("tesseract")),
-            }, 200
-        except Exception:
-            return {"spacyModel": False, "tesseract": False}, 200
+        """Report availability of spaCy model and Tesseract for PII redaction, and whether media
+        parsing is off after a parser outlived its job (utils.media_disabled). 503 when this worker
+        cannot redact text, because every request with text then fails."""
+        if text_redactor["ready"] is False and time.monotonic() - text_redactor["checked_at"] > 30:
+            _warm_pii_text_redactor()  # the cause may be repaired
+        deps = app.config.get("PRESIDIO_DEPS") or {"spacy_model": False, "tesseract": False}
+        return {
+            "spacyModel": bool(deps.get("spacy_model")),
+            "tesseract": bool(deps.get("tesseract")),
+            "textRedaction": text_redactor["ready"],
+            "mediaDisabled": media_disabled(),
+        }, 503 if text_redactor["ready"] is False else 200
 
     # =========================================================================
     # region User
@@ -2729,9 +3191,8 @@ def create_app():
     @app.get("/user-hash")
     @proper_casings
     def get_uh(*args, **kwargs):
-        wallet_address = request.args.get("walletAddress")
-        message = request.args.get("message")
-        signature = request.args.get("signature")
+        # Headers first: the mobile app sends them, and they keep a Clerk token out of the URL.
+        wallet_address, message, signature = _extract_wallet_auth_fields()
         auth_diag = wallet_auth_diagnostics(
             wallet_address=wallet_address,
             message=message,
@@ -2768,27 +3229,17 @@ def create_app():
                 expected_action="user_read",
             )
         if not res.ok:
-            allow_legacy = DEBUG or os.environ.get("ALLOW_LEGACY_USER_HASH", "0") == "1"
-            legacy_prefix = "Retrieve My User Hash"
-            legacy_ok = False
-            if allow_legacy and isinstance(message, str) and message.startswith(legacy_prefix):
-                try:
-                    legacy_ok = bool(verify_signature(message, signature, wallet_address))
-                except Exception:
-                    legacy_ok = False
-            if not legacy_ok:
-                dbg("[AUTH] ❌ Wallet auth failed", {"wallet": wallet_address, "code": res.code})
-                _persist_account_diagnostic(
-                    "auth.user_hash.reject",
-                    {
-                        "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
-                        "reason": res.code,
-                        "allow_legacy": allow_legacy,
-                        **auth_diag,
-                    },
-                    level="WARNING",
-                )
-                return {"error": "Failed to verify."}, 403
+            dbg("[AUTH] ❌ Wallet auth failed", {"wallet": wallet_address, "code": res.code})
+            _persist_account_diagnostic(
+                "auth.user_hash.reject",
+                {
+                    "req": compact_id(getattr(request, "_runtime_request_id", None), 12, 6),
+                    "reason": res.code,
+                    **auth_diag,
+                },
+                level="WARNING",
+            )
+            return {"error": "Failed to verify.", "code": res.code}, *_wallet_auth_status(res)
 
         user_hash = salt_wallet_address(wallet_address)
         _persist_account_diagnostic(
@@ -2858,8 +3309,15 @@ def create_app():
         public_user["usdLeftInPeriod"] = usd_left
         public_user["timeUntilReset"] = time_until_reset
         public_user["daysUntilReset"] = days_until_reset
-        public_user["encryptedChatV2Enabled"] = bool(user.get("encrypted_chat_v2_enabled"))
+        # The state the server enforces (flag ever set, or stored encrypted data), not the raw flag.
+        # If storage cannot tell, report the safe answer; the enforcing routes fail closed (503).
+        try:
+            public_user["encryptedChatV2Enabled"] = is_encrypted_chat_only(user_hash, user)
+        except StorageEpochError:
+            public_user["encryptedChatV2Enabled"] = True
         public_user["encryptedChatV2EnabledAt"] = user.get("encrypted_chat_v2_enabled_at")
+        # Verified-only clients activate encrypted chat V2 only when this is false.
+        public_user["hasLegacyChats"] = has_legacy_chats(user_hash)
 
         # Calculate requests left for each model with at least one request made
         for model_id in user["requests_by_model"]:
@@ -2886,11 +3344,9 @@ def create_app():
         """
         Completely delete a user account and all associated data.
         
-        This endpoint performs a comprehensive deletion of:
-        - All chat messages and conversations
-        - Chat history
-        - User subscription records
-        - User profile/account data
+        Deletes the chats, chat history, prompt job records, API keys, PII drafts, account keys and
+        profile. Billing is not cancelled and billing records stay: `remaining` says what is left (see
+        pinata.delete_user_account).
         
         Required fields:
             - userId: Hashed user ID (not raw wallet address)
@@ -2902,6 +3358,7 @@ def create_app():
             - 200: Deletion summary with details
             - 400: Invalid request (missing userId, invalid format, etc.)
             - 500: Server error during deletion
+            - 503: Some data could not be deleted (errors lists what failed). Retry
         """
         from pinata import delete_user_account
         
@@ -2915,6 +3372,9 @@ def create_app():
             dbg(f"❌ DELETE /account: Missing or invalid userId")
             return {"error": "userId is required and must be a valid user ID"}, 400
 
+        api_key_err = _refuse_api_key_auth()
+        if api_key_err is not None:
+            return api_key_err
         _, auth_err = _require_user_auth(user_id, expected_action="account_delete")
         if auth_err is not None:
             return auth_err
@@ -2931,22 +3391,32 @@ def create_app():
         
         try:
             result = delete_user_account(user_id)
+            _forget_deleted_data(user_id)
             
             if result["success"]:
                 dbg(f"✅ DELETE /account: Successfully deleted account for user_id={user_id[:16]}...")
+                message = "Your account data has been deleted."
+                subscription = result["remaining"].get("subscription")
+                if subscription and not subscription["cancel_at_period_end"]:
+                    where = "Apple" if subscription["provider"] == "apple" else "Stripe"
+                    message += f" Your {where} subscription was not cancelled and is billed until you cancel it."
                 return {
                     "success": True,
-                    "message": "Account and all associated data have been deleted",
-                    "deleted": result["deleted"]
+                    "message": message,
+                    "deleted": result["deleted"],
+                    "remaining": result["remaining"],
                 }, 200
             else:
                 dbg(f"⚠️ DELETE /account: Deletion completed with errors for user_id={user_id[:16]}...")
+                # Data remains, so this is not a success: clients keep the session and offer a retry.
                 return {
                     "success": False,
+                    "error": "Some account data could not be deleted. Try again.",
                     "message": "Account deletion completed with some errors",
                     "deleted": result["deleted"],
+                    "remaining": result["remaining"],
                     "errors": result["errors"]
-                }, 200  # Still return 200 as partial deletion may have occurred
+                }, 503
                 
         except ValueError as e:
             dbg(f"❌ DELETE /account: Validation error: {e}")
@@ -3018,31 +3488,64 @@ def create_app():
             info["resolvedKind"] = None
         return info
 
-    class _PromptBuildError(Exception):
-        def __init__(self, message: str, code: str, status: int = 400, extra: dict | None = None):
-            super().__init__(message)
-            self.message = message
-            self.code = code
-            self.status = status
-            self.extra = extra or {}
+    def _links_without_private_data(
+        urls: list,
+        *,
+        written_in: list,
+        redacted_in: list,
+        hidden_values: dict[str, str],
+        pii_entities: list[str] | None,
+    ) -> list[str]:
+        """Links that a provider may open. It must not get one that redaction hid in the text, or
+        one that holds a value it hid. A link that the caller only lists here has no text around
+        it, so it is searched itself, for anything but the link as such."""
+        from ai_functions import get_analyzer
+        from pii_recognizers import analyze_private_text, get_aggressive_entities
 
-    def _redact_csv_preview_parts(
+        def words(text: str) -> str:
+            # "Ann Lee" is also in "/in/ann-lee", and "HTTPS://A.example/x%20y" is "https://a.example/x y"
+            return f" {' '.join(re.findall(r'[^\W_]+', unquote_plus(text).casefold()))} "
+
+        hidden = [(value, words(value)) for label, value in hidden_values.items() if value != label and len(value) > 2]
+        written, redacted = ([words(text) for text in texts if isinstance(text, str)] for texts in (written_in, redacted_in))
+        entities = [entity for entity in pii_entities or get_aggressive_entities() if entity != "URL"]
+        kept = []
+        for url in urls[:20]:  # Gemini opens no more in one request
+            if not isinstance(url, str) or not url.strip() or len(url) > 2048:
+                continue
+            address, spelled = words(re.sub(r"^\s*https?://", "", url, flags=re.I)), words(url)
+            forms = {url, unquote_plus(url)}
+            if any(address in text for text in written) and not any(address in text for text in redacted):
+                continue
+            if any(address in name or name in spelled or any(value in form for form in forms) for value, name in hidden):
+                continue
+            if entities and any(
+                analyze_private_text(get_analyzer(), form, entities=entities, language="en", score_threshold=0.75, with_nym=False)
+                for form in forms
+            ):
+                continue
+            kept.append(url)
+        return kept
+
+    def _redact_csv_parts(
         csvs,
         *,
-        pii_entities: list[str] | None,
+        anonymize,
         merge_placeholder_mapping,
         no_pii_redaction: bool,
         skip_pii_csv: bool,
         csv_max_rows_preview: int | None = None,
         csv_max_columns_preview: int | None = None,
-    ) -> list[dict]:
+    ) -> tuple[list[dict], list[dict]]:
+        """The redacted tables for the model, and copies cut to the size of the preview."""
         if csvs is not None:
             if not isinstance(csvs, list):
                 raise _PromptBuildError("csvs must be an array", code="CSVS_NOT_ARRAY", status=400)
             if len(csvs) > 5:
-                raise _PromptBuildError("too many csvs", code="TOO_MANY_CSVS", status=400, extra={"max": 5})
+                raise _PromptBuildError("Too many tables. The limit is 5 per request.", code="TOO_MANY_CSVS", status=400, extra={"max": 5})
 
-        csv_preview_parts = []
+        model_parts, preview_parts = [], []
+        remaining_chars = max_csv_chars()
         for csv_index, item in enumerate(csvs or []):
             if not isinstance(item, dict):
                 raise _PromptBuildError("invalid csv item", code="INVALID_CSV_ITEM", status=400)
@@ -3050,7 +3553,7 @@ def create_app():
             if not isinstance(text_value, str):
                 raise _PromptBuildError("invalid csv item", code="INVALID_CSV_ITEM", status=400)
             try:
-                parsed_rows = list(csv.reader(io.StringIO(text_value)))
+                parsed_rows, delimiter = parse_table(text_value)
             except Exception as e:
                 raise _PromptBuildError(
                     f"CSV preview failed: {str(e)}",
@@ -3061,50 +3564,57 @@ def create_app():
 
             row_count = item.get("row_count") if isinstance(item.get("row_count"), int) else len(parsed_rows)
             column_count = item.get("column_count") if isinstance(item.get("column_count"), int) else max((len(row) for row in parsed_rows), default=0)
-            preview_rows = parsed_rows
+            rows, size = rows_within(parsed_rows, remaining_chars)
+            remaining_chars -= size
+            if not no_pii_redaction and not skip_pii_csv:
+                try:
+                    rows = redact_rows(
+                        rows,
+                        anonymize=anonymize,
+                        merge_placeholder_mapping=merge_placeholder_mapping,
+                    )
+                except _PromptBuildError:
+                    raise
+                except Exception as e:
+                    raise _PromptBuildError(
+                        "CSV redaction failed",
+                        code="CSV_REDACTION_FAILED",
+                        status=500,
+                        extra={"csvIndex": csv_index},
+                    ) from e
+
+            part = {
+                "type": "input_csv",
+                "text": write_table(rows, delimiter),
+                "file_name": item.get("file_name") or item.get("fileName"),
+                "row_count": row_count,
+                "column_count": column_count,
+            }
+            if len(rows) < len(parsed_rows):
+                # Neither the user nor the model should take a part of the table for all of it.
+                part["sent_row_count"] = len(rows)
+                note = f"Only the first {len(rows)} of {len(parsed_rows)} rows of attached table {csv_index + 1} are included."
+                model_parts.append({"type": "input_text", "text": note})
+            model_parts.append(part)
+
+            preview_rows = rows
             if isinstance(csv_max_rows_preview, int) and csv_max_rows_preview > 0:
                 preview_rows = preview_rows[:csv_max_rows_preview]
             if isinstance(csv_max_columns_preview, int) and csv_max_columns_preview > 0:
                 preview_rows = [row[:csv_max_columns_preview] for row in preview_rows]
+            preview_parts.append({**part, "text": write_table(preview_rows, delimiter)})
+        return model_parts, preview_parts
 
-            if no_pii_redaction or skip_pii_csv:
-                redacted_rows = preview_rows
-            else:
-                redacted_rows = []
-                for row in preview_rows:
-                    redacted_row = []
-                    for cell in row:
-                        cell_text = cell if isinstance(cell, str) else str(cell or "")
-                        if not cell_text:
-                            redacted_row.append(cell_text)
-                            continue
-                        cell_analysis = _anonymize_prompt_with_timeout(
-                            cell_text,
-                            entities=pii_entities,
-                        )
-                        redacted_cell = cell_analysis.get("clean_prompt", cell_text)
-                        redacted_cell = merge_placeholder_mapping(
-                            redacted_cell,
-                            cell_analysis.get("pii_parameters", {}) or {},
-                        )
-                        redacted_row.append(redacted_cell)
-                    redacted_rows.append(redacted_row)
+    def _build_redacted_payload_and_content_for_model(*, account: str | None = None, **request_fields) -> dict:
+        """_build_redacted_payload for one account, which can reuse its own earlier results. `account`
+        must be the signed-in one, never a name that the request only claims."""
+        previous = REDACTION_ACCOUNT.set(account)
+        try:
+            return _build_redacted_payload(**request_fields)
+        finally:
+            REDACTION_ACCOUNT.reset(previous)
 
-            out = io.StringIO()
-            writer = csv.writer(out, lineterminator="\n")
-            writer.writerows(redacted_rows)
-            csv_preview_parts.append(
-                {
-                    "type": "input_csv",
-                    "text": out.getvalue().rstrip("\n"),
-                    "file_name": item.get("file_name") or item.get("fileName"),
-                    "row_count": row_count,
-                    "column_count": column_count,
-                }
-            )
-        return csv_preview_parts
-
-    def _build_redacted_payload_and_content_for_model(
+    def _build_redacted_payload(
         *,
         json_data: dict,
         user_message_content: str,
@@ -3118,8 +3628,7 @@ def create_app():
         no_pii_redaction: bool,
         collect_debug_meta: bool = False,
         correlation_id: str | None = None,
-        fail_closed_text_redaction: bool = False,
-        scrub_skipped_image_metadata: bool = True,
+        fail_closed_text_redaction: bool = True,
     ) -> dict:
         """Shared core for /prompt and /pii/preview.
 
@@ -3152,15 +3661,40 @@ def create_app():
         def _phase_level(elapsed_ms: int, warning_ms: int = 1500) -> str:
             return "WARNING" if elapsed_ms >= warning_ms else "INFO"
 
-        def _provider_supports_native_csv(current_provider: str | None) -> bool:
-            return current_provider in ("google", "xai")
-
         # Optional advanced config (snake_case already)
         pii_config = json_data.get("pii_config") if isinstance(json_data, dict) else None
         if not isinstance(pii_config, dict):
             pii_config = {}
 
         text_redaction_engine = resolve_pii_text_redaction_engine(pii_config)
+        if "PII_NYM_DIRECTORY" in os.environ and text_redaction_engine != "presidio":
+            raise _PromptBuildError("This service requires combined text redaction.",
+                                    code="REDACTION_ENGINE_REQUIRED", status=409)
+        pii_entities = [name.strip().upper() for name in pii_entities or [] if name.strip()] or None
+        # Preserve legacy chat behavior. Protected chat and the API default to
+        # the broader Presidio set. GLiNER uses its own full taxonomy.
+        if not pii_entities and text_redaction_engine == "presidio" and (
+            request.path not in ("/prompt", "/pii/preview")
+            or _get_prompt_privacy_mode(json_data) == PROMPT_PRIVACY_MODE_CONFIDENTIAL_COMPUTE
+        ):
+            from pii_recognizers import get_aggressive_entities
+
+            pii_entities = get_aggressive_entities()
+
+        # Presidio skips a type it does not know without telling anyone. GLiNER accepts any type,
+        # but images and PDFs always go through Presidio.
+        if pii_entities and (text_redaction_engine == "presidio" or json_data.get("images") or json_data.get("pdfs")):
+            from pii_recognizers import add_new_default_entities, get_supported_entities
+
+            unsupported = [name[:64] for name in pii_entities if name not in get_supported_entities()]
+            if unsupported:
+                raise _PromptBuildError(
+                    "Unsupported piiEntities: " + ", ".join(unsupported[:20]),
+                    code="UNSUPPORTED_PII_ENTITY",
+                    status=400,
+                    extra={"unsupported": unsupported[:20]},
+                )
+            pii_entities = add_new_default_entities(pii_entities)
 
         def _safe_float(v):
             try:
@@ -3174,16 +3708,26 @@ def create_app():
             except Exception:
                 return None
 
+        def _requested_threshold(cfg: dict) -> float | None:
+            """Callers may ask for stricter redaction, never for looser than the server maximum."""
+            if cfg.get("score_threshold") is None:
+                return None
+            value = _safe_float(cfg["score_threshold"])
+            if value is None or not 0 <= value <= 1:
+                raise _PromptBuildError(
+                    "score_threshold must be between 0 and 1", code="INVALID_REDACTION_THRESHOLD", status=400
+                )
+            return min(value, MAX_PII_SCORE_THRESHOLD)
+
         json_mode_cfg = pii_config.get("json_mode") if isinstance(pii_config.get("json_mode"), dict) else {}
         json_mode_enabled = bool(json_mode_cfg.get("enabled")) if "enabled" in json_mode_cfg else (os.environ.get("PII_JSON_MODE", "0") == "1")
-        json_mode_score_threshold = _safe_float(json_mode_cfg.get("score_threshold")) if "score_threshold" in json_mode_cfg else None
+        json_mode_score_threshold = _requested_threshold(json_mode_cfg)
         text_cfg = pii_config.get("text") if isinstance(pii_config.get("text"), dict) else {}
-        model_text_score_threshold = _safe_float(text_cfg.get("score_threshold")) if "score_threshold" in text_cfg else None
+        model_text_score_threshold = _requested_threshold(text_cfg)
 
         image_cfg = pii_config.get("image") if isinstance(pii_config.get("image"), dict) else {}
-        image_score_threshold = _safe_float(image_cfg.get("score_threshold")) if "score_threshold" in image_cfg else None
+        image_score_threshold = _requested_threshold(image_cfg)
         csv_cfg = pii_config.get("csv") if isinstance(pii_config.get("csv"), dict) else {}
-        csv_score_threshold = _safe_float(csv_cfg.get("score_threshold")) if "score_threshold" in csv_cfg else None
         csv_max_rows_preview = _safe_int(csv_cfg.get("max_rows_preview")) if "max_rows_preview" in csv_cfg else None
         csv_max_columns_preview = _safe_int(csv_cfg.get("max_columns_preview")) if "max_columns_preview" in csv_cfg else None
 
@@ -3269,7 +3813,7 @@ def create_app():
 
         pdf_cfg = pii_config.get("pdf") if isinstance(pii_config.get("pdf"), dict) else {}
         pdf_max_pages = _safe_int(pdf_cfg.get("max_pages")) if "max_pages" in pdf_cfg else None
-        pdf_score_threshold = _safe_float(pdf_cfg.get("score_threshold")) if "score_threshold" in pdf_cfg else None
+        pdf_score_threshold = pdf_cfg.get("score_threshold")
 
         # Text anonymization
         pii_parameters: dict[str, str] = dict(chat_pii_parameters or {})
@@ -3316,7 +3860,7 @@ def create_app():
                         new_pii_parameters = {}
                         used_json_presidio = True
                     except Exception as e:
-                        dbg("anonymize_json_strings failed", e)
+                        dbg("anonymize_json_strings failed", type(e).__name__)
                         raise _PromptBuildError(
                             "PII JSON redaction failed",
                             code="PII_JSON_REDACTION_FAILED",
@@ -3335,22 +3879,25 @@ def create_app():
         except Exception as e:
             if isinstance(e, _PromptBuildError):
                 raise
-            dbg("anonymize_prompt failed", e)
-            if fail_closed_text_redaction:
-                raise _PromptBuildError(
-                    "PII text redaction failed",
-                    code="PII_TEXT_REDACTION_FAILED",
-                    status=500,
-                    extra={"error": str(e)},
-                ) from e
-            clean_prompt = user_message_content
-            new_pii_parameters = {}
+            dbg("anonymize_prompt failed", type(e).__name__)
+            raise _PromptBuildError(
+                "PII text redaction failed",
+                code="PII_TEXT_REDACTION_FAILED",
+                status=500,
+            ) from e
 
         # Merge placeholder mapping
         existing_placeholder_types: dict[str, int] = {}
         for placeholder in pii_parameters:
             (ph_type, nr) = split_pii_placeholder(placeholder)
             existing_placeholder_types[ph_type] = max(existing_placeholder_types.get(ph_type, 0), nr)
+        # A label written in the request, such as one from an earlier answer, already means someone.
+        raw_texts = [user_message_content, json_data.get("context")]
+        if isinstance(json_data.get("csvs"), list):
+            raw_texts += [item.get("text") for item in json_data["csvs"] if isinstance(item, dict)]
+        for raw_text in raw_texts:
+            for ph_type, nr in re.findall(r"<([A-Z][A-Z0-9_]*)_(\d{1,9})>", raw_text) if isinstance(raw_text, str) else []:
+                existing_placeholder_types[ph_type] = max(existing_placeholder_types.get(ph_type, 0), int(nr))
 
         def _merge_placeholder_mapping(
             target_text: str,
@@ -3359,32 +3906,44 @@ def create_app():
             if not incoming_parameters:
                 return target_text
 
-            next_text = target_text
-            for new_pii_placeholder, pii in incoming_parameters.items():
-                (ph_type, _) = split_pii_placeholder(new_pii_placeholder)
-                is_new = ph_type not in existing_placeholder_types
-                if is_new:
-                    pii_parameters[new_pii_placeholder] = pii
-                    existing_placeholder_types[ph_type] = max(
-                        existing_placeholder_types.get(ph_type, 0),
-                        split_pii_placeholder(new_pii_placeholder)[1],
-                    )
+            # Rewrite in a single pass. Renaming _1 to _2 before _2 to _3
+            # would otherwise silently merge two distinct identifiers.
+            renames = {}
+            known = {value: label for label, value in reversed(pii_parameters.items()) if label != value}
+            for placeholder, pii in incoming_parameters.items():
+                ph_type, nr = split_pii_placeholder(placeholder)
+                if ph_type not in existing_placeholder_types:
+                    pii_parameters[placeholder] = pii
+                    existing_placeholder_types[ph_type] = nr
+                    known.setdefault(pii, placeholder)
                     continue
 
-                new_label_text = ""
-                for existing_ph, existing_pii in pii_parameters.items():
-                    if pii.lower() == existing_pii.lower():
-                        new_label_text = existing_ph
-                        break
-                if not new_label_text:
-                    new_nr = existing_placeholder_types.get(ph_type, 0) + 1
-                    existing_placeholder_types[ph_type] = new_nr
-                    new_label_text = make_pii_placeholder(ph_type, new_nr)
-                pii_parameters[new_label_text] = pii
-                next_text = multireplace(next_text, {new_pii_placeholder: new_label_text})
-            return next_text
+                previous = known.get(pii)
+                if previous is None:
+                    nr = existing_placeholder_types[ph_type] + 1
+                    previous = make_pii_placeholder(ph_type, nr)
+                    existing_placeholder_types[ph_type] = nr
+                    pii_parameters[previous] = pii
+                    known[pii] = previous
+                renames[placeholder] = previous
+            return re.sub(r"<\w+_\d+>", lambda label: renames.get(label[0], label[0]), target_text)
+
+        # A chat, or a client, names the values that were hidden in earlier turns. One that this text
+        # repeats stays hidden, also where the detector does not recognize it in the new sentence.
+        repeated_values = {
+            value: label
+            for label, value in reversed((chat_pii_parameters or {}).items())
+            if label != value and value.strip() and (not pii_entities or split_pii_placeholder(label)[0] in pii_entities)
+        }
+
+        def _hide_repeated_values(text: str) -> str:
+            labels = list(re.finditer(r"<[A-Z][A-Z0-9_]*_\d+>", text))
+            return _replace_hidden(
+                text, [match.span() for match in labels], {**repeated_values, **{match[0]: match[0] for match in labels}}
+            )
 
         clean_prompt = _merge_placeholder_mapping(clean_prompt, new_pii_parameters)
+        clean_prompt = _hide_repeated_values(clean_prompt)
 
         if no_pii_redaction or skip_pii_text:
             clean_prompt = user_message_content
@@ -3418,7 +3977,7 @@ def create_app():
             urls = None
         if isinstance(context, str) and len(context) > MAX_CONTEXT_LENGTH:
             raise _PromptBuildError(
-                "context too long",
+                _over_limit("The earlier messages have", len(context), MAX_CONTEXT_LENGTH),
                 code="CONTEXT_TOO_LONG",
                 status=400,
                 extra={"max": MAX_CONTEXT_LENGTH, "length": len(context)},
@@ -3433,11 +3992,11 @@ def create_app():
                 )
                 context_clean = ctx_analysis.get("clean_prompt", context)
                 context_params = ctx_analysis.get("pii_parameters", {}) or {}
-                context = _merge_placeholder_mapping(context_clean, context_params)
+                context = _hide_repeated_values(_merge_placeholder_mapping(context_clean, context_params))
             except Exception as e:
                 if isinstance(e, _PromptBuildError):
                     raise
-                dbg("anonymize_context failed", e)
+                dbg("anonymize_context failed", type(e).__name__)
                 raise _PromptBuildError(
                     "PII context redaction failed",
                     code="PII_TEXT_REDACTION_FAILED",
@@ -3467,7 +4026,7 @@ def create_app():
         if images_count > 0:
             if not isinstance(images, list) or images_count > MAX_IMAGES_PER_REQUEST:
                 raise _PromptBuildError(
-                    "too many images",
+                    f"Too many pictures. The limit is {MAX_IMAGES_PER_REQUEST} per request.",
                     code="TOO_MANY_IMAGES",
                     status=400,
                     extra={"max": MAX_IMAGES_PER_REQUEST, "count": images_count},
@@ -3484,17 +4043,17 @@ def create_app():
                 if url.startswith("data:"):
                     from utils import estimate_data_uri_bytes
                     estimated = estimate_data_uri_bytes(url)
-                    if estimated <= 0 or estimated > 1_500_000:
+                    if estimated <= 0 or estimated > MAX_IMAGE_BYTES:
                         raise _PromptBuildError(
-                            "image too large",
+                            f"This picture is empty or larger than the limit of {MAX_IMAGE_BYTES / 2**20:.1f} MiB.",
                             code="IMAGE_TOO_LARGE",
                             status=413,
-                            extra={"estimatedBytes": max(0, estimated), "limitBytes": 1_500_000},
+                            extra={"estimatedBytes": max(0, estimated), "limitBytes": MAX_IMAGE_BYTES},
                         )
                 elif url.startswith("https://"):
                     if len(url) > 8192:
                         raise _PromptBuildError(
-                            "image url too long",
+                            _over_limit("The address of this picture has", len(url), 8192),
                             code="IMAGE_URL_TOO_LONG",
                             status=400,
                             extra={"length": len(url), "max": 8192},
@@ -3528,19 +4087,14 @@ def create_app():
         image_debug = [] if collect_debug_meta else None
 
         # Redact images unless skipped (and not disabled server-wide)
-        image_redaction_enabled = os.environ.get("PII_IMAGE_REDACTION", "1") != "0"
-        if not image_redaction_enabled:
-            try:
-                dbg("privacy_step", {"step": "image_redaction_disabled_env", "PII_IMAGE_REDACTION": os.environ.get("PII_IMAGE_REDACTION")})
-            except Exception:
-                pass
-
-        if image_redaction_enabled and not skip_pii_image and isinstance(images, list) and images:
+        if not skip_pii_image and isinstance(images, list) and images:
             from utils import (
+                ImageLimitError,
                 MetadataScrubError,
                 convert_image_to_png_base64,
                 data_url_to_base64,
                 fetch_image_to_base64,
+                image_media_type,
                 parts_to_data_url,
                 redact_image_with_style,
                 scrub_file_metadata_with_exiftool,
@@ -3580,7 +4134,7 @@ def create_app():
                         b64, media_type = data_url_to_base64(url)
                         image_transport_ms = int((time.monotonic() - image_transport_started_at) * 1000)
                         b64, media_type = _redactable_image(b64, media_type, img)
-                        if b64 and media_type and media_type in ("image/png", "image/jpeg", "image/jpg", "image/webp"):
+                        if True:
                             try:
                                 raw_image_bytes = base64.b64decode(b64)
                                 metadata_scrub_started_at = time.monotonic()
@@ -3617,7 +4171,8 @@ def create_app():
                                     },
                                     level=_phase_level(metadata_scrub_ms),
                                 )
-                                b64 = base64.b64encode(scrubbed_image_bytes).decode("ascii")
+                                # The scrub also drops the tag that says which way is up, so redact the
+                                # original. The result is a new file without any metadata.
                                 rb64 = redact_image_with_style(
                                     b64,
                                     style="enforced",
@@ -3634,19 +4189,24 @@ def create_app():
                                         "image_index": image_index,
                                         "source": image_source,
                                         "media_type": media_type,
-                                        "error": str(e),
+                                        "error": type(e).__name__,
                                     },
                                     level="WARNING",
                                 )
+                                unavailable = isinstance(e, MediaUnavailable)
                                 raise _PromptBuildError(
                                     "image metadata scrub failed",
-                                    code="METADATA_SCRUB_FAILED",
-                                    status=500,
+                                    code="MEDIA_UNAVAILABLE" if unavailable else "METADATA_SCRUB_FAILED",
+                                    status=503 if unavailable else 500,
                                     extra={
-                                        "error": str(e),
+                                        "error": type(e).__name__,
                                         "hint": "Check server runtime for exiftool availability and image temp-file access.",
                                         "image": describe_image_item(img),
                                     },
+                                )
+                            except ImageLimitError as e:
+                                raise _PromptBuildError(
+                                    str(e), code=e.code, status=e.status, extra={"image": describe_image_item(img)}
                                 )
                             except Exception as e:
                                 raise _PromptBuildError(
@@ -3654,8 +4214,8 @@ def create_app():
                                     code="IMAGE_REDACTION_FAILED",
                                     status=500,
                                     extra={
-                                        "error": str(e),
-                                        "hint": "Check server env PII_IMAGE_REDACTION, and ensure OCR + image deps are installed (tesseract, opencv, libgl).",
+                                        "error": type(e).__name__,
+                                        "hint": "Ensure OCR and image dependencies are installed (tesseract, opencv, libgl).",
                                         "image": describe_image_item(img),
                                     },
                                 )
@@ -3665,17 +4225,16 @@ def create_app():
                                 try:
                                     from ai_functions import validate_and_compress_image_for_xai
                                     rb64 = validate_and_compress_image_for_xai(rb64)
-                                    media_type = "image/jpeg"
                                 except Exception:
                                     pass
-                            img = {**img, "url": parts_to_data_url(media_type, rb64), "_pryv_image_redacted": True}
+                            img = {**img, "url": parts_to_data_url(image_media_type(rb64), rb64), "_pryv_image_redacted": True}
                     elif url.startswith("https://"):
                         image_source = "https"
                         image_transport_started_at = time.monotonic()
                         b64, media_type = fetch_image_to_base64(url)
                         image_transport_ms = int((time.monotonic() - image_transport_started_at) * 1000)
                         b64, media_type = _redactable_image(b64, media_type, img)
-                        if b64 and media_type and media_type in ("image/png", "image/jpeg", "image/jpg", "image/webp"):
+                        if True:
                             try:
                                 raw_image_bytes = base64.b64decode(b64)
                                 metadata_scrub_started_at = time.monotonic()
@@ -3712,7 +4271,8 @@ def create_app():
                                     },
                                     level=_phase_level(metadata_scrub_ms),
                                 )
-                                b64 = base64.b64encode(scrubbed_image_bytes).decode("ascii")
+                                # The scrub also drops the tag that says which way is up, so redact the
+                                # original. The result is a new file without any metadata.
                                 rb64 = redact_image_with_style(
                                     b64,
                                     style="enforced",
@@ -3729,19 +4289,24 @@ def create_app():
                                         "image_index": image_index,
                                         "source": image_source,
                                         "media_type": media_type,
-                                        "error": str(e),
+                                        "error": type(e).__name__,
                                     },
                                     level="WARNING",
                                 )
+                                unavailable = isinstance(e, MediaUnavailable)
                                 raise _PromptBuildError(
                                     "image metadata scrub failed",
-                                    code="METADATA_SCRUB_FAILED",
-                                    status=500,
+                                    code="MEDIA_UNAVAILABLE" if unavailable else "METADATA_SCRUB_FAILED",
+                                    status=503 if unavailable else 500,
                                     extra={
-                                        "error": str(e),
+                                        "error": type(e).__name__,
                                         "hint": "Check server runtime for exiftool availability and image temp-file access.",
                                         "image": describe_image_item(img),
                                     },
+                                )
+                            except ImageLimitError as e:
+                                raise _PromptBuildError(
+                                    str(e), code=e.code, status=e.status, extra={"image": describe_image_item(img)}
                                 )
                             except Exception as e:
                                 raise _PromptBuildError(
@@ -3749,8 +4314,8 @@ def create_app():
                                     code="IMAGE_REDACTION_FAILED",
                                     status=500,
                                     extra={
-                                        "error": str(e),
-                                        "hint": "Check server env PII_IMAGE_REDACTION, and ensure OCR + image deps are installed (tesseract, opencv, libgl).",
+                                        "error": type(e).__name__,
+                                        "hint": "Ensure OCR and image dependencies are installed (tesseract, opencv, libgl).",
                                         "image": describe_image_item(img),
                                     },
                                 )
@@ -3760,10 +4325,9 @@ def create_app():
                                 try:
                                     from ai_functions import validate_and_compress_image_for_xai
                                     rb64 = validate_and_compress_image_for_xai(rb64)
-                                    media_type = "image/jpeg"
                                 except Exception:
                                     pass
-                            img = {**img, "url": parts_to_data_url(media_type, rb64), "_pryv_image_redacted": True}
+                            img = {**img, "url": parts_to_data_url(image_media_type(rb64), rb64), "_pryv_image_redacted": True}
                 redacted_images.append(img)
                 image_elapsed_ms = int((time.monotonic() - image_started_at) * 1000)
                 timings_ms = image_stage_meta.get("timings_ms")
@@ -3799,47 +4363,6 @@ def create_app():
                     level=_phase_level(image_elapsed_ms),
                 )
             images = redacted_images
-        elif scrub_skipped_image_metadata and isinstance(images, list) and images:
-            # Skipping redaction keeps an image's pixels, but its metadata (EXIF
-            # location, camera serials, XMP) still never reaches a provider.
-            from utils import (
-                MetadataScrubError,
-                data_url_to_base64,
-                parts_to_data_url,
-                scrub_file_metadata_with_exiftool,
-            )
-
-            scrubbed_images = []
-            for img in images:
-                url = resolve_image_url(img) if isinstance(img, dict) else None
-                b64, media_type = (
-                    data_url_to_base64(url)
-                    if isinstance(url, str) and url.startswith("data:")
-                    else (None, None)
-                )
-                if not b64 or media_type not in ("image/png", "image/jpeg", "image/jpg", "image/webp"):
-                    scrubbed_images.append(img)
-                    continue
-                try:
-                    clean_bytes = scrub_file_metadata_with_exiftool(
-                        base64.b64decode(b64),
-                        media_type=media_type,
-                        keep_orientation=True,
-                    )
-                except MetadataScrubError as e:
-                    raise _PromptBuildError(
-                        "image metadata scrub failed",
-                        code="METADATA_SCRUB_FAILED",
-                        status=500,
-                        extra={
-                            "error": str(e),
-                            "hint": "Check server runtime for exiftool availability and image temp-file access.",
-                            "image": describe_image_item(img),
-                        },
-                    )
-                clean_b64 = base64.b64encode(clean_bytes).decode("ascii")
-                scrubbed_images.append({**img, "url": parts_to_data_url(media_type, clean_b64)})
-            images = scrubbed_images
 
         # Build multimodal parts if images provided
         content_for_model = clean_prompt
@@ -3869,7 +4392,7 @@ def create_app():
             if not isinstance(pdfs, list):
                 raise _PromptBuildError("pdfs must be an array", code="PDFS_NOT_ARRAY", status=400)
             if len(pdfs) > 3:
-                raise _PromptBuildError("too many pdfs", code="TOO_MANY_PDFS", status=400, extra={"max": 3})
+                raise _PromptBuildError("Too many PDFs. The limit is 3 per request.", code="TOO_MANY_PDFS", status=400, extra={"max": 3})
 
             from utils import decode_base64_to_bytes, estimate_pdf_pages_from_bytes
             total_bytes = 0
@@ -3886,21 +4409,22 @@ def create_app():
                 est_pages = estimate_pdf_pages_from_bytes(b)
                 if provider == "anthropic":
                     if size_b > 32 * 1024 * 1024:
-                        raise _PromptBuildError("pdf too large for anthropic", code="PDF_TOO_LARGE", status=413, extra={"limitBytes": 32 * 1024 * 1024})
+                        raise _PromptBuildError("This PDF is too large. The limit for Claude models is 32 MiB.", code="PDF_TOO_LARGE", status=413, extra={"limitBytes": 32 * 1024 * 1024})
                     if est_pages > 100:
-                        raise _PromptBuildError("too many pdf pages for anthropic", code="PDF_TOO_MANY_PAGES", status=400, extra={"max": 100, "estimated": est_pages})
+                        raise _PromptBuildError("This PDF has too many pages. The limit for Claude models is 100.", code="PDF_TOO_MANY_PAGES", status=400, extra={"max": 100, "estimated": est_pages})
                 if provider == "google":
                     if size_b > 15 * 1024 * 1024:
-                        raise _PromptBuildError("pdf too large for gemini", code="PDF_TOO_LARGE", status=413, extra={"limitBytes": 15 * 1024 * 1024})
+                        raise _PromptBuildError("This PDF is too large. The limit for Gemini models is 15 MiB.", code="PDF_TOO_LARGE", status=413, extra={"limitBytes": 15 * 1024 * 1024})
 
             if total_bytes > 35 * 1024 * 1024:
-                raise _PromptBuildError("combined pdfs too large", code="PDFS_TOO_LARGE", status=413, extra={"limitBytes": 35 * 1024 * 1024})
+                raise _PromptBuildError("These PDFs are too large. The limit is 35 MiB together.", code="PDFS_TOO_LARGE", status=413, extra={"limitBytes": 35 * 1024 * 1024})
 
             if not skip_pii_pdf and isinstance(pdfs, list) and pdfs:
                 PII_STYLE = os.environ.get("PII_STYLE", "placeholders")
                 from utils import (
                     PDFPageLimitError,
                     PDFRedactionConfigurationError,
+                    PDFTimeLimitError,
                     redact_pdf_base64,
                 )
                 redacted_list = []
@@ -3928,6 +4452,13 @@ def create_app():
                                 status=400,
                                 extra={"pdfIndex": idx},
                             )
+                        except PDFTimeLimitError as e:
+                            raise _PromptBuildError(
+                                str(e),
+                                code="PDF_REDACTION_TIMEOUT",
+                                status=503,
+                                extra={"pdfIndex": idx},
+                            )
                         except PDFRedactionConfigurationError as e:
                             raise _PromptBuildError(
                                 str(e),
@@ -3936,32 +4467,9 @@ def create_app():
                                 extra={"pdfIndex": idx},
                             )
                         except Exception as e:
-                            raise _PromptBuildError(f"PDF redaction failed: {str(e)}", code="PDF_REDACTION_FAILED", status=500, extra={"pdfIndex": idx})
+                            raise _PromptBuildError("PDF redaction failed", code="PDF_REDACTION_FAILED", status=500, extra={"pdfIndex": idx})
                     redacted_list.append(item)
                 pdfs = redacted_list
-            elif isinstance(pdfs, list) and pdfs:
-                # Skipping redaction keeps a PDF's pages and text, but not the
-                # metadata that can name its author or identify the source file.
-                from utils import PDFMetadataScrubError, strip_pdf_metadata_base64
-
-                scrubbed_pdfs = []
-                for idx, item in enumerate(pdfs):
-                    b64v = (item.get("base64") or item.get("base_64")) if isinstance(item, dict) else None
-                    if not (isinstance(b64v, str) and b64v):
-                        scrubbed_pdfs.append(item)
-                        continue
-                    try:
-                        clean_b64 = strip_pdf_metadata_base64(b64v)
-                    except PDFMetadataScrubError as e:
-                        raise _PromptBuildError(
-                            str(e),
-                            code="PDF_METADATA_SCRUB_FAILED",
-                            status=400,
-                            extra={"pdfIndex": idx},
-                        )
-                    key = "base64" if "base64" in item else "base_64"
-                    scrubbed_pdfs.append({**item, key: clean_b64})
-                pdfs = scrubbed_pdfs
 
         pdf_preview_parts = []
         if isinstance(pdfs, list) and pdfs:
@@ -3998,9 +4506,16 @@ def create_app():
             preview_content_for_model.extend(pdf_preview_parts)
 
         if csvs is not None:
-            csv_preview_parts = _redact_csv_preview_parts(
+            csv_deadline = time.monotonic() + float(os.environ.get("PII_CSV_TIMEOUT_S", "30"))
+            csv_parts, csv_preview_parts = _redact_csv_parts(
                 csvs,
-                pii_entities=pii_entities,
+                anonymize=lambda text: _anonymize_prompt_with_timeout(
+                    text,
+                    entities=pii_entities,
+                    redaction_engine=text_redaction_engine,
+                    model_score_threshold=model_text_score_threshold,
+                    deadline=csv_deadline,
+                ),
                 merge_placeholder_mapping=_merge_placeholder_mapping,
                 no_pii_redaction=no_pii_redaction,
                 skip_pii_csv=skip_pii_csv,
@@ -4008,15 +4523,23 @@ def create_app():
                 csv_max_columns_preview=csv_max_columns_preview,
             )
 
-            if csv_preview_parts:
+            if csv_parts:
                 if not isinstance(preview_content_for_model, list):
                     preview_content_for_model = [{"type": "input_text", "text": clean_prompt}]
                 preview_content_for_model.extend(csv_preview_parts)
 
-                if _provider_supports_native_csv(provider):
-                    if not isinstance(content_for_model, list):
-                        content_for_model = [{"type": "input_text", "text": clean_prompt}]
-                    content_for_model.extend(csv_preview_parts)
+                if not isinstance(content_for_model, list):
+                    content_for_model = [{"type": "input_text", "text": clean_prompt}]
+                content_for_model.extend(csv_parts)
+
+        if urls and not no_pii_redaction and not skip_pii_text:
+            urls = _links_without_private_data(
+                urls,
+                written_in=[user_message_content, json_data.get("context")],
+                redacted_in=[clean_prompt, context],
+                hidden_values=pii_parameters,
+                pii_entities=pii_entities if text_redaction_engine == "presidio" else None,
+            ) or None
 
         elapsed_ms = int((time.monotonic() - started_at) * 1000)
         build_stage_summary["payload_build_ms"] = elapsed_ms
@@ -4065,7 +4588,9 @@ def create_app():
         no_pii_redaction: bool,
         pii_config: dict | None,
         video_cfg: dict | None,
+        spent: dict[str, float],
     ) -> tuple[str, dict]:
+        """`spent["usd"]` is the cost of the model calls so far, also when a later one fails."""
         _require_ffmpeg()
 
         probe = _run_ffprobe_json(video_path)
@@ -4104,18 +4629,8 @@ def create_app():
         chunk_size = _cfg_int(cfg.get("chunk_size"), int(os.environ.get("VIDEO_FRAME_CHUNK_SIZE", "5")), 1, 5)
 
         provider = (models.get(model_id) or {}).get("provider")
-        summary_model_id = model_id
-        if provider == "xai":
-            # Grok currently rejects image inputs. Summarize video frames with a vision-capable model.
-            preferred = normalize_model_id(os.environ.get("VIDEO_SUMMARY_MODEL_ID", VIDEO_SUMMARY_MODEL_ID))
-            if preferred in models:
-                summary_model_id = preferred
-            elif VIDEO_SUMMARY_MODEL_ID in models:
-                summary_model_id = VIDEO_SUMMARY_MODEL_ID
-            elif DEFAULT_MODEL_ID in models:
-                summary_model_id = DEFAULT_MODEL_ID
-        summary_provider = (models.get(summary_model_id) or {}).get("provider")
-
+        summary_model_id = model_id  # never another provider than the one the user chose
+        summary_provider = provider
         if summary_provider == "xai":
             # xAI payload limits are tighter; reduce frame count/size for videos.
             max_frames = min(max_frames, 6)
@@ -4178,9 +4693,10 @@ def create_app():
                             video_path=video_path,
                             timestamp=ts,
                             output_path=frame_path,
-                            width=frame_width,
-                            quality=frame_quality,
-                            max_bytes=frame_max_bytes,
+                            # Full size for the redactor. It cannot read text that the model still can.
+                            width=1920,
+                            quality=2,
+                            max_bytes=MAX_IMAGE_BYTES,
                         )
                         images.append({"url": data_url, "detail": "low"})
 
@@ -4213,8 +4729,6 @@ def create_app():
                             skip_pii_image=skip_pii_image,
                             pii_entities=pii_entities,
                             no_pii_redaction=no_pii_redaction,
-                            # ffmpeg-extracted frames carry no user metadata.
-                            scrub_skipped_image_metadata=False,
                         )
                     except _PromptBuildError as e:
                         raise _VideoProcessingError(
@@ -4225,6 +4739,17 @@ def create_app():
                         )
 
                     content_for_model = built.get("content_for_model", chunk_prompt)
+                    for part in content_for_model if isinstance(content_for_model, list) else []:
+                        if part.get("type") == "input_image":
+                            # ffmpeg's scale runs from 2 (best) to 31, JPEG quality from 100 down.
+                            part["image_url"] = shrink_image_data_url(part["image_url"], frame_width, max(30, 95 - 2 * frame_quality))
+                            if estimate_data_uri_bytes(part["image_url"]) > frame_max_bytes:
+                                raise _VideoProcessingError(
+                                    "Video frame too large after compression.",
+                                    code="VIDEO_FRAME_TOO_LARGE",
+                                    status=413,
+                                    details={"maxBytes": frame_max_bytes},
+                                )
                     if summary_provider in ("xai", "anthropic", "google"):
                         summary_words: list[str] = []
                         try:
@@ -4276,6 +4801,7 @@ def create_app():
                             )
                     except Exception:
                         pass
+                    spent["usd"] = estimated_cost_usd
                 finally:
                     # Drop large base64 image payloads promptly to reduce peak memory.
                     try:
@@ -4467,13 +4993,20 @@ def create_app():
         if isinstance(user_id, str) and user_id.startswith("0x") and len(user_id) == 42:
             user_id = salt_wallet_address(user_id)
 
+        if isinstance(user_message_content, str) and len(user_message_content) > MAX_USER_PROMPT_LENGTH:
+            return _err(
+                _over_limit("This message has", len(user_message_content), MAX_USER_PROMPT_LENGTH),
+                "MESSAGE_TOO_LONG",
+                400,
+                {"modelId": model_id, "max": MAX_USER_PROMPT_LENGTH, "length": len(user_message_content)},
+            )
+
         if (
             not isinstance(user_message_id, str)
             or not isinstance(user_message_content, str)
             or not isinstance(user_message_role, str)
             or not isinstance(user_message_created_at, int)
             or len(user_message_id) < MIN_UUID_LENGTH
-            or len(user_message_content) > MAX_USER_PROMPT_LENGTH
             or len(user_message_content.strip()) == 0
             or user_message_role not in ("user", "assistant")
             or user_message_created_at < MIN_CREATION_TIME
@@ -4509,6 +5042,12 @@ def create_app():
                 "auth_ms": _stage_duration_ms(auth_started_at, auth_completed_at),
             },
         )
+        if _pii_redaction_bypass_requested(json_data):
+            return _err(
+                "PII redaction bypass controls are not supported.",
+                "PII_REDACTION_BYPASS_UNSUPPORTED",
+                400,
+            )
 
         encrypted_chat_v2_requested = _coerce_encrypted_chat_v2_flag(
             _get_json_alias(json_data, "encrypted_chat_v2", "encrypted_chat_v_2", "encryptedChatV2")
@@ -4551,23 +5090,10 @@ def create_app():
                 400,
             )
 
-        # Parse skipPiiRedaction + piiEntities (same as /prompt)
-        skip_pii_param = json_data.get("skip_pii_redaction")
         skip_pii_text = False
         skip_pii_pdf = False
         skip_pii_image = False
         skip_pii_csv = False
-        if skip_pii_param is not None:
-            if isinstance(skip_pii_param, bool):
-                skip_pii_text = skip_pii_param
-                skip_pii_pdf = skip_pii_param
-                skip_pii_image = skip_pii_param
-                skip_pii_csv = skip_pii_param
-            elif isinstance(skip_pii_param, dict):
-                skip_pii_text = bool(skip_pii_param.get("text", False))
-                skip_pii_pdf = bool(skip_pii_param.get("pdf", False))
-                skip_pii_image = bool(skip_pii_param.get("image", False))
-                skip_pii_csv = bool(skip_pii_param.get("csv", False))
 
         pii_entities = json_data.get("pii_entities")
         if isinstance(pii_entities, list) and pii_entities:
@@ -4607,21 +5133,9 @@ def create_app():
                         "chat_fetch_ms": _stage_duration_ms(chat_fetch_started_at, chat_fetch_completed_at),
                     },
                 )
-            except Exception:
-                # Fall back to empty chat state if Pinata is unavailable
-                chat = {"messages": [], "pii_parameters": {}}
-                chat_fetch_completed_at = time.monotonic()
-                _preview_log(
-                    "pii.preview.chat_fetch.finish",
-                    {
-                        "chat_ref": compact_id(chat_id),
-                        "message_count": 0,
-                        "pii_parameter_count": 0,
-                        "fallback": True,
-                        "chat_fetch_ms": _stage_duration_ms(chat_fetch_started_at, chat_fetch_completed_at),
-                    },
-                    level="WARNING",
-                )
+            except StorageEpochError as exc:
+                # Without the chat's placeholders the numbering would restart and name the wrong values.
+                return _err(str(exc), exc.code, exc.status)
 
         chat_pii_parameters: dict[str, str] = (
             supplied_chat_pii_parameters
@@ -4659,6 +5173,7 @@ def create_app():
                 no_pii_redaction=no_pii_redaction,
                 collect_debug_meta=collect_debug_meta,
                 correlation_id=correlation_id,
+                account=user_id,
             )
         except _PromptBuildError as e:
             return _err(e.message, e.code, e.status, e.extra)
@@ -4674,17 +5189,7 @@ def create_app():
             level="WARNING" if _preview_elapsed_ms() >= 3000 else "INFO",
         )
 
-        send_ready = {
-            "model_id": model_id,
-            "reasoning": reasoning,
-            "provider": built.get("provider"),
-            "content_for_model": built.get("content_for_model"),
-            "normalized_tools": built.get("normalized_tools"),
-            "attachment_ids": built.get("attachment_ids"),
-            "urls": built.get("urls"),
-            "context": built.get("context"),
-        }
-        draft_digest = _pii_draft_digest(send_ready)
+        draft_digest = _preview_digest(model_id, reasoning, built)
         draft_id = None
         expires_at = None
         if not encrypted_chat_v2:
@@ -4774,6 +5279,10 @@ def create_app():
             "expires_at": expires_at,
             "draft_digest": draft_digest,
             "stateless": bool(encrypted_chat_v2),
+            "preview_digest_supported": bool(encrypted_chat_v2),
+            "preview_receipt": _preview_receipt(
+                ["chat", user_id, chat_id, user_message_id], draft_digest
+            ) if encrypted_chat_v2 else None,
             "encrypted_chat_v2": bool(encrypted_chat_v2),
             "privacy_mode": prompt_privacy_mode,
             "preview": {
@@ -4783,6 +5292,9 @@ def create_app():
                 "clean_prompt": built.get("clean_prompt"),
                 "content_for_model": content_preview,
                 "normalized_tools": built.get("normalized_tools"),
+                # Sent too, and covered by the digest that the user approves.
+                "urls": built.get("urls"),
+                "context": built.get("context"),
                 **({"debug": built.get("debug_meta")} if collect_debug_meta and built.get("debug_meta") else {}),
             },
             "pii_parameters": built.get("pii_parameters") or {},
@@ -4868,6 +5380,12 @@ def create_app():
             return _err("draft invalid", "DRAFT_INVALID", 500)
         if isinstance(client_digest, str) and client_digest and client_digest != digest:
             return _err("draft digest mismatch", "DRAFT_DIGEST_MISMATCH", 409)
+        if _pii_redaction_bypass_requested(json_data):
+            return _err(
+                "PII redaction bypass controls are not supported.",
+                "PII_REDACTION_BYPASS_UNSUPPORTED",
+                400,
+            )
         _pii_draft_mark_approved(draft_id, now_ms)
 
         token = _pii_approval_token_sign(draft_id, digest, int(exp))
@@ -4934,7 +5452,7 @@ def create_app():
                 return resp
             except Exception:
                 return payload, status
-        # Rate limiting check (basic implementation)
+        # Not a limit: the address is not used. In the enclave every client is 127.0.0.1 (docs/METADATA_PRIVACY.md).
         client_ip = request.environ.get("HTTP_X_FORWARDED_FOR", request.remote_addr)
         if not client_ip or client_ip in ["127.0.0.1", "localhost"]:
             client_ip = request.environ.get("HTTP_X_REAL_IP", request.remote_addr)
@@ -4976,6 +5494,12 @@ def create_app():
             return log_and_return_error(
                 "Invalid JSON body.",
                 code="INVALID_JSON_BODY",
+            )
+        if _pii_redaction_bypass_requested(json_data):
+            return log_and_return_error(
+                "PII redaction bypass controls are not supported.",
+                code="PII_REDACTION_BYPASS_UNSUPPORTED",
+                status=400,
             )
 
         if (
@@ -5048,33 +5572,30 @@ def create_app():
                     status=400,
                 )
 
-        # Parse skipPiiRedaction parameter (frontend-controlled PII redaction toggle)
-        # Supports both boolean (skip all) or object format { text?: bool, pdf?: bool, image?: bool }
-        skip_pii_param = json_data.get("skip_pii_redaction")
         skip_pii_text = False
         skip_pii_pdf = False
-        skip_pii_image = False  # Default to False (apply image redaction) to maintain current behavior
-        
-        if skip_pii_param is not None:
-            if isinstance(skip_pii_param, bool):
-                # Boolean format: apply to all types
-                skip_pii_text = skip_pii_param
-                skip_pii_pdf = skip_pii_param
-                skip_pii_image = skip_pii_param
-            elif isinstance(skip_pii_param, dict):
-                # Object format: granular control
-                skip_pii_text = skip_pii_param.get("text", False)
-                skip_pii_pdf = skip_pii_param.get("pdf", False)
-                skip_pii_image = skip_pii_param.get("image", False)
+        skip_pii_image = False
         
         # Parse piiEntities parameter (specify which PII entity types to redact)
-        # If not provided, uses default list of 14 entity types
+        # Empty and omitted selections use the default types, or in older plaintext chats a short list without names.
         pii_entities = json_data.get("pii_entities")
         if isinstance(pii_entities, list) and pii_entities:
             # Validate that entities are strings
             pii_entities = [str(e).strip().upper() for e in pii_entities if isinstance(e, str) and e.strip()]
         else:
             pii_entities = None  # Will use default list
+
+        if isinstance(user_message_content, str) and len(user_message_content) > MAX_USER_PROMPT_LENGTH:
+            return log_and_return_error(
+                _over_limit("This message has", len(user_message_content), MAX_USER_PROMPT_LENGTH),
+                code="MESSAGE_TOO_LONG",
+                extra={
+                    "reasons": ["CONTENT_TOO_LONG"],
+                    "modelId": model_id,
+                    "max": MAX_USER_PROMPT_LENGTH,
+                    "length": len(user_message_content),
+                },
+            )
 
         # Enhanced input validation
         if (
@@ -5083,7 +5604,6 @@ def create_app():
             or not isinstance(user_message_role, str)
             or not isinstance(user_message_created_at, int)
             or len(user_message_id) < MIN_UUID_LENGTH
-            or len(user_message_content) > MAX_USER_PROMPT_LENGTH
             or len(user_message_content.strip()) == 0  # Prevent empty prompts
             or not user_message_role in ("user", "assistant")
             or user_message_created_at < MIN_CREATION_TIME
@@ -5103,8 +5623,6 @@ def create_app():
                     reasons.append("MESSAGE_ID_TOO_SHORT")
                 if not isinstance(user_message_content, str):
                     reasons.append("CONTENT_NOT_STRING")
-                if isinstance(user_message_content, str) and len(user_message_content) > MAX_USER_PROMPT_LENGTH:
-                    reasons.append("CONTENT_TOO_LONG")
                 if isinstance(user_message_content, str) and len(user_message_content.strip()) == 0:
                     reasons.append("CONTENT_EMPTY")
                 if not isinstance(user_message_role, str):
@@ -5162,12 +5680,10 @@ def create_app():
 
         # Testing variables
         no_save = _get_json_alias(json_data, "no_save", "noSave")
-        no_pii_redaction = json_data.get("no_pii_redaction")
+        no_pii_redaction = False
         #
         if not isinstance(no_save, bool):
             no_save = False
-        if not isinstance(no_pii_redaction, bool):
-            no_pii_redaction = False
         encrypted_chat_v2_requested = _coerce_encrypted_chat_v2_flag(
             _get_json_alias(json_data, "encrypted_chat_v2", "encrypted_chat_v_2", "encryptedChatV2")
         )
@@ -5196,6 +5712,20 @@ def create_app():
                 status=400,
             )
 
+        preview_digest = json_data.get("preview_digest")
+        if "preview_digest" in json_data and (
+            not isinstance(preview_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", preview_digest)
+        ):
+            return log_and_return_error("Invalid preview digest", code="INVALID_PREVIEW_DIGEST", status=400)
+        if video_upload is not None and (
+            _strict_preview() or prompt_privacy_mode_requested == PROMPT_PRIVACY_MODE_CONFIDENTIAL_COMPUTE
+            or encrypted_chat_v2_requested or preview_digest is not None
+        ):
+            return log_and_return_error(
+                "Video cannot be previewed for protected inference.",
+                code="PROTECTED_VIDEO_UNSUPPORTED", status=409,
+            )
+
         # Async accept is opt-in: only honor explicit `Prefer: respond-async`.
         prefer = request.headers.get("Prefer", "")
         wants_async = isinstance(prefer, str) and ("respond-async" in prefer.lower())
@@ -5203,6 +5733,20 @@ def create_app():
         # Correlation IDs are needed before long-running video preprocessing so
         # request recovery can observe in-flight uploads.
         request_id = request.headers.get("X-Request-Id") or generate_uuid()
+        if request.environ.get(sealed_inference.SEALED_ENVIRON_KEY) is True:
+            # A sealed status read answers 404 only for an id never received: mark this one,
+            # or refuse it if such a read already answered 404 (a held, then delivered prompt).
+            try:
+                sealed_inference.sealed_request_received(user_id, request_id)
+            except sealed_inference.RequestAbandoned:
+                return log_and_return_error(
+                    "This request was already reported as never received.",
+                    code="REQUEST_ABANDONED", status=409,
+                )
+            except Exception:
+                return log_and_return_error(
+                    "Request ledger unavailable.", code="SEALED_UNAVAILABLE", status=503,
+                )
         assistant_message_id = generate_uuid()
         job_id = generate_uuid()
         job_record: dict | None = None
@@ -5221,11 +5765,12 @@ def create_app():
             )
             if isinstance(existing_job_id, str) and existing_job_id:
                 existing_pii_parameters = (existing_mem or {}).get("pii_parameters")
-                existing_encrypted_chat_v2 = bool(
+                sealed = request.environ.get(sealed_inference.SEALED_ENVIRON_KEY) is True
+                existing_encrypted_chat_v2 = sealed or bool(
                     (existing_job or {}).get("encryptedChatV2")
                     or (existing_mem or {}).get("encrypted_chat_v2")
                 )
-                existing_privacy_mode = (
+                existing_privacy_mode = PROMPT_PRIVACY_MODE_CONFIDENTIAL_COMPUTE if sealed else (
                     (existing_job or {}).get("privacyMode")
                     or (existing_mem or {}).get("privacy_mode")
                 )
@@ -5254,6 +5799,37 @@ def create_app():
                 return resp
 
         if video_upload is not None:
+            # A legacy client can omit its account's encrypted-chat marker.
+            # Check before any frame reaches a provider, even if the mode was omitted.
+            video_user, _ = get_user(user_id)
+            if is_encrypted_chat_only(user_id, video_user):
+                return log_and_return_error(
+                    "Video cannot be previewed for protected inference.",
+                    code="PROTECTED_VIDEO_UNSUPPORTED", status=409,
+                )
+            # Describing the frames costs money, so this cannot wait for the check below.
+            try:
+                video_subscription = check_user_has_active_subscription(user_id)
+            except Exception:
+                return log_and_return_error(
+                    "Unable to verify subscription status.",
+                    code="SUBSCRIPTION_CHECK_FAILED",
+                    status=503,
+                )
+            if not bool(video_subscription.get("has_subscription")):
+                return {
+                    "error": "Active subscription required.",
+                    "code": "SUBSCRIPTION_REQUIRED",
+                    "subscription_required": True,
+                    "ui_state": video_subscription.get("ui_state") or "free",
+                }, 402
+            usd_left, time_until_reset = _plan_usage_left(video_user, video_subscription)
+            if usd_left <= 0:
+                return {
+                    "limit_reached": True,
+                    "timeUntilReset": time_until_reset,
+                    "daysUntilReset": round(time_until_reset / 1000 / 60 / 60 / 24, 1),
+                }, 200
             provider = models.get(model_id, {}).get("provider")
             if provider not in ("openai", "xai", "anthropic", "google"):
                 return log_and_return_error(
@@ -5269,7 +5845,6 @@ def create_app():
                 dbg(
                     "video_upload_received",
                     {
-                        "filename": getattr(video_upload, "filename", None),
                         "content_type": getattr(video_upload, "mimetype", None),
                         "size_bytes": size_bytes,
                         "max_mb": video_max_mb,
@@ -5286,7 +5861,7 @@ def create_app():
                 )
             if size_bytes > 0 and size_bytes > video_max_mb * 1024 * 1024:
                 return log_and_return_error(
-                    "Video file too large.",
+                    f"This video is too large. The limit is {video_max_mb} MiB.",
                     code="VIDEO_TOO_LARGE",
                     extra={"maxMb": video_max_mb, "sizeBytes": size_bytes},
                     status=413,
@@ -5331,6 +5906,7 @@ def create_app():
                         "has_video": True,
                     },
                 )
+            video_spent: dict[str, float] = {}
             try:
                 with tempfile.TemporaryDirectory(prefix="video_upload_") as tmp_dir:
                     filename = getattr(video_upload, "filename", "") or "upload"
@@ -5339,6 +5915,7 @@ def create_app():
                         ext = ".mp4"
                     video_path = os.path.join(tmp_dir, f"video{ext}")
                     video_upload.save(video_path)
+                    share_with_media(video_path)  # read by ffprobe and ffmpeg in media jobs
                     summary_text, video_meta = _summarize_video_file(
                         video_path=video_path,
                         model_id=model_id,
@@ -5347,6 +5924,7 @@ def create_app():
                         no_pii_redaction=no_pii_redaction,
                         pii_config=json_data.get("pii_config") if isinstance(json_data.get("pii_config"), dict) else None,
                         video_cfg=video_cfg,
+                        spent=video_spent,
                     )
             except _VideoProcessingError as e:
                 try:
@@ -5377,6 +5955,10 @@ def create_app():
                     extra=e.details,
                     status=e.status,
                 )
+            finally:
+                # Counted now: the prompt can still be refused below, and the frames were described either way.
+                if video_spent.get("usd"):
+                    _finalize_user_spend_best_effort(user_id, model_id, video_spent["usd"], request_id, requests=0)
             try:
                 dbg(
                     "video_processing_complete",
@@ -5403,9 +5985,6 @@ def create_app():
                 json_data["context"] = f"{existing_context}\n\n{video_context}"
             else:
                 json_data["context"] = video_context
-            video_processing_cost_usd = float(video_meta.get("estimated_cost_usd") or 0.0)
-        else:
-            video_processing_cost_usd = 0.0
 
         # Fetch user and active subscription in parallel on the fetch pool.
         # Defer get_chat until we verify encrypted_chat_v2 is not enabled for this user.
@@ -5430,7 +6009,8 @@ def create_app():
             dbg("concurrent_get_user_failed", str(e))
             (user, old_user_file_id) = get_user(user_id)
 
-        encrypted_chat_v2_enabled = bool(encrypted_chat_v2_requested) or bool(user.get("encrypted_chat_v2_enabled"))
+        # The flag ever set, or an account-key manifest, keeps the account encrypted-only.
+        encrypted_chat_v2_enabled = bool(encrypted_chat_v2_requested) or is_encrypted_chat_only(user_id, user)
         if encrypted_chat_v2_enabled and prompt_privacy_mode_requested is None:
             return log_and_return_error(
                 "Encrypted chat v2 prompt requests must declare privacyMode=confidential_compute or e2ee_private_archive.",
@@ -5450,6 +6030,10 @@ def create_app():
                 "Encrypted chat v2 AI prompt requests must use privacyMode=confidential_compute, not strict E2EE.",
                 code="INVALID_PROMPT_PRIVACY_MODE",
                 status=400,
+            )
+        if preview_digest is not None and not encrypted_chat_v2_enabled:
+            return log_and_return_error(
+                "Stateless preview requires encrypted chat v2", code="STATELESS_PREVIEW_REQUIRED", status=409,
             )
         if encrypted_chat_v2_enabled and not no_save:
             return log_and_return_error(
@@ -5490,15 +6074,24 @@ def create_app():
                 status=400,
             )
 
+        if encrypted_chat_v2_enabled and (not preview_digest or not json_data.get("preview_receipt")):
+            return log_and_return_error("Preview this prompt before sending.", code="PREVIEW_REQUIRED", status=409)
+        if not encrypted_chat_v2_enabled and (
+            _strict_preview() or prompt_privacy_mode == PROMPT_PRIVACY_MODE_CONFIDENTIAL_COMPUTE
+            or "pii_draft_id" in json_data or "pii_approval_token" in json_data
+        ) and not (isinstance(pii_draft_id, str) and pii_draft_id
+                   and isinstance(pii_approval_token, str) and pii_approval_token and video_upload is None):
+            return log_and_return_error("Approve the current draft before sending.", code="PREVIEW_REQUIRED", status=409)
+
         if encrypted_chat_v2_enabled:
             chat = {"messages": [], "pii_parameters": supplied_chat_pii_parameters or {}}
             old_chat_file_id = None
         else:
             try:
                 (chat, old_chat_file_id) = get_chat(user_id, chat_id)
-            except Exception as e:
-                dbg("get_chat_failed", str(e))
-                (chat, old_chat_file_id) = ({"messages": [], "pii_parameters": {}}, None)
+            except StorageEpochError as exc:
+                # Never continue with an empty chat: saving the turn would replace the stored one.
+                return log_and_return_error(str(exc), code=exc.code, status=exc.status)
 
         dbg("/prompt phase", "get_user_chat_ms", int((time.time() - t_get_user_chat0) * 1000))
 
@@ -5525,27 +6118,6 @@ def create_app():
             effective_tier = user.get("tier") if user.get("tier") in plans else "free"
         user["tier"] = effective_tier
         limit = plans[effective_tier]["max_usd_spent"]
-
-        # Save user message
-        if not no_save:
-            t_save_user_msg0 = time.time()
-            messages = chat.get("messages")
-            if not isinstance(messages, list):
-                messages = []
-                chat["messages"] = messages
-            already_has_user_message = any(
-                isinstance(message, dict) and message.get("id") == user_message_id
-                for message in messages
-            )
-            if not already_has_user_message:
-                messages.append(_clone_message_for_storage(user_message))
-                old_chat_file_id = save_chat(
-                    chat,
-                    user_id,
-                    chat_id,
-                    old_chat_file_id,
-                )
-            dbg("/prompt phase", "save_user_msg_ms", int((time.time() - t_save_user_msg0) * 1000))
 
         used_pii_draft = False
         if (
@@ -5579,8 +6151,8 @@ def create_app():
             if not isinstance(digest, str) or not digest:
                 return log_and_return_error("draft invalid", code="DRAFT_INVALID", status=500)
             (ok, reason) = _pii_approval_token_verify(pii_approval_token, digest, now_ms=now_ms)
-            if not ok:
-                return log_and_return_error("approval token invalid", code=reason, status=403)
+            if not ok or pii_approval_token.split(".")[1] != pii_draft_id or not d.get("approved_at"):
+                return log_and_return_error("approval token invalid", code=reason if not ok else "DRAFT_NOT_APPROVED", status=403)
             # Bind draft to user/chat/model/message to prevent cross-use.
             if d.get("user_id") != user_id or d.get("chat_id") != chat_id or d.get("model_id") != model_id:
                 return log_and_return_error("draft does not match request", code="DRAFT_BINDING_MISMATCH", status=409)
@@ -5605,7 +6177,7 @@ def create_app():
             used_pii_draft = True
             if isinstance(context, str) and len(context) > MAX_CONTEXT_LENGTH:
                 return log_and_return_error(
-                    "context too long",
+                    _over_limit("The earlier messages have", len(context), MAX_CONTEXT_LENGTH),
                     code="CONTEXT_TOO_LONG",
                     extra={"max": MAX_CONTEXT_LENGTH, "length": len(context)},
                     status=400,
@@ -5628,6 +6200,7 @@ def create_app():
                     skip_pii_image=skip_pii_image,
                     pii_entities=pii_entities,
                     no_pii_redaction=no_pii_redaction,
+                    account=user_id,
                 )
             except _PromptBuildError as e:
                 return log_and_return_error(e.message, code=e.code, extra=e.extra, status=e.status)
@@ -5641,9 +6214,46 @@ def create_app():
             context = built.get("context")
             pii_parameters = built.get("pii_parameters") or {}
 
-        # Calculate price for prompt + any video summarization spend
+            if preview_digest is not None and not hmac.compare_digest(
+                preview_digest, _preview_digest(model_id, reasoning, built)
+            ):
+                return log_and_return_error(
+                    "The request changed. Preview it again before sending.",
+                    code="PREVIEW_DIGEST_MISMATCH", status=409,
+                )
+
+            if encrypted_chat_v2_enabled and not _receipt_valid(
+                json_data.get("preview_receipt"), ["chat", user_id, chat_id, user_message_id], preview_digest
+            ):
+                return log_and_return_error("Preview expired or invalid.", code="PREVIEW_RECEIPT_INVALID", status=409)
+
+        # Save user message
+        if not no_save:
+            t_save_user_msg0 = time.time()
+            messages = chat.get("messages")
+            if not isinstance(messages, list):
+                messages = []
+                chat["messages"] = messages
+            already_has_user_message = any(
+                isinstance(message, dict) and message.get("id") == user_message_id
+                for message in messages
+            )
+            if not already_has_user_message:
+                messages.append(_clone_message_for_storage(user_message))
+                try:
+                    old_chat_file_id = save_chat(
+                        chat,
+                        user_id,
+                        chat_id,
+                        old_chat_file_id,
+                    )
+                except StorageEpochError as exc:
+                    return log_and_return_error(str(exc), code=exc.code, status=exc.status)
+            dbg("/prompt phase", "save_user_msg_ms", int((time.time() - t_save_user_msg0) * 1000))
+
+        # Calculate price for prompt
         t_price0 = time.time()
-        input_price = calculate_price_for_text(clean_prompt, "input", model_id) + video_processing_cost_usd
+        input_price = calculate_price_for_text(clean_prompt, "input", model_id)
         dbg(f"input_price ${input_price:8f}")
         dbg("/prompt phase", "price_ms", int((time.time() - t_price0) * 1000))
 
@@ -5767,6 +6377,7 @@ def create_app():
             store_output_preview = (
                 os.environ.get("PROMPT_JOB_STORE_OUTPUT_PREVIEW", "0") == "1"
                 and (not encrypted_chat_v2_enabled)
+                and not no_save
             )
             output_bytes_so_far = 0
             output_chunk_count = 0
@@ -5953,7 +6564,7 @@ def create_app():
                             now2 = now()
                             if progress_flush_ms > 0 and (now2 - last_flush_at) >= progress_flush_ms:
                                 last_flush_at = now2
-                                job_record["outputBytes"] = int(output_bytes_so_far)
+                                job_record["outputBytes"] = _kib_ceiling(output_bytes_so_far)
                                 job_record["lastTokenAt"] = now2
                                 job_record["updatedAt"] = now2
                                 if store_output_preview:
@@ -5978,7 +6589,9 @@ def create_app():
                 except Exception:
                     pass
                 try:
-                    elog_on_pinata("/prompt", {"error": str(e), "stage": "stream", "request_id": request_id, "job_id": job_id})
+                    # Class and HTTP status only: provider error messages can quote the prompt.
+                    elog_on_pinata("/prompt", {"error": type(e).__name__, "status": getattr(e, "status_code", None),
+                                               "stage": "stream", "request_id": request_id, "job_id": job_id})
                 except Exception:
                     pass
 
@@ -6012,7 +6625,7 @@ def create_app():
                         job_record["cancelRequestedAt"] = now()
                     job_record["finishedAt"] = now()
                     job_record["updatedAt"] = now()
-                    job_record["outputBytes"] = int(output_bytes_so_far)
+                    job_record["outputBytes"] = _kib_ceiling(output_bytes_so_far)
                     job_file_id = save_prompt_job(
                         job_record,
                         job_id=job_id,
@@ -6038,7 +6651,7 @@ def create_app():
                         "provider": models.get(model_id, {}).get("provider"),
                         "reasoning_effort": reasoning.get("effort") if isinstance(reasoning, dict) else None,
                         "output_chunk_count": int(output_chunk_count),
-                        "output_bytes": int(output_bytes_so_far),
+                        "output_bytes": _kib_ceiling(output_bytes_so_far),
                         "elapsed_ms": int((time.monotonic() - job_started_mono) * 1000),
                     },
                     level="WARNING",
@@ -6047,10 +6660,9 @@ def create_app():
                 return
 
             def _prompt_error_payload(exc: Exception) -> dict:
-                msg = str(exc).strip() if exc is not None else ""
-                if not msg:
-                    msg = "Upstream generation failed"
-                low = msg.lower()
+                # Stored in the job record and streamed: the class and HTTP status only, since
+                # provider error messages can quote the prompt. The text only picks the code.
+                low = (str(exc) if exc is not None else "").lower()
                 code = "UPSTREAM_GENERATION_FAILED"
                 if "rate limit" in low or "429" in low:
                     code = "UPSTREAM_RATE_LIMIT"
@@ -6060,7 +6672,9 @@ def create_app():
                     code = "JOB_TIMEOUT"
                 return {
                     "code": code,
-                    "message": msg,
+                    "message": "Upstream generation failed",
+                    "errorClass": type(exc).__name__ if exc is not None else None,
+                    "status": getattr(exc, "status_code", None),
                     "requestId": request_id,
                     "jobId": job_id,
                 }
@@ -6111,6 +6725,7 @@ def create_app():
                                 if async_chat_persist and not app_ref.config.get("TESTING"):
                                     _ensure_prompt_executors()
                                     PROMPT_POST_EXECUTOR.submit(
+                                        contextvars.copy_context().run,
                                         _run_with_app_context,
                                         app_ref,
                                         _persist_assistant_turn_with_retries,
@@ -6148,7 +6763,7 @@ def create_app():
                     job_record["error"] = error_payload
                     job_record["finishedAt"] = now()
                     job_record["updatedAt"] = now()
-                    job_record["outputBytes"] = int(output_bytes_so_far)
+                    job_record["outputBytes"] = _kib_ceiling(output_bytes_so_far)
                     job_file_id = save_prompt_job(
                         job_record,
                         job_id=job_id,
@@ -6177,7 +6792,7 @@ def create_app():
                         "error_code": error_payload.get("code"),
                         "error_message": error_payload.get("message"),
                         "output_chunk_count": int(output_chunk_count),
-                        "output_bytes": int(output_bytes_so_far),
+                        "output_bytes": _kib_ceiling(output_bytes_so_far),
                         "output_price_usd": round(float(output_price_so_far), 6),
                         "limit_reached_midstream": bool(limit_reached_midstream),
                         "elapsed_ms": int((time.monotonic() - job_started_mono) * 1000),
@@ -6190,21 +6805,14 @@ def create_app():
             # Normal completion (including limitReached midstream): build assistant message.
             clean_message = " ".join([w for w in assistant_message_parts if isinstance(w, str)])
             try:
-                message_with_pii = multireplace(text=clean_message, rep=pii_parameters)
+                message_with_pii = restore_pii(clean_message, pii_parameters)
             except Exception:
                 message_with_pii = clean_message
-
-            clean_summary = clean_message
-            needs_async_summary = (
-                not no_save
-                and not encrypted_chat_v2_enabled
-                and len(clean_message) >= MIN_MESSAGE_LENGTH_FOR_SUMMARY
-            )
 
             assistant_message = {
                 "id": assistant_message_id,
                 "content": message_with_pii,
-                "summary": clean_summary,
+                "summary": clean_message,  # the client sends it back as the context of later prompts
                 "model_id": model_id,
                 "role": "assistant",
                 "created_at": now(),
@@ -6246,7 +6854,7 @@ def create_app():
                     job_record["error"] = error_payload
                     job_record["finishedAt"] = now()
                     job_record["updatedAt"] = now()
-                    job_record["outputBytes"] = int(output_bytes_so_far)
+                    job_record["outputBytes"] = _kib_ceiling(output_bytes_so_far)
                     job_file_id = save_prompt_job(
                         job_record,
                         job_id=job_id,
@@ -6306,6 +6914,7 @@ def create_app():
             _prompt_job_broadcast(job_id, json.dumps(complete_payload) + "\n")
 
             # Persist chat/history (best-effort) after the completion line is emitted.
+            answer_unsaved = False
             if not no_save:
                 # For the “minimum working” iOS flow, we MUST ensure the assistant message
                 # is visible via GET /chat within the job runtime budget.
@@ -6319,53 +6928,13 @@ def create_app():
                     job_id=job_id,
                 )
                 if not ok:
+                    answer_unsaved = True
                     try:
                         dbg("prompt_job_sync_persist_failed", {"request_id": request_id, "job_id": job_id, "error": err})
                     except Exception:
                         pass
-                    # Best-effort async retries to eventually persist the message.
-                    try:
-                        if async_chat_persist and not app_ref.config.get("TESTING"):
-                            _ensure_prompt_executors()
-                            PROMPT_POST_EXECUTOR.submit(
-                                _run_with_app_context,
-                                app_ref,
-                                _persist_assistant_turn_with_retries,
-                                user_id,
-                                chat_id,
-                                assistant_message,
-                                clean_prompt,
-                                pii_parameters,
-                            )
-                    except Exception:
-                        pass
 
-            # Persist spend and optional async summary after completion is emitted.
-            if needs_async_summary:
-                def _async_update_summary() -> None:
-                    try:
-                        generated_summary = generate_summary(clean_message)
-                        if isinstance(generated_summary, str) and generated_summary.strip():
-                            (latest_chat, latest_fid) = get_chat(user_id, chat_id)
-                            msgs_list = latest_chat.get("messages") if isinstance(latest_chat, dict) else None
-                            if isinstance(msgs_list, list):
-                                for msg_item in msgs_list:
-                                    if isinstance(msg_item, dict) and msg_item.get("id") == assistant_message_id:
-                                        msg_item["summary"] = generated_summary
-                                        save_chat(latest_chat, user_id, chat_id, old_file_id=latest_fid)
-                                        break
-                    except Exception as e:
-                        dbg("async_generate_summary_failed", {"request_id": request_id, "job_id": job_id, "error": str(e)})
-
-                try:
-                    if not app_ref.config.get("TESTING"):
-                        _ensure_prompt_executors()
-                        PROMPT_POST_EXECUTOR.submit(_run_with_app_context, app_ref, _async_update_summary)
-                    else:
-                        _async_update_summary()
-                except Exception:
-                    pass
-
+            # Persist spend after completion is emitted.
             try:
                 _finalize_user_spend_best_effort(user_id, model_id, total_price, request_id)
             except Exception as e:
@@ -6392,12 +6961,12 @@ def create_app():
                 job_record["status"] = "completed"
                 job_record["finishedAt"] = now()
                 job_record["updatedAt"] = now()
-                job_record["outputBytes"] = int(output_bytes_so_far)
+                job_record["outputBytes"] = _kib_ceiling(output_bytes_so_far)
                 if encrypted_result is not None:
                     job_record["encryptedResult"] = encrypted_result
-                elif not encrypted_chat_v2_enabled:
+                elif answer_unsaved:
+                    # The only durable copy until the chat itself is saved (below), then dropped again.
                     job_record["assistantMessage"] = _clone_message_for_storage(assistant_message)
-                    job_record["outputText"] = assistant_message.get("content") or output_text_so_far
                 if store_output_preview:
                     preview2 = assistant_message.get("content")
                     if isinstance(preview2, str):
@@ -6413,6 +6982,22 @@ def create_app():
             except Exception:
                 pass
 
+            if answer_unsaved:
+                def _save_answer_later() -> None:
+                    if _persist_assistant_turn_with_retries(
+                        user_id, chat_id, assistant_message, clean_prompt, pii_parameters
+                    ):
+                        _drop_answer_from_job_record(job_id)
+
+                try:
+                    if async_chat_persist and not app_ref.config.get("TESTING"):
+                        _ensure_prompt_executors()
+                        PROMPT_POST_EXECUTOR.submit(
+                            contextvars.copy_context().run, _run_with_app_context, app_ref, _save_answer_later
+                        )
+                except Exception:
+                    pass
+
             _mpp_runtime_log(
                 "prompt.job.completed",
                 {
@@ -6421,7 +7006,7 @@ def create_app():
                     "provider": models.get(model_id, {}).get("provider"),
                     "reasoning_effort": reasoning.get("effort") if isinstance(reasoning, dict) else None,
                     "output_chunk_count": int(output_chunk_count),
-                    "output_bytes": int(output_bytes_so_far),
+                    "output_bytes": _kib_ceiling(output_bytes_so_far),
                     "output_price_usd": round(float(output_price_so_far), 6),
                     "total_price_usd": round(float(total_price), 6),
                     "message_chars": len(clean_message),
@@ -6438,7 +7023,8 @@ def create_app():
         # or an NDJSON stream that consumes from the job queue.
         try:
             _ensure_prompt_executors()
-            PROMPT_JOB_EXECUTOR.submit(_run_with_app_context, app_ref, _prompt_job_run)
+            # The copied context carries the sealed-request flag into the job thread.
+            PROMPT_JOB_EXECUTOR.submit(contextvars.copy_context().run, _run_with_app_context, app_ref, _prompt_job_run)
             try:
                 dbg("prompt_job_enqueued", {"request_id": request_id, "job_id": job_id, "async": wants_async, "user_id": user_id[:16], "chat_id": chat_id[:16]})
             except Exception:
@@ -6455,6 +7041,13 @@ def create_app():
             except Exception:
                 pass
             return log_and_return_error("Failed to start background job.", code="JOB_ENQUEUE_FAILED", status=500)
+
+        if used_pii_draft:
+            # The job has what it needs, and a repeated request is answered from the job.
+            try:
+                _pii_draft_delete(pii_draft_id)
+            except Exception:
+                pass  # it expires within minutes
 
         if wants_async:
             resp = Response(
@@ -6513,6 +7106,9 @@ def create_app():
                     try:
                         line = q.get(timeout=poll_timeout_s)
                     except queue.Empty:
+                        if getattr(q, "overflowed", False):  # every line before the gap is out
+                            yield _prompt_stream_incomplete(request_id, job_id)
+                            return
                         now_mono = time.monotonic()
                         elapsed_ms = int((now_mono - stream_started_mono) * 1000)
                         idle_ms = int((now_mono - last_emit_mono) * 1000)
@@ -6571,6 +7167,27 @@ def create_app():
                     if isinstance(line, str):
                         line = line.encode("utf-8")
                     yield line
+                if not terminal_payload_sent:
+                    if getattr(q, "overflowed", False):
+                        yield _prompt_stream_incomplete(request_id, job_id)
+                        return
+                    # The job ended without its terminal line reaching us: send it from the record.
+                    with _PROMPT_JOBS_LOCK:
+                        mem = dict(_PROMPT_JOBS.get(job_id) or {})
+                    terminal_payload = _build_prompt_job_terminal_stream_payload(
+                        status=mem.get("status") or (job_record or {}).get("status") or "unknown",
+                        request_id=request_id,
+                        job_id=job_id,
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        assistant_message_id=assistant_message_id,
+                        job=job_record,
+                        mem=mem,
+                    )
+                    if terminal_payload is None:
+                        yield _prompt_stream_incomplete(request_id, job_id)
+                        return
+                    yield (json.dumps(terminal_payload) + "\n").encode("utf-8")
             except GeneratorExit:
                 # Client disconnected: stop writing, but do NOT cancel the job.
                 try:
@@ -6598,7 +7215,7 @@ def create_app():
         # (Also enforced globally in after_request based on mimetype.)
         try:
             resp.headers["X-Accel-Buffering"] = "no"
-            resp.headers["Cache-Control"] = "no-cache, no-transform"
+            resp.headers["Cache-Control"] = "no-store, no-transform"
             resp.headers["Content-Encoding"] = "identity"
             resp.headers.pop("Content-Length", None)
         except Exception:
@@ -6643,7 +7260,7 @@ def create_app():
         if not job_id and request_id:
             try:
                 with _PROMPT_JOBS_LOCK:
-                    job_id = _PROMPT_JOBS_BY_REQUEST_ID.get(request_id)
+                    job_id = _PROMPT_JOBS_BY_REQUEST_ID.get(_request_key(user_id, request_id))
             except Exception:
                 job_id = None
             if not job_id:
@@ -6657,9 +7274,11 @@ def create_app():
         if not isinstance(job_id, str) or not job_id:
             return {"error": "Job not found"}, 404
 
-        job = None
+        job, lookup_error = None, None
         try:
             (job, _job_file_id) = get_prompt_job(job_id)
+        except StorageEpochError as exc:
+            lookup_error = exc
         except Exception:
             job = None
 
@@ -6671,10 +7290,12 @@ def create_app():
             mem = None
 
         if not isinstance(job, dict) and not isinstance(mem, dict):
+            if lookup_error is not None:
+                raise lookup_error
             return {"error": "Job not found"}, 404
 
-        job_user_id = _normalize_user_id((job or {}).get("userId") or (mem or {}).get("user_id"))
-        if isinstance(job_user_id, str) and job_user_id and user_id != job_user_id:
+        job_user_id = _normalize_user_id((mem or {}).get("user_id") or (job or {}).get("userId"))
+        if user_id != job_user_id:
             return {"error": "Job not found"}, 404
 
         chat_id = (job or {}).get("chatId") or (mem or {}).get("chat_id") or json_data.get("chat_id")
@@ -6745,8 +7366,21 @@ def create_app():
             pass
         return data, 200
 
+    def _stored_message(user_id: str, chat_id: str, message_id: str, *, reread: bool) -> dict | None:
+        """A message of a stored chat. With `reread` it is looked for again without the caches, which are older
+        than an answer that another worker has just saved."""
+        for cached in (True, False) if reread else (True,):
+            if not cached:
+                _invalidate_chat_read_caches(user_id, chat_id)
+            messages = get_chat(user_id, chat_id)[0].get("messages")
+            for message in messages if isinstance(messages, list) else []:
+                if isinstance(message, dict) and message.get("id") == message_id:
+                    return message
+        return None
+
     def _get_job_status_for_verified_user(job_id: str, caller_user_id: str):
         """Fetch prompt job status/output preview after caller_user_id has passed _require_user_auth."""
+        _prune_prompt_jobs(now())
         try:
             if not isinstance(job_id, str) or len(job_id) < MIN_UUID_LENGTH:
                 _mpp_runtime_log(
@@ -6759,9 +7393,11 @@ def create_app():
                 )
                 return {"error": "Invalid jobId"}, 400
 
-            (job, _job_file_id) = (None, None)
+            job, lookup_error = None, None
             try:
                 (job, _job_file_id) = get_prompt_job(job_id)
+            except StorageEpochError as exc:
+                lookup_error = exc
             except Exception:
                 job = None
 
@@ -6774,6 +7410,8 @@ def create_app():
                 mem = None
 
             if not isinstance(job, dict) and not isinstance(mem, dict):
+                if lookup_error is not None:
+                    return lookup_error.payload(), lookup_error.status
                 _mpp_runtime_log(
                     "prompt.jobs.job_lookup",
                     {
@@ -6786,7 +7424,8 @@ def create_app():
 
             # Prefer durable record fields, fall back to memory.
             request_id = (job or {}).get("requestId") or (mem or {}).get("request_id")
-            user_id = (job or {}).get("userId") or (mem or {}).get("user_id")
+            # Ownership: this process's memory first, never a record the storage holder rewrote.
+            user_id = (mem or {}).get("user_id") or (job or {}).get("userId")
             chat_id = (job or {}).get("chatId") or (mem or {}).get("chat_id")
             assistant_message_id = (job or {}).get("assistantMessageId") or (mem or {}).get("assistant_message_id")
 
@@ -6807,7 +7446,10 @@ def create_app():
             status = (job or {}).get("status") or (mem or {}).get("status") or "unknown"
             created_at = (job or {}).get("createdAt") or (mem or {}).get("created_at")
             updated_at = (job or {}).get("updatedAt") or (mem or {}).get("finished_at") or (mem or {}).get("started_at") or (mem or {}).get("created_at")
-            encrypted_chat_v2_job = bool(
+            # Sealed reads: a record read back from storage cannot make a job plaintext, and no
+            # stored text reaches the client; only encryptedResult can carry an answer.
+            sealed = sealed_inference.sealed_request_active()
+            encrypted_chat_v2_job = sealed or bool(
                 (job or {}).get("encryptedChatV2")
                 or (mem or {}).get("encrypted_chat_v2")
             )
@@ -6829,14 +7471,7 @@ def create_app():
                 chat_message_persistence = "skipped"
             elif isinstance(user_id, str) and isinstance(chat_id, str) and isinstance(assistant_message_id, str):
                 try:
-                    (chat, _) = get_chat(user_id, chat_id)
-                    found = False
-                    msgs = chat.get("messages") if isinstance(chat, dict) else None
-                    if isinstance(msgs, list):
-                        for m in msgs:
-                            if isinstance(m, dict) and m.get("id") == assistant_message_id:
-                                found = True
-                                break
+                    found = _stored_message(user_id, chat_id, assistant_message_id, reread=status == "completed") is not None
                     chat_message_persistence = "stored" if found else ("skipped" if status == "failed" else "pending")
                 except Exception as e:
                     chat_check_err = str(e)
@@ -6861,9 +7496,11 @@ def create_app():
                     err_obj["code"] = "rate_limited"
                 else:
                     err_obj["code"] = "error"
+            if sealed and (err_obj["code"] or err_obj["message"]):
+                err_obj = _sealed_error_payload(err_obj)
 
             # Output (safe-by-default): bytes only unless explicitly enabled.
-            expose_output_preview = os.environ.get("PROMPT_JOB_EXPOSE_OUTPUT_PREVIEW", "0") == "1"
+            expose_output_preview = not sealed and os.environ.get("PROMPT_JOB_EXPOSE_OUTPUT_PREVIEW", "0") == "1"
             preview = ""
             if expose_output_preview:
                 pv = (job or {}).get("outputPreview")
@@ -6903,7 +7540,7 @@ def create_app():
             }
             if isinstance(encrypted_result, dict):
                 resp["encryptedResult"] = encrypted_result
-            if status == "completed" and chat_message_persistence != "stored":
+            if status == "completed" and chat_message_persistence != "stored" and not sealed:
                 assistant_message = _get_prompt_job_recovery_assistant_message(
                     user_id=user_id,
                     chat_id=chat_id,
@@ -7015,7 +7652,7 @@ def create_app():
             # Fallback: in-memory requestId->jobId mapping (best-effort)
             try:
                 with _PROMPT_JOBS_LOCK:
-                    jid = _PROMPT_JOBS_BY_REQUEST_ID.get(request_id)
+                    jid = _PROMPT_JOBS_BY_REQUEST_ID.get(_request_key(verified_caller, request_id))
             except Exception:
                 jid = None
             if isinstance(jid, str) and jid:
@@ -7040,6 +7677,8 @@ def create_app():
                 level="WARN",
             )
             return {"error": "Not found", "requestId": request_id, "jobId": None}, 404
+        except StorageEpochError as exc:
+            return exc.payload(), exc.status
         except Exception as e:
             try:
                 dbg("get_job_by_request_id_failed", {"request_id": request_id, "error": str(e)})
@@ -7068,23 +7707,38 @@ def create_app():
             return auth_err
         verified_caller = _normalize_user_id(authed_user_id or caller_user_id) or caller_user_id
         try:
-            (job, _fid) = get_prompt_job_by_request_id(request_id)
-            if isinstance(job, dict):
-                job_id = job.get("jobId") or job.get("job_id")
-                if isinstance(job_id, str) and job_id:
-                    juid = _normalize_user_id(job.get("userId"))
-                    if not isinstance(juid, str) or not juid or verified_caller != juid:
-                        return {"error": "Not found"}, 404
-                    return _get_job_status_for_verified_user(job_id, verified_caller)
-
+            try:
+                (job, _fid) = get_prompt_job_by_request_id(request_id)
+            except Exception:
+                # Never 404 for a lookup that could not be made.
+                return {"error": "Request status unavailable", "code": "STATUS_UNAVAILABLE"}, 503
+            # This process's own record of the caller's request wins over a stored one. A stored
+            # record naming another user, or pointing at a job the caller does not own, is no
+            # answer: it falls through instead of becoming a 404, which for a sealed read must
+            # mean that the prompt was never received.
             try:
                 with _PROMPT_JOBS_LOCK:
-                    jid = _PROMPT_JOBS_BY_REQUEST_ID.get(request_id)
+                    jid = _PROMPT_JOBS_BY_REQUEST_ID.get(_request_key(verified_caller, request_id))
             except Exception:
                 jid = None
+            owner = _normalize_user_id(job.get("userId")) if isinstance(job, dict) else None
+            if not jid and owner == verified_caller:
+                jid = job.get("jobId") or job.get("job_id")
             if isinstance(jid, str) and jid:
-                return _get_job_status_for_verified_user(jid, verified_caller)
+                found = _get_job_status_for_verified_user(jid, verified_caller)
+                if found[1] != 404:
+                    return found
 
+            # A sealed 404 means the enclave never received the prompt: answer it only after a
+            # tombstone makes sure that prompt can never run. A received prompt not yet
+            # registered as a job is still pending.
+            if request.environ.get(sealed_inference.SEALED_ENVIRON_KEY) is True:
+                try:
+                    missing = sealed_inference.sealed_request_missing(verified_caller, request_id)
+                except Exception:
+                    return {"error": "Request status unavailable", "code": "STATUS_UNAVAILABLE"}, 503
+                if not missing:
+                    return {"requestId": request_id, "jobId": None, "status": "received"}, 200
             return {"error": "Not found", "requestId": request_id, "jobId": None}, 404
         except Exception as e:
             try:
@@ -7094,9 +7748,12 @@ def create_app():
             return {"error": "Internal error"}, 500
 
     def _lookup_prompt_job_for_user(job_id: str, caller_user_id: str):
-        job = None
+        _prune_prompt_jobs(now())
+        job, lookup_error = None, None
         try:
             (job, _job_file_id) = get_prompt_job(job_id)
+        except StorageEpochError as exc:
+            lookup_error = exc
         except Exception:
             job = None
 
@@ -7108,10 +7765,12 @@ def create_app():
             mem = None
 
         if not isinstance(job, dict) and not isinstance(mem, dict):
+            if lookup_error is not None:
+                return None, None, (lookup_error.payload(), lookup_error.status)
             return None, None, ({"error": "Job not found"}, 404)
 
-        job_user_id = _normalize_user_id((job or {}).get("userId") or (mem or {}).get("user_id"))
-        if isinstance(job_user_id, str) and job_user_id and caller_user_id != job_user_id:
+        job_user_id = _normalize_user_id((mem or {}).get("user_id") or (job or {}).get("userId"))
+        if caller_user_id != job_user_id:
             return None, None, ({"error": "Job not found"}, 404)
 
         return job, mem, None
@@ -7179,21 +7838,14 @@ def create_app():
             and assistant_message_id
         ):
             try:
-                chat, _ = get_chat(user_id, chat_id)
-                messages = chat.get("messages") if isinstance(chat, dict) else None
-                if isinstance(messages, list):
-                    for message in messages:
-                        if (
-                            isinstance(message, dict)
-                            and message.get("id") == assistant_message_id
-                            and message.get("role") == "assistant"
-                        ):
-                            normalized = _normalize_prompt_job_assistant_message(
-                                message,
-                                assistant_message_id,
-                            )
-                            if isinstance(normalized, dict):
-                                return normalized
+                message = _stored_message(user_id, chat_id, assistant_message_id, reread=True)
+                if message is not None and message.get("role") == "assistant":
+                    normalized = _normalize_prompt_job_assistant_message(
+                        message,
+                        assistant_message_id,
+                    )
+                    if isinstance(normalized, dict):
+                        return normalized
             except Exception:
                 pass
 
@@ -7237,7 +7889,10 @@ def create_app():
             return None
 
         pii_parameters = (mem or {}).get("pii_parameters")
-        encrypted_chat_v2_job = bool(
+        # Sealed: a stored record cannot make a job plaintext, and the only answer it can carry is
+        # encryptedResult, which only the client's own result key opens.
+        sealed = sealed_inference.sealed_request_active()
+        encrypted_chat_v2_job = sealed or bool(
             (job or {}).get("encryptedChatV2")
             or (mem or {}).get("encrypted_chat_v2")
         )
@@ -7251,6 +7906,14 @@ def create_app():
                     "jobId": job_id,
                     "assistantMessageId": assistant_message_id,
                     "encryptedResult": encrypted_result,
+                    "piiParameters": pii_parameters if isinstance(pii_parameters, dict) else {},
+                }
+            if sealed:
+                return {
+                    "complete": True,
+                    "requestId": request_id,
+                    "jobId": job_id,
+                    "assistantMessageId": assistant_message_id,
                     "piiParameters": pii_parameters if isinstance(pii_parameters, dict) else {},
                 }
 
@@ -7292,6 +7955,8 @@ def create_app():
             "code": "UPSTREAM_GENERATION_FAILED",
             "message": "Upstream generation failed",
         }
+        if sealed:
+            error_payload = _sealed_error_payload(error_payload)
         return {
             "error": error_payload,
             "requestId": request_id,
@@ -7316,13 +7981,13 @@ def create_app():
             return lookup_err
 
         request_id = (job or {}).get("requestId") or (mem or {}).get("request_id")
-        user_id = (job or {}).get("userId") or (mem or {}).get("user_id")
+        user_id = (mem or {}).get("user_id") or (job or {}).get("userId")
         chat_id = (job or {}).get("chatId") or (mem or {}).get("chat_id")
         assistant_message_id = (job or {}).get("assistantMessageId") or (mem or {}).get(
             "assistant_message_id"
         )
         status = (job or {}).get("status") or (mem or {}).get("status") or "unknown"
-        initial_output_text = _get_prompt_job_output_text(job, mem)
+        initial_output_text = "" if sealed_inference.sealed_request_active() else _get_prompt_job_output_text(job, mem)
         initial_pii_parameters = (mem or {}).get("pii_parameters")
 
         listener_q: queue.Queue[bytes] | None = None
@@ -7387,6 +8052,9 @@ def create_app():
                     try:
                         line = listener_q.get(timeout=poll_timeout_s)
                     except queue.Empty:
+                        if getattr(listener_q, "overflowed", False):  # lines were lost after these
+                            yield _prompt_stream_incomplete(request_id, job_id)
+                            return
                         now_mono = time.monotonic()
                         idle_ms = int((now_mono - last_emit_mono) * 1000)
                         latest_job, latest_mem, _ = _lookup_prompt_job_for_user(job_id, caller_user_id)
@@ -7436,7 +8104,7 @@ def create_app():
         )
         try:
             resp.headers["X-Accel-Buffering"] = "no"
-            resp.headers["Cache-Control"] = "no-cache, no-transform"
+            resp.headers["Cache-Control"] = "no-store, no-transform"
             resp.headers["Content-Encoding"] = "identity"
             resp.headers.pop("Content-Length", None)
         except Exception:
@@ -7474,19 +8142,36 @@ def create_app():
             return {"error": "chatId is required"}, 400
         if not isinstance(document, dict):
             return {"error": "document is required"}, 400
+        if len(request.get_data(cache=True)) > MAX_ENCRYPTED_CHAT_BYTES:
+            return {"error": "This chat is too large to store.", "code": "DOCUMENT_TOO_LARGE"}, 413
 
+        api_key_err = _refuse_api_key_auth()
+        if api_key_err is not None:
+            return api_key_err
         _, auth_err = _require_user_auth(user_id, expected_action="chat_write", parsed_body=json_data)
         if auth_err is not None:
             return auth_err
 
         try:
             validate_encrypted_chat_document(document, expected_chat_id=chat_id)
+            expected_revision = parse_expected_revision(json_data.get("expected_revision"))
+            with storage_write_lock(user_id):
+                epoch = guard_encrypted_document_write(
+                    user_id, document, chat_id=chat_id, rollback_token=json_data.get("rollback_token")
+                )
+                if expected_revision is None and epoch == "legacy":
+                    # Clients that never migrate keep the unconditional replace.
+                    _existing, old_file_id = get_encrypted_chat_document(user_id, chat_id)
+                    save_encrypted_chat_document(document, user_id, chat_id, old_file_id)
+                    return {"chat_id": chat_id, "encrypted": True, "version": 2}, 200
+                revision = put_encrypted_document_version(
+                    user_id, document, epoch, chat_id=chat_id, expected_revision=expected_revision
+                )
         except ValueError as exc:
             return {"error": str(exc)}, 400
-
-        _existing, old_file_id = get_encrypted_chat_document(user_id, chat_id)
-        save_encrypted_chat_document(document, user_id, chat_id, old_file_id)
-        return {"chat_id": chat_id, "encrypted": True, "version": 2}, 200
+        except StorageEpochError as exc:
+            return exc.payload(), exc.status
+        return {"chat_id": chat_id, "encrypted": True, "version": 2, "revision": revision}, 200
 
     @app.get("/v2/chat")
     def get_encrypted_chat_v2():
@@ -7502,9 +8187,14 @@ def create_app():
         if auth_err is not None:
             return auth_err
 
-        document, _file_id = get_encrypted_chat_document(user_id, chat_id)
+        if request.args.get("fresh") in ("1", "true"):
+            document, _file_id = get_encrypted_chat_document(user_id, chat_id, bypass_cache=True)
+        else:
+            document, _file_id = get_encrypted_chat_document(user_id, chat_id)
         if not isinstance(document, dict):
             return {"error": "Not found"}, 404
+        if document.get("chat_id") != chat_id:
+            return {"error": "Stored chat does not match the request.", "code": "CHAT_ID_MISMATCH"}, 502
 
         payload = camelize_json({"chat_id": chat_id, "encrypted": True, "version": 2, "document": document})
         resp = Response(json.dumps(payload), mimetype="application/json")
@@ -7531,19 +8221,36 @@ def create_app():
             return {"error": "userId is required"}, 400
         if not isinstance(document, dict):
             return {"error": "document is required"}, 400
+        if len(request.get_data(cache=True)) > MAX_ENCRYPTED_HISTORY_BYTES:
+            return {"error": "The chat history is too large to store.", "code": "DOCUMENT_TOO_LARGE"}, 413
 
+        api_key_err = _refuse_api_key_auth()
+        if api_key_err is not None:
+            return api_key_err
         _, auth_err = _require_user_auth(user_id, expected_action="chat_history_write", parsed_body=json_data)
         if auth_err is not None:
             return auth_err
 
         try:
             validate_encrypted_chat_history_document(document)
+            expected_revision = parse_expected_revision(json_data.get("expected_revision"))
+            with storage_write_lock(user_id):
+                epoch = guard_encrypted_document_write(
+                    user_id, document, history=True, rollback_token=json_data.get("rollback_token")
+                )
+                if expected_revision is None and epoch == "legacy":
+                    # Clients that never migrate keep the unconditional replace.
+                    _existing, old_file_id = get_encrypted_chat_history_document(user_id)
+                    save_encrypted_chat_history_document(document, user_id, old_file_id)
+                    return {"encrypted": True, "version": 2}, 200
+                revision = put_encrypted_document_version(
+                    user_id, document, epoch, expected_revision=expected_revision
+                )
         except ValueError as exc:
             return {"error": str(exc)}, 400
-
-        _existing, old_file_id = get_encrypted_chat_history_document(user_id)
-        save_encrypted_chat_history_document(document, user_id, old_file_id)
-        return {"encrypted": True, "version": 2}, 200
+        except StorageEpochError as exc:
+            return exc.payload(), exc.status
+        return {"encrypted": True, "version": 2, "revision": revision}, 200
 
     @app.get("/v2/chat-history")
     def get_encrypted_chat_history_v2():
@@ -7556,7 +8263,10 @@ def create_app():
         if auth_err is not None:
             return auth_err
 
-        document, _file_id = get_encrypted_chat_history_document(user_id)
+        if request.args.get("fresh") in ("1", "true"):
+            document, _file_id = get_encrypted_chat_history_document(user_id, bypass_cache=True)
+        else:
+            document, _file_id = get_encrypted_chat_history_document(user_id)
         if not isinstance(document, dict):
             return {"error": "Not found"}, 404
 
@@ -7566,6 +8276,134 @@ def create_app():
         resp.headers["Pragma"] = "no-cache"
         resp.headers["Expires"] = "0"
         return resp
+
+    @app.errorhandler(UserLookupError)
+    def _user_lookup_failed(_exc):
+        # Fail closed: never continue with a default user record (docs/ACCOUNT_KEYS.md §11).
+        return {"error": "Account storage is unavailable. Try again.", "code": "STORAGE_UNAVAILABLE"}, 503
+
+    @app.errorhandler(StorageEpochError)
+    def _storage_epoch_failed(exc):
+        return exc.payload(), exc.status
+
+    def _account_key_user_id(raw_user_id: object, action: str, json_data: dict | None = None):
+        """Wallet-authenticated user for an account-key or V2 delete route; API keys are refused."""
+        user_id = _normalize_user_id(raw_user_id) or raw_user_id
+        if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
+            return None, ({"error": "userId is required"}, 400)
+        api_key_err = _refuse_api_key_auth()
+        if api_key_err is not None:
+            return None, api_key_err
+        _, auth_err = _require_user_auth(user_id, expected_action=action, parsed_body=json_data)
+        return (None, auth_err) if auth_err is not None else (user_id, None)
+
+    @app.get("/v2/account-keys")
+    def get_account_keys_v2():
+        user_id, auth_err = _account_key_user_id(request.args.get("userId"), "account_keys_read")
+        if auth_err is not None:
+            return auth_err
+        try:
+            epoch, manifest = read_storage_epoch(user_id)
+            # verifyLegacy=1 (a device finishing its rollback): "legacy" while account-format
+            # versions are stored means the manifest is withheld, never a completed rollback.
+            if epoch == "legacy" and request.args.get("verifyLegacy") == "1" and _account_format_data_exists(user_id):
+                raise StorageEpochError(503, "STORAGE_UNAVAILABLE", "Account-key settings could not be read. Try again.")
+        except StorageEpochError as exc:
+            return camelize_json(exc.payload()), exc.status
+        resp = Response(
+            json.dumps(camelize_json({"storage_epoch": epoch, "manifest": manifest})),
+            mimetype="application/json",
+        )
+        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private, max-age=0"
+        return resp
+
+    @app.put("/v2/account-keys")
+    @proper_casings
+    def put_account_keys_v2(json_data: dict | None = None):
+        if not isinstance(json_data, dict):
+            return {"error": "Content-Type must be application/json"}, 400
+        user_id, auth_err = _account_key_user_id(json_data.get("user_id"), "account_keys_write", json_data)
+        if auth_err is not None:
+            return auth_err
+        try:
+            expected_revision = parse_expected_revision(json_data.get("expected_revision"), required=True)
+            epoch, manifest = put_account_key_manifest(user_id, json_data.get("manifest"), expected_revision)
+        except ValueError as exc:
+            return {"error": str(exc)}, 400
+        except StorageEpochError as exc:
+            return exc.payload(), exc.status
+        return {"storage_epoch": epoch, "manifest": manifest}, 200
+
+    @app.post("/v2/storage-epoch")
+    @proper_casings
+    def post_storage_epoch_v2(json_data: dict | None = None):
+        if not isinstance(json_data, dict):
+            return {"error": "Content-Type must be application/json"}, 400
+        transition = json_data.get("transition")
+        if transition not in ("commit", "reopen", "rollback", "retire"):
+            return {"error": "transition must be commit, reopen, rollback or retire"}, 400
+        # One action per transition, so a commit signature can never authorize a retire.
+        user_id, auth_err = _account_key_user_id(json_data.get("user_id"), f"storage_epoch_{transition}", json_data)
+        if auth_err is not None:
+            return auth_err
+        try:
+            expected_revision = parse_expected_revision(json_data.get("expected_revision"), required=True)
+            epoch, manifest = transition_storage_epoch(
+                user_id,
+                json_data.get("transition"),
+                expected_revision,
+                json_data.get("inventory"),
+                json_data.get("rollback_token_hash"),
+            )
+        except ValueError as exc:
+            return {"error": str(exc)}, 400
+        except StorageEpochError as exc:
+            return exc.payload(), exc.status
+        return {"storage_epoch": epoch, "manifest": manifest}, 200
+
+    # V2 deletes name their target only in the JSON body, which the wallet signature covers
+    # (body-bound actions), so a proxy cannot redirect a signed delete to another chat.
+    # Under /v2, so verified-only builds keep them: they carry no chat content.
+    @app.delete("/v2/chat")
+    @proper_casings
+    def delete_encrypted_chat_v2(json_data: dict | None = None):
+        if not isinstance(json_data, dict):
+            return {"error": "Content-Type must be application/json"}, 400
+        chat_id = json_data.get("chat_id")
+        if not isinstance(chat_id, str) or len(chat_id) < MIN_UUID_LENGTH:
+            return {"error": "chatId is required"}, 400
+        user_id, auth_err = _account_key_user_id(json_data.get("user_id"), "chat_delete_v2", json_data)
+        if auth_err is not None:
+            return auth_err
+        try:
+            delete_chat_v2(user_id, chat_id)
+        except ValueError as exc:
+            return {"error": str(exc)}, 400
+        except StorageEpochError as exc:
+            return exc.payload(), exc.status
+        _forget_deleted_data(user_id, chat_id)
+        return {"chat_id": chat_id, "deleted": True}, 200
+
+    @app.delete("/v2/chats")
+    @proper_casings
+    def delete_all_encrypted_chats_v2(json_data: dict | None = None):
+        if not isinstance(json_data, dict):
+            return {"error": "Content-Type must be application/json"}, 400
+        scope = json_data.get("scope", "all")
+        if scope not in ("all", "plaintext"):
+            return {"error": "scope must be all or plaintext"}, 400
+        user_id, auth_err = _account_key_user_id(json_data.get("user_id"), "chats_delete_v2", json_data)
+        if auth_err is not None:
+            return auth_err
+        try:
+            # scope "plaintext": only pre-V2 plaintext chats, the cleanup retirement requires.
+            delete_all_chats_v2(user_id, plaintext_only=scope == "plaintext")
+        except ValueError as exc:
+            return {"error": str(exc)}, 400
+        except StorageEpochError as exc:
+            return exc.payload(), exc.status
+        _forget_deleted_data(user_id)
+        return {"deleted": True}, 200
 
     def _encrypted_chat_export_payload(user_id: str, chat_id: str | None = None) -> tuple[dict | None, tuple[dict, int] | None]:
         history_document, history_file_id = get_encrypted_chat_history_document(user_id)
@@ -7583,15 +8421,21 @@ def create_app():
 
         if not chat_ids and not isinstance(history_document, dict):
             return None, ({"error": "No encrypted chat export data found"}, 404)
+        check_export_size(len(chat_ids), 0)
 
         chats: list[dict] = []
         missing_chat_ids: list[str] = []
+        total_bytes = 0
         for next_chat_id in chat_ids:
-            try:
+            try:  # a storage error fails the export (503): it must not report the chat as missing
                 document, file_id = get_encrypted_chat_document(user_id, next_chat_id)
-            except Exception:
+            except ValueError:
                 document, file_id = None, None
+            if isinstance(document, dict) and document.get("chat_id") != next_chat_id:
+                return None, ({"error": "Stored chat does not match the request.", "code": "CHAT_ID_MISMATCH"}, 502)
             if isinstance(document, dict):
+                total_bytes += len(json.dumps(document, separators=(",", ":")))
+                check_export_size(len(chat_ids), total_bytes)
                 chats.append(
                     {
                         "chat_id": next_chat_id,
@@ -7640,14 +8484,33 @@ def create_app():
 
         export_mode = request.args.get("inventory")
         if export_mode is None:
-            payload, export_err = _encrypted_chat_export_payload(user_id, chat_id)
+            try:
+                payload, export_err = _encrypted_chat_export_payload(user_id, chat_id)
+            except StorageEpochError as exc:
+                return exc.payload(), exc.status
             if export_err is not None:
                 return export_err
         elif export_mode == "indexed" and chat_id is None:
+            # Pagination (docs/ACCOUNT_KEYS.md §9): limit chats per page, cursor from the previous page.
+            limit, cursor = request.args.get("limit"), request.args.get("cursor")
+            if limit is not None and not (limit.isdigit() and 1 <= int(limit) <= EXPORT_PAGE_MAX_CHATS):
+                return {"error": f"limit must be 1 to {EXPORT_PAGE_MAX_CHATS}"}, 400
+            if cursor is not None and (limit is None or len(cursor) > 1024):
+                return {"error": "cursor needs limit and must be one this server issued"}, 400
             try:
-                payload = get_indexed_encrypted_chat_export(user_id)
+                payload = get_indexed_encrypted_chat_export(
+                    user_id, cursor, int(limit) if limit is not None else None
+                )
+            except ExportCursorError as exc:
+                return {"error": str(exc)}, 400
+            except ArchiveChangedError as exc:
+                return {"error": str(exc), "code": "EXPORT_CHANGED"}, 409
             except ArchiveInventoryError as exc:
                 return {"error": str(exc)}, 409
+            except StorageEpochError as exc:
+                if exc.status == 413:
+                    return exc.payload(), exc.status
+                return {"error": "Archive storage is unavailable"}, 503
             except (HTTPError, OSError, KeyError, ValueError):
                 return {"error": "Archive storage is unavailable"}, 503
             payload["exported_at"] = now()
@@ -7670,7 +8533,10 @@ def create_app():
         if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
             return {"error": "userId is required"}, 400
 
-        _, auth_err = _require_user_auth(user_id, expected_action="chat_history_write", parsed_body=json_data)
+        api_key_err = _refuse_api_key_auth()
+        if api_key_err is not None:
+            return api_key_err
+        _, auth_err = _require_user_auth(user_id, expected_action="chat_mode_activate", parsed_body=json_data)
         if auth_err is not None:
             return auth_err
 
@@ -7783,7 +8649,7 @@ def create_app():
                 "requires": ["userId", "sourceChatId", "branchFromMessageId", "newChatId"],
             }, 400
 
-        _, auth_err = _require_user_auth(user_id, expected_action="chat_write", parsed_body=json_data)
+        _, auth_err = _require_user_auth(user_id, expected_action="chat_branch", parsed_body=json_data)
         if auth_err is not None:
             return auth_err
         if is_user_encrypted_chat_v2_enabled(user_id):
@@ -7807,6 +8673,8 @@ def create_app():
             if msg == "Destination chat already exists.":
                 return {"error": msg}, 409
             return {"error": msg or "Invalid branch request."}, 400
+        except StorageEpochError as exc:
+            return exc.payload(), exc.status
         except Exception as e:
             dbg(
                 "branch_chat_failed",
@@ -7846,11 +8714,24 @@ def create_app():
         ):
             return {"error": "Missing or invalid parameters."}, 400
 
+        api_key_err = _refuse_api_key_auth()
+        if api_key_err is not None:
+            return api_key_err
         _, auth_err = _require_user_auth(user_id, expected_action="chat_delete")
         if auth_err is not None:
             return auth_err
+        if is_user_encrypted_chat_v2_enabled(user_id):
+            # Legacy routes delete only pre-V2 plaintext chats: say so instead of a silent 204.
+            return {
+                "error": "This account stores encrypted chats. Delete them with DELETE /v2/chat or /v2/chats.",
+                "code": "USE_V2_DELETE",
+            }, 409
 
-        delete_chat(user_id, chat_id)
+        try:
+            delete_chat(user_id, chat_id)
+        except StorageEpochError as exc:
+            return exc.payload(), exc.status
+        _forget_deleted_data(user_id, chat_id)
         remove_from_chat_history(user_id, chat_id)
 
         return "", 204
@@ -7865,21 +8746,30 @@ def create_app():
         normalized_user_id = _normalize_user_id(user_id)
         if normalized_user_id:
             user_id = normalized_user_id
-        storage = (
-            request.args.get("storage")
-            or json_data.get("storage")
-            or json_data.get("cleanupStorage")
-        )
-        include_encrypted = storage != "legacy"
+        # Legacy routes delete only pre-V2 plaintext objects, whatever `storage` says. V2 data goes
+        # only through DELETE /v2/chats, whose signature binds the request (docs/ACCOUNT_KEYS.md §7).
 
         if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
             return {"error": "Missing or invalid parameters."}, 400
 
+        api_key_err = _refuse_api_key_auth()
+        if api_key_err is not None:
+            return api_key_err
         _, auth_err = _require_user_auth(user_id, expected_action="chat_history_delete")
         if auth_err is not None:
             return auth_err
+        if is_user_encrypted_chat_v2_enabled(user_id):
+            # Legacy routes delete only pre-V2 plaintext chats: say so instead of a silent 204.
+            return {
+                "error": "This account stores encrypted chats. Delete them with DELETE /v2/chat or /v2/chats.",
+                "code": "USE_V2_DELETE",
+            }, 409
 
-        delete_chat_history(user_id, include_encrypted=include_encrypted)
+        try:
+            delete_chat_history(user_id, include_encrypted=False)
+        except StorageEpochError as exc:
+            return exc.payload(), exc.status
+        _forget_deleted_data(user_id)
         return "", 204
 
     @app.delete("/chats")
@@ -7966,7 +8856,7 @@ def create_app():
                 "requires": ["userId", "chatId"],
             }, 400
 
-        _, auth_err = _require_user_auth(user_id, expected_action="chat_history_write")
+        _, auth_err = _require_user_auth(user_id, expected_action="chat_history_pin")
         if auth_err is not None:
             return auth_err
         if is_user_encrypted_chat_v2_enabled(user_id):
@@ -8011,7 +8901,7 @@ def create_app():
                 "requires": ["userId", "chatId"],
             }, 400
 
-        _, auth_err = _require_user_auth(user_id, expected_action="chat_history_write")
+        _, auth_err = _require_user_auth(user_id, expected_action="chat_history_unpin")
         if auth_err is not None:
             return auth_err
         if is_user_encrypted_chat_v2_enabled(user_id):
@@ -8108,7 +8998,8 @@ def create_app():
             prices = get_available_price_ids()
             return {"prices": prices}, 200
         except Exception as e:
-            return {"error": str(e)}, 400
+            dbg_stripe(f"❌ Prices error: {str(e)}")
+            return {"error": "Unable to fetch prices"}, 400
 
     @app.get("/stripe/price-details")
     def get_price_details():
@@ -8117,17 +9008,21 @@ def create_app():
             from pinata import STRIPE_API_BASE, get_active_stripe_httpx
 
             prices = get_available_price_ids()
+            cache_key = json.dumps(prices, sort_keys=True)  # the sandbox has its own prices
+            cached = _PRICE_DETAILS_CACHE.get(cache_key)
+            if cached is not None:
+                return {"prices": cached}, 200
             details: dict[str, dict] = {}
             stripe_client = get_active_stripe_httpx()
 
             for tier, price_id in prices.items():
                 resp = stripe_client.get(f"{STRIPE_API_BASE}/prices/{price_id}")
                 if resp.status_code != 200:
+                    dbg_stripe(f"❌ Price details error: {resp.text}")
                     return {
                         "error": "Failed to fetch price details",
                         "tier": tier,
                         "price_id": price_id,
-                        "details": resp.text,
                     }, 400
 
                 data = resp.json()
@@ -8155,6 +9050,7 @@ def create_app():
                     "plan_max_usd_spent": (plans.get(tier) or {}).get("max_usd_spent"),
                 }
 
+            _PRICE_DETAILS_CACHE.set(cache_key, details)
             return {"prices": details}, 200
         except Exception as e:
             dbg_stripe(f"❌ Price details error: {str(e)}")
@@ -8338,7 +9234,9 @@ def create_app():
                 },
                 level="ERROR",
             )
-            return {"error": str(e)}, 400
+            if isinstance(e, StorageEpochError):
+                return e.payload(), e.status
+            return {"error": "Unable to check subscription status"}, 400
 
     @app.get("/subscription-details")
     def get_subscription_details():
@@ -8366,8 +9264,10 @@ def create_app():
                 user_subscription["subscription_id"]
             )
             return stripe_subscription, 200
-        except Exception as e:
-            return {"error": str(e)}, 400
+        except StorageEpochError as exc:
+            return exc.payload(), exc.status
+        except Exception:
+            return {"error": "Unable to fetch subscription details"}, 400
 
     # -------------------------------------------------------------------------
     # Apple IAP Endpoints
@@ -8378,7 +9278,6 @@ def create_app():
         from apple_iap import (
             APPLE_IAP_ENABLED,
             APPLE_ENV_DEFAULT,
-            APPLE_IAP_ALLOW_RETRYABLE_SANDBOX_FALLBACK,
             APPLE_IAP_ENABLE_ONLINE_CHECKS,
             APPLE_ACTIVE_STATUSES,
             AppleVerificationError,
@@ -8420,7 +9319,6 @@ def create_app():
                 "environment": environment,
                 "has_signed_tx": bool(signed_tx),
                 "online_checks_enabled": APPLE_IAP_ENABLE_ONLINE_CHECKS,
-                "retryable_sandbox_fallback_enabled": APPLE_IAP_ALLOW_RETRYABLE_SANDBOX_FALLBACK,
             },
         )
 
@@ -8510,9 +9408,12 @@ def create_app():
                         "existing_provider": "stripe",
                         "existing_status": existing_status,
                     }, 409
+        except StorageEpochError:
+            raise  # an active Stripe subscription may exist: do not add an Apple one blindly
         except Exception as exc:
             dbg_apple(f"⚠️ Error checking existing subscription: {exc}")
 
+        purchase_claim = contextlib.ExitStack()
         try:
             stable_app_account_token = get_user_apple_app_account_token(user_id)
             entitlement, verification_diagnostics = normalize_from_signed_transaction_with_diagnostics(
@@ -8560,17 +9461,22 @@ def create_app():
                 )
             entitlement_environment = str(entitlement.environment or environment or "").strip()
             request_host = (request.host or "").split(":", 1)[0].strip().lower()
-            allow_sandbox_on_production_backend = str(
-                os.environ.get("APPLE_IAP_ALLOW_SANDBOX_ON_PRODUCTION_BACKEND") or ""
-            ).strip().lower() in {"1", "true", "yes", "on"}
+            production_host = str(
+                os.environ.get("APPLE_IAP_PRODUCTION_HOST")
+                or os.environ.get("DOMAIN_NAME")
+                or ""
+            ).split(":", 1)[0].strip().lower()
+            if production_host in {"", "localhost", "127.0.0.1"}:
+                production_host = ""
             allow_sandbox_env = os.environ.get("APPLE_ALLOW_SANDBOX_VERIFY")
-            is_production_host = request_host == "api.pryv.ai"
-            if is_production_host:
-                sandbox_allowed = allow_sandbox_on_production_backend
-            elif allow_sandbox_env is not None:
-                sandbox_allowed = allow_sandbox_env.strip().lower() in {"1", "true", "yes", "on"}
+            if allow_sandbox_env is not None:
+                sandbox_allowed = allow_sandbox_env == "1" and not (
+                    production_host and request_host == production_host
+                )
             else:
-                sandbox_allowed = bool(current_app.config.get("TESTING"))
+                sandbox_allowed = bool(current_app.config.get("TESTING")) and not (
+                    production_host and request_host == production_host
+                )
             if entitlement_environment.lower() != "production" and not sandbox_allowed:
                 runtime_log(
                     "apple.verify.reject",
@@ -8593,6 +9499,8 @@ def create_app():
                 }, 409
 
             if entitlement.original_transaction_id:
+                # Held until the purchase is saved, so that two accounts cannot claim it at the same time.
+                purchase_claim.enter_context(storage_write_lock(f"apple:{entitlement.original_transaction_id}"))
                 existing_tx_owner = find_user_id_by_original_transaction_id(
                     entitlement.original_transaction_id
                 )
@@ -8893,6 +9801,8 @@ def create_app():
                 },
             )
             return status, 200
+        except StorageEpochError as exc:
+            return exc.payload() | {"retryable": True}, exc.status
         except AppleVerificationError as exc:
             dbg_apple(f"❌ Verification failed: {exc}")
             runtime_log(
@@ -8941,6 +9851,8 @@ def create_app():
                 level="ERROR",
             )
             return {"error": str(exc)}, 500
+        finally:
+            purchase_claim.close()
 
     @app.post("/apple-iap/notifications")
     def apple_iap_notifications():
@@ -9153,7 +10065,9 @@ def create_app():
                 )
             except Exception:
                 pass
-            return {"ok": True, "error": str(exc)}, 200
+            if isinstance(exc, StorageEpochError):
+                return exc.payload(), exc.status  # Apple sends it again only after an error
+            return {"error": "The notification could not be processed."}, 500
 
     def _create_checkout_session_from_payload(json_data: dict):
         """Create a Stripe checkout session securely for a wallet-verified user."""
@@ -9194,6 +10108,14 @@ def create_app():
                     "error": "Invalid priceId",
                 }, 400
 
+            current_plan = check_user_has_active_subscription(user_id)
+            if current_plan.get("has_subscription"):
+                return {
+                    "error": "This account already has an active subscription. Manage that one instead of buying another.",
+                    "code": "ALREADY_SUBSCRIBED",
+                    "provider": current_plan.get("provider"),
+                }, 409
+
             # Handle custom redirect URLs (for mobile deep linking)
             custom_success_url = json_data.get("successRedirect")
             custom_cancel_url = json_data.get("cancelRedirect")
@@ -9229,6 +10151,8 @@ def create_app():
             dbg_stripe(f"❌ Stripe checkout error: {response.status_code}")
             return {"error": "Failed to create checkout session"}, 400
 
+        except StorageEpochError as exc:
+            return exc.payload(), exc.status  # an active plan may exist: do not sell another one blindly
         except Exception as e:
             dbg_stripe(f"❌ Checkout exception: {str(e)}")
             return {"error": "Failed to create checkout session"}, 400
@@ -9286,6 +10210,8 @@ def create_app():
                 apple_environment=apple_environment,
             )
             return status, 200
+        except StorageEpochError as exc:
+            return exc.payload(), exc.status
         except Exception as e:
             dbg_stripe(f"❌ Mobile status check error: {str(e)}")
             return {"error": "Unable to check subscription status"}, 400
@@ -9337,7 +10263,8 @@ def create_app():
         Fetch checkout session + subscription from Stripe and persist it server-side.
         
         Returns a result dict: {stored, user_id, subscription_id, error?}
-        Safe to call multiple times; save_user_subscription is idempotent.
+        Safe to call multiple times; save_user_subscription is idempotent. Anyone can open these pages,
+        so a session that leads to no subscription is not logged to storage. The webhook reports real ones.
         """
         outcome: dict[str, object | None] = {
             "stored": False,
@@ -9348,6 +10275,9 @@ def create_app():
 
         if not session_id:
             outcome["error"] = "missing session_id"
+            return outcome
+        if not re.fullmatch(r"cs_(?:test|live)_[A-Za-z0-9]+", session_id):  # it becomes part of a Stripe URL
+            outcome["error"] = "invalid session_id"
             return outcome
 
         try:
@@ -9366,10 +10296,6 @@ def create_app():
 
             if response.status_code != 200:
                 outcome["error"] = f"session_fetch_{response.status_code}"
-                elog_on_pinata(
-                    request.path,
-                    {"error": "failed to fetch session", "session_id": session_id},
-                )
                 return outcome
 
             session = response.json()
@@ -9380,15 +10306,6 @@ def create_app():
 
             if not user_id or not subscription_id:
                 outcome["error"] = "missing user_id or subscription_id"
-                elog_on_pinata(
-                    request.path,
-                    {
-                        "error": "missing user or sub in session",
-                        "session_id": session_id,
-                        "user_id": user_id,
-                        "subscription_id": subscription_id,
-                    },
-                )
                 return outcome
 
             dbg_stripe(f"💾 Fetching subscription details for {subscription_id}…")
@@ -9413,6 +10330,7 @@ def create_app():
                 webhook_data=subscription_details,
             )
             outcome["stored"] = True
+            outcome["active"] = subscription_details.get("status") in ("active", "trialing")
             dbg_stripe(
                 "✅ Subscription stored via success flow",
                 {
@@ -9422,7 +10340,7 @@ def create_app():
                 },
             )
         except Exception as e:
-            outcome["error"] = str(e)
+            outcome["error"] = "could not be stored"
             elog_on_pinata(
                 request.path,
                 {
@@ -9438,10 +10356,6 @@ def create_app():
     def checkout_success():
         """Enhanced checkout success page that auto-stores subscription"""
         session_id = request.args.get("session_id")
-        continue_url = f"{get_public_web_app_url()}/chat?payment=success"
-        if session_id:
-            continue_url = f"{continue_url}&session_id={quote_plus(session_id)}"
-
         dbg_stripe(f"🎉 SUCCESS PAGE HIT - Session ID: {session_id}")
         dbg_stripe(f"🔍 DEBUG mode: {DEBUG}")
         dbg_stripe(
@@ -9450,8 +10364,11 @@ def create_app():
 
         store_result = _store_subscription_from_session(session_id)
         if not session_id:
-            elog_on_pinata(request.path, {"error": "missing session_id"})
             dbg_stripe("⚠️ No session_id provided")
+
+        continue_url = f"{get_public_web_app_url()}/chat"
+        if store_result.get("active"):  # anyone can open this page, with or without having paid
+            continue_url = f"{continue_url}?payment=success&session_id={quote_plus(session_id)}"
 
         return render_template(
             "success.html",
@@ -9535,18 +10452,13 @@ def create_app():
         # Get the raw body exactly as received for signature verification
         raw_body = request.get_data(cache=False, as_text=False)
         signature = request.headers.get("Stripe-Signature")
-        try:
-            # Log raw signature header for exact comparison (contains no secrets)
-            dbg_stripe("🧾 Stripe-Signature header", signature)
-        except Exception:
-            pass
+        dbg_stripe("Stripe signature header present", bool(signature))
         try:
             from pinata import get_active_stripe_webhook_secret
 
             webhook_secret = get_active_stripe_webhook_secret() or ""
             secret_present = bool(webhook_secret)
             parts = [p.strip() for p in webhook_secret.split(",") if p and p.strip()]
-            enforce_verification = os.environ.get("STRIPE_VERIFY_WEBHOOKS", "1") == "1"
             dbg_stripe(
                 "🔐 Webhook verification context",
                 {
@@ -9554,25 +10466,20 @@ def create_app():
                     "sig_header_present": bool(signature),
                     "secret_present": secret_present,
                     "secret_count": len(parts),
-                    "enforce_verification": enforce_verification,
+                    "enforce_verification": True,
                 },
             )
         except Exception:
             pass
 
+        # Anyone can send these: nothing is stored for them.
         if not signature:
-            dbg_stripe("Webhook rejected: Missing Stripe signature")
-            error_details = {"error": "Missing Stripe signature."}
-            elog_on_pinata(request.path, error_details)
-            return error_details, 400
+            runtime_log("stripe.webhook.reject", {"reason": "MISSING_SIGNATURE"}, level="WARNING")
+            return {"error": "Missing Stripe signature."}, 400
 
-        # Verify signature only when not in DEBUG (mirror production behavior locally)
-        enforce_verification = not DEBUG
-        if enforce_verification and not verify_webhook_signature(raw_body, signature):
-            dbg_stripe("Webhook rejected: Invalid signature")
-            error_details = {"error": "Invalid signature."}
-            elog_on_pinata(request.path, error_details)
-            return error_details, 400
+        if not verify_webhook_signature(raw_body, signature):
+            runtime_log("stripe.webhook.reject", {"reason": "INVALID_SIGNATURE"}, level="WARNING")
+            return {"error": "Invalid signature."}, 400
 
         try:
             # Parse JSON from the same raw body we verified
@@ -9582,6 +10489,30 @@ def create_app():
                 "🔔 Received Stripe webhook",
                 {"type": event_type, "id": event.get("id")},
             )
+
+            from pinata import get_active_stripe_secret_key
+
+            # Test payments are free: they must not credit real accounts, whatever secret signed them.
+            key_mode = re.match(r"[rs]k_(live|test)_", get_active_stripe_secret_key() or "")
+            if key_mode and isinstance(event.get("livemode"), bool) and event["livemode"] != (key_mode[1] == "live"):
+                runtime_log("stripe.webhook.reject", {"reason": "WRONG_MODE", "event_type": event_type}, level="ERROR")
+                return {"error": "The event's mode does not match the Stripe key."}, 400
+
+            def subscription_now(snapshot: dict) -> dict:
+                """What Stripe says now: events arrive late, twice and out of order. When Stripe cannot be
+                asked, a snapshot that would switch the plan off is refused, and Stripe sends the event
+                again. One that says the subscription has ended is final."""
+                try:
+                    return get_subscription_from_stripe(snapshot["id"]) or snapshot
+                except Exception:
+                    if snapshot.get("status") in ("past_due", "unpaid", "incomplete", "paused"):
+                        raise
+                    return snapshot
+
+            def invoice_subscription_id(invoice: dict) -> str | None:
+                """Since Stripe's version 2025-03-31, an invoice names its subscription in another place."""
+                details = (invoice.get("parent") or {}).get("subscription_details") or {}
+                return invoice.get("subscription") or details.get("subscription")
 
             # Handle checkout completion - fires immediately when payment succeeds
             if event_type == "checkout.session.completed":
@@ -9656,10 +10587,7 @@ def create_app():
                                 request.path,
                                 {"error": str(e), "event_type": event_type},
                             )
-                            dbg_stripe(
-                                "⚠️ Failed to fetch subscription details, will save when subscription.created fires",
-                                str(e),
-                            )
+                            raise  # answered with 500: Stripe delivers the event again
                     else:
                         elog_on_pinata(
                             request.path,
@@ -9678,28 +10606,23 @@ def create_app():
                         credit_microusd = 0
                     if credit_microusd <= 0:
                         dbg_stripe("⚠️ api_credits checkout missing credit_microusd; skipping credit", {"user_id": user_id, "session_id": session.get("id")})
+                    elif session.get("payment_status") == "unpaid":
+                        elog_on_pinata(request.path, {"error": "checkout completed without payment", "event_type": event_type, "kind": "api_credits"})
                     else:
                         try:
-                            ym = time.strftime("%Y-%m", time.gmtime(now() / 1000.0))
-                            entries, _ = get_api_ledger(user_id, ym)
-                            already = False
-                            for e in entries:
-                                if isinstance(e, dict) and e.get("stripe_event_id") == event.get("id"):
-                                    already = True
-                                    break
-                            if already:
-                                dbg_stripe("⏭️ Duplicate api_credits webhook event; skipping", {"event_id": event.get("id")})
-                            else:
-                                apply_api_balance_delta(
-                                    user_id=user_id,
-                                    delta_microusd=credit_microusd,
-                                    reason="purchase",
-                                    stripe_event_id=event.get("id"),
-                                    stripe_payment_intent=session.get("payment_intent"),
-                                )
-                                dbg_stripe("✅ Credited api_credits purchase", {"user_id": user_id, "credit_microusd": credit_microusd, "event_id": event.get("id")})
+                            # An event delivered again is not credited again.
+                            apply_api_balance_delta(
+                                user_id=user_id,
+                                delta_microusd=credit_microusd,
+                                reason="purchase",
+                                stripe_event_id=event.get("id"),
+                                stripe_payment_intent=session.get("payment_intent"),
+                            )
+                            dbg_stripe("✅ Credited api_credits purchase", {"user_id": user_id, "credit_microusd": credit_microusd, "event_id": event.get("id")})
                         except Exception as e:
                             elog_on_pinata(request.path, {"error": str(e), "event_type": event_type, "kind": "api_credits"})
+                            # The customer has paid. Stripe delivers the event again only after an error.
+                            return {"error": "The credits could not be stored."}, 503
                 else:
                     elog_on_pinata(
                         request.path,
@@ -9719,46 +10642,26 @@ def create_app():
 
                 # Fallback: resolve user by sub id from IPFS if missing
                 if not user_id and subscription_id:
-                    try:
-                        from pinata import find_user_id_by_subscription_id
+                    from pinata import find_user_id_by_subscription_id
 
-                        user_id = find_user_id_by_subscription_id(subscription_id) or user_id
-                    except Exception:
-                        pass
+                    user_id = find_user_id_by_subscription_id(subscription_id)
 
                 if user_id:
                     dbg_stripe(
                         "📝 Processing subscription creation",
                         {"user_id": user_id, "subscription_id": subscription_id},
                     )
+                    enriched = dict(subscription_now(subscription))
                     # Attach event created timestamp (seconds)
-                    enriched = dict(subscription)
                     try:
                         enriched["event_created"] = event.get("created")
                         enriched["event_id"] = event.get("id")
                     except Exception:
                         pass
-                    # Ensure period boundaries and core fields present; fetch fresh if missing
-                    try:
-                        needs_periods = (not enriched.get("current_period_start") or not enriched.get("current_period_end"))
-                        if needs_periods and subscription_id:
-                            fresh = get_subscription_from_stripe(subscription_id)
-                            for key in (
-                                "current_period_start",
-                                "current_period_end",
-                                "items",
-                                "customer",
-                                "status",
-                            ):
-                                val = fresh.get(key)
-                                if val is not None:
-                                    enriched[key] = val
-                    except Exception:
-                        pass
                     save_user_subscription(
                         user_id=user_id,
                         subscription_id=subscription_id,
-                        status=subscription["status"],
+                        status=enriched["status"],
                         webhook_data=enriched,
                     )
                     dbg_stripe(
@@ -9784,12 +10687,9 @@ def create_app():
 
                 # Fallback: resolve user by sub id from IPFS if missing
                 if not user_id and subscription_id:
-                    try:
-                        from pinata import find_user_id_by_subscription_id
+                    from pinata import find_user_id_by_subscription_id
 
-                        user_id = find_user_id_by_subscription_id(subscription_id) or user_id
-                    except Exception:
-                        pass
+                    user_id = find_user_id_by_subscription_id(subscription_id)
 
                 if user_id and subscription_id:
                     dbg_stripe(
@@ -9801,16 +10701,7 @@ def create_app():
                         },
                     )
 
-                    subscription_details = subscription
-                    try:
-                        subscription_details = get_subscription_from_stripe(subscription_id)
-                    except Exception as e:
-                        dbg_stripe(
-                            "⚠️ Failed to refresh subscription for update, using webhook data",
-                            str(e),
-                        )
-
-                    enriched = dict(subscription_details or subscription)
+                    enriched = dict(subscription_now(subscription))
                     try:
                         enriched["event_created"] = event.get("created")
                         enriched["event_id"] = event.get("id")
@@ -9849,19 +10740,16 @@ def create_app():
                 subscription_id = subscription.get("id")
 
                 if not user_id and subscription_id:
-                    try:
-                        from pinata import find_user_id_by_subscription_id
+                    from pinata import find_user_id_by_subscription_id
 
-                        user_id = find_user_id_by_subscription_id(subscription_id) or user_id
-                    except Exception:
-                        pass
+                    user_id = find_user_id_by_subscription_id(subscription_id)
 
                 if user_id:
                     dbg_stripe(
                         "🗑️ Processing subscription deletion",
                         {"user_id": user_id, "subscription_id": subscription_id},
                     )
-                    remove_user_subscription(user_id)
+                    remove_user_subscription(user_id, subscription_id)
                     dbg_stripe(
                         "✅ Subscription removed from IPFS", {"user_id": user_id}
                     )
@@ -9879,7 +10767,7 @@ def create_app():
             # Handle invoice payment events (for recurring payments)
             elif event_type == "invoice.payment_succeeded":
                 invoice = event["data"]["object"]
-                subscription_id = invoice.get("subscription")
+                subscription_id = invoice_subscription_id(invoice)
 
                 if subscription_id:
                     # Update subscription status to ensure it's marked as active
@@ -9892,12 +10780,9 @@ def create_app():
                         wallet_address = (subscription_details.get("metadata") or {}).get("wallet_address")
 
                         if not user_id:
-                            try:
-                                from pinata import find_user_id_by_subscription_id
+                            from pinata import find_user_id_by_subscription_id
 
-                                user_id = find_user_id_by_subscription_id(subscription_id) or user_id
-                            except Exception:
-                                pass
+                            user_id = find_user_id_by_subscription_id(subscription_id)
                         
                         # If wallet_address not in Stripe metadata, try to get from stored subscription
                         if not wallet_address and user_id:
@@ -9953,7 +10838,7 @@ def create_app():
                                 "event_type": event_type,
                             },
                         )
-                        dbg_stripe("⚠️ Failed to process payment success", str(e))
+                        raise  # answered with 500: Stripe delivers the event again
                 else:
                     elog_on_pinata(
                         request.path,
@@ -9966,43 +10851,38 @@ def create_app():
             # Handle failed payments
             elif event_type == "invoice.payment_failed":
                 invoice = event["data"]["object"]
-                subscription_id = invoice.get("subscription")
+                subscription_id = invoice_subscription_id(invoice)
 
                 if subscription_id:
-                    try:
-                        subscription_details = get_subscription_from_stripe(
-                            subscription_id
+                    # An error here is answered with 500, and Stripe delivers the event again.
+                    subscription_details = get_subscription_from_stripe(
+                        subscription_id
+                    )
+                    user_id = (subscription_details.get("metadata") or {}).get("user_id")
+
+                    if not user_id:
+                        from pinata import find_user_id_by_subscription_id
+
+                        user_id = find_user_id_by_subscription_id(subscription_id)
+
+                    if user_id:
+                        dbg_stripe(
+                            "❌ Processing failed payment for subscription",
+                            {
+                                "user_id": user_id,
+                                "subscription_id": subscription_id,
+                            },
                         )
-                        user_id = (subscription_details.get("metadata") or {}).get("user_id")
-
-                        if not user_id:
-                            try:
-                                from pinata import find_user_id_by_subscription_id
-
-                                user_id = find_user_id_by_subscription_id(subscription_id) or user_id
-                            except Exception:
-                                pass
-
-                        if user_id:
-                            dbg_stripe(
-                                "❌ Processing failed payment for subscription",
-                                {
-                                    "user_id": user_id,
-                                    "subscription_id": subscription_id,
-                                },
-                            )
-                            save_user_subscription(
-                                user_id=user_id,
-                                subscription_id=subscription_id,
-                                status=subscription_details["status"],
-                                webhook_data=subscription_details,
-                            )
-                            dbg_stripe(
-                                "✅ Payment failure updated in IPFS",
-                                {"user_id": user_id},
-                            )
-                    except Exception as e:
-                        dbg_stripe("⚠️ Failed to process payment failure", str(e))
+                        save_user_subscription(
+                            user_id=user_id,
+                            subscription_id=subscription_id,
+                            status=subscription_details["status"],
+                            webhook_data=subscription_details,
+                        )
+                        dbg_stripe(
+                            "✅ Payment failure updated in IPFS",
+                            {"user_id": user_id},
+                        )
 
             else:
                 dbg_stripe("ℹ️ Unhandled webhook event type", event_type)
@@ -10014,70 +10894,7 @@ def create_app():
             return {"error": "Invalid JSON payload"}, 400
         except Exception as e:
             dbg_stripe("❌ Webhook processing error", str(e))
-            return {"error": str(e)}, 500
-
-    @app.post("/stripe/webhook/test")
-    def test_webhook():
-        """Test endpoint to manually trigger webhook processing for development."""
-        if not DEBUG:
-            return {"error": "Test webhook only available in debug mode"}, 403
-
-        json_data = request.get_json(silent=True) or {}
-        user_id = json_data.get("userId", "test-user-12345678")
-
-        # Simulate a checkout.session.completed event
-        mock_event = {
-            "type": "checkout.session.completed",
-            "data": {
-                "object": {
-                    "id": f"cs_test_{int(time.time())}",
-                    "mode": "subscription",
-                    "subscription": f"sub_test_{int(time.time())}",
-                    "metadata": {"user_id": user_id},
-                    "customer": f"cus_test_{int(time.time())}",
-                }
-            },
-        }
-
-        try:
-            # Process the mock event
-            session = mock_event["data"]["object"]
-            subscription_id = session["subscription"]
-
-            # Create mock subscription data
-            mock_subscription = {
-                "id": subscription_id,
-                "status": "active",
-                "current_period_start": int(time.time()),
-                "current_period_end": int(time.time()) + (30 * 24 * 60 * 60),  # 30 days
-                "metadata": {"user_id": user_id},
-                "items": {
-                    "data": [{"price": {"id": "price_1RnaLJ1N0mY0y9UX6w1QmANL"}}]
-                },
-            }
-
-            save_user_subscription(
-                user_id=user_id,
-                subscription_id=subscription_id,
-                status="active",
-                webhook_data=mock_subscription,
-            )
-
-            dbg_stripe(
-                "🧪 Test webhook processed successfully",
-                {"user_id": user_id, "subscription_id": subscription_id},
-            )
-
-            return {
-                "status": "success",
-                "message": "Test subscription created and saved to IPFS",
-                "user_id": user_id,
-                "subscription_id": subscription_id,
-            }, 200
-
-        except Exception as e:
-            dbg_stripe("❌ Test webhook error", str(e))
-            return {"error": str(e)}, 500
+            return {"error": "Webhook processing failed"}, 500
 
     @app.get("/stripe/user-data/<user_id>")
     def get_user_stripe_data(user_id):
@@ -10107,6 +10924,8 @@ def create_app():
             }
 
             return result, 200
+        except StorageEpochError as exc:
+            return exc.payload(), exc.status
         except Exception as e:
             dbg_stripe(f"❌ User data error: {str(e)}")
             return {"error": str(e) if DEBUG else "Unable to fetch user billing data"}, 400
@@ -10131,7 +10950,7 @@ def create_app():
                 dbg_stripe(f"❌ Invalid portal returnUrl: {return_url}")
                 return {"error": "Invalid returnUrl"}, 400
         else:
-            return_url = DEFAULT_PORTAL_RETURN_URL
+            return_url = f"{get_public_web_app_url()}/account"
 
         if not user_id:
             return {"error": "userId is required."}, 400
@@ -10251,6 +11070,8 @@ def create_app():
                 elog_on_pinata(request.path, error_details)
                 return error_details, 400
 
+        except StorageEpochError as exc:
+            return exc.payload(), exc.status
         except Exception as e:
             error_details = {"error": str(e)}
             elog_on_pinata(request.path, error_details)
@@ -10287,9 +11108,10 @@ def create_app():
             expected_key_id=expected_key_id,
         )
         if not res.ok:
-            return None, ({"error": {"message": "Invalid wallet auth", "code": res.code}}, 403)
+            return None, ({"error": {"message": "Invalid wallet auth", "code": res.code}}, *_wallet_auth_status(res))
 
         user_id = salt_wallet_address(wallet_address.lower())
+        storage_request_authenticated(user_id)
         return user_id, None
 
     def _get_any(d: dict, *keys):
@@ -10303,18 +11125,24 @@ def create_app():
         if not isinstance(name, str) or not name.strip():
             return None, ({"error": "name is required"}, 400)
 
-        rate_limit_rpm = body.get("rate_limit_rpm") or body.get("rateLimitRpm") or 60
-        rate_limit_tpm = body.get("rate_limit_tpm") or body.get("rateLimitTpm") or 100_000
-        daily_spend_limit_usd = body.get("daily_spend_limit_usd") or body.get("dailySpendLimitUsd")
+        def given(*keys: str):
+            # 0 is a value ("spend nothing"), not a missing one.
+            return next((body[key] for key in keys if body.get(key) not in (None, "")), None)
+
+        rate_limit_rpm = given("rate_limit_rpm", "rateLimitRpm")
+        rate_limit_tpm = given("rate_limit_tpm", "rateLimitTpm")
+        rate_limit_rpm = 60 if rate_limit_rpm is None else rate_limit_rpm
+        rate_limit_tpm = 100_000 if rate_limit_tpm is None else rate_limit_tpm
+        daily_spend_limit_usd = given("daily_spend_limit_usd", "dailySpendLimitUsd")
         expires_at = body.get("expires_at") or body.get("expiresAt")
         expires_in_days = body.get("expires_in_days") or body.get("expiresInDays")
         try:
             rate_limit_rpm = int(rate_limit_rpm)
             rate_limit_tpm = int(rate_limit_tpm)
         except Exception:
-            return None, ({"error": "Invalid rate limits"}, 400)
+            return None, ({"error": "rateLimitRpm and rateLimitTpm must be whole numbers"}, 400)
         if rate_limit_rpm <= 0 or rate_limit_tpm < 1000:
-            return None, ({"error": "Invalid rate limits"}, 400)
+            return None, ({"error": "rateLimitRpm must be at least 1 and rateLimitTpm at least 1,000"}, 400)
         try:
             max_rpm = max(1, int(os.environ.get("MAX_API_KEY_RPM", "300")))
         except Exception:
@@ -10380,53 +11208,11 @@ def create_app():
         }
         return plain_key, record
 
-    _DEFAULT_PII_ENTITY_TYPES = [
-        "CREDIT_CARD",
-        "CRYPTO",
-        "EMAIL_ADDRESS",
-        "IBAN_CODE",
-        "IP_ADDRESS",
-        "PHONE_NUMBER",
-        "MEDICAL_LICENSE",
-        "US_BANK_NUMBER",
-        "US_DRIVER_LICENSE",
-        "US_ITIN",
-        "US_PASSPORT",
-        "US_SSN",
-        "US_EIN",
-        "UK_NHS",
-        "UK_NINO",
-        "ADDRESS",
-        "CREDIT_CARD_LAST4",
-        "RECEIPT_NUMBER",
-    ]
+    from pii_recognizers import get_aggressive_entities, get_supported_entities
+
+    _DEFAULT_PII_ENTITY_TYPES = get_aggressive_entities()
     _ADDITIONAL_PII_ENTITY_TYPES = [
-        "DATE",
-        "DATE_TIME",
-        "LOCATION",
-        "NRP",
-        "PERSON",
-        "URL",
-        "ES_NIF",
-        "ES_NIE",
-        "IT_FISCAL_CODE",
-        "IT_DRIVER_LICENSE",
-        "IT_VAT_CODE",
-        "IT_PASSPORT",
-        "IT_IDENTITY_CARD",
-        "PL_PESEL",
-        "SG_NRIC_FIN",
-        "SG_UEN",
-        "AU_ABN",
-        "AU_ACN",
-        "AU_TFN",
-        "AU_MEDICARE",
-        "IN_PAN",
-        "IN_AADHAAR",
-        "IN_VEHICLE_REGISTRATION",
-        "IN_VOTER",
-        "IN_PASSPORT",
-        "FI_PERSONAL_IDENTITY_CODE",
+        entity for entity in get_supported_entities() if entity not in _DEFAULT_PII_ENTITY_TYPES
     ]
     _CHAT_COMPLETION_OPTION_FIELDS = [
         {
@@ -10470,20 +11256,6 @@ def create_app():
             "required": False,
             "type": "array",
             "description": "Optional PDF attachment list passed through the shared redaction/build pipeline.",
-        },
-        {
-            "name": "skipPiiRedaction",
-            "required": False,
-            "type": "boolean|object",
-            "aliases": ["skip_pii_redaction"],
-            "description": "PII redaction toggle. Use true/false for all media or { text?: boolean, pdf?: boolean, image?: boolean } for granular control.",
-        },
-        {
-            "name": "noPiiRedaction",
-            "required": False,
-            "type": "boolean",
-            "aliases": ["no_pii_redaction"],
-            "description": "Legacy PII bypass flag. Accepted by current code paths for parity with /v1/chat/completions.",
         },
         {
             "name": "piiEntities",
@@ -10552,7 +11324,7 @@ def create_app():
             "defaultCommand": "write_code",
             "redaction": {
                 "enabled": True,
-                "bypassAllowed": os.environ.get("ALLOW_AGENT_NO_PII_REDACTION", "0") == "1",
+                "bypassAllowed": False,
                 "defaultEntityTypes": _DEFAULT_PII_ENTITY_TYPES,
                 "additionalSupportedEntityTypes": _ADDITIONAL_PII_ENTITY_TYPES,
             },
@@ -10572,8 +11344,6 @@ def create_app():
             "requestFields": _CHAT_COMPLETION_OPTION_FIELDS,
             "requestFieldNames": [field["name"] for field in _CHAT_COMPLETION_OPTION_FIELDS],
             "aliases": {
-                "skipPiiRedaction": "skip_pii_redaction",
-                "noPiiRedaction": "no_pii_redaction",
                 "piiEntities": "pii_entities",
                 "piiConfig": "pii_config",
             },
@@ -10582,6 +11352,7 @@ def create_app():
                     "source": "messages[].content[]",
                     "partTypes": ["text", "image_url"],
                     "description": "Images are extracted from OpenAI-style message content parts of type image_url.",
+                    "maxBytes": MAX_IMAGE_BYTES,
                 },
                 "pdfs": {
                     "source": "top-level pdfs[]",
@@ -10589,7 +11360,7 @@ def create_app():
                 },
                 "urls": {
                     "source": "top-level urls[]",
-                    "description": "Optional URL grounding list for Gemini-capable requests.",
+                    "description": "Optional URL grounding list for Gemini-capable requests. Links that redaction hides are left out.",
                 },
             },
             "tools": {
@@ -10608,14 +11379,6 @@ def create_app():
                 "defaultTextRedactionEngine": resolve_pii_text_redaction_engine(),
                 "modelRedaction": model_pii_taxonomy_metadata(),
                 "controls": {
-                    "skipPiiRedaction": {
-                        "type": "boolean|object",
-                        "fields": ["text", "pdf", "image"],
-                    },
-                    "noPiiRedaction": {
-                        "type": "boolean",
-                        "legacy": True,
-                    },
                     "piiConfig": {
                         "type": "object",
                         "sections": ["text", "jsonMode", "image", "pdf", "preview"],
@@ -10627,21 +11390,23 @@ def create_app():
     def _normalize_chat_completion_request(json_data: dict) -> tuple[dict | None, Response | None]:
         if not isinstance(json_data, dict):
             return None, _openai_error("Invalid JSON body", "invalid_params", 400)
+        if _pii_redaction_bypass_requested(json_data):
+            return None, _openai_error(
+                "PII redaction bypass controls are not supported",
+                "pii_redaction_bypass_unsupported",
+                400,
+            )
 
         model_id = json_data.get("model")
         messages = json_data.get("messages")
         stream = bool(json_data.get("stream", False))
         max_tokens = json_data.get("max_tokens")
         reasoning_in = _get_any(json_data, "reasoning")
-        if reasoning_in is None:
-            reasoning_effort = _get_any(json_data, "reasoning_effort", "reasoningEffort")
-            if reasoning_effort is not None:
-                reasoning_in = {"effort": reasoning_effort} if isinstance(reasoning_effort, str) else reasoning_effort
+        if reasoning_in is None:  # OpenAI's own name for the same setting
+            effort = _get_any(json_data, "reasoning_effort", "reasoningEffort")
+            reasoning_in = {"effort": effort} if effort is not None else None
         stream_options = _get_any(json_data, "stream_options", "streamOptions")
-        include_usage = bool(
-            isinstance(stream_options, dict)
-            and (stream_options.get("include_usage") or stream_options.get("includeUsage"))
-        )
+        include_usage = isinstance(stream_options, dict) and bool(_get_any(stream_options, "include_usage", "includeUsage"))
 
         if not isinstance(model_id, str):
             return None, _openai_error("Invalid model", "invalid_model", 400)
@@ -10668,7 +11433,9 @@ def create_app():
         if not user_text:
             return None, _openai_error("Last message must include text content", "invalid_params", 400)
         if len(user_text) > MAX_USER_PROMPT_LENGTH:
-            return None, _openai_error("Last message too long", "invalid_params", 400, {"max": MAX_USER_PROMPT_LENGTH})
+            return None, _openai_error(
+                _over_limit("The last message has", len(user_text), MAX_USER_PROMPT_LENGTH), "invalid_params", 400, {"max": MAX_USER_PROMPT_LENGTH}
+            )
 
         ctx_parts = []
         for m in norm_msgs[:-1]:
@@ -10678,9 +11445,10 @@ def create_app():
                 ctx_parts.append(f"{role}: {content}")
         context = "\n".join(ctx_parts) if ctx_parts else None
         if isinstance(context, str) and len(context) > MAX_CONTEXT_LENGTH:
-            return None, _openai_error("Context too long", "invalid_params", 400, {"max": MAX_CONTEXT_LENGTH})
+            return None, _openai_error(
+                _over_limit("The earlier messages have", len(context), MAX_CONTEXT_LENGTH), "invalid_params", 400, {"max": MAX_CONTEXT_LENGTH}
+            )
 
-        skip_pii_redaction = _get_any(json_data, "skip_pii_redaction", "skipPiiRedaction", "no_pii_redaction", "noPiiRedaction")
         pii_entities = _get_any(json_data, "pii_entities", "piiEntities")
         tools_in = _get_any(json_data, "tools")
         urls_in = _get_any(json_data, "urls")
@@ -10691,19 +11459,6 @@ def create_app():
         skip_pii_pdf = False
         skip_pii_image = False
         no_pii_redaction = False
-        if isinstance(skip_pii_redaction, bool):
-            skip_pii_text = skip_pii_pdf = skip_pii_image = bool(skip_pii_redaction)
-        elif isinstance(skip_pii_redaction, dict):
-            skip_pii_text = bool(skip_pii_redaction.get("text"))
-            skip_pii_pdf = bool(skip_pii_redaction.get("pdf"))
-            skip_pii_image = bool(skip_pii_redaction.get("image"))
-        elif isinstance(skip_pii_redaction, str) and skip_pii_redaction.lower() == "true":
-            skip_pii_text = skip_pii_pdf = skip_pii_image = True
-
-        no_pii_any = _get_any(json_data, "no_pii_redaction", "noPiiRedaction")
-        if isinstance(no_pii_any, bool):
-            no_pii_redaction = bool(no_pii_any)
-
         pii_entities_list = None
         if isinstance(pii_entities, list):
             pii_entities_list = [str(x) for x in pii_entities if isinstance(x, str)]
@@ -10718,7 +11473,7 @@ def create_app():
             "images": images,
             "pdfs": pdfs_in,
             "pii_entities": pii_entities_list,
-            "pii_config": pii_config_in if isinstance(pii_config_in, dict) else None,
+            "pii_config": snakeize_json(pii_config_in) if isinstance(pii_config_in, dict) else None,
         }
 
         try:
@@ -10757,14 +11512,16 @@ def create_app():
             return None, ({"error": "usdAmount must be a number"}, 400)
         min_usd = float(os.environ.get("API_CREDIT_MIN_USD", "1.00"))
         max_usd = float(os.environ.get("API_CREDIT_MAX_USD", "1000000.00"))
-        if usd_f < min_usd or usd_f > max_usd:
-            return None, ({"error": "usdAmount out of range", "minUsd": min_usd, "maxUsd": max_usd}, 400)
+        if not min_usd <= usd_f <= max_usd:
+            return None, ({"error": f"usdAmount must be between {min_usd:,.2f} and {max_usd:,.2f}", "minUsd": min_usd, "maxUsd": max_usd}, 400)
         microusd = int(round(usd_f * 1_000_000))
         if microusd <= 0:
             return None, ({"error": "usdAmount too small"}, 400)
         return microusd, None
 
     def _mpp_principal_id_from_source(payer_source: str) -> str:
+        """The payer's account id. Only this is stored: next to the wallet itself, it would name the account's
+        owner to whoever can read the storage. The gateway keeps the wallet in its own database."""
         return salt_wallet_address(f"mpp:{payer_source.lower()}")
 
     def _mpp_usage_rate_limit_check(*, principal_id: str, tokens_estimate: int = 0) -> tuple[dict, Response | None]:
@@ -10898,19 +11655,6 @@ def create_app():
             )
         return None
 
-    def _consume_mpp_nonce(nonce: str, ts_ms: int) -> bool:
-        now_ms = now()
-        with _MPP_NONCE_LOCK:
-            expired = [k for k, v in _MPP_NONCE_CACHE.items() if (now_ms - int(v)) > _MPP_NONCE_TTL_MS]
-            for k in expired:
-                _MPP_NONCE_CACHE.pop(k, None)
-            if nonce in _MPP_NONCE_CACHE:
-                return False
-            while len(_MPP_NONCE_CACHE) >= _INTERNAL_NONCE_CACHE_MAX:
-                _MPP_NONCE_CACHE.pop(next(iter(_MPP_NONCE_CACHE)), None)
-            _MPP_NONCE_CACHE[nonce] = int(ts_ms)
-            return True
-
     def _verify_internal_mpp_request() -> tuple[dict | None, tuple[dict, int] | None]:
         shared_secret = os.environ.get("MPP_INTERNAL_SHARED_SECRET")
         if not isinstance(shared_secret, str) or not shared_secret:
@@ -10943,13 +11687,14 @@ def create_app():
         canonical = "\n".join(
             [
                 request.method.upper(),
-                request.path,
+                _signed_internal_path(),
                 str(ts_ms),
                 str(nonce),
                 str(body_sha256),
                 str(payer_source),
                 str(payment_method),
                 str(challenge_id),
+                *([payment_reference] if payment_reference else []),
             ]
         )
         expected_sig = hmac.new(
@@ -10959,8 +11704,9 @@ def create_app():
         ).hexdigest()
         if not hmac.compare_digest(expected_sig, str(signature)):
             return None, ({"error": "Invalid MPP signature"}, 401)
-        if not _consume_mpp_nonce(str(nonce), ts_ms):
-            return None, ({"error": "Replayed MPP nonce"}, 401)
+        nonce_err = _refuse_used_internal_nonce("MPP", str(nonce))
+        if nonce_err is not None:
+            return None, nonce_err
 
         return (
             {
@@ -11105,19 +11851,6 @@ def create_app():
             )
         return None
 
-    def _consume_mcp_nonce(nonce: str, ts_ms: int) -> bool:
-        now_ms = now()
-        with _MCP_NONCE_LOCK:
-            expired = [k for k, v in _MCP_NONCE_CACHE.items() if (now_ms - int(v)) > _MCP_NONCE_TTL_MS]
-            for k in expired:
-                _MCP_NONCE_CACHE.pop(k, None)
-            if nonce in _MCP_NONCE_CACHE:
-                return False
-            while len(_MCP_NONCE_CACHE) >= _INTERNAL_NONCE_CACHE_MAX:
-                _MCP_NONCE_CACHE.pop(next(iter(_MCP_NONCE_CACHE)), None)
-            _MCP_NONCE_CACHE[nonce] = int(ts_ms)
-            return True
-
     def _verify_internal_mcp_request() -> tuple[dict | None, tuple[dict, int] | None]:
         shared_secret = os.environ.get("MCP_INTERNAL_SHARED_SECRET")
         if not isinstance(shared_secret, str) or not shared_secret:
@@ -11153,7 +11886,7 @@ def create_app():
         canonical = "\n".join(
             [
                 request.method.upper(),
-                request.path,
+                _signed_internal_path(),
                 str(ts_ms),
                 str(nonce),
                 str(body_sha256),
@@ -11167,8 +11900,10 @@ def create_app():
         ).hexdigest()
         if not hmac.compare_digest(expected_sig, str(signature)):
             return None, ({"error": "Invalid MCP signature"}, 401)
-        if not _consume_mcp_nonce(str(nonce), ts_ms):
-            return None, ({"error": "Replayed MCP nonce"}, 401)
+        nonce_err = _refuse_used_internal_nonce("MCP", str(nonce))
+        if nonce_err is not None:
+            return None, nonce_err
+        storage_request_authenticated(str(user_id))
 
         return (
             {
@@ -11189,6 +11924,8 @@ def create_app():
                 user_id,
                 allow_live_refresh=allow_live_refresh,
             )
+            if allow_live_refresh and include_apple_context:  # the sidecar issues or renews access
+                status["accountDeletedAt"] = account_deleted_at(user_id)
             if include_apple_context:
                 try:
                     from apple_iap import APPLE_IAP_ENABLED, get_subscription_status_for_user_context
@@ -11198,6 +11935,8 @@ def create_app():
                 except Exception:
                     pass
             return status, None
+        except StorageEpochError as exc:
+            return None, (exc.payload(), exc.status)
         except Exception as exc:
             return None, ({"error": str(exc)}, 400)
 
@@ -11231,6 +11970,47 @@ def create_app():
             resp.status_code = 403
             return None, resp
         return status, None
+
+    def _check_plan_cap(price_usd: float, usd_left: float, time_until_reset: int) -> None:
+        """The plan's monthly cap covers MCP as it covers /prompt."""
+        if price_usd >= usd_left:
+            raise _PromptBuildError(
+                "Monthly usage limit of the plan reached", code="limit_reached", status=429, extra={"timeUntilReset": time_until_reset}
+            )
+
+    def _record_mcp_spend(user_id: str, model_id: str, price_usd: float, request_id: str) -> None:
+        if _finalize_user_spend_best_effort is not _DEFAULT_FINALIZE_USER_SPEND_BEST_EFFORT:
+            _finalize_user_spend_best_effort(user_id, model_id, price_usd, request_id)
+        elif not current_app.config.get("TESTING") or get_user is not _DEFAULT_GET_USER:
+            _ensure_prompt_executors()
+            PROMPT_POST_EXECUTOR.submit(
+                contextvars.copy_context().run,  # a sandbox request is booked in the sandbox
+                _run_with_app_context,
+                current_app._get_current_object(),
+                _finalize_user_spend_best_effort,
+                user_id,
+                model_id,
+                price_usd,
+                request_id,
+            )
+
+    def _completion_preview_fields(scope, normalized, built):
+        digest = _preview_digest(normalized["model_id"], normalized.get("reasoning"), built)
+        return {
+            "previewReceipt": _preview_receipt(scope, digest),
+            "context": built.get("context"),
+            "urls": built.get("urls"),
+            "attachmentIds": built.get("attachment_ids"),
+        }
+
+    def _completion_review_error(scope, normalized, built, body):
+        fields = [key for key in ("previewReceipt", "preview_receipt") if key in body]
+        if not fields and not _strict_preview():
+            return None
+        digest = _preview_digest(normalized["model_id"], normalized.get("reasoning"), built)
+        if len(fields) != 1 or not _receipt_valid(body[fields[0]], scope, digest):
+            return _openai_error("Review the current request before sending.", "preview_required", 409)
+        return None
 
     def _prepare_chat_completion_execution(
         normalized: dict,
@@ -11266,7 +12046,7 @@ def create_app():
                 "normalized_tools": built.get("normalized_tools"),
                 "attachment_ids": built.get("attachment_ids"),
                 "urls": built.get("urls"),
-                "context": built.get("context") or normalized.get("context"),
+                "context": built.get("context"),
                 "pii_parameters": built.get("pii_parameters") or {},
                 "debug_meta": built.get("debug_meta"),
                 "reasoning": normalized.get("reasoning"),
@@ -11274,7 +12054,8 @@ def create_app():
             None,
         )
 
-    def _execute_nonstream_chat_completion(execution: dict, *, request_id: str) -> dict:
+    def _execute_nonstream_chat_completion(execution: dict, *, request_id: str, usd_left: float = math.inf) -> dict:
+        """`usd_left` is what the answer may cost. It ends there, with finishReason "length" and limitReached."""
         parts: list[str] = []
         for words in stream_ai_response(
             execution["content_for_model"],
@@ -11289,14 +12070,19 @@ def create_app():
             chunk_text = " ".join(words)
             if chunk_text:
                 parts.append(chunk_text)
+                if usd_left < math.inf:
+                    usd_left -= float(calculate_price_for_text(chunk_text, "output", execution["model_id"]))
+                    if usd_left <= 0:
+                        break
 
-        assistant_text = multireplace(text=" ".join(parts).strip(), rep=execution.get("pii_parameters") or {})
+        assistant_text = restore_pii(" ".join(parts).strip(), execution.get("pii_parameters"))
         return {
             "requestId": request_id,
             "provider": execution.get("provider"),
             "modelId": execution["model_id"],
             "reasoning": execution.get("reasoning"),
-            "finishReason": "stop",
+            "finishReason": "stop" if usd_left > 0 else "length",
+            **({} if usd_left > 0 else {"limitReached": True}),
             "assistantText": assistant_text,
             "message": {"role": "assistant", "content": assistant_text},
             "preview": {
@@ -11356,6 +12142,12 @@ def create_app():
     def _normalize_agent_command_request(json_data: dict) -> tuple[dict | None, Response | None]:
         if not isinstance(json_data, dict):
             return None, _openai_error("Invalid JSON body", "invalid_params", 400)
+        if _pii_redaction_bypass_requested(json_data):
+            return None, _openai_error(
+                "PII redaction bypass controls are not supported",
+                "pii_redaction_bypass_unsupported",
+                400,
+            )
         model_id = normalize_model_id(str(json_data.get("model") or json_data.get("modelId") or "").strip())
         if not model_id or model_id not in models:
             return None, _openai_error("Invalid model", "invalid_model", 400)
@@ -11399,9 +12191,7 @@ def create_app():
 
         pii_entities = _get_any(json_data, "pii_entities", "piiEntities")
         pii_entities_list = [str(x) for x in pii_entities if isinstance(x, str)] if isinstance(pii_entities, list) else None
-        skip_pii_redaction = _get_any(json_data, "skip_pii_redaction", "skipPiiRedaction")
-        if os.environ.get("ALLOW_AGENT_NO_PII_REDACTION", "0") != "1":
-            skip_pii_redaction = False
+        skip_pii_redaction = False
 
         return (
             {
@@ -11462,7 +12252,10 @@ def create_app():
         except Exception:
             return None
 
-    def _execute_agent_command(normalized: dict, *, request_id: str) -> dict:
+    def _execute_agent_command(
+        normalized: dict, *, request_id: str, usd_left: float, time_until_reset: int
+    ) -> tuple[dict, float]:
+        """The result and its price. The answer ends when it has used `usd_left`, with limitReached."""
         proxy_err = _ensure_model_proxy_ready()
         if proxy_err is not None:
             raise RuntimeError("MODEL_PROXY_REQUIRED")
@@ -11496,6 +12289,8 @@ def create_app():
         except _PromptBuildError as exc:
             raise exc
 
+        price_usd = float(calculate_price_for_text(built.get("clean_prompt", user_text), "input", normalized["model_id"]))
+        _check_plan_cap(price_usd, usd_left, time_until_reset)
         parts: list[str] = []
         for words in stream_ai_response(
             built.get("content_for_model", built.get("clean_prompt", user_text)),
@@ -11510,10 +12305,14 @@ def create_app():
             chunk_text = " ".join([w for w in words if isinstance(w, str)]).strip()
             if chunk_text:
                 parts.append(chunk_text)
+                price_usd += float(calculate_price_for_text(chunk_text, "output", normalized["model_id"]))
+                if price_usd >= usd_left:
+                    break
 
         assistant_text = " ".join(parts).strip()
         structured = _parse_agent_structured_output(assistant_text)
         return {
+            **({"limitReached": True} if price_usd >= usd_left else {}),
             "requestId": request_id,
             "kind": "agent_command",
             "command": normalized["command"],
@@ -11529,7 +12328,7 @@ def create_app():
                 "normalizedTools": built.get("normalized_tools"),
             },
             "proxy": _model_proxy_status_payload(),
-        }
+        }, price_usd
 
     def _load_credit_packs() -> list[dict]:
         """
@@ -11612,8 +12411,8 @@ def create_app():
                 return {"error": "usdAmount must be a number"}, 400
             min_usd = float(os.environ.get("API_CREDIT_MIN_USD", "1.00"))
             max_usd = float(os.environ.get("API_CREDIT_MAX_USD", "1000000.00"))
-            if usd_f < min_usd or usd_f > max_usd:
-                return {"error": "usdAmount out of range", "minUsd": min_usd, "maxUsd": max_usd}, 400
+            if not min_usd <= usd_f <= max_usd:
+                return {"error": f"usdAmount must be between {min_usd:,.2f} and {max_usd:,.2f}", "minUsd": min_usd, "maxUsd": max_usd}, 400
             # Stripe uses integer cents. Derive credits from cents to avoid drift:
             # 1 cent = $0.01 = 10,000 microusd.
             unit_amount_cents = int(round(usd_f * 100))
@@ -11742,7 +12541,9 @@ def create_app():
             return parse_err
         plain_key, record = _build_api_key_record(account_user_id=user_id, options=options or {}, metadata={})
         save_api_key(record, old_file_id=None)
-        return {"api_key": plain_key, "key_id": record["key_id"], "created_at": record["created_at"]}, 200
+        # The limits that apply: a key without limits does not exist, and higher values are lowered.
+        limits = {key: record[key] for key in ("rate_limit_rpm", "rate_limit_tpm", "daily_spend_limit_usd", "expires_at")}
+        return {"api_key": plain_key, "key_id": record["key_id"], "created_at": record["created_at"], **limits}, 200
 
     @app.get("/api/v1/keys")
     def api_v1_keys_list():
@@ -11779,83 +12580,6 @@ def create_app():
         ok = revoke_api_key(user_id, key_id)
         return {"success": bool(ok)}, 200
 
-    # -------------------------------------------------------------------------
-    # DEV helpers (DEBUG only): seed key + credit balance without Stripe
-    # -------------------------------------------------------------------------
-
-    def _require_dev_admin_secret() -> bool:
-        secret = os.environ.get("DEV_ADMIN_SECRET")
-        if not isinstance(secret, str) or not secret:
-            return False
-        provided = request.headers.get("X-Dev-Admin-Secret")
-        return isinstance(provided, str) and hmac.compare_digest(provided, secret)
-
-    @app.post("/api/v1/dev/seed-key")
-    def api_v1_dev_seed_key():
-        if not DEBUG:
-            return {"error": "Not found"}, 404
-        if not _require_dev_admin_secret():
-            return {"error": "Unauthorized"}, 401
-
-        body = request.get_json(silent=True) or {}
-        user_id = body.get("userId")
-        if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
-            return {"error": "userId is required"}, 400
-
-        name = body.get("name") or "Dev Key"
-        if not isinstance(name, str) or not name.strip():
-            name = "Dev Key"
-
-        rpm = body.get("rate_limit_rpm") or body.get("rateLimitRpm") or 60
-        tpm = body.get("rate_limit_tpm") or body.get("rateLimitTpm") or 100_000
-        try:
-            rpm = int(rpm)
-            tpm = int(tpm)
-        except Exception:
-            return {"error": "Invalid rate limits"}, 400
-
-        plain_key, record = _build_api_key_record(
-            account_user_id=user_id,
-            options={
-                "name": name.strip(),
-                "rate_limit_rpm": rpm,
-                "rate_limit_tpm": tpm,
-                "daily_spend_limit_usd": None,
-                "expires_at": None,
-            },
-            metadata={"dev_seeded": True},
-        )
-        save_api_key(record, old_file_id=None)
-        return {"api_key": plain_key, "key_id": record["key_id"], "created_at": record["created_at"]}, 200
-
-    @app.post("/api/v1/dev/credit")
-    def api_v1_dev_credit():
-        if not DEBUG:
-            return {"error": "Not found"}, 404
-        if not _require_dev_admin_secret():
-            return {"error": "Unauthorized"}, 401
-
-        body = request.get_json(silent=True) or {}
-        user_id = body.get("userId")
-        amount = body.get("amountMicrousd") or body.get("amount_microusd")
-        if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
-            return {"error": "userId is required"}, 400
-        try:
-            amt = int(amount)
-        except Exception:
-            return {"error": "amountMicrousd must be int"}, 400
-        if amt == 0:
-            return {"error": "amountMicrousd must be non-zero"}, 400
-
-        account, entry = apply_api_balance_delta(
-            user_id=user_id,
-            delta_microusd=amt,
-            reason="admin_adjust",
-            stripe_event_id=None,
-            stripe_payment_intent=None,
-        )
-        return {"balanceMicrousd": int(account.get("balance_microusd") or 0), "entry": entry}, 200
-
     # =========================================================================
     # region Public API (OpenAI-compatible, API-key auth)
     # =========================================================================
@@ -11865,6 +12589,17 @@ def create_app():
         if extra:
             payload["error"]["details"] = extra
         return jsonify(payload), http_status
+
+    def _provider_error(exc: Exception):
+        # Provider messages can quote the prompt, so only the status is passed on.
+        status = getattr(exc, "status_code", None)
+        error = {
+            "message": "The model provider failed to answer",
+            "type": "upstream_error",
+            "code": "upstream_error",
+            **({"details": {"providerStatus": status}} if isinstance(status, int) else {}),
+        }
+        return jsonify({"error": error}), 502
 
     def _attach_rate_headers(resp: Response, info: dict) -> Response:
         try:
@@ -11958,13 +12693,15 @@ def create_app():
         utc_day_start_ms = (int(now_ms) // 86_400_000) * 86_400_000
         try:
             entries, _ = get_api_ledger(user_id, ym)
+        except StorageEpochError as exc:
+            return _openai_error(str(exc), "storage_unavailable", exc.status)
         except Exception:
             return None
         spent_microusd = 0
         for entry in entries or []:
             if not isinstance(entry, dict):
                 continue
-            if entry.get("type") != "debit":
+            if entry.get("type") != "debit" and entry.get("reason") != "refund":
                 continue
             if isinstance(key_id, str) and key_id and entry.get("key_id") != key_id:
                 continue
@@ -11975,7 +12712,7 @@ def create_app():
             if ts_ms < utc_day_start_ms:
                 continue
             try:
-                spent_microusd += abs(int(entry.get("amount_microusd") or 0))
+                spent_microusd -= int(entry.get("amount_microusd") or 0)  # debits are negative, refunds are not
             except Exception:
                 continue
         if (spent_microusd / 1_000_000.0) >= daily_limit:
@@ -11996,6 +12733,8 @@ def create_app():
         try:
             account, _ = get_api_account(user_id)
             balance = int((account or {}).get("balance_microusd") or 0)
+        except StorageEpochError as exc:
+            return _openai_error(str(exc), "storage_unavailable", exc.status)
         except Exception:
             return None
         if balance < int(min_microusd):
@@ -12136,7 +12875,9 @@ def create_app():
         if text_supplied and not isinstance(text, str):
             return None, _openai_error("text must be a string", "invalid_params", 400)
         if isinstance(text, str) and len(text) > MAX_USER_PROMPT_LENGTH:
-            return None, _openai_error("text too long", "invalid_params", 400, {"max": MAX_USER_PROMPT_LENGTH})
+            return None, _openai_error(
+                _over_limit("The text has", len(text), MAX_USER_PROMPT_LENGTH), "invalid_params", 400, {"max": MAX_USER_PROMPT_LENGTH}
+            )
 
         images = body.get("images")
         pdfs = body.get("pdfs")
@@ -12152,9 +12893,6 @@ def create_app():
         has_media = any(isinstance(value, list) and len(value) > 0 for value in (images, pdfs, csvs))
         if not has_text and not has_media:
             return None, _openai_error("At least one of text, images, pdfs, or csvs is required", "invalid_params", 400)
-
-        if isinstance(images, list) and images and os.environ.get("PII_IMAGE_REDACTION", "1") == "0":
-            return None, _openai_error("Image redaction is disabled", "image_redaction_disabled", 503)
 
         pii_entities = body.get("pii_entities")
         if pii_entities is not None and not isinstance(pii_entities, list):
@@ -12176,6 +12914,11 @@ def create_app():
             for item in csvs:
                 if isinstance(item, dict) and isinstance(item.get("text"), str):
                     csv_chars += len(item["text"])
+        if csv_chars > max_csv_chars():
+            # The caller gets a file back, so leaving rows out is not an option here.
+            return None, _openai_error(
+                _over_limit("The tables have", csv_chars, max_csv_chars()), "CSV_TOO_LARGE", 413, {"maxChars": max_csv_chars()}
+            )
         token_estimate = int(len(text or "") / 4) + int(csv_chars / 4)
         token_estimate += (len(images or []) * 256) if isinstance(images, list) else 0
         token_estimate += (len(pdfs or []) * 512) if isinstance(pdfs, list) else 0
@@ -12281,15 +13024,20 @@ def create_app():
                 skip_pii_image=bool(normalized["skip_pii_image"]),
                 pii_entities=normalized["pii_entities_list"],
                 no_pii_redaction=bool(normalized["no_pii_redaction"]),
+                account=ctx_api.get("user_id"),
             )
         except _PromptBuildError as e:
             return _openai_error(e.message, e.code, e.status, e.extra)
+
+        review_error = _completion_review_error(["api", ctx_api.get("user_id"), ctx_api.get("key_id")], normalized, built, json_data)
+        if review_error is not None:
+            return review_error
 
         content_for_model = built.get("content_for_model", user_text)
         normalized_tools = built.get("normalized_tools")
         attachment_ids = built.get("attachment_ids")
         urls = built.get("urls")
-        context2 = built.get("context") or context
+        context2 = built.get("context")
         pii_parameters = built.get("pii_parameters") or {}
         clean_prompt = built.get("clean_prompt", user_text)
 
@@ -12306,16 +13054,17 @@ def create_app():
             margin_f = 1.25
 
         # Charge input cost upfront (approximate provider cost based on context + clean_prompt text)
-        request_id = request.headers.get("X-Request-Id") or generate_uuid()
+        request_id = getattr(request, "_runtime_request_id", None) or generate_uuid()  # the one the answer names
         billed_input_text = f"{context2}\n\n{clean_prompt}" if context2 else clean_prompt
         try:
             input_cost_usd = float(calculate_price_for_text(billed_input_text, "input", model_id))
         except Exception:
             input_cost_usd = 0.0
         input_debit_microusd = _microusd_from_usd(input_cost_usd, margin_multiplier=margin_f)
+        balance_microusd = 0
         if input_debit_microusd > 0:
             try:
-                apply_api_balance_delta(
+                account, _entry = apply_api_balance_delta(
                     user_id=account_user_id,
                     delta_microusd=-input_debit_microusd,
                     reason="usage",
@@ -12323,6 +13072,9 @@ def create_app():
                     key_id=api_key_id,
                     model_id=model_id,
                 )
+                balance_microusd = int(account["balance_microusd"])
+            except StorageEpochError as e:
+                return _openai_error(str(e), "storage_unavailable", e.status)
             except Exception as e:
                 if str(e) == "INSUFFICIENT_CREDITS":
                     return (
@@ -12341,20 +13093,87 @@ def create_app():
 
         created = int(time.time())
         resp_id = "chatcmpl-" + generate_uuid()
-        try:
-            prompt_tokens = int(count_tokens(billed_input_text, model_id)) if billed_input_text else 0
-        except Exception:
-            prompt_tokens = max(1, len(billed_input_text) // 4) if billed_input_text else 0
+        charged_microusd = input_debit_microusd
+
+        def _charge_output(microusd: int) -> bool:
+            """Charge for output that has arrived. False when the balance did not cover it: then it takes
+            what is left, and the answer has to end."""
+            nonlocal charged_microusd
+            if microusd <= 0:
+                return True
+            try:
+                _account, entry = apply_api_balance_delta(
+                    user_id=account_user_id,
+                    delta_microusd=-microusd,
+                    reason="usage",
+                    request_id=request_id,
+                    key_id=api_key_id,
+                    model_id=model_id,
+                    floor_at_zero=True,
+                )
+            except ValueError as e:
+                if str(e) == "INSUFFICIENT_CREDITS":
+                    return False
+                raise
+            charged_microusd -= int(entry["amount_microusd"])
+            return -int(entry["amount_microusd"]) >= microusd
+
+        def _refund_call() -> None:
+            """The customer gets no answer, so the call costs nothing."""
+            if charged_microusd <= 0:
+                return
+            try:
+                apply_api_balance_delta(
+                    user_id=account_user_id,
+                    delta_microusd=charged_microusd,
+                    reason="refund",
+                    request_id=request_id,
+                    key_id=api_key_id,
+                    model_id=model_id,
+                )
+            except Exception as e:
+                runtime_log(
+                    "api.refund.failed",
+                    {"request_id": request_id, "amount_microusd": charged_microusd, "error_type": type(e).__name__},
+                    level="ERROR",
+                )
+
+        def usage(answer: str) -> dict[str, int]:
+            """Token counts by the estimator that also sets the price."""
+            prompt_tokens, completion_tokens = (
+                int(count_tokens(text, model_id)) if text else 0 for text in (billed_input_text, answer)
+            )
+            return {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            }
 
         def _stream_sse():
             full_parts: list[str] = []
-            restorer = StreamingPiiRestorer(pii_parameters)
-            completion_tokens = 0
             pending_debit = 0
             last_flush_ms = now()
             t_last_content_yield = None
             t_done_yield = None
             app_ref = None
+            restorer = StreamingPiiRestorer(pii_parameters)
+
+            def content_event(text: str) -> str:
+                evt = {
+                    "id": resp_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_id,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"content": text},
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+                return f"data: {json.dumps(evt)}\n\n"
+
             try:
                 # initial chunk (role)
                 yield f"data: {json.dumps({'id': resp_id, 'object': 'chat.completion.chunk', 'created': created, 'model': model_id, 'choices':[{'index':0,'delta':{'role':'assistant'},'finish_reason':None}]})}\n\n"
@@ -12371,11 +13190,6 @@ def create_app():
                     chunk_text = " ".join(words)
                     if not chunk_text:
                         continue
-                    try:
-                        chunk_tokens = int(count_tokens(chunk_text, model_id))
-                    except Exception:
-                        chunk_tokens = max(1, len(chunk_text) // 4)
-                    completion_tokens += chunk_tokens
                     # Buffer output debits and flush periodically
                     try:
                         chunk_cost_usd = float(calculate_price_for_text(chunk_text, "output", model_id))
@@ -12385,50 +13199,26 @@ def create_app():
                     now_ms = now()
                     if pending_debit >= 5_000 or (now_ms - last_flush_ms) >= 2000:
                         if pending_debit > 0:
-                            try:
-                                apply_api_balance_delta(
-                                    user_id=account_user_id,
-                                    delta_microusd=-pending_debit,
-                                    reason="usage",
-                                    request_id=request_id,
-                                    key_id=api_key_id,
-                                    model_id=model_id,
-                                )
-                                pending_debit = 0
-                                last_flush_ms = now_ms
-                            except Exception as e:
-                                if str(e) == "INSUFFICIENT_CREDITS":
-                                    err_evt = {
-                                        "error": {
-                                            "message": "Insufficient credits",
-                                            "type": "billing_error",
-                                            "code": "insufficient_credits",
-                                        }
+                            due, pending_debit = pending_debit, 0
+                            last_flush_ms = now_ms
+                            if not _charge_output(due):
+                                err_evt = {
+                                    "error": {
+                                        "message": "Insufficient credits",
+                                        "type": "billing_error",
+                                        "code": "insufficient_credits",
                                     }
-                                    yield f"data: {json.dumps(err_evt)}\n\n"
-                                    yield "data: [DONE]\n\n"
-                                    return
-                                raise
-                    full_parts.append(chunk_text)
-                    restored_chunk = restorer.feed(chunk_text)
-                    if not restorer.has_pending:
-                        restored_chunk += restorer.feed(" ")
-                    if restored_chunk:
-                        evt = {
-                            "id": resp_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model_id,
-                            "choices": [
-                                {
-                                    "index": 0,
-                                    "delta": {"content": restored_chunk},
-                                    "finish_reason": None,
                                 }
-                            ],
-                        }
-                        yield f"data: {json.dumps(evt)}\n\n"
+                                yield f"data: {json.dumps(err_evt)}\n\n"
+                                yield "data: [DONE]\n\n"
+                                return
+                    full_parts.append(chunk_text)
+                    if restored_text := restorer.feed(chunk_text, " "):
+                        yield content_event(restored_text)
                         t_last_content_yield = time.time()
+                if restored_text := restorer.flush():
+                    yield content_event(restored_text)
+                    t_last_content_yield = time.time()
                 # Final flush
                 if pending_debit > 0:
                     if FAST_STREAM_CLOSE_SSE:
@@ -12442,6 +13232,7 @@ def create_app():
                             if app_ref is not None:
                                 _ensure_prompt_executors()
                                 PROMPT_POST_EXECUTOR.submit(
+                                    contextvars.copy_context().run,
                                     _run_with_app_context,
                                     app_ref,
                                     _finalize_api_balance_delta_best_effort,
@@ -12456,61 +13247,12 @@ def create_app():
                         except Exception as e:
                             dbg("async_api_debit_submit_failed", str(e))
                     else:
-                        try:
-                            apply_api_balance_delta(
-                                user_id=account_user_id,
-                                delta_microusd=-pending_debit,
-                                reason="usage",
-                                request_id=request_id,
-                                key_id=api_key_id,
-                                model_id=model_id,
-                            )
-                        except Exception as e:
-                            if str(e) == "INSUFFICIENT_CREDITS":
-                                err_evt = {
-                                    "error": {
-                                        "message": "Insufficient credits",
-                                        "type": "billing_error",
-                                        "code": "insufficient_credits",
-                                    }
-                                }
-                                yield f"data: {json.dumps(err_evt)}\n\n"
-                                yield "data: [DONE]\n\n"
-                                return
-                            raise
-                tail_chunk = restorer.flush()
-                if tail_chunk:
-                    tail_evt = {
-                        "id": resp_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_id,
-                        "choices": [
-                            {
-                                "index": 0,
-                                "delta": {"content": tail_chunk},
-                                "finish_reason": None,
-                            }
-                        ],
-                    }
-                    yield f"data: {json.dumps(tail_evt)}\n\n"
-                    t_last_content_yield = time.time()
+                        due, pending_debit = pending_debit, 0
+                        _charge_output(due)
                 # final
                 yield f"data: {json.dumps({'id': resp_id,'object':'chat.completion.chunk','created': created,'model': model_id,'choices':[{'index':0,'delta':{},'finish_reason':'stop'}]})}\n\n"
-                if normalized.get("include_usage"):
-                    usage_evt = {
-                        "id": resp_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_id,
-                        "choices": [],
-                        "usage": {
-                            "prompt_tokens": int(prompt_tokens),
-                            "completion_tokens": int(completion_tokens),
-                            "total_tokens": int(prompt_tokens) + int(completion_tokens),
-                        },
-                    }
-                    yield f"data: {json.dumps(usage_evt)}\n\n"
+                if normalized["include_usage"]:
+                    yield f"data: {json.dumps({'id': resp_id, 'object': 'chat.completion.chunk', 'created': created, 'model': model_id, 'choices': [], 'usage': usage(' '.join(full_parts))})}\n\n"
                 yield "data: [DONE]\n\n"
                 t_done_yield = time.time()
                 try:
@@ -12524,76 +13266,88 @@ def create_app():
                         )
                 except Exception:
                     pass
+            except GeneratorExit:
+                # The client hung up. What it received is owed.
+                with contextlib.suppress(Exception):
+                    _charge_output(pending_debit)
+                raise
             except Exception as e:
                 try:
                     dbg("v1_chat_completions_sse_error", {"request_id": request_id, "error": str(e)})
                 except Exception:
                     pass
+                if t_last_content_yield is None:
+                    _refund_call()
+                else:
+                    with contextlib.suppress(Exception):
+                        _charge_output(pending_debit)
                 err_evt = {"error": {"message": "Internal server error", "type": "server_error", "code": "internal_error"}}
                 yield f"data: {json.dumps(err_evt)}\n\n"
                 yield "data: [DONE]\n\n"
 
         if stream:
             resp = Response(stream_with_context(_stream_sse()), mimetype="text/event-stream")
-            resp.headers["Cache-Control"] = "no-store, no-cache"
+            resp.headers["Cache-Control"] = "no-store"  # the answer holds restored personal data
             resp.headers["X-Accel-Buffering"] = "no"
-            resp.headers["X-Request-Id"] = request_id
             return _attach_rate_headers(resp, info)
 
         # Non-stream: collect full response (best-effort)
         parts: list[str] = []
         output_debit_microusd = 0
-        for words in stream_ai_response(
-            content_for_model,
-            model_id,
-            context2,
-            normalized_tools,
-            attachment_ids if isinstance(attachment_ids, list) else None,
-            urls,
-            request_id,
-            reasoning=normalized.get("reasoning"),
-        ):
-            chunk_text = " ".join(words)
-            if chunk_text:
-                parts.append(chunk_text)
-                try:
-                    output_debit_microusd += _microusd_from_usd(
-                        float(calculate_price_for_text(chunk_text, "output", model_id)),
-                        margin_multiplier=margin_f,
-                    )
-                except Exception:
-                    pass
-        if output_debit_microusd > 0:
-            try:
-                apply_api_balance_delta(
-                    user_id=account_user_id,
-                    delta_microusd=-output_debit_microusd,
-                    reason="usage",
-                    request_id=request_id,
-                    key_id=api_key_id,
-                    model_id=model_id,
-                )
-            except Exception as e:
-                if str(e) == "INSUFFICIENT_CREDITS":
-                    return (
-                        jsonify(
-                            {
-                                "error": {
-                                    "message": "Insufficient credits",
-                                    "type": "billing_error",
-                                    "code": "insufficient_credits",
-                                }
-                            }
-                        ),
-                        402,
-                    )
-                return _openai_error("Billing error", "billing_error", 500)
-        clean_message = " ".join(parts).strip()
-        message_with_pii = multireplace(text=clean_message, rep=pii_parameters)
+        # Charged in steps of 1% of the balance. Charged only at the end, many calls at once could each
+        # get a long answer for the same last cents.
+        debit_step_microusd = max(5_000, balance_microusd // 100)
+        out_of_credits = False
         try:
-            completion_tokens = int(count_tokens(clean_message, model_id)) if clean_message else 0
-        except Exception:
-            completion_tokens = max(1, len(clean_message) // 4) if clean_message else 0
+            for words in stream_ai_response(
+                content_for_model,
+                model_id,
+                context2,
+                normalized_tools,
+                attachment_ids if isinstance(attachment_ids, list) else None,
+                urls,
+                request_id,
+                reasoning=normalized.get("reasoning"),
+            ):
+                chunk_text = " ".join(words)
+                if chunk_text:
+                    parts.append(chunk_text)
+                    try:
+                        output_debit_microusd += _microusd_from_usd(
+                            float(calculate_price_for_text(chunk_text, "output", model_id)),
+                            margin_multiplier=margin_f,
+                        )
+                    except Exception:
+                        pass
+                    if output_debit_microusd >= debit_step_microusd:
+                        due, output_debit_microusd = output_debit_microusd, 0
+                        if not _charge_output(due):
+                            out_of_credits = True
+                            break
+            if not out_of_credits:
+                _charge_output(output_debit_microusd)
+        except StorageEpochError as e:
+            _refund_call()
+            return _openai_error(str(e), "storage_unavailable", e.status)
+        except Exception as e:
+            _refund_call()
+            return _provider_error(e)
+        clean_message = " ".join(parts).strip()
+        message_with_pii = restore_pii(clean_message, pii_parameters)
+        if out_of_credits:
+            return (
+                jsonify(
+                    {
+                        "error": {
+                            "message": "Insufficient credits. The answer ended when the balance was used up.",
+                            "type": "billing_error",
+                            "code": "insufficient_credits",
+                            "details": {"partialContent": message_with_pii},
+                        }
+                    }
+                ),
+                402,
+            )
 
         resp = jsonify(
             {
@@ -12608,15 +13362,10 @@ def create_app():
                         "finish_reason": "stop",
                     }
                 ],
-                "usage": {
-                    "prompt_tokens": int(prompt_tokens),
-                    "completion_tokens": int(completion_tokens),
-                    "total_tokens": int(prompt_tokens) + int(completion_tokens),
-                },
+                "usage": usage(clean_message),
             }
         )
         resp.headers["Cache-Control"] = "no-store"
-        resp.headers["X-Request-Id"] = request_id
         return _attach_rate_headers(resp, info)
 
     @app.post("/v1/pii/preview")
@@ -12657,6 +13406,7 @@ def create_app():
                 pii_entities=normalized["pii_entities_list"],
                 no_pii_redaction=bool(normalized["no_pii_redaction"]),
                 collect_debug_meta=True,
+                account=ctx.get("user_id"),
             )
         except _PromptBuildError as e:
             return _openai_error(e.message, e.code, e.status, e.extra)
@@ -12673,6 +13423,8 @@ def create_app():
                 key_id=ctx.get("key_id"),
                 model_id=model_id,
             )
+        except StorageEpochError as e:
+            return _openai_error(str(e), "storage_unavailable", e.status)
         except Exception as e:
             if str(e) == "INSUFFICIENT_CREDITS":
                 return (
@@ -12690,6 +13442,7 @@ def create_app():
             return _openai_error("Billing error", "billing_error", 500)
 
         preview = {
+            **_completion_preview_fields(["api", ctx.get("user_id"), ctx.get("key_id")], normalized, built),
             "provider": built.get("provider"),
             "modelId": model_id,
             "reasoning": normalized.get("reasoning"),
@@ -12743,6 +13496,7 @@ def create_app():
                 no_pii_redaction=False,
                 collect_debug_meta=False,
                 fail_closed_text_redaction=True,
+                account=ctx.get("user_id"),
             )
         except _PromptBuildError as e:
             return _openai_error(e.message, e.code, e.status, e.extra)
@@ -12762,6 +13516,8 @@ def create_app():
                 key_id=ctx.get("key_id"),
                 model_id=None,
             )
+        except StorageEpochError as e:
+            return _openai_error(str(e), "storage_unavailable", e.status)
         except Exception as e:
             if str(e) == "INSUFFICIENT_CREDITS":
                 return (
@@ -12883,7 +13639,6 @@ def create_app():
             "payment_method": auth_meta["payment_method"],
             "payment_reference": auth_meta.get("payment_reference"),
             "payment_challenge_id": auth_meta["challenge_id"],
-            "payment_payer_source": auth_meta["payer_source"],
             "prompt_tokens": None,
             "completion_tokens": None,
             "total_tokens": None,
@@ -12893,6 +13648,7 @@ def create_app():
         _submit_direct_paid_usage_event_async(app_ref, **preview_usage_kwargs)
 
         preview = {
+            **_completion_preview_fields(["mpp", auth_meta["principal_id"]], normalized, built),
             "provider": built.get("provider"),
             "modelId": model_id,
             "reasoning": normalized.get("reasoning"),
@@ -12921,30 +13677,33 @@ def create_app():
             return parse_err
 
         account_user_id = auth_meta["principal_id"]
-        account, _ = apply_api_balance_delta(
-            user_id=account_user_id,
-            delta_microusd=int(amount_microusd or 0),
-            reason="purchase",
-            request_id=request.headers.get("X-Request-Id") or generate_uuid(),
-            payment_method=auth_meta["payment_method"],
-            payment_reference=auth_meta.get("payment_reference"),
-            payment_challenge_id=auth_meta["challenge_id"],
-            payment_payer_source=auth_meta["payer_source"],
-        )
+        # One key per payment. A repeated request may still finish what the first one could not store.
+        with storage_write_lock(account_user_id):
+            for issued in get_api_keys_by_user(account_user_id):
+                if (issued.get("metadata", {}).get("mpp") or {}).get("payment_challenge_id") == auth_meta["challenge_id"]:
+                    return {"error": "This payment already has its API key.", "code": "key_already_issued", "key_id": issued["key_id"]}, 409
+            account, _ = apply_api_balance_delta(
+                user_id=account_user_id,
+                delta_microusd=int(amount_microusd or 0),
+                reason="purchase",
+                request_id=request.headers.get("X-Request-Id") or generate_uuid(),
+                payment_method=auth_meta["payment_method"],
+                payment_reference=auth_meta.get("payment_reference"),
+                payment_challenge_id=auth_meta["challenge_id"],
+            )
 
-        plain_key, record = _build_api_key_record(
-            account_user_id=account_user_id,
-            options=options or {},
-            metadata={
-                "mpp": {
-                    "payer_source": auth_meta["payer_source"],
-                    "payment_method": auth_meta["payment_method"],
-                    "payment_challenge_id": auth_meta["challenge_id"],
-                    "payment_reference": auth_meta.get("payment_reference"),
-                }
-            },
-        )
-        save_api_key(record, old_file_id=None)
+            plain_key, record = _build_api_key_record(
+                account_user_id=account_user_id,
+                options=options or {},
+                metadata={
+                    "mpp": {
+                        "payment_method": auth_meta["payment_method"],
+                        "payment_challenge_id": auth_meta["challenge_id"],
+                        "payment_reference": auth_meta.get("payment_reference"),
+                    }
+                },
+            )
+            save_api_key(record, old_file_id=None)
         return {
             "api_key": plain_key,
             "key_id": record["key_id"],
@@ -13006,12 +13765,15 @@ def create_app():
             )
             return _openai_error(e.message, e.code, e.status, e.extra)
 
+        review_error = _completion_review_error(["mpp", auth_meta["principal_id"]], normalized, built, json_data)
+        if review_error is not None:
+            return review_error
+
         content_for_model = built.get("content_for_model", user_text)
         normalized_tools = built.get("normalized_tools")
         attachment_ids = built.get("attachment_ids")
         urls = built.get("urls")
-        context2 = built.get("context") or context2
-        pii_parameters = built.get("pii_parameters") or {}
+        context2 = built.get("context")
         clean_prompt = built.get("clean_prompt", user_text)
         request_id = request.headers.get("X-Request-Id") or generate_uuid()
         _mpp_runtime_log(
@@ -13045,14 +13807,12 @@ def create_app():
             input_microusd = 0
 
         def _stream_internal_ndjson():
+            restorer = StreamingPiiRestorer(built.get("pii_parameters"))
             completion_tokens = 0
             total_output_microusd = 0
             stream_started_at = time.monotonic()
             delta_count = 0
             first_delta_logged = False
-            restorer = StreamingPiiRestorer(pii_parameters)
-            pending_delta_tokens = 0
-            pending_delta_microusd = 0
             _mpp_runtime_log(
                 "mpp.chat.stream.start",
                 {
@@ -13092,7 +13852,8 @@ def create_app():
                     request_id,
                     reasoning=normalized.get("reasoning"),
                 ):
-                    chunk_text = " ".join(words).strip()
+                    chunk = " ".join(words)
+                    chunk_text = chunk.strip()  # what is billed; the caller gets the line breaks and indentation too
                     if not chunk_text:
                         continue
                     try:
@@ -13108,18 +13869,7 @@ def create_app():
                         output_microusd = 0
                     completion_tokens += int(chunk_tokens)
                     total_output_microusd += int(output_microusd)
-                    pending_delta_tokens += int(chunk_tokens)
-                    pending_delta_microusd += int(output_microusd)
-                    restored_chunk = restorer.feed(chunk_text)
-                    if not restorer.has_pending:
-                        restored_chunk += restorer.feed(" ")
-                    if not restored_chunk:
-                        continue
                     delta_count += 1
-                    emit_tokens = pending_delta_tokens
-                    emit_microusd = pending_delta_microusd
-                    pending_delta_tokens = 0
-                    pending_delta_microusd = 0
                     if not first_delta_logged:
                         first_delta_logged = True
                         _mpp_runtime_log(
@@ -13127,9 +13877,9 @@ def create_app():
                             {
                                 "principal_ref": compact_id(auth_meta["principal_id"], 12, 4),
                                 "model_id": model_id,
-                                "delta_chars": len(restored_chunk),
-                                "delta_tokens": int(emit_tokens),
-                                "delta_microusd": int(emit_microusd),
+                                "delta_chars": len(chunk_text),
+                                "delta_tokens": int(chunk_tokens),
+                                "delta_microusd": int(output_microusd),
                                 "elapsed_ms": int((time.monotonic() - stream_started_at) * 1000),
                             },
                             level="WARNING" if (time.monotonic() - stream_started_at) * 1000 >= 5000 else "INFO",
@@ -13138,26 +13888,21 @@ def create_app():
                         {
                             "type": "delta",
                             "request_id": request_id,
-                            "text": restored_chunk,
-                            "output_tokens": int(emit_tokens),
-                            "output_microusd": int(emit_microusd),
+                            "text": restorer.feed(chunk, " "),
+                            "output_tokens": int(chunk_tokens),
+                            "output_microusd": int(output_microusd),
                         }
                     ) + "\n"
-
-                tail_chunk = restorer.flush()
-                if tail_chunk or pending_delta_tokens or pending_delta_microusd:
-                    delta_count += 1
+                if restored_text := restorer.flush():
                     yield json.dumps(
                         {
                             "type": "delta",
                             "request_id": request_id,
-                            "text": tail_chunk,
-                            "output_tokens": int(pending_delta_tokens),
-                            "output_microusd": int(pending_delta_microusd),
+                            "text": restored_text,
+                            "output_tokens": 0,
+                            "output_microusd": 0,
                         }
                     ) + "\n"
-                    pending_delta_tokens = 0
-                    pending_delta_microusd = 0
 
                 usage_event_kwargs = {
                     "principal_id": auth_meta["principal_id"],
@@ -13169,7 +13914,6 @@ def create_app():
                     "payment_method": auth_meta["payment_method"],
                     "payment_reference": auth_meta.get("payment_reference"),
                     "payment_challenge_id": auth_meta["challenge_id"],
-                    "payment_payer_source": auth_meta["payer_source"],
                     "prompt_tokens": int(prompt_tokens),
                     "completion_tokens": int(completion_tokens),
                     "total_tokens": int(prompt_tokens) + int(completion_tokens),
@@ -13287,6 +14031,7 @@ def create_app():
             return exec_err
 
         preview = {
+            **_completion_preview_fields(["mcp", auth_meta["user_id"]], normalized, execution),
             "provider": execution.get("provider"),
             "modelId": execution["model_id"],
             "reasoning": execution.get("reasoning"),
@@ -13309,9 +14054,10 @@ def create_app():
         auth_meta, auth_err = _verify_internal_mcp_request()
         if auth_err is not None:
             return auth_err
-        _, sub_err = _require_internal_mcp_subscription(auth_meta["user_id"])
+        plan_status, sub_err = _require_internal_mcp_subscription(auth_meta["user_id"], allow_live_refresh=True)
         if sub_err is not None:
             return sub_err
+        usd_left, time_until_reset = _plan_usage_left(get_user(auth_meta["user_id"])[0], plan_status)
 
         proxy_err = _ensure_model_proxy_ready()
         if proxy_err is not None:
@@ -13335,16 +14081,29 @@ def create_app():
         if exec_err is not None:
             return exec_err
 
+        review_error = _completion_review_error(["mcp", auth_meta["user_id"]], normalized, execution, json_data)
+        if review_error is not None:
+            return review_error
+
         mcp_request_id = request.headers.get("X-Request-Id") or generate_uuid()
-        result = _execute_nonstream_chat_completion(
-            execution,
-            request_id=mcp_request_id,
-        )
         billed_input_text = (
             f"{execution['context']}\n\n{execution['clean_prompt']}"
             if execution.get("context")
             else (execution.get("clean_prompt") or "")
         )
+        input_price_usd = float(calculate_price_for_text(billed_input_text, "input", execution["model_id"]))
+        try:
+            _check_plan_cap(input_price_usd, usd_left, time_until_reset)
+        except _PromptBuildError as exc:
+            return _openai_error(exc.message, exc.code, exc.status, exc.extra)
+        try:
+            result = _execute_nonstream_chat_completion(
+                execution,
+                request_id=mcp_request_id,
+                usd_left=usd_left - input_price_usd,
+            )
+        except Exception as e:
+            return _provider_error(e)
         assistant_text = result.get("assistantText") or ""
         try:
             prompt_tokens = int(count_tokens(billed_input_text, execution["model_id"])) if billed_input_text else 0
@@ -13367,29 +14126,7 @@ def create_app():
             )
         except Exception:
             mcp_price_usd = 0.0
-        if _finalize_user_spend_best_effort is not _DEFAULT_FINALIZE_USER_SPEND_BEST_EFFORT:
-            _finalize_user_spend_best_effort(
-                auth_meta["user_id"],
-                execution["model_id"],
-                mcp_price_usd,
-                mcp_request_id,
-            )
-        elif not current_app.config.get("TESTING") or get_user is not _DEFAULT_GET_USER:
-            try:
-                app_ref = current_app._get_current_object()
-            except Exception:
-                app_ref = None
-            if app_ref is not None:
-                _ensure_prompt_executors()
-                PROMPT_POST_EXECUTOR.submit(
-                    _run_with_app_context,
-                    app_ref,
-                    _finalize_user_spend_best_effort,
-                    auth_meta["user_id"],
-                    execution["model_id"],
-                    mcp_price_usd,
-                    mcp_request_id,
-                )
+        _record_mcp_spend(auth_meta["user_id"], execution["model_id"], mcp_price_usd, mcp_request_id)
         resp = jsonify(result)
         return _attach_rate_headers(resp, info)
 
@@ -13398,9 +14135,10 @@ def create_app():
         auth_meta, auth_err = _verify_internal_mcp_request()
         if auth_err is not None:
             return auth_err
-        _, sub_err = _require_internal_mcp_subscription(auth_meta["user_id"])
+        plan_status, sub_err = _require_internal_mcp_subscription(auth_meta["user_id"], allow_live_refresh=True)
         if sub_err is not None:
             return sub_err
+        usd_left, time_until_reset = _plan_usage_left(get_user(auth_meta["user_id"])[0], plan_status)
 
         proxy_err = _ensure_model_proxy_ready()
         if proxy_err is not None:
@@ -13432,7 +14170,9 @@ def create_app():
             },
         )
         try:
-            result = _execute_agent_command(normalized, request_id=request_id)
+            result, price_usd = _execute_agent_command(
+                normalized, request_id=request_id, usd_left=usd_left, time_until_reset=time_until_reset
+            )
         except _PromptBuildError as exc:
             return _openai_error(exc.message, exc.code, exc.status, exc.extra)
         except Exception as exc:
@@ -13448,53 +14188,19 @@ def create_app():
             )
             return _openai_error("Agent command failed", "agent_command_failed", 500)
 
+        _record_mcp_spend(auth_meta["user_id"], normalized["model_id"], price_usd, request_id)
         resp = jsonify(result)
         return _attach_rate_headers(resp, info)
-
-    @app.route("/temp")
-    def temp():
-        if not DEBUG:
-            return redirect("/")
-
-        data = None
-        user_id = "0xa9sd80i2kd90w"
-        chat_id = "ash98as-as9d0asj-asd9a0sn-asdsa"
-
-        # user_hash = salt_wallet_address("")
-        # (user, _) = get_user(user_hash)
-
-        # dbg("user_hash", user_hash)
-
-        # data = temp_pinata(user_hash)
-
-        # data = get_all_files()
-
-        return data if data is not None else {}, 200
-
-    @app.route("/stripe-test")
-    def stripe_test():
-        """Serve the Stripe testing frontend"""
-        if not DEBUG:
-            return redirect("/")
-
-        return render_template("stripe_test.html")
 
     # =========================================================================
     # region Privacy
     # =========================================================================
 
-    # Security headers middleware based on network-hardening-playbook.md
     @app.after_request
     def add_security_headers(response):
-        """Add security headers to all responses based on network hardening playbook"""
-        # Clear any tracking data as per playbook recommendation
-        # Error: Clear-Site-Data header on 'http://127.0.0.1:5000/prompt': The request's credentials mode prohibits modifying cookies and other local data.
-        # response.headers["Clear-Site-Data"] = "*"
-
-        # Additional security headers
+        """Add browser security headers to all responses."""
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
-        response.headers["X-XSS-Protection"] = "1; mode=block"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Permissions-Policy"] = (
             "geolocation=(), microphone=(), camera=(), usb=(), serial=(), "
@@ -13527,6 +14233,8 @@ def create_app():
 
         return response
 
+    verified_only_endpoints.update(_verified_only_endpoints(app))
+    sealed_inference.install(app)
     return app
 
 
@@ -13552,10 +14260,8 @@ def proper_casings(func):
         else:
             result = func(*args, **kwargs)
 
-        if isinstance(result, tuple):
-            (data, status_code) = result
-            result = (camelize_json(data), status_code)
-            return result
+        if isinstance(result, tuple):  # (body, status) or (body, status, headers)
+            return (camelize_json(result[0]), *result[1:])
         elif isinstance(result, dict):
             data = result
             data = camelize_json(data)

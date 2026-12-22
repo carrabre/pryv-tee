@@ -36,7 +36,6 @@ def client(monkeypatch):
     monkeypatch.setattr(app_module, "setup_pinata", lambda: None)
     monkeypatch.setattr(app_module, "detect_spacy_model_name", lambda: "en_core_web_sm")
     monkeypatch.setattr(app_module, "build_rate_limiter", lambda: _FakeRateLimiter())
-    monkeypatch.setattr(app_module, "_MPP_NONCE_CACHE", {})
 
     flask_app = app_module.create_app()
     flask_app.config["TESTING"] = True
@@ -434,7 +433,7 @@ def test_verify_wallet_auth_message_rejects_expired_timestamp(monkeypatch):
     expired_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expired_ms / 1000))
 
     result = wallet_auth.verify_wallet_auth_message(
-        wallet_address="0x3b670a9c9fb78f8a41a2ce2f01d6ee84c1d9e224",
+        wallet_address="0x1111111111111111111111111111111111111111",
         message=f"Pryv TEE | action=user_hash | nonce=test-nonce | ts={expired_iso}",
         signature="0xsigned",
         expected_action="user_hash",

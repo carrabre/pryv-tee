@@ -103,13 +103,6 @@ def build_payload(*, model_id: str, image_data_url: str, private_key: str) -> di
             "createdAt": int(time.time() * 1000),
         },
         "images": [{"url": image_data_url, "detail": "auto"}],
-        "noPiiRedaction": False,
-        "skipPiiRedaction": {
-            "text": False,
-            "image": False,
-            "pdf": False,
-            "csv": False,
-        },
         "piiEntities": DEFAULT_ENTITIES,
         "piiConfig": {
             "preview": {"includeRedactedMedia": True},

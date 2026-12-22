@@ -12,9 +12,12 @@ fi
 echo "Running bytecode/syntax check..."
 "$PYTHON_BIN" -m compileall -q -x 'venv|\.venv|test_outputs|docs|scripts' "$REPO_ROOT"
 
-if command -v pytest >/dev/null 2>&1; then
+echo "Checking documentation links..."
+"$PYTHON_BIN" "$REPO_ROOT/scripts/check_docs.py"
+
+if "$PYTHON_BIN" -c 'import pytest' >/dev/null 2>&1; then
   echo "Running targeted pytest suite..."
-  "$PYTHON_BIN" -m pytest tests/test_basic_redaction.py tests/test_pii_validation.py -q
+  "$PYTHON_BIN" -m pytest tests/test_pii_redaction.py tests/test_runtime_logging.py -q
 else
   echo "pytest not installed; skipping tests." >&2
 fi

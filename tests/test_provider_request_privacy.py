@@ -227,3 +227,16 @@ def test_anthropic_and_google_privacy_and_local_xai_token_count(monkeypatch):
     assert captured_google["json"]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "MEDIUM"}
 
     assert ai_functions.count_tokens("hello world", "grok-4.3") > 0
+
+
+def test_verified_only_policy_prevents_provider_egress(monkeypatch):
+    import pytest
+
+    responses = _install_recording_client(monkeypatch)
+    for value in ("true", "1", "invalid", ""):
+        monkeypatch.setenv("PRYV_REQUIRE_VERIFIED_INFERENCE", value)
+        with pytest.raises(RuntimeError, match="Client-verified"):
+            list(ai_functions.stream_ai_response("synthetic", "gpt-6.2-sol", None))
+        with pytest.raises(RuntimeError, match="Client-verified"):
+            ai_functions.get_ai_response("gpt-6.2-sol", [])
+    assert not responses.calls

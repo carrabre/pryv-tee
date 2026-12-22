@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +48,19 @@ def verify_signing_policy(policy: dict[str, Any], *, build_role_arn: str) -> Non
         raise SigningPolicyVerificationError(
             "The signing key policy must not allow CreateGrant."
         )
+
+    # Whoever may replace this policy may sign after all.
+    for statement in statements:
+        if not isinstance(statement, dict) or not _allows_action(statement, "kms:PutKeyPolicy"):
+            continue
+        principal = statement.get("Principal")
+        administrators = _values(principal.get("AWS")) if isinstance(principal, dict) else []
+        if (
+            not administrators
+            or set(principal) != {"AWS"}
+            or not all(re.fullmatch(r"arn:[a-z-]+:iam::[0-9]{12}:(role|user)/[^*?]+", arn) for arn in administrators)
+        ):
+            raise SigningPolicyVerificationError("Only named KMS administrators may change the key policy.")
 
     signing_statements = [
         statement

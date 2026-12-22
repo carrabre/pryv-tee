@@ -9,6 +9,14 @@ XAI_API_KEY = os.environ.get("XAI_API_KEY")
 CLAUDE_API_KEY = os.environ.get("CLAUDE_API_KEY")
 GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY")
 
+# Provider endpoints are measured with the image and never read from the environment; the provider
+# clients reach only these hosts (secure_openai_client.check_egress).
+OPENAI_BASE_URL = "https://api.openai.com/v1"
+ANTHROPIC_BASE_URL = "https://api.anthropic.com"
+GOOGLE_BASE_URL = "https://generativelanguage.googleapis.com"
+XAI_BASE_URL = "https://api.x.ai/v1"
+PROVIDER_BASE_URLS = frozenset({OPENAI_BASE_URL, ANTHROPIC_BASE_URL, GOOGLE_BASE_URL, XAI_BASE_URL})
+
 ModelId = Literal[
     # OpenAI flagship & reasoning models (December 2026)
     "gpt-6.3-astra",
@@ -43,7 +51,7 @@ class Model(TypedDict):
     name: str
     description: str
     provider: Provider
-    base_url: str | None
+    base_url: str
     api_key: str | None
     input_price: float
     output_price: float
@@ -57,15 +65,15 @@ class Model(TypedDict):
     default_reasoning_effort: ReasoningEffort
 
 
-# Should always be kept in-sync with `models.ts` in `pryv-chat-ui`,
-# except for server-side variables.
+# Client applications should derive their visible model catalog from this
+# service rather than maintaining a private, duplicated source of truth.
 models: dict[ModelId, Model] = {
     "gpt-6.3-astra": {
         "id": "gpt-6.3-astra",
         "name": "GPT 6.3 Astra",
         "description": "OpenAI flagship model for deep reasoning and complex tasks",
         "provider": "openai",
-        "base_url": None,
+        "base_url": OPENAI_BASE_URL,
         "api_key": OPENAI_API_KEY,
         "input_price": 8.0,
         "output_price": 40.0,
@@ -83,7 +91,7 @@ models: dict[ModelId, Model] = {
         "name": "GPT 6.2 Sol",
         "description": "OpenAI balanced default model for general chat and reasoning",
         "provider": "openai",
-        "base_url": None,
+        "base_url": OPENAI_BASE_URL,
         "api_key": OPENAI_API_KEY,
         "input_price": 2.0,
         "output_price": 10.0,
@@ -101,7 +109,7 @@ models: dict[ModelId, Model] = {
         "name": "GPT 6.1 Terra",
         "description": "OpenAI high-throughput mid-tier model",
         "provider": "openai",
-        "base_url": None,
+        "base_url": OPENAI_BASE_URL,
         "api_key": OPENAI_API_KEY,
         "input_price": 1.0,
         "output_price": 5.0,
@@ -119,7 +127,7 @@ models: dict[ModelId, Model] = {
         "name": "GPT 6 Luna",
         "description": "OpenAI ultra-fast model for titles, summaries, and lightweight tasks",
         "provider": "openai",
-        "base_url": None,
+        "base_url": OPENAI_BASE_URL,
         "api_key": OPENAI_API_KEY,
         "input_price": 0.10,
         "output_price": 0.50,
@@ -137,7 +145,7 @@ models: dict[ModelId, Model] = {
         "name": "Claude Fable 5.2",
         "description": "Anthropic premier model for deep synthesis, coding, and agentic work",
         "provider": "anthropic",
-        "base_url": None,
+        "base_url": ANTHROPIC_BASE_URL,
         "api_key": CLAUDE_API_KEY,
         "input_price": 8.0,
         "output_price": 40.0,
@@ -155,7 +163,7 @@ models: dict[ModelId, Model] = {
         "name": "Claude Opus 5.5",
         "description": "Anthropic Opus 5.5 reasoning and vision model",
         "provider": "anthropic",
-        "base_url": None,
+        "base_url": ANTHROPIC_BASE_URL,
         "api_key": CLAUDE_API_KEY,
         "input_price": 4.0,
         "output_price": 20.0,
@@ -173,7 +181,7 @@ models: dict[ModelId, Model] = {
         "name": "Claude Sonnet 5.5",
         "description": "Anthropic Sonnet 5.5 balanced speed and intelligence model",
         "provider": "anthropic",
-        "base_url": None,
+        "base_url": ANTHROPIC_BASE_URL,
         "api_key": CLAUDE_API_KEY,
         "input_price": 2.0,
         "output_price": 10.0,
@@ -191,7 +199,7 @@ models: dict[ModelId, Model] = {
         "name": "Claude Haiku 5.5",
         "description": "Anthropic Haiku 5.5 fast lightweight reasoning model",
         "provider": "anthropic",
-        "base_url": None,
+        "base_url": ANTHROPIC_BASE_URL,
         "api_key": CLAUDE_API_KEY,
         "input_price": 0.10,
         "output_price": 0.50,
@@ -209,7 +217,7 @@ models: dict[ModelId, Model] = {
         "name": "Gemini 4 Carbon",
         "description": "Google Gemini 4 flagship multimodal reasoning model",
         "provider": "google",
-        "base_url": "https://generativelanguage.googleapis.com",
+        "base_url": GOOGLE_BASE_URL,
         "api_key": GOOGLE_API_KEY,
         "input_price": 4.0,
         "output_price": 20.0,
@@ -227,7 +235,7 @@ models: dict[ModelId, Model] = {
         "name": "Gemini 4 Neon",
         "description": "Google Gemini 4 balanced multimodal reasoning model",
         "provider": "google",
-        "base_url": "https://generativelanguage.googleapis.com",
+        "base_url": GOOGLE_BASE_URL,
         "api_key": GOOGLE_API_KEY,
         "input_price": 3.0,
         "output_price": 15.0,
@@ -245,7 +253,7 @@ models: dict[ModelId, Model] = {
         "name": "Gemini 4 Hydrogen",
         "description": "Google Gemini 4 fast multimodal model",
         "provider": "google",
-        "base_url": "https://generativelanguage.googleapis.com",
+        "base_url": GOOGLE_BASE_URL,
         "api_key": GOOGLE_API_KEY,
         "input_price": 1.50,
         "output_price": 7.50,
@@ -263,7 +271,7 @@ models: dict[ModelId, Model] = {
         "name": "Grok 4.7",
         "description": "xAI Grok 4.7 frontier reasoning and real-time search model",
         "provider": "xai",
-        "base_url": "https://api.x.ai/v1",
+        "base_url": XAI_BASE_URL,
         "api_key": XAI_API_KEY,
         "input_price": 2.0,
         "output_price": 6.0,
@@ -281,7 +289,7 @@ models: dict[ModelId, Model] = {
         "name": "Grok 4.3",
         "description": "xAI Grok 4.3 fast reasoning and real-time search model",
         "provider": "xai",
-        "base_url": "https://api.x.ai/v1",
+        "base_url": XAI_BASE_URL,
         "api_key": XAI_API_KEY,
         "input_price": 1.25,
         "output_price": 2.50,
@@ -297,9 +305,6 @@ models: dict[ModelId, Model] = {
 }
 
 DEFAULT_MODEL_ID: ModelId = "gpt-6.2-sol"
-TITLE_MODEL_ID: ModelId = "gpt-6-luna"
-SUMMARY_MODEL_ID: ModelId = "gpt-6-luna"
-VIDEO_SUMMARY_MODEL_ID: ModelId = "gpt-6.1-terra"
 
 GPT_6_3_ASTRA_MODEL_ID: ModelId = "gpt-6.3-astra"
 GPT_6_2_SOL_MODEL_ID: ModelId = "gpt-6.2-sol"
@@ -357,6 +362,29 @@ LEGACY_PRO_DEFAULT_EFFORTS: dict[str, ReasoningEffort] = {
     LEGACY_GPT_5_5_PRO_MODEL_ID: "high",
     LEGACY_GPT_5_4_PRO_MODEL_ID: "high",
 }
+
+
+def public_model_catalog() -> dict:
+    """Export a versioned allowlist only. Internal specs contain API keys."""
+    return {
+        "version": 1,
+        "models": [
+            {
+                "id": spec["id"],
+                "name": spec["name"],
+                "provider": spec["provider"],
+                "supportsVision": spec["supports_vision"],
+                "supportsPdf": spec["supports_pdf"],
+                "supportsCsvNative": spec["supports_csv"],
+                "supportsWebSearch": spec["supports_web_search"],
+                "supportsVideo": spec["supports_video"],
+                "reasoningEfforts": list(spec["reasoning_efforts"]),
+                "defaultReasoningEffort": spec["default_reasoning_effort"],
+            }
+            for spec in models.values()
+        ],
+        "aliases": dict(LEGACY_MODEL_ALIASES),
+    }
 
 
 def normalize_model_id(model_id: str) -> str:

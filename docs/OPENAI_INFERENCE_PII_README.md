@@ -1,101 +1,43 @@
-# OpenAI-Path PII Controls
+# What a model provider receives
 
-This document is for reviewers who want the current OpenAI-path story without overstating the guarantees.
+A short account for reviewers. It names OpenAI because that is the default provider; the same holds for Anthropic, Google and xAI unless noted.
 
-## Short version
+| Part of a request | What the provider gets |
+| --- | --- |
+| Message and earlier messages | The text with [labels](TEXT_PII_REDACTION_README.md) in place of what was found |
+| Tables | The redacted table as text, without its file name |
+| Pictures | A [new picture](IMAGE_PII_REDACTION_README.md) with private text, faces, QR codes and barcodes covered. Never the address of the original |
+| PDFs | A [new PDF](PDF_PII_REDACTION_README.md) made of redacted pictures of the pages. xAI gets the pictures |
+| `urls` | Only Google gets them, and only links in which redaction found nothing |
+| Web search | If the user turns it on, the provider searches with words from the redacted text |
+| File names, wallet, account id, IP address | Nothing |
 
-The backend does apply server-side text, image, and PDF redaction by default before OpenAI inference. It also uses hardened outbound HTTP clients.
+The key to the labels (`piiParameters`) stays in the server and goes back to the user. Requests use TLS with certificate checks, no cookies and no forwarded addresses (`secure_openai_client.py`, `secure_anthropic_client.py`), and each client can reach only its own provider's host. OpenAI and xAI calls set `store: false`.
 
-But the current repo security review still flags important gaps:
+`/pii/preview`, `/v1/pii/preview` and `/v1/pii/redact` ask no provider. Titles and summaries of chats are made without one.
 
-- text redaction can fail open on shared chat/preview exception paths
-- bypass flags are still accepted from callers on shared chat/preview routes
-- chats and `pii_parameters` are persisted to Pinata as plaintext JSON
+## What this does not guarantee
 
-So the correct statement is "default privacy controls exist" rather than "PII can never reach OpenAI."
+- **Redaction misses values.** The guides give measured rates: about 1 in 16 private values in test prompts, and 1 in 24 in test pictures, stayed visible.
+- **A client can ask for less.** It can choose which types are hidden, and leave faces visible. It cannot switch redaction off.
+- **Older plaintext chats without an entity list** use a [short list](TEXT_PII_REDACTION_README.md#types) that hides no names, places or dates.
+- **Storage is a separate question.** Older plaintext chats are stored as readable JSON at Pinata. Encrypted chats are not readable there. See [Encrypted chat V2](ENCRYPTED_CHAT_V2.md).
 
-## OpenAI-relevant routes
+## Wording
 
-- `POST /prompt`
-- `POST /pii/preview`
-- `POST /v1/chat/completions`
-- `POST /v1/pii/preview`
+Good:
 
-`POST /v1/pii/redact` is intentionally excluded from this provider-dispatch list: it redacts inline artifacts only and does not call OpenAI or any other model provider.
+- "Pryv hides personal data it recognizes before a prompt reaches a model provider. You can check the result before you send."
+- "If redaction fails, nothing is sent."
 
-## What is sanitized before provider dispatch
+Not true, so do not use:
 
-### Text
+- "Personal data never reaches the model", "never leaves the enclave"
+- "Chats are always stored encrypted"
+- "All personal data is removed"
 
-The shared builder anonymizes prompt text with Presidio and custom recognizers, producing:
-
-- `clean_prompt`
-- `pii_parameters`
-- provider-ready content parts
-
-Typical entity classes include:
-
-- names
-- emails
-- phone numbers
-- addresses and locations
-- IP addresses and URLs
-- government and payment identifiers
-- dates and receipt-related identifiers
-
-### Images
-
-Images are OCR-processed and redacted before dispatch. Remote image URLs are fetched server-side and converted into processed data before provider calls.
-
-### PDFs
-
-PDFs are rebuilt as raster-only documents: every page is rendered, redacted as an image, and reassembled without the source text layer, metadata, or active content.
-
-## Transport posture
-
-OpenAI calls use the hardened HTTP client wrappers in `secure_openai_client.py` and related modules. The goal is to avoid leaking cookies, forwarded IP headers, and similar tracking metadata.
-
-## What is not a solved guarantee yet
-
-### Text fail-open
-
-If the text anonymization path throws, shared chat/preview code can still fall back to the raw prompt in some exception paths. The public redact-only route fails closed instead.
-
-### Caller-controlled bypass
-
-`skipPiiRedaction` and `noPiiRedaction` are still accepted by shared chat/preview code and are not yet fully restricted to trusted-only flows. The public redact-only route rejects both flags.
-
-### Persistence
-
-Even when provider-bound content is cleaned, app chat history and placeholder maps are still persisted to Pinata as plaintext JSON according to the repo review.
-
-## Good security-language to use
-
-Use phrasing like:
-
-- "Pryv applies server-side redaction by default before provider dispatch."
-- "The repo includes image and PDF fail-closed behavior in the common path."
-- "The current implementation still has known hardening gaps documented in the March 2026 backend security review."
-
-Avoid phrasing like:
-
-- "PII never leaves the enclave"
-- "Pinata chat storage is encrypted"
-- "All metadata endpoints are authenticated"
-
-## Validation
-
-Useful tests:
+## Tests
 
 ```bash
-python -m pytest tests/test_pii_preview_approval.py
-python -m pytest tests/test_pii_validation.py
-python -m pytest tests/test_api_integration.py
+python -m pytest tests/test_provider_request_privacy.py tests/test_redaction_requests.py tests/test_secure_openai_client.py
 ```
-
-## Related docs
-
-- `docs/TEXT_PII_REDACTION_README.md`
-- `docs/IMAGE_PII_REDACTION_README.md`
-- `docs/PDF_PII_REDACTION_README.md`
-- `docs/root/TEE_SERVER_SECURITY_REVIEW_2026-03-05.md`

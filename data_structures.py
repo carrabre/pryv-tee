@@ -163,7 +163,6 @@ class CreditLedgerEntry(TypedDict):
     payment_method: str | None
     payment_reference: str | None
     payment_challenge_id: str | None
-    payment_payer_source: str | None
 
 
 DirectPaidUsageKind = Literal["chat", "preview"]
@@ -181,7 +180,6 @@ class DirectPaidUsageEvent(TypedDict):
     payment_method: str | None
     payment_reference: str | None
     payment_challenge_id: str | None
-    payment_payer_source: str | None
     prompt_tokens: int | None
     completion_tokens: int | None
     total_tokens: int | None

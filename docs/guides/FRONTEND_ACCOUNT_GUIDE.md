@@ -1,596 +1,190 @@
-# Frontend account and chat guide
+# Account, billing and chat in a client
 
-This is the canonical frontend guide for account-bound app flows against the current Pryv backend.
+For developers of a web or mobile client that signs in with a wallet: the account id, the plan, checkout, prompts, chats and deletion. The [API reference](../PRYV_TEE_API.md) lists every route, field, limit and error.
 
-Use it for:
+The code blocks of this page form one TypeScript module without dependencies. It runs in browsers and in Node 22.18 or newer.
 
-- wallet auth
-- deriving the hashed Pryv `userId`
-- loading chats and chat history
-- sending prompts
-- reading subscription state
-- opening billing management
-- deleting an account
+## Rules
 
-For route-by-route schemas, see `docs/PRYV_TEE_API.md`. For multimodal `/prompt` details such as PDFs, images, video, and PII controls, see `docs/api/FRONTEND_API_GUIDE.md`.
+1. **The account id is not the wallet address.** Get it once with `GET /user-hash`, keep it per address, and send it as `userId`.
+2. **Sign every request anew.** Each signature belongs to one action, one nonce and about five minutes. Never store or reuse one.
+3. **Send the signature in headers.** In an address it would end up in proxy logs.
+4. **Some routes also sign the body:** writes to chats and history, branch, pin and unpin, activation, account keys, storage epochs and the `/v2` deletions. The helper below knows them.
+5. **The server decides about the plan.** Read `/subscription-status`; never derive it from a purchase on the device.
+6. **`429` and `503` are not refusals.** Sign again and repeat. `403` is one.
 
-## Base URL
-
-Use one canonical backend base URL:
+## Helpers
 
 ```ts
-const API_BASE_URL =
-  process.env.EXPO_PUBLIC_TEE_ENCLAVE_URL ??
-  process.env.EXPO_PUBLIC_TEE_BASE_URL ??
-  process.env.NEXT_PUBLIC_TEE_ENCLAVE_URL ??
-  "https://api.pryv.ai";
-```
+export type SignMessage = (message: string) => Promise<string>
 
-Strip trailing slashes once and reuse the result everywhere.
+export type Session = {
+  /** The server's address, for example https://api.example.com */
+  api: string
+  walletAddress: string
+  /** personal_sign (EIP-191) of the text with the wallet, as 0x... */
+  signMessage: SignMessage
+}
 
-If you target a local Docker server, set the base URL to the host port your compose stack publishes. The current contract is port-agnostic: `http://127.0.0.1:5001` and `http://127.0.0.1:5002` behave the same when they front the same backend.
+const SIGNS_BODY = new Set([
+  'chat_write', 'chat_history_write', 'chat_mode_activate', 'chat_branch', 'chat_history_pin', 'chat_history_unpin',
+  'account_keys_write', 'chat_delete_v2', 'chats_delete_v2',
+  'storage_epoch_commit', 'storage_epoch_reopen', 'storage_epoch_rollback', 'storage_epoch_retire',
+])
 
-## Core rules
+export class ApiError extends Error {
+  readonly status: number
+  readonly code?: string
 
-1. The wallet address is not the app account id. Always derive and cache the hashed `userId` from `GET /user-hash`.
-2. Every protected request needs a fresh signed auth message.
-3. Do not reuse nonces or signatures.
-4. For `GET` routes, send wallet auth in query params.
-5. For `POST` and `DELETE` routes, send wallet auth in the JSON body.
-6. Prefer the direct authenticated routes. Treat the `/api/mobile/*` helpers as compatibility wrappers, not the primary integration path.
+  constructor(status: number, code: string | undefined, message: string) {
+    super(message)
+    this.status = status
+    this.code = code
+  }
+}
 
-## Wallet auth contract
+async function sha256Hex(text: string) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
 
-The backend verifies the exact signed message format enforced in `wallet_auth.py`:
+/** Sends one signed request. `data` is the query of a GET and the JSON body of everything else. */
+export async function call(session: Session, method: string, path: string, action: string, data: Record<string, unknown> = {}) {
+  const url = new URL(path, session.api)
+  let body: string | undefined
+  if (method === 'GET') {
+    for (const [name, value] of Object.entries(data)) if (value != null) url.searchParams.set(name, String(value))
+  } else {
+    body = JSON.stringify(data)
+  }
+  let message = `Pryv TEE | action=${action} | nonce=${crypto.randomUUID()} | ts=${new Date().toISOString()}`
+  if (body && SIGNS_BODY.has(action)) message += ` | body=${await sha256Hex(body)}`
 
-```text
-Pryv TEE | action=<action> | nonce=<uuid> | ts=<iso8601>
-```
-
-Requirements:
-
-- `action` must match the endpoint
-- `nonce` must be new for every request
-- `ts` must be recent
-- the wallet must sign the exact string
-
-Protected endpoints usually return:
-
-```json
-{
-  "error": "Invalid wallet auth",
-  "code": "ACTION_MISMATCH"
+  const response = await fetch(url, {
+    method,
+    headers: {
+      ...(body ? { 'content-type': 'application/json' } : {}),
+      'x-wallet-address': session.walletAddress,
+      'x-pryv-tee-auth-message': message,
+      'x-pryv-tee-auth-signature': await session.signMessage(message),
+    },
+    body,
+  })
+  if (response.ok) return response
+  const error = await response.json().catch(() => ({}))
+  throw new ApiError(response.status, error.code, error.error ?? `HTTP ${response.status}`)
 }
 ```
 
-`GET /user-hash` is older and still returns:
+React Native has no `crypto.randomUUID` and no `crypto.subtle` of its own. Take `randomUUID` and `digestStringAsync` from `expo-crypto`. A nonce made from `Math.random()` contains a dot and is refused with `403 INVALID_NONCE`.
 
-```json
-{
-  "error": "Failed to verify."
-}
-```
-
-## Action mapping
-
-Use these action names when building the signed message:
-
-| Route | Method | Action |
-| --- | --- | --- |
-| `/user-hash` | `GET` | `user_hash` |
-| `/user` | `GET` | `user_read` |
-| `/chat-history` | `GET` | `chat_history_read` |
-| `/chat-history/pin` | `POST` | `chat_history_write` |
-| `/chat-history/unpin` | `POST` | `chat_history_write` |
-| `/chat-history` | `DELETE` | `chat_history_delete` |
-| `/chat` | `GET` | `chat_read` |
-| `/chat` | `DELETE` | `chat_delete` |
-| `/prompt` | `POST` | `prompt` |
-| `/prompt/cancel` | `POST` | `prompt` |
-| `/subscription-status` | `GET` | `subscription_status` |
-| `/subscription-details` | `GET` | `subscription_details` |
-| `/stripe/create-portal-session` | `POST` | `stripe_create_portal_session` |
-| `/apple-iap/verify` | `POST` | `apple_iap_verify` |
-| `/account` | `DELETE` | `account_delete` |
-
-`GET /user-hash` still has a legacy `user_read` fallback in server code for older clients. Do not rely on that in new frontend code.
-
-Likewise, use `subscription_status` for `GET /subscription-status`. `subscription_status_read` is stale and should not be used by current clients.
-
-## Reference TypeScript helpers
+## Sign in
 
 ```ts
-export type WalletSigner = (params: {
-  walletAddress: string;
-  message: string;
-}) => Promise<string>;
-
-export function getApiBaseUrl() {
-  return API_BASE_URL.replace(/\/+$/, "");
+export async function fetchUserId(session: Session): Promise<string> {
+  const { userHash } = await (await call(session, 'GET', '/user-hash', 'user_hash')).json()
+  if (!/^[a-f0-9]{64}$/.test(userHash)) throw new Error('No account id in the answer')
+  return userHash
 }
 
-export function buildWalletAuthMessage(action: string) {
-  const nonce =
-    globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
-  const ts = new Date().toISOString();
-  return `Pryv TEE | action=${action} | nonce=${nonce} | ts=${ts}`;
-}
-
-export async function signWalletAction(params: {
-  walletAddress: string;
-  action: string;
-  signMessage: WalletSigner;
-}) {
-  const authMessage = buildWalletAuthMessage(params.action);
-  const signature = await params.signMessage({
-    walletAddress: params.walletAddress,
-    message: authMessage,
-  });
-
-  return {
-    walletAddress: params.walletAddress,
-    authMessage,
-    signature,
-  };
-}
-
-function parseUserId(payload: Record<string, unknown>) {
-  const raw = payload.userHash ?? payload.user_hash ?? payload.userId;
-  if (typeof raw !== "string" || !/^[a-f0-9]{64}$/i.test(raw)) {
-    throw new Error("response did not include a valid hashed user id");
-  }
-  return raw;
-}
-
-export async function authedGet(params: {
-  path: string;
-  walletAddress: string;
-  action: string;
-  signMessage: WalletSigner;
-  query?: Record<string, string | number | boolean | null | undefined>;
-}) {
-  const signed = await signWalletAction({
-    walletAddress: params.walletAddress,
-    action: params.action,
-    signMessage: params.signMessage,
-  });
-
-  const url = new URL(`${getApiBaseUrl()}${params.path}`);
-  for (const [key, value] of Object.entries(params.query ?? {})) {
-    if (value !== undefined && value !== null) {
-      url.searchParams.set(key, String(value));
-    }
-  }
-  url.searchParams.set("walletAddress", signed.walletAddress);
-  url.searchParams.set("message", signed.authMessage);
-  url.searchParams.set("signature", signed.signature);
-
-  const response = await fetch(url.toString());
-  const json = (await response.json()) as Record<string, unknown>;
-
-  if (!response.ok) {
-    throw new Error(`${params.path} failed: ${response.status} ${JSON.stringify(json)}`);
-  }
-
-  return json;
-}
-
-export async function authedJson(params: {
-  path: string;
-  method?: "POST" | "DELETE";
-  walletAddress: string;
-  action: string;
-  signMessage: WalletSigner;
-  body?: Record<string, unknown>;
-}) {
-  const signed = await signWalletAction({
-    walletAddress: params.walletAddress,
-    action: params.action,
-    signMessage: params.signMessage,
-  });
-
-  const response = await fetch(`${getApiBaseUrl()}${params.path}`, {
-    method: params.method ?? "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      ...(params.body ?? {}),
-      walletAddress: signed.walletAddress,
-      authMessage: signed.authMessage,
-      signature: signed.signature,
-    }),
-  });
-
-  if (response.status === 204) {
-    return null;
-  }
-
-  const json = (await response.json()) as Record<string, unknown>;
-  if (!response.ok) {
-    throw new Error(`${params.path} failed: ${response.status} ${JSON.stringify(json)}`);
-  }
-
-  return json;
+/** Tier and use of the month. This route takes `userHash`, not `userId`. */
+export async function fetchUser(session: Session, userId: string) {
+  return (await (await call(session, 'GET', '/user', 'user_read', { userHash: userId })).json()).user
 }
 ```
 
-## Account bootstrap flow
+Keep the id per wallet address, and forget it when the wallet is disconnected or changed. A success of `/user-hash` means "signed in": load the rest afterwards.
 
-The recommended account bootstrap sequence is:
+`encryptedChatV2Enabled` in the user says which chat routes to use. New clients use encrypted chats only ([Encrypted chat V2](../ENCRYPTED_CHAT_V2.md)). `hasLegacyChats` says that older plaintext chats have to be converted first.
 
-1. Connect wallet.
-2. Call `GET /user-hash`.
-3. Cache the hashed `userId`, keyed by normalized wallet address.
-4. Load `GET /subscription-status`.
-5. Optionally load `GET /user` for tier and spend data.
-6. Load `GET /chat-history`.
-
-### Step 1: derive `userId`
+## The plan
 
 ```ts
-export async function fetchUserId(params: {
-  walletAddress: string;
-  signMessage: WalletSigner;
-}) {
-  const payload = await authedGet({
-    path: "/user-hash",
-    walletAddress: params.walletAddress,
-    action: "user_hash",
-    signMessage: params.signMessage,
-  });
-
-  return parseUserId(payload);
+export async function fetchPlan(session: Session, userId: string) {
+  return (await call(session, 'GET', '/subscription-status', 'subscription_status', { userId })).json()
 }
 ```
 
-Cache:
+| Field | Meaning |
+| --- | --- |
+| `has_subscription` | `true` gives access |
+| `provider` | `stripe`, `apple` or `null`: where the customer manages the plan |
+| `tier`, `status`, `ui_state` | `basic` or `pro`; the provider's status; a summary for the screen |
+| `expires_at`, `cancel_at_period_end` | End of the paid period (milliseconds), and whether it is the last one |
+| `appleIapContext` | Only while Apple purchases are on: `appAccountToken` and `productIds` for a purchase |
 
-- hashed `userId`
+Add `refresh: 'live'` after a purchase to ask Stripe or Apple instead of the stored record.
 
-Do not cache:
-
-- signed auth messages
-- signatures
-- nonces
-
-Clear wallet-scoped caches on disconnect and on account switch.
-
-### Step 2: load account state
-
-Use `GET /subscription-status` as the main entitlement source of truth.
-
-Optional reads:
-
-- `GET /user?userHash=<userId>` for spend and tier summary
-- `GET /chat-history?userId=<userId>` for chat list
-
-Example:
+## Buy and manage with Stripe
 
 ```ts
-export async function fetchSubscriptionStatus(params: {
-  userId: string;
-  walletAddress: string;
-  signMessage: WalletSigner;
-}) {
-  return authedGet({
-    path: "/subscription-status",
-    walletAddress: params.walletAddress,
-    action: "subscription_status",
-    signMessage: params.signMessage,
-    query: { userId: params.userId },
-  });
+export async function startCheckout(session: Session, userId: string, tier: 'basic' | 'pro'): Promise<string> {
+  const answer = await call(session, 'POST', '/stripe/create-checkout-session', 'stripe_create_checkout_session', { userId, tier })
+  return (await answer.json()).url
 }
 
-export async function fetchUserSummary(params: {
-  userId: string;
-  walletAddress: string;
-  signMessage: WalletSigner;
-}) {
-  return authedGet({
-    path: "/user",
-    walletAddress: params.walletAddress,
-    action: "user_read",
-    signMessage: params.signMessage,
-    query: { userHash: params.userId },
-  });
+export async function openBillingPortal(session: Session, userId: string, returnUrl?: string): Promise<string> {
+  const answer = await call(session, 'POST', '/stripe/create-portal-session', 'stripe_create_portal_session', { userId, returnUrl })
+  return (await answer.json()).url
 }
 ```
 
-## Chat flows
+Send the browser to the returned address. A second plan is refused with `409 ALREADY_SUBSCRIBED`: open the management of the first one instead. `returnUrl`, `successRedirect` and `cancelRedirect` must belong to an allowed origin. Prices are open to everybody at `/stripe/price-details`. [Stripe billing](../STRIPE_BILLING_FRONTEND.md) has the details, and [mobile subscriptions](EXPO_REACT_NATIVE_SUBSCRIPTIONS.md) the Apple side.
 
-### List chats
+## Prompts
 
-`GET /chat-history?userId=<hashedUserId>`
+Preview first, show the result, then send. The [API reference](../PRYV_TEE_API.md#preview-and-send-a-prompt) has a complete script, the request fields and the lines of the stream.
 
-Recommended usage:
+- Send your own `X-Request-Id`. If the connection breaks, the prompt goes on: ask `GET /prompt/requests/<id>` for its state, and do not send it again under another id.
+- `402 SUBSCRIPTION_REQUIRED`: no plan. `200` with `limit_reached: true` instead of a stream: the month's cap is used up. `limitReached: true` in the last line: the cap ended this answer.
+- `409 PREVIEW_DIGEST_MISMATCH` or `PREVIEW_RECEIPT_INVALID`: something changed, or 10 minutes have passed. Preview again.
 
-- load on app open
-- reload after successful prompt completion
-- reload after delete or pin/unpin
+## Older plaintext chats
 
-### Fetch one chat
+Only for accounts that have not switched yet. For the others these routes answer `409`.
 
-`GET /chat?userId=<hashedUserId>&chatId=<chatId>`
+```ts
+export async function listChats(session: Session, userId: string) {
+  return (await call(session, 'GET', '/chat-history', 'chat_history_read', { userId })).json()
+}
 
-Use this to hydrate a thread after selecting it from history or after reconnecting to the app.
+export async function readChat(session: Session, userId: string, chatId: string) {
+  return (await call(session, 'GET', '/chat', 'chat_read', { userId, chatId })).json()
+}
 
-### Send a message
+export async function pinChat(session: Session, userId: string, chatId: string, pinned: boolean) {
+  const verb = pinned ? 'pin' : 'unpin'
+  return (await call(session, 'POST', `/chat-history/${verb}`, `chat_history_${verb}`, { userId, chatId })).json()
+}
 
-`POST /prompt`
+export async function deleteChat(session: Session, userId: string, chatId: string) {
+  await call(session, 'DELETE', '/chat', 'chat_delete', { userId, chatId })
+}
 
-Minimum JSON body:
-
-```json
-{
-  "userId": "<hashedUserId>",
-  "chatId": "<chatId>",
-  "modelId": "gpt-5.5",
-  "message": {
-    "id": "<messageId>",
-    "content": "Hello",
-    "role": "user",
-    "createdAt": 1766282400000
-  },
-  "walletAddress": "0x...",
-  "authMessage": "Pryv TEE | action=prompt | nonce=... | ts=...",
-  "signature": "0x..."
+export async function deleteAllChats(session: Session, userId: string) {
+  await call(session, 'DELETE', '/chats', 'chat_history_delete', { userId })
 }
 ```
 
-Important server behavior:
+An account can pin five chats.
 
-- `POST /prompt` is subscription-gated
-- if the user is not entitled, it returns `402` with `code: "SUBSCRIPTION_REQUIRED"`
-- if spend is already exhausted before generation starts, it returns a normal JSON body with `limitReached: true`
-- default mode is NDJSON streaming
-- async mode is enabled by `Prefer: respond-async`
+## Delete the account
 
-### Streaming mode
+`DELETE /account` with action `account_delete`. It does not cancel a subscription, and its answer says what remains. The [account deletion guide](ACCOUNT_DELETION_GUIDE.md) has the function and what to tell the user.
 
-The NDJSON response typically looks like:
+## Names in answers
 
-```json
-{"jobId":"...","assistantMessageId":"...","requestId":"...","piiParameters":{}}
-{"w":["Hello","world"]}
-{"complete":true,"assistantMessageId":"...","assistantMessage":{"id":"...","content":"Hello world","role":"assistant","createdAt":1766282405000}}
-```
+Send camelCase. Answers are camelCase from most routes, and snake_case from `/subscription-status`, `/stripe/*`, `/chat`, `/chat-history` and `/api/v1/*`. Turn them into one form where you read them.
 
-Frontend handling rules:
+## If something fails
 
-- keep the first line's `jobId`, `requestId`, and `assistantMessageId`
-- append every `w` token chunk to the in-flight assistant message
-- on the final `complete: true` line, treat the server response as authoritative
-- if the stream disconnects after the server has accepted the job, recover with `GET /jobs` or `GET /chat`
-
-### Async mode
-
-If you send:
-
-```http
-Prefer: respond-async
-```
-
-the server can return:
-
-```json
-{
-  "accepted": true,
-  "requestId": "...",
-  "jobId": "...",
-  "chatId": "...",
-  "assistantMessageId": "..."
-}
-```
-
-Then poll:
-
-- `GET /jobs?requestId=<requestId>&userId=<userId>`
-- or `GET /jobs/<jobId>?userId=<userId>`
-
-If you need to cancel:
-
-- `POST /prompt/cancel`
-- body: `{ userId, jobId? or requestId?, walletAddress, authMessage, signature }`
-- action: `prompt`
-
-### Pin and unpin chats
-
-Use:
-
-- `POST /chat-history/pin`
-- `POST /chat-history/unpin`
-
-Body:
-
-```json
-{
-  "userId": "<hashedUserId>",
-  "chatId": "<chatId>",
-  "walletAddress": "0x...",
-  "authMessage": "Pryv TEE | action=chat_history_write | nonce=... | ts=...",
-  "signature": "0x..."
-}
-```
-
-The backend enforces a maximum of 5 pinned chats.
-
-### Delete a single chat
-
-Use `DELETE /chat` with action `chat_delete`.
-
-### Clear chat history
-
-Use `DELETE /chat-history` with action `chat_history_delete`.
-
-If you want a full account wipe, use `DELETE /account` instead.
-
-## Subscription and billing flows
-
-### Read entitlement state
-
-Use `GET /subscription-status` for UI gating.
-
-Relevant fields:
-
-- `has_subscription`
-- `status`
-- `tier`
-- `ui_state`
-- `provider`
-- `expires_at`
-- `cancel_at_period_end`
-- `appleIapContext`
-
-Branch on this response, not on local assumptions.
-
-On a correctly configured local or deployed server with Apple IAP enabled, even a free user can receive `appleIapContext` with the stable `appAccountToken` and backend-approved `productIds`.
-
-### Web checkout
-
-Use `POST /stripe/create-checkout-session` to start a Stripe subscription.
-
-Body:
-
-```json
-{
-  "userId": "<hashedUserId>",
-  "tier": "basic"
-}
-```
-
-or:
-
-```json
-{
-  "userId": "<hashedUserId>",
-  "priceId": "price_..."
-}
-```
-
-This endpoint is not wallet-auth protected in current code. The frontend still needs the hashed `userId`.
-
-### Stripe billing management
-
-Use `POST /stripe/create-portal-session` with wallet auth action `stripe_create_portal_session`.
-
-Body:
-
-```json
-{
-  "userId": "<hashedUserId>",
-  "returnUrl": "https://app.pryv.ai/settings/billing",
-  "walletAddress": "0x...",
-  "authMessage": "Pryv TEE | action=stripe_create_portal_session | nonce=... | ts=...",
-  "signature": "0x..."
-}
-```
-
-### Apple IAP verification
-
-Use `POST /apple-iap/verify` after a purchase or restore.
-
-Body:
-
-```json
-{
-  "userId": "<hashedUserId>",
-  "walletAddress": "0x...",
-  "authMessage": "Pryv TEE | action=apple_iap_verify | nonce=... | ts=...",
-  "signature": "0x...",
-  "signedTransaction": "eyJhbGciOi...",
-  "productId": "pryv.pro",
-  "environment": "Sandbox"
-}
-```
-
-If the server returns `409`, refresh `GET /subscription-status` and route the user according to the returned provider state.
-
-For strict local-server testing, use real Apple Sandbox or TestFlight transactions. This backend path does not support Xcode StoreKit local-testing receipts.
-
-## Account deletion
-
-Use `DELETE /account` with action `account_delete`.
-
-Body:
-
-```json
-{
-  "userId": "<hashedUserId>",
-  "confirm": "DELETE",
-  "walletAddress": "0x...",
-  "authMessage": "Pryv TEE | action=account_delete | nonce=... | ts=...",
-  "signature": "0x..."
-}
-```
-
-On success, clear:
-
-- cached `userId`
-- cached chat history
-- cached subscription state
-- any wallet-scoped local storage
-
-## Response-shape compatibility
-
-Current server handlers are not perfectly uniform:
-
-- some routes return snake_case
-- some `@proper_casings` routes camelize JSON
-- some responses contain a mix, such as `appleIapContext` inside otherwise snake_case subscription payloads
-
-The safest frontend approach is:
-
-- send camelCase in JSON bodies
-- accept both snake_case and camelCase in responses
-- normalize to one app-internal shape after parsing
-
-Examples:
-
-- `userHash` or `user_hash`
-- `appleIapContext` or `apple_iap_context`
-- `createdAt` or `created_at`
-
-## Troubleshooting
-
-### `server_auth_not_ready`
-
-This is a frontend-side state or fallback. It is not a backend error string.
-
-When you see it, inspect the actual network call and response status first.
-
-### `403 Invalid wallet auth`
-
-Most common causes:
-
-- wrong `action`
-- reused nonce
-- expired timestamp
-- signature for a different message
-- using raw wallet address where the route expects hashed `userId`
-
-### Network request failed before auth
-
-That is usually not an auth-contract problem. Check:
-
-- base URL
-- DNS
-- TLS certificate
-- CORS
-- device connectivity
-
-### Subscription UI is wrong
-
-Do not infer subscription state from local purchase state. Refresh `GET /subscription-status` and branch on:
-
-- `has_subscription`
-- `provider`
-- `ui_state`
-
-## Related docs
-
-- `docs/PRYV_TEE_API.md`
-- `docs/guides/TEMPO_WALLET_SETUP.md`
-- `docs/api/FRONTEND_API_GUIDE.md`
-- `docs/guides/EXPO_MOBILE_AUTH_GUIDE.md`
-- `docs/guides/EXPO_REACT_NATIVE_SUBSCRIPTIONS.md`
-- `docs/guides/ACCOUNT_DELETION_GUIDE.md`
-- `docs/STRIPE_BILLING_FRONTEND.md`
+| What you see | Usual reason |
+| --- | --- |
+| `401 Missing wallet auth fields` | The headers are missing, or a proxy removed them |
+| `403 ACTION_MISMATCH` | The action does not belong to the route. `subscription_status_read` and, for pins, `chat_history_write` are old names |
+| `403 BODY_MISMATCH` | The route signs its body, and the text lacks the hash or the body was serialized again after signing |
+| `403 INVALID_MESSAGE` | The signed text has another form: other separators, extra fields or line breaks |
+| `403 TS_EXPIRED`, `NONCE_REPLAY` | The clock is wrong, or a signature was used twice |
+| `403 Unauthorized` | `userId` belongs to another wallet |
+| `500` from `/user` | `userId` was sent instead of `userHash` |
+| A failed request without a status | Address, DNS, certificate or CORS: the page's origin has to be in `PRYV_ALLOWED_CORS_ORIGINS` |

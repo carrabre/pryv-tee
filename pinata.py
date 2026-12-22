@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import contextvars
+import fcntl
 import io
 import json
 import os
+import re
+import tempfile
 import time
 import functools
 import random
@@ -12,7 +17,6 @@ import copy
 from flask import current_app, has_request_context, request
 import time
 
-from ai_functions import generate_title
 from crypto_functions import salt_wallet_address
 from data_structures import (
     ApiAccount,
@@ -30,7 +34,7 @@ from data_structures import (
     validate_user_id,
 )
 from plans import get_plan_by_id, plans
-from secure_openai_client import SecureHTTPXClient
+from secure_openai_client import SecureHTTPXClient, outbound_ssl_context
 from user_functions import create_new_user
 from utils import (
     MIN_CID_LENGTH,
@@ -41,6 +45,7 @@ from utils import (
     dbg,
     dbg_stripe,
     generate_uuid,
+    multireplace,
     now,
     runtime_log,
     sanitize_for_logging,
@@ -87,12 +92,56 @@ class TTLCache:
         with self._lock:
             self._cache.pop(key, None)
 
+    def clear(self):
+        with self._lock:
+            self._cache.clear()
+
     def invalidate_prefix(self, prefix: str):
         """Invalidate all keys starting with prefix."""
         with self._lock:
             keys_to_delete = [k for k in self._cache.keys() if k.startswith(prefix)]
             for k in keys_to_delete:
                 del self._cache[k]
+
+
+class _ByteBoundedTTLCache:
+    """LRU + TTL cache bounded by entry count and by the total byte size its callers report."""
+
+    def __init__(self, ttl_seconds: int, max_size: int, max_bytes: int):
+        self._cache: OrderedDict[str, tuple[float, int, any]] = OrderedDict()
+        self._ttl, self._max_size, self._max_bytes = ttl_seconds, max(1, int(max_size)), int(max_bytes)
+        self._bytes = 0
+        self._lock = threading.Lock()
+
+    def get(self, key: str):
+        with self._lock:
+            entry = self._cache.get(key)
+            if entry is None:
+                return None
+            if time.time() >= entry[0]:
+                self._drop(key)
+                return None
+            self._cache.move_to_end(key)
+            return entry[2]
+
+    def set(self, key: str, value: any, size: int):
+        with self._lock:
+            self._drop(key)
+            if size > self._max_bytes:
+                return
+            self._cache[key] = (time.time() + self._ttl, size, value)
+            self._bytes += size
+            while len(self._cache) > self._max_size or self._bytes > self._max_bytes:
+                self._drop(next(iter(self._cache)))
+
+    def invalidate(self, key: str):
+        with self._lock:
+            self._drop(key)
+
+    def _drop(self, key: str):
+        entry = self._cache.pop(key, None)
+        if entry is not None:
+            self._bytes -= entry[1]
 
 
 class _BoundedLockMap:
@@ -136,7 +185,8 @@ _encrypted_chat_file_cache = TTLCache(ttl_seconds=15, max_size=1000)
 _encrypted_chat_payload_cache = TTLCache(ttl_seconds=30, max_size=1000)
 _encrypted_chat_history_cache = TTLCache(ttl_seconds=15, max_size=1000)
 _cid_download_link_cache = TTLCache(ttl_seconds=900, max_size=3000)
-_cid_json_cache = TTLCache(ttl_seconds=3600, max_size=2048)
+# Immutable CID contents. Bounded by bytes too: one stored document can be up to 16 MiB.
+_cid_json_cache = _ByteBoundedTTLCache(ttl_seconds=3600, max_size=2048, max_bytes=64 * 1024 * 1024)
 _chat_inflight_events: dict[str, threading.Event] = {}
 _chat_inflight_lock = threading.Lock()
 _chat_history_write_locks = _BoundedLockMap(max_size=4096)
@@ -178,7 +228,7 @@ def _sandbox_storage_enabled() -> bool:
 def _configured_sandbox_hosts() -> set[str]:
     raw_hosts = os.environ.get(
         "PNT_SANDBOX_HOSTS",
-        "dev.pryv.ai,test.pryv.ai,api-sandbox.pryv.ai",
+        "dev.example.com,test.example.com,api-sandbox.example.com",
     )
     return {
         host.strip().lower()
@@ -290,6 +340,10 @@ def _subscription_status_has_entitlement(provider: str, status: str | None) -> b
     return normalized_status in {"active", "trialing"}
 
 
+# Nothing is billed any more. Every other status (past_due, paused, billing_retry) can still charge.
+ENDED_SUBSCRIPTION_STATUSES = frozenset({"canceled", "incomplete_expired", "expired", "revoked", "refunded"})
+
+
 def _normalize_apple_environment_name(value: object) -> str | None:
     normalized = str(value or "").strip().lower()
     if normalized == "sandbox":
@@ -318,38 +372,52 @@ def _default_apple_subscription_environment() -> str | None:
     return _normalize_apple_environment_name(APPLE_ENV_DEFAULT)
 
 
+def _forget_cached_profile(user_id: str) -> None:
+    """Read the user and subscription records again: another worker may have written them since."""
+    _user_cache.invalidate(_scoped_cache_key("user", user_id))
+    _subscription_cache.invalidate(_scoped_cache_key("subscription", user_id))
+
+
+def _one_change_at_a_time(change):
+    """For functions that read, change and write a user's profile or plan: one at a time per user, in
+    every worker, starting from what is stored now. Otherwise usage, tier or plan would be overwritten."""
+    @functools.wraps(change)
+    def serialized(user_id: str, *args, **kwargs):
+        user_id = _normalize_user_hash(user_id)
+        with storage_write_lock(user_id):
+            _forget_cached_profile(user_id)
+            return change(user_id, *args, **kwargs)
+    return serialized
+
+
 def _sync_user_tier_with_subscription(user_id: str, subscription_result: dict):
     """Keep the user document tier aligned with the latest subscription entitlement."""
     try:
         user_hash = _normalize_user_hash(user_id)
-        (user, old_user_file_id) = get_user(user_hash)
-
         has_subscription = bool(subscription_result.get("has_subscription"))
         desired_tier = subscription_result.get("tier") if has_subscription else "free"
         desired_tier = desired_tier or "free"
-
-        if has_subscription:
-            if user.get("tier") != desired_tier:
-                user["tier"] = desired_tier
-                # Ensure period tracking exists; keep existing usage to avoid erasing history
-                if not user.get("period_begin_time"):
-                    user["period_begin_time"] = now()
-                save_user(user, user_hash, old_user_file_id)
-        else:
-            if user.get("tier") != "free":
-                defaults = create_new_user()
-                user.update(
-                    {
-                        "tier": "free",
-                        "usd_spent_in_period": defaults["usd_spent_in_period"],
-                        "period_begin_time": defaults["period_begin_time"],
-                        "spent_on_model": defaults["spent_on_model"],
-                        "requests_by_model": defaults["requests_by_model"],
-                    }
-                )
-                save_user(user, user_hash, old_user_file_id)
+        if get_user(user_hash)[0].get("tier") != desired_tier:
+            _change_user_tier(user_hash, desired_tier, has_subscription)
     except Exception as e:
         dbg_stripe(f"⚠️ Failed to sync user tier with subscription: {e}")
+
+
+@_one_change_at_a_time
+def _change_user_tier(user_id: str, desired_tier: str, has_subscription: bool) -> None:
+    (user, old_user_file_id) = get_user(user_id)
+    if user.get("tier") == desired_tier:
+        return
+    user["tier"] = desired_tier
+    if has_subscription:
+        # Ensure period tracking exists; keep existing usage to avoid erasing history
+        if not user.get("period_begin_time"):
+            user["period_begin_time"] = now()
+    else:
+        defaults = create_new_user()
+        for key in ("usd_spent_in_period", "period_begin_time", "spent_on_model", "requests_by_model"):
+            user[key] = defaults[key]
+    save_user(user, user_id, old_user_file_id)
 
 
 def retry_with_backoff(max_retries: int = 3, base_delay: float = 0.5, max_delay: float = 5.0):
@@ -413,8 +481,30 @@ def safe_pinata_response(res, context: str = ""):
         dbg(f"❌ Failed to parse Pinata response ({context}): {e}")
         return None, str(e)
 
-# In-process guards for write serialization and idempotency
-_subscription_write_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
+
+def _listed_files(group_key: str, keyvalues: dict[str, str], context: str) -> list[dict]:
+    """The first page of a listing, newest first. Raises 503 when storage cannot answer: a failed
+    lookup must never read as an empty chat, "not found" or "no subscription"."""
+    params = {"group": get_pinata_group_id(group_key), "order": "DESC"}
+    params.update({f"keyvalues[{key}]": value for key, value in keyvalues.items()})
+    try:
+        files, error = safe_pinata_response(
+            pinata_httpx.get(f"{PNT_BASE_URL}/files/{PNT_NETWORK}", params=params), context
+        )
+    except Exception as exc:
+        raise _storage_unavailable() from exc
+    if error or not isinstance(files, list):
+        raise _storage_unavailable()
+    return files
+
+
+def _require_no_storage() -> None:
+    """For a lookup whose group is missing. Without any storage (development, tests) there is nothing
+    to find; with storage, a group that cannot be resolved is a failed lookup."""
+    if any(get_pinata_group_id(key) for key in PINATA_GROUP_SPECS):
+        raise _storage_unavailable()
+
+
 # Track recent processed events or saves to avoid duplicates (in-memory TTL)
 _recent_subscription_events: dict[str, deque[tuple[int, str]]] = defaultdict(deque)  # key: user_id, value: deque of (ts_ms, event_key)
 _RECENT_EVENT_TTL_MS = 5 * 60 * 1000  # 5 minutes
@@ -432,7 +522,7 @@ def _make_event_key(subscription_id: str | None, status: str | None, current_per
         return f"{subscription_id}|{status}|{current_period_end}|{event_id}"
 
 
-def _recent_event_seen(user_id: str, event_key: str, now_ms: int) -> bool:
+def _recent_event_seen(user_id: str, event_key: str, now_ms: int, *, saved: bool = False) -> bool:
     dq = _recent_subscription_events[user_id]
     # purge old
     while dq and (now_ms - dq[0][0]) > _RECENT_EVENT_TTL_MS:
@@ -441,6 +531,8 @@ def _recent_event_seen(user_id: str, event_key: str, now_ms: int) -> bool:
     for (_, ek) in dq:
         if ek == event_key:
             return True
+    if not saved:  # an event that could not be saved must not suppress its repetition
+        return False
     # append
     dq.append((now_ms, event_key))
     # cap size
@@ -540,7 +632,8 @@ PNT_API_ACCOUNT_FILE_NAME = "api-account.json"
 PNT_APPLE_IAP_EVENT_FILE_NAME = "apple-iap-event.json"
 
 # Stripe configuration
-STRIPE_API_BASE = "https://api.stripe.com/v1"
+STRIPE_HOST = "api.stripe.com"
+STRIPE_API_BASE = f"https://{STRIPE_HOST}/v1"
 STRIPE_SECRET_KEY = os.environ.get("STRIPE_SECRET_KEY")
 STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET")
 STRIPE_PRICE_ID_BASIC = os.environ.get("STRIPE_PRICE_ID_BASIC")
@@ -589,7 +682,8 @@ else:
 def _build_stripe_httpx(secret_key: str | None) -> SecureHTTPXClient:
     client = SecureHTTPXClient(
         timeout=30.0,
-        verify=True,
+        verify=outbound_ssl_context(STRIPE_HOST),
+        allowed_hosts={STRIPE_HOST},  # its TLS may be weaker than that of the other clients
         follow_redirects=False,
         http2=False,
         retries=3,
@@ -600,6 +694,9 @@ def _build_stripe_httpx(secret_key: str | None) -> SecureHTTPXClient:
             {
                 "Authorization": f"Bearer {secret_key}",
                 "Content-Type": "application/x-www-form-urlencoded",
+                # The format this code reads. Without it, the account's default version decides, and since
+                # 2025-03-31 the period dates of a subscription are elsewhere.
+                "Stripe-Version": "2025-02-24.acacia",
             }
         )
     return client
@@ -676,7 +773,8 @@ def _list_pinata_groups() -> list[dict] | None:
 
     while True:
         params = {"pageToken": page_token} if page_token else None
-        res = pinata_httpx.get(f"{PNT_BASE_URL}/groups/{PNT_NETWORK}", params=params)
+        url = f"{PNT_BASE_URL}/groups/{PNT_NETWORK}"
+        res = pinata_httpx.get(url, params=params) if params else pinata_httpx.get(url)
         if res.status_code != 200:
             dbg(
                 "Failed to fetch Pinata groups. Are PNT_BASE_URL and PNT_NETWORK properly set?"
@@ -833,8 +931,6 @@ def ensure_encrypted_chat_groups_initialized() -> bool:
 # region Public API Billing (prepaid credits)
 # ============================================================================
 
-_api_billing_write_locks = _BoundedLockMap(max_size=4096)
-
 
 def _utc_year_month(ts_ms: int) -> str:
     try:
@@ -855,21 +951,11 @@ def get_api_account_file(user_id: str, bypass_cache: bool = False):
 
     if not get_pinata_group_id("PNT_API_BILLING_GROUP_ID"):
         if not ensure_public_api_billing_groups_initialized():
-            return None
+            return _require_no_storage()
 
-    res = pinata_httpx.get(
-        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
-        params={
-            "group": get_pinata_group_id("PNT_API_BILLING_GROUP_ID"),
-            "keyvalues[user_id]": user_id,
-            "keyvalues[type]": "api_account",
-            "order": "DESC",
-        },
+    files = _listed_files(
+        "PNT_API_BILLING_GROUP_ID", {"user_id": user_id, "type": "api_account"}, f"get_api_account_file({user_id})"
     )
-    files, error = safe_pinata_response(res, f"get_api_account_file({user_id})")
-    if error:
-        return None
-
     if len(files) == 0:
         _api_account_cache.set(cache_key, "__NONE__")
         return None
@@ -914,19 +1000,11 @@ def save_api_account(account: ApiAccount, user_id: str, old_file_id: str | None 
         "keyvalues": json.dumps({"user_id": user_id, "type": "api_account"}),
         "name": PNT_API_ACCOUNT_FILE_NAME,
     }
-    if replace_json is _DEFAULT_REPLACE_JSON:
-        result = replace_json(
-            json_data=account,
-            form_data=form_data,
-            old_file_id=old_file_id,
-            raise_on_error=True,
-        )
-    else:
-        result = replace_json(
-            json_data=account,
-            form_data=form_data,
-            old_file_id=old_file_id,
-        )
+    result = replace_json(
+        json_data=account,
+        form_data=form_data,
+        old_file_id=old_file_id,
+    )
     _api_account_cache.invalidate(_scoped_cache_key("api_account", user_id))
     return result
 
@@ -943,22 +1021,13 @@ def get_api_ledger_file(user_id: str, year_month: str, bypass_cache: bool = Fals
 
     if not get_pinata_group_id("PNT_API_BILLING_GROUP_ID"):
         if not ensure_public_api_billing_groups_initialized():
-            return None
+            return _require_no_storage()
 
-    res = pinata_httpx.get(
-        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
-        params={
-            "group": get_pinata_group_id("PNT_API_BILLING_GROUP_ID"),
-            "keyvalues[user_id]": user_id,
-            "keyvalues[type]": "api_ledger",
-            "keyvalues[ym]": year_month,
-            "order": "DESC",
-        },
+    files = _listed_files(
+        "PNT_API_BILLING_GROUP_ID",
+        {"user_id": user_id, "type": "api_ledger", "ym": year_month},
+        f"get_api_ledger_file({user_id},{year_month})",
     )
-    files, error = safe_pinata_response(res, f"get_api_ledger_file({user_id},{year_month})")
-    if error:
-        return None
-
     if len(files) == 0:
         _api_ledger_cache.set(cache_key, "__NONE__")
         return None
@@ -1001,19 +1070,11 @@ def save_api_ledger(entries: list[CreditLedgerEntry], user_id: str, year_month: 
         "keyvalues": json.dumps({"user_id": user_id, "type": "api_ledger", "ym": year_month}),
         "name": name,
     }
-    if replace_json is _DEFAULT_REPLACE_JSON:
-        result = replace_json(
-            json_data=entries,
-            form_data=form_data,
-            old_file_id=old_file_id,
-            raise_on_error=True,
-        )
-    else:
-        result = replace_json(
-            json_data=entries,
-            form_data=form_data,
-            old_file_id=old_file_id,
-        )
+    result = replace_json(
+        json_data=entries,
+        form_data=form_data,
+        old_file_id=old_file_id,
+    )
     _api_ledger_cache.invalidate(_scoped_cache_key("api_ledger", user_id, year_month))
     return result
 
@@ -1030,22 +1091,13 @@ def get_direct_paid_usage_file(principal_id: str, year_month: str, bypass_cache:
 
     if not get_pinata_group_id("PNT_API_BILLING_GROUP_ID"):
         if not ensure_public_api_billing_groups_initialized():
-            return None
+            return _require_no_storage()
 
-    res = pinata_httpx.get(
-        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
-        params={
-            "group": get_pinata_group_id("PNT_API_BILLING_GROUP_ID"),
-            "keyvalues[principal_id]": principal_id,
-            "keyvalues[type]": "mpp_usage",
-            "keyvalues[ym]": year_month,
-            "order": "DESC",
-        },
+    files = _listed_files(
+        "PNT_API_BILLING_GROUP_ID",
+        {"principal_id": principal_id, "type": "mpp_usage", "ym": year_month},
+        f"get_direct_paid_usage_file({principal_id},{year_month})",
     )
-    files, error = safe_pinata_response(res, f"get_direct_paid_usage_file({principal_id},{year_month})")
-    if error:
-        return None
-
     if len(files) == 0:
         _mpp_usage_cache.set(cache_key, "__NONE__")
         return None
@@ -1107,7 +1159,6 @@ def append_direct_paid_usage_event(
     payment_method: str | None = None,
     payment_reference: str | None = None,
     payment_challenge_id: str | None = None,
-    payment_payer_source: str | None = None,
     prompt_tokens: int | None = None,
     completion_tokens: int | None = None,
     total_tokens: int | None = None,
@@ -1136,7 +1187,6 @@ def append_direct_paid_usage_event(
             "payment_method": payment_method,
             "payment_reference": payment_reference,
             "payment_challenge_id": payment_challenge_id,
-            "payment_payer_source": payment_payer_source,
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": total_tokens,
@@ -1161,13 +1211,15 @@ def apply_api_balance_delta(
     payment_method: str | None = None,
     payment_reference: str | None = None,
     payment_challenge_id: str | None = None,
-    payment_payer_source: str | None = None,
+    floor_at_zero: bool = False,
 ) -> tuple[ApiAccount, CreditLedgerEntry]:
     """
     Apply a balance delta (credit/debit) and append a ledger entry.
 
-    - Enforces balance never goes below 0.
-    - Uses per-user locks to reduce lost updates.
+    - Enforces balance never goes below 0. `floor_at_zero` takes what is left instead of refusing: for
+      output that was already received.
+    - One lock for every worker process: the balance and the ledger are read, changed and written back.
+    - Changes nothing when either cannot be read, and credits a payment once however often it is reported.
     """
     validate_user_id(user_id)
     if not isinstance(delta_microusd, int):
@@ -1177,21 +1229,38 @@ def apply_api_balance_delta(
     ts = now()
     ym = _utc_year_month(ts)
 
-    lock = _api_billing_write_locks[user_id]
-    with lock:
+    with storage_write_lock(user_id):
         (account, account_file_id) = get_api_account(user_id, bypass_cache=True)
+        (entries, ledger_file_id) = get_api_ledger(user_id, ym, bypass_cache=True)
         old_balance = int(account.get("balance_microusd") or 0)
         new_balance = old_balance + int(delta_microusd)
+        # Stripe can report one payment in two events, so the payment counts as well as the event.
+        payment_ids = {value for value in (stripe_event_id, stripe_payment_intent, payment_challenge_id) if value}
+        if payment_ids:
+            payments = account.get("applied_payments") or []
+            known = entries
+            if payment_ids.intersection(payments) and (earlier := _utc_year_month(ts - 7 * 86_400_000)) != ym:
+                known = [*entries, *get_api_ledger(user_id, earlier, bypass_cache=True)[0]]  # repeated after the month ended
+            for recorded in known:
+                if payment_ids & {recorded.get(key) for key in ("stripe_event_id", "stripe_payment_intent", "payment_challenge_id")}:
+                    return (account, recorded)
+            # Kept with the balance, in one write: if the ledger entry below cannot be written, the next
+            # report of this payment adds only that.
+            if payment_ids.intersection(payments):
+                new_balance = old_balance
+            else:
+                account["applied_payments"] = [*payments, *sorted(payment_ids)][-200:]
         if new_balance < 0:
-            raise ValueError("INSUFFICIENT_CREDITS")
+            if not floor_at_zero or old_balance <= 0:
+                raise ValueError("INSUFFICIENT_CREDITS")
+            delta_microusd, new_balance = -old_balance, 0
 
         account["balance_microusd"] = new_balance
         account["updated_at"] = ts
         if not account.get("created_at"):
             account["created_at"] = ts
-        save_api_account(account, user_id, account_file_id)
+        account_file_id = save_api_account(account, user_id, account_file_id)
 
-        (entries, ledger_file_id) = get_api_ledger(user_id, ym, bypass_cache=True)
         entry_type = "adjustment"
         if delta_microusd > 0:
             entry_type = "credit"
@@ -1214,11 +1283,16 @@ def apply_api_balance_delta(
             "payment_method": payment_method,
             "payment_reference": payment_reference,
             "payment_challenge_id": payment_challenge_id,
-            "payment_payer_source": payment_payer_source,
         }
 
         entries.append(entry)
-        save_api_ledger(entries, user_id, ym, ledger_file_id)
+        try:
+            save_api_ledger(entries, user_id, ym, ledger_file_id)
+        except Exception:
+            if new_balance < old_balance:
+                # The caller refuses the request now, so it must not cost anything.
+                save_api_account({**account, "balance_microusd": old_balance}, user_id, account_file_id)
+            raise
 
         # Invalidate caches (balance might be read separately)
         _api_account_cache.invalidate(_scoped_cache_key("api_account", user_id))
@@ -1237,27 +1311,21 @@ def get_api_key_file_by_index_hash(key_index_hash: str, bypass_cache: bool = Fal
         raise ValueError("Invalid key_index_hash")
 
     cache_key = _scoped_cache_key("api_key", key_index_hash)
-    if not bypass_cache:
+    # For a minute after a revocation, no worker answers from a listing it may have read before.
+    if not bypass_cache and now() - api_key_revoked_at(key_index_hash) > 60_000:
         cached = _api_keys_cache.get(cache_key)
         if cached is not None:
             return cached if cached != "__NONE__" else None
 
     if not get_pinata_group_id("PNT_API_KEYS_GROUP_ID"):
         if not ensure_public_api_key_groups_initialized():
-            return None
+            return _require_no_storage()
 
-    res = pinata_httpx.get(
-        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
-        params={
-            "group": get_pinata_group_id("PNT_API_KEYS_GROUP_ID"),
-            "keyvalues[type]": "api_key",
-            "keyvalues[key_index_hash]": key_index_hash,
-            "order": "DESC",
-        },
+    files = _listed_files(
+        "PNT_API_KEYS_GROUP_ID",
+        {"type": "api_key", "key_index_hash": key_index_hash},
+        f"get_api_key_file_by_index_hash({key_index_hash[:10]}...)",
     )
-    files, error = safe_pinata_response(res, f"get_api_key_file_by_index_hash({key_index_hash[:10]}...)")
-    if error:
-        return None
     if len(files) == 0:
         _api_keys_cache.set(cache_key, "__NONE__")
         return None
@@ -1328,34 +1396,16 @@ def get_api_keys_by_user(user_id: str) -> list[ApiKey]:
 
     if not get_pinata_group_id("PNT_API_KEYS_GROUP_ID"):
         if not ensure_public_api_key_groups_initialized():
+            _require_no_storage()
             return []
 
-    res = pinata_httpx.get(
-        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
-        params={
-            "group": get_pinata_group_id("PNT_API_KEYS_GROUP_ID"),
-            "keyvalues[type]": "api_key",
-            "keyvalues[user_id]": user_id,
-            "order": "DESC",
-            "limit": 999,
-        },
-    )
-    files, error = safe_pinata_response(res, f"get_api_keys_by_user({user_id})")
-    if error or not files:
-        return []
+    # Raises (503) rather than leaving a key out: its owner could not revoke what the list hides.
+    return [_load_json_object(f) for f in _list_storage_files("PNT_API_KEYS_GROUP_ID", {"type": "api_key", "user_id": user_id})]
 
-    keys: list[ApiKey] = []
-    for f in files:
-        try:
-            cid = f.get("cid")
-            if not cid:
-                continue
-            rec = get_json_from_cid(cid)
-            if isinstance(rec, dict):
-                keys.append(rec)
-        except Exception:
-            continue
-    return keys
+
+def api_key_index_hashes() -> frozenset[str]:
+    """Of every stored API key: one storage request for each 1,000 keys."""
+    return frozenset(str(_keyvalues_of(file).get("key_index_hash")) for file in _list_storage_files("PNT_API_KEYS_GROUP_ID", {"type": "api_key"}))
 
 
 def get_api_key_file_by_key_id(user_id: str, key_id: str):
@@ -1366,50 +1416,51 @@ def get_api_key_file_by_key_id(user_id: str, key_id: str):
 
     if not get_pinata_group_id("PNT_API_KEYS_GROUP_ID"):
         if not ensure_public_api_key_groups_initialized():
-            return None
+            return _require_no_storage()
 
-    res = pinata_httpx.get(
-        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
-        params={
-            "group": get_pinata_group_id("PNT_API_KEYS_GROUP_ID"),
-            "keyvalues[type]": "api_key",
-            "keyvalues[user_id]": user_id,
-            "keyvalues[key_id]": key_id,
-            "order": "DESC",
-        },
+    files = _listed_files(
+        "PNT_API_KEYS_GROUP_ID",
+        {"type": "api_key", "user_id": user_id, "key_id": key_id},
+        f"get_api_key_file_by_key_id({user_id},{key_id})",
     )
-    files, error = safe_pinata_response(res, f"get_api_key_file_by_key_id({user_id},{key_id})")
-    if error or not files:
-        return None
-    return files[0]
+    return files[0] if files else None
 
 
 def revoke_api_key(user_id: str, key_id: str) -> bool:
-    f = get_api_key_file_by_key_id(user_id, key_id)
-    if f is None:
-        return False
-    rec = get_json_from_cid(f["cid"])
-    if not isinstance(rec, dict):
-        return False
-    rec["is_active"] = False
-    rec["last_used_at"] = rec.get("last_used_at")
-    save_api_key(rec, old_file_id=f.get("id"))
+    with storage_write_lock(user_id):
+        f = get_api_key_file_by_key_id(user_id, key_id)
+        if f is None:
+            return False
+        rec = _load_json_object(f)
+        rec["is_active"] = False
+        save_api_key(rec, old_file_id=f.get("id"))
+        _mark_event("api-key-revoked", str(rec.get("key_index_hash")))
     return True
+
+
+def api_key_revoked_at(key_index_hash: str) -> int:
+    """When this instance last revoked the key (ms), or 0. Workers drop what they cached before."""
+    return _event_ns("api-key-revoked", key_index_hash) // 1_000_000
 
 
 def touch_api_key_last_used(api_key: ApiKey) -> None:
     """
     Best-effort update of last_used_at for a key.
+
+    Only on the stored record, read under the lock that revocation takes, and only while it is active:
+    the caller's copy may predate a revocation, and writing it back would undo that.
     """
     try:
         kih = api_key.get("key_index_hash")
         if not isinstance(kih, str) or not kih:
             return
-        f = get_api_key_file_by_index_hash(kih, bypass_cache=True)
-        if f is None:
-            return
-        api_key["last_used_at"] = now()
-        save_api_key(api_key, old_file_id=f.get("id"))
+        with storage_write_lock(str(api_key.get("account_user_id") or "")):
+            f = get_api_key_file_by_index_hash(kih, bypass_cache=True)
+            stored = _load_json_object(f) if f else {}
+            if not stored.get("is_active"):
+                return
+            stored["last_used_at"] = now()
+            save_api_key(stored, old_file_id=f.get("id"))
     except Exception:
         return
 
@@ -1492,22 +1543,11 @@ def get_chat_file(user_id: str, chat_id: str, bypass_cache: bool = False):
     if not get_pinata_group_id("PNT_CHATS_GROUP_ID"):
         if not ensure_chat_groups_initialized():
             dbg("Pinata not configured; returning no chat file from get_chat_file")
-            return None
+            return _require_no_storage()
 
-    res = pinata_httpx.get(
-        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
-        params={
-            "group": get_pinata_group_id("PNT_CHATS_GROUP_ID"),
-            "keyvalues[user_id]": user_id,
-            "keyvalues[chat_id]": chat_id,
-            "order": "DESC",
-        },
+    files = _listed_files(
+        "PNT_CHATS_GROUP_ID", {"user_id": user_id, "chat_id": chat_id}, f"get_chat_file({user_id}, {chat_id})"
     )
-
-    files, error = safe_pinata_response(res, f"get_chat_file({user_id}, {chat_id})")
-    if error:
-        dbg(f"❌ get_chat_file error: {error}")
-        return None
 
     dbg(f"💬 get_chat_file: Found {len(files)} files for user_id={user_id}, chat_id={chat_id}")
 
@@ -1547,6 +1587,7 @@ def get_chat(user_id: str, chat_id: str) -> tuple[Chat, str | None]:
     if not get_pinata_group_id("PNT_CHATS_GROUP_ID"):
         if not ensure_chat_groups_initialized():
             dbg("Pinata not configured; returning empty chat from get_chat")
+            _require_no_storage()
             return ({"messages": [], "pii_parameters": {}}, None)
 
     payload_cache_key = _chat_payload_cache_key(user_id, chat_id)
@@ -1598,8 +1639,8 @@ def get_chat(user_id: str, chat_id: str) -> tuple[Chat, str | None]:
             )
             return (empty_chat, None)
 
-        chat: Chat = get_json_from_cid(file["cid"])
-        message_count = len(chat.get("messages", [])) if isinstance(chat, dict) else 0
+        chat: Chat = _load_json_object(file)
+        message_count = len(chat.get("messages", []))
         dbg(f"💬 get_chat: Retrieved chat with {message_count} messages for user_id={user_id}, chat_id={chat_id}")
         _chat_payload_cache.set(
             payload_cache_key,
@@ -1817,6 +1858,7 @@ def validate_encrypted_chat_document(document: EncryptedChatDocument, *, expecte
     pii_parameters = document.get("pii_parameters")
     if pii_parameters is not None:
         _validate_encrypted_value_envelope(pii_parameters, field_name="pii_parameters")
+    encrypted_document_format(document)
 
 
 def validate_encrypted_chat_history_document(document: EncryptedChatHistoryDocument) -> None:
@@ -1827,6 +1869,7 @@ def validate_encrypted_chat_history_document(document: EncryptedChatHistoryDocum
     version = document.get("version")
     if version not in (2, "2", "v2"):
         raise ValueError("Encrypted chat history document version must be 2")
+    encrypted_document_format(document)
 
     _validate_encrypted_key_envelope(document.get("encryption"), field_name="encryption")
 
@@ -1870,11 +1913,14 @@ def save_encrypted_chat_document(
             "network": PNT_NETWORK,
             "group_id": get_pinata_group_id("PNT_ENCRYPTED_CHATS_GROUP_ID"),
             "keyvalues": json.dumps(
-                {
-                    "type": "encrypted_chat_v2",
-                    "user_id": user_id,
-                    "chat_id": chat_id,
-                }
+                _document_keyvalues(
+                    document,
+                    {
+                        "type": "encrypted_chat_v2",
+                        "user_id": user_id,
+                        "chat_id": chat_id,
+                    },
+                )
             ),
             "name": PNT_ENCRYPTED_CHAT_FILE_NAME,
         },
@@ -1905,21 +1951,13 @@ def get_encrypted_chat_file(user_id: str, chat_id: str, bypass_cache: bool = Fal
 
     if not get_pinata_group_id("PNT_ENCRYPTED_CHATS_GROUP_ID"):
         if not ensure_encrypted_chat_groups_initialized():
-            return None
+            return _require_no_storage()
 
-    res = pinata_httpx.get(
-        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
-        params={
-            "group": get_pinata_group_id("PNT_ENCRYPTED_CHATS_GROUP_ID"),
-            "keyvalues[type]": "encrypted_chat_v2",
-            "keyvalues[user_id]": user_id,
-            "keyvalues[chat_id]": chat_id,
-            "order": "DESC",
-        },
+    files = _listed_files(
+        "PNT_ENCRYPTED_CHATS_GROUP_ID",
+        {"type": "encrypted_chat_v2", "user_id": user_id, "chat_id": chat_id},
+        f"get_encrypted_chat_file({user_id}, {chat_id})",
     )
-    files, error = safe_pinata_response(res, f"get_encrypted_chat_file({user_id}, {chat_id})")
-    if error:
-        return None
     if len(files) == 0:
         _encrypted_chat_file_cache.set(cache_key, "__NONE__")
         return None
@@ -1929,25 +1967,25 @@ def get_encrypted_chat_file(user_id: str, chat_id: str, bypass_cache: bool = Fal
     return file
 
 
-def get_encrypted_chat_document(user_id: str, chat_id: str) -> tuple[EncryptedChatDocument | None, str | None]:
+def get_encrypted_chat_document(
+    user_id: str, chat_id: str, bypass_cache: bool = False
+) -> tuple[EncryptedChatDocument | None, str | None]:
     validate_user_id(user_id)
     validate_chat_id(chat_id)
     user_id = _normalize_user_hash(user_id)
 
     payload_cache_key = _encrypted_chat_payload_cache_key(user_id, chat_id)
-    cached_payload = _encrypted_chat_payload_cache.get(payload_cache_key)
+    cached_payload = None if bypass_cache else _encrypted_chat_payload_cache.get(payload_cache_key)
     if isinstance(cached_payload, dict) and isinstance(cached_payload.get("document"), dict):
         document = _deep_copy_json(cached_payload["document"])
         file_id = cached_payload.get("file_id")
         return document, file_id if isinstance(file_id, str) else None
 
-    file = get_encrypted_chat_file(user_id, chat_id)
+    file = get_encrypted_chat_file(user_id, chat_id, bypass_cache=bypass_cache)
     if file is None:
         return None, None
 
-    document = get_json_from_cid(file["cid"])
-    if not isinstance(document, dict):
-        return None, None
+    document = _load_json_object(file)
 
     _encrypted_chat_payload_cache.set(
         payload_cache_key,
@@ -1960,35 +1998,14 @@ def get_encrypted_chat_document(user_id: str, chat_id: str) -> tuple[EncryptedCh
 
 
 def delete_encrypted_chat_document(user_id: str, chat_id: str) -> None:
+    """Delete every version of one chat, verified; the client then rewrites the history (CAS)."""
     validate_user_id(user_id)
     validate_chat_id(chat_id)
     user_id = _normalize_user_hash(user_id)
-
-    if not get_pinata_group_id("PNT_ENCRYPTED_CHATS_GROUP_ID"):
-        if not ensure_encrypted_chat_groups_initialized():
-            _invalidate_encrypted_chat_read_caches(user_id, chat_id)
-            return
-
-    get_res = pinata_httpx.get(
-        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
-        params={
-            "group": get_pinata_group_id("PNT_ENCRYPTED_CHATS_GROUP_ID"),
-            "keyvalues[user_id]": user_id,
-            "keyvalues[chat_id]": chat_id,
-            "order": "DESC",
-        },
-    )
-    files, error = safe_pinata_response(get_res, f"delete_encrypted_chat_document({user_id}, {chat_id})")
-    if error:
+    try:
+        _purge_user_objects(user_id, [("PNT_ENCRYPTED_CHATS_GROUP_ID", {"user_id": user_id, "chat_id": chat_id})])
+    finally:
         _invalidate_encrypted_chat_read_caches(user_id, chat_id)
-        return
-
-    for file in files:
-        file_id = file.get("id")
-        if isinstance(file_id, str) and file_id:
-            pinata_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file_id}")
-
-    _invalidate_encrypted_chat_read_caches(user_id, chat_id)
 
 
 def save_encrypted_chat_history_document(
@@ -2011,10 +2028,13 @@ def save_encrypted_chat_history_document(
             "network": PNT_NETWORK,
             "group_id": get_pinata_group_id("PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID"),
             "keyvalues": json.dumps(
-                {
-                    "type": "encrypted_chat_history_v2",
-                    "user_id": user_id,
-                }
+                _document_keyvalues(
+                    document,
+                    {
+                        "type": "encrypted_chat_history_v2",
+                        "user_id": user_id,
+                    },
+                )
             ),
             "name": PNT_ENCRYPTED_CHAT_HISTORY_FILE_NAME,
         },
@@ -2036,20 +2056,13 @@ def get_encrypted_chat_history_file(user_id: str, bypass_cache: bool = False):
 
     if not get_pinata_group_id("PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID"):
         if not ensure_encrypted_chat_groups_initialized():
-            return None
+            return _require_no_storage()
 
-    res = pinata_httpx.get(
-        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
-        params={
-            "group": get_pinata_group_id("PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID"),
-            "keyvalues[type]": "encrypted_chat_history_v2",
-            "keyvalues[user_id]": user_id,
-            "order": "DESC",
-        },
+    files = _listed_files(
+        "PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID",
+        {"type": "encrypted_chat_history_v2", "user_id": user_id},
+        f"get_encrypted_chat_history_file({user_id})",
     )
-    files, error = safe_pinata_response(res, f"get_encrypted_chat_history_file({user_id})")
-    if error:
-        return None
     if len(files) == 0:
         _encrypted_chat_history_cache.set(cache_key, "__NONE__")
         return None
@@ -2059,36 +2072,80 @@ def get_encrypted_chat_history_file(user_id: str, bypass_cache: bool = False):
     return file
 
 
-def get_encrypted_chat_history_document(user_id: str) -> tuple[EncryptedChatHistoryDocument | None, str | None]:
-    file = get_encrypted_chat_history_file(user_id)
+def get_encrypted_chat_history_document(
+    user_id: str, bypass_cache: bool = False
+) -> tuple[EncryptedChatHistoryDocument | None, str | None]:
+    file = get_encrypted_chat_history_file(user_id, bypass_cache=bypass_cache)
     if file is None:
         return None, None
-    document = get_json_from_cid(file["cid"])
-    if not isinstance(document, dict):
-        return None, None
-    return document, file.get("id")
+    return _load_json_object(file), file.get("id")
 
 
 class ArchiveInventoryError(ValueError):
     """A complete inventory of the indexed V2 ciphertext could not be read."""
 
 
-def get_indexed_encrypted_chat_export(user_id: str) -> dict:
-    """Collect immutable CID references, then check the live index again before returning."""
-    def reference(file):
-        if not isinstance(file, dict) or not all(
-            isinstance(file.get(key), str) and file[key] for key in ("id", "cid")
-        ):
-            raise ArchiveInventoryError("An indexed archive object is unavailable.")
-        return {"file_id": file["id"], "cid": file["cid"]}
+EXPORT_PAGE_MAX_CHATS = 500
+EXPORT_PAGE_MAX_BYTES = 32 * 1024 * 1024
 
-    def history_reference():
-        return reference(get_encrypted_chat_history_file(user_id, bypass_cache=True))
 
-    def chat_reference(chat_id):
-        return reference(get_encrypted_chat_file(user_id, chat_id, bypass_cache=True))
+class ArchiveChangedError(ArchiveInventoryError):
+    """The history, or a chat already exported, changed during a (paginated) export: start again."""
 
-    history_ref = history_reference()
+
+class ExportCursorError(ValueError):
+    """An export cursor this server did not issue."""
+
+
+def _export_digest(previous: str, chat_id: str, cid: str) -> str:
+    return hashlib.sha256(f"{previous}\n{chat_id}:{cid}".encode()).hexdigest()
+
+
+def _export_cursor(history_cid: str, offset: int, digest: str) -> str:
+    raw = json.dumps({"h": history_cid, "o": offset, "d": digest}, separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _parse_export_cursor(cursor: str) -> tuple[str, int, str]:
+    try:
+        value = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+        history_cid, offset, digest = value["h"], value["o"], value["d"]
+    except Exception as exc:
+        raise ExportCursorError("cursor is invalid") from exc
+    valid_digest = isinstance(digest, str) and re.fullmatch(r"(?:[0-9a-f]{64})?", digest)
+    if not (isinstance(history_cid, str) and isinstance(offset, int) and offset > 0 and valid_digest):
+        raise ExportCursorError("cursor is invalid")
+    return history_cid, offset, digest
+
+
+def get_indexed_encrypted_chat_export(user_id: str, cursor: str | None = None, limit: int | None = None) -> dict:
+    """The history and the newest version of each chat it lists, from one paginated listing of the
+    account's chat versions (not two listings per chat).
+
+    Without `limit`: one response, within MAX_EXPORT_CHATS and MAX_EXPORT_BYTES. With `limit`: a
+    page of at most `limit` chats (EXPORT_PAGE_MAX_CHATS) and EXPORT_PAGE_MAX_BYTES, the history on
+    the first page only, and `next_cursor` until the last page. The cursor carries the history's
+    CID and a digest of the (chat, CID) pairs served so far. Every page checks the history is
+    unchanged; the last page lists the chats again and checks every chat served is still current.
+    Any change raises ArchiveChangedError: the client starts again. Commit verifies the inventory
+    it builds from the pages again (docs/ACCOUNT_KEYS.md §8).
+
+    A listed chat with no stored object is reported in missing_chat_ids. Listing errors raise
+    instead, so a transient failure is never mistaken for a deleted chat.
+    """
+    user_id = _normalize_user_hash(user_id)
+    offset, digest, expected_history = 0, "", None
+    if cursor is not None:
+        expected_history, offset, digest = _parse_export_cursor(cursor)
+    history_files = _history_versions(user_id)
+    if not history_files:
+        raise ArchiveInventoryError("No encrypted history is stored.")
+    newest = history_files[0]
+    if not all(isinstance(newest.get(key), str) and newest[key] for key in ("id", "cid")):
+        raise ArchiveInventoryError("An indexed archive object is unavailable.")
+    history_ref = {"file_id": newest["id"], "cid": newest["cid"]}
+    if expected_history is not None and expected_history != history_ref["cid"]:
+        raise ArchiveChangedError("Archive changed during export.")
     history = get_json_from_cid(history_ref["cid"])
     try:
         validate_encrypted_chat_history_document(history)
@@ -2097,47 +2154,1000 @@ def get_indexed_encrypted_chat_export(user_id: str) -> dict:
     chat_ids = [item["id"] for item in history["items"]]
     if len(chat_ids) != len(set(chat_ids)):
         raise ArchiveInventoryError("Duplicate chat ID in encrypted history.")
+    paged = limit is not None
+    if not paged:
+        check_export_size(len(chat_ids), 0)
 
-    references = {chat_id: chat_reference(chat_id) for chat_id in chat_ids}
-    chats = []
-    for chat_id, ref in references.items():
+    def current_refs() -> dict[str, dict]:
+        versions = _chat_versions_by_id(user_id)
+        refs = {}
+        for chat_id in chat_ids:
+            files = versions.get(chat_id)
+            if not files:
+                continue
+            if not all(isinstance(files[0].get(key), str) and files[0][key] for key in ("id", "cid")):
+                raise ArchiveInventoryError("An indexed archive object is unavailable.")
+            refs[chat_id] = {"file_id": files[0]["id"], "cid": files[0]["cid"]}
+        return refs
+
+    refs = current_refs()
+    end = len(chat_ids) if not paged else min(len(chat_ids), offset + min(limit, EXPORT_PAGE_MAX_CHATS))
+    chats, missing, total, position = [], [], 0, offset
+    while position < end:
+        chat_id = chat_ids[position]
+        ref = refs.get(chat_id)
+        if ref is None:
+            missing.append(chat_id)
+            position += 1
+            continue
         document = get_json_from_cid(ref["cid"])
         try:
             validate_encrypted_chat_document(document, expected_chat_id=chat_id)
         except ValueError as exc:
             raise ArchiveInventoryError("Invalid encrypted chat.") from exc
+        size = len(json.dumps(document, separators=(",", ":")))
+        if paged and chats and total + size > EXPORT_PAGE_MAX_BYTES:
+            break  # this chat starts the next page
+        total += size
+        if not paged:
+            check_export_size(len(chat_ids), total)
         chats.append({"chat_id": chat_id, **ref, "document": document})
+        digest = _export_digest(digest, chat_id, ref["cid"])
+        position += 1
 
-    chat_changed = any(chat_reference(chat_id) != ref for chat_id, ref in references.items())
-    if chat_changed or history_reference() != history_ref:
-        raise ArchiveInventoryError("Archive changed during export.")
-    return {
+    if position >= len(chat_ids):
+        # Last page: every chat served on any page must still be current, and the history too.
+        after = current_refs()
+        expected = ""
+        for chat_id in chat_ids:
+            if chat_id in after:
+                expected = _export_digest(expected, chat_id, after[chat_id]["cid"])
+        newest_now = _history_versions(user_id)
+        if expected != digest or not newest_now or newest_now[0].get("cid") != history_ref["cid"]:
+            raise ArchiveChangedError("Archive changed during export.")
+    payload = {
         "format": "pryv.indexed_encrypted_chat_export.v1",
         "user_id": user_id,
         "version": 1,
         "encrypted": True,
-        "history": {**history_ref, "document": history},
         "chats": chats,
-        "missing_chat_ids": [],
+        "missing_chat_ids": missing,
     }
+    if cursor is None:
+        payload["history"] = {**history_ref, "document": history}
+    if paged:
+        payload["next_cursor"] = None if position >= len(chat_ids) else _export_cursor(history_ref["cid"], position, digest)
+    return payload
 
 
-def delete_encrypted_chat_history_document(user_id: str) -> None:
+def check_export_size(chat_count: int, total_bytes: int) -> None:
+    """Exports are held in memory: refuse past MAX_EXPORT_CHATS chats or MAX_EXPORT_BYTES."""
+    if chat_count > MAX_EXPORT_CHATS or total_bytes > MAX_EXPORT_BYTES:
+        raise StorageEpochError(
+            413,
+            "EXPORT_TOO_LARGE",
+            f"Exports are limited to {MAX_EXPORT_CHATS} chats and {MAX_EXPORT_BYTES >> 20} MiB.",
+        )
+
+
+def delete_chat_v2(user_id: str, chat_id: str) -> int:
+    """DELETE /v2/chat: every version of one chat, legacy and encrypted, and its job records, verified
+    under the lock.
+
+    The encrypted history is the client's to edit: it drops the chat with a conditional write.
+    """
+    validate_user_id(user_id)
+    validate_chat_id(chat_id)
+    user_id = _normalize_user_hash(user_id)
+    try:
+        with _deleting("chat-deleted", user_id, chat_id):
+            return _purge_user_objects(
+                user_id,
+                [
+                    ("PNT_CHATS_GROUP_ID", {"user_id": user_id, "chat_id": chat_id}),
+                    ("PNT_ENCRYPTED_CHATS_GROUP_ID", {"user_id": user_id, "chat_id": chat_id}),
+                ],
+            ) + _purge_prompt_jobs(user_id, chat_id)
+    finally:
+        _invalidate_chat_read_caches(user_id, chat_id)
+        _invalidate_encrypted_chat_read_caches(user_id, chat_id)
+
+
+def delete_all_chats_v2(user_id: str, *, plaintext_only: bool = False) -> int:
+    """DELETE /v2/chats: every chat and history object, legacy and encrypted, in one locked pass.
+    With plaintext_only (scope "plaintext"), only pre-V2 plaintext chats and history: the client's
+    legacy cleanup, which retirement requires. It refuses to delete the only version of a chat.
+
+    The account-key manifest stays, so the storage epoch survives.
+    """
+    validate_user_id(user_id)
+    with storage_write_lock(user_id):
+        if plaintext_only and (chat_ids := _chats_only_in_plaintext(_normalize_user_hash(user_id))):
+            raise StorageEpochError(
+                409, "PLAINTEXT_NOT_CONVERTED", "Some plaintext chats have no encrypted version yet.", chat_ids=chat_ids
+            )
+        return delete_chat_history(user_id, include_encrypted=not plaintext_only)
+
+
+def _chats_only_in_plaintext(user_id: str) -> list[str]:
+    """The plaintext chats that have messages but no encrypted version. A client that lost track of a
+    chat, or could not read it, must not delete it."""
+    encrypted = {
+        _keyvalues_of(file).get("chat_id")
+        for file in _list_storage_files("PNT_ENCRYPTED_CHATS_GROUP_ID", {"type": "encrypted_chat_v2", "user_id": user_id})
+    }
+    return sorted({
+        str(_keyvalues_of(file).get("chat_id"))
+        for file in _list_storage_files("PNT_CHATS_GROUP_ID", {"user_id": user_id})
+        if _keyvalues_of(file).get("chat_id") not in encrypted and _load_json_object(file).get("messages")
+    })
+
+
+def delete_encrypted_chat_history_document(user_id: str, *, include_account_keys: bool = False) -> int:
+    """Delete every history version and, for account deletion, the account-key manifest last."""
     validate_user_id(user_id)
     user_id = _normalize_user_hash(user_id)
+    groups = [("PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID", {"type": _HISTORY_FILTER_TYPE, "user_id": user_id})]
+    if include_account_keys:
+        groups.append(("PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID", {"type": ACCOUNT_KEY_MANIFEST_TYPE, "user_id": user_id}))
+    return _purge_user_objects(user_id, groups)
 
-    file = get_encrypted_chat_history_file(user_id, bypass_cache=True)
-    if file is None:
-        _encrypted_chat_history_cache.invalidate(_scoped_cache_key("encrypted_chat_history", user_id))
+
+# =============================================================================
+# region Account keys and storage epochs (spec: pryv-chat-ui docs/ACCOUNT_KEYS.md)
+# =============================================================================
+
+STORAGE_EPOCHS = ("legacy", "migrating", "committed", "retired")
+ACCOUNT_KEY_MANIFEST_TYPE = "account_key_manifest_v1"
+ENCRYPTED_CHAT_V2_MARKER_TYPE = "encrypted_chat_v2_activated"
+PNT_ACCOUNT_KEY_MANIFEST_FILE_NAME = "account-keys.json"
+RETAINED_PRIOR_VERSIONS = 3
+# Size limits (docs/ACCOUNT_KEYS.md §9). Retention keeps up to five versions of each document.
+MAX_ENCRYPTED_CHAT_BYTES = 16 * 1024 * 1024
+MAX_ENCRYPTED_HISTORY_BYTES = 8 * 1024 * 1024
+MAX_EXPORT_CHATS = 5000
+MAX_EXPORT_BYTES = 128 * 1024 * 1024
+STORAGE_LOCK_TIMEOUT_S = 30.0
+STORAGE_LOCK_STRIPES = 1024
+_HISTORY_FILTER_TYPE = "encrypted_chat_history_v2"
+_storage_thread_locks = _BoundedLockMap(max_size=4096)
+_storage_lock_state = threading.local()
+
+
+class StorageEpochError(Exception):
+    """A storage write or transition refused by the account-key rules."""
+
+    def __init__(self, status: int, code: str, message: str, **extra: Any):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.extra = extra
+
+    def payload(self) -> dict:
+        return {"error": str(self), "code": self.code, **self.extra}
+
+
+class DataDeletedError(StorageEpochError):
+    """A write that began before its chat or account was deleted. It must not bring the data back."""
+
+    def __init__(self):
+        super().__init__(409, "DATA_DELETED", "This data was deleted.")
+
+
+def _storage_unavailable() -> StorageEpochError:
+    return StorageEpochError(503, "STORAGE_UNAVAILABLE", "Storage is unavailable. Try again.")
+
+
+def _is_hex_id(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 32 and all(ch in "0123456789abcdef" for ch in value)
+
+
+def _positive_int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def parse_expected_revision(value: Any, *, required: bool = False) -> int | None:
+    if value is None and not required:
+        return None
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise ValueError("expectedRevision must be a non-negative integer")
+    return value
+
+
+def encrypted_document_format(document: dict) -> str:
+    """Return "account" or "legacy" for a V2 document, rejecting a half-marked one."""
+    has_epoch = "key_epoch" in document
+    if has_epoch != ("account_key_id" in document):
+        raise ValueError("key_epoch and account_key_id must be provided together")
+    if not has_epoch:
+        return "legacy"
+    if _positive_int(document.get("key_epoch")) is None:
+        raise ValueError("key_epoch must be a positive integer")
+    if not _is_hex_id(document.get("account_key_id")):
+        raise ValueError("account_key_id must be 32 lowercase hex characters")
+    if _positive_int(document.get("revision")) is None:
+        raise ValueError("Account-key documents need a positive integer revision")
+    return "account"
+
+
+def _document_keyvalues(document: dict, keyvalues: dict[str, str]) -> dict[str, str]:
+    keyvalues = dict(keyvalues)
+    revision = _positive_int(document.get("revision"))
+    if revision is not None:
+        keyvalues["revision"] = str(revision)
+    keyvalues["format"] = encrypted_document_format(document)
+    if keyvalues["format"] == "account":
+        keyvalues["key_epoch"] = str(document["key_epoch"])
+        keyvalues["account_key_id"] = document["account_key_id"]
+    return keyvalues
+
+
+def _storage_lock_directory() -> str:
+    directory = os.environ.get("PRYV_STORAGE_LOCK_DIR") or os.path.join(tempfile.gettempdir(), "pryv-storage-locks")
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    return directory
+
+
+def _storage_lock_path(user_id: str) -> str:
+    """One of a fixed set of lock files, so the directory stays bounded. Users may share one."""
+    digest = hashlib.sha256(f"{_cache_scope()}:{_normalize_user_hash(user_id)}".encode("utf-8")).digest()
+    stripe = int.from_bytes(digest[:4], "big") % STORAGE_LOCK_STRIPES
+    return os.path.join(_storage_lock_directory(), f"stripe-{stripe:04d}.lock")
+
+
+# Events that every worker process of this instance must see at once, such as a revoked API key: one
+# empty file each, whose modification time is the event's. Older ones than any use of them are removed.
+EVENT_MARK_TTL_S = 24 * 60 * 60
+
+
+def _event_mark_path(*event: str) -> str:
+    digest = hashlib.sha256("\0".join([_cache_scope(), *event]).encode("utf-8")).hexdigest()
+    return os.path.join(_storage_lock_directory(), f"event-{digest}")
+
+
+def _event_ns(*event: str) -> int:
+    path = _event_mark_path(*event)
+    try:
+        at_ns = os.stat(path).st_mtime_ns
+    except FileNotFoundError:
+        return 0
+    if at_ns > time.time_ns():  # a deletion that has not ended, unless the process that ran it is gone
+        with contextlib.suppress(OSError), open(path, "ab") as mark:
+            fcntl.flock(mark, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _mark_event(*event)
+            at_ns = time.time_ns()
+    return at_ns
+
+
+def _mark_event(*event: str, at_ns: int | None = None) -> None:
+    at_ns = at_ns or time.time_ns()
+    path = _event_mark_path(*event)
+    with open(path, "ab"):
+        os.utime(path, ns=(at_ns, at_ns))
+    with contextlib.suppress(OSError), os.scandir(os.path.dirname(path)) as entries:
+        for entry in entries:
+            if entry.name.startswith("event-") and time.time() - entry.stat().st_mtime > EVENT_MARK_TTL_S:
+                os.unlink(entry.path)
+
+
+# Everything that belongs to an account, which deleting it removes. Billing records do not: the
+# subscription record while something is still billed, the prepaid balance and its ledger, and Apple's
+# notifications.
+ACCOUNT_DATA_GROUPS = (
+    "PNT_API_KEYS_GROUP_ID",
+    "PNT_CHATS_GROUP_ID",
+    "PNT_CHAT_HISTORIES_GROUP_ID",
+    "PNT_ENCRYPTED_CHATS_GROUP_ID",
+    "PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID",
+    "PNT_PROMPT_JOBS_GROUP_ID",
+    "PNT_USERS",
+)
+
+# When the request that writes began (ns), or the request that started the job that writes, and the
+# account it was authenticated for. Job threads run in a copy of the request's context.
+_storage_writer: contextvars.ContextVar[tuple[int, str | None]] = contextvars.ContextVar(
+    "pryv_storage_writer", default=(0, None)
+)
+
+
+def begin_storage_request() -> None:
+    _storage_writer.set((time.time_ns(), None))
+
+
+def storage_request_authenticated(user_id: str) -> None:
+    _storage_writer.set((_storage_writer.get()[0], user_id))
+
+
+@contextlib.contextmanager
+def _deleting(*event: str):
+    """Refuse writes of what is being deleted while this runs, and afterwards from every request and
+    job that began before it ended. A prompt still running cannot bring the data back."""
+    running = time.time_ns() + 3600 * 10**9
+    _mark_event(*event, at_ns=running)
+    with open(_event_mark_path(*event), "ab") as mark:
+        fcntl.flock(mark, fcntl.LOCK_SH)  # until this ends, or its process does (_event_ns)
+        _mark_event(*event, at_ns=running)
+        try:
+            yield
+        finally:
+            _mark_event(*event)
+
+
+def _deletions(user_id: str, chat_id: str | None, group: str, encrypted: bool) -> list[tuple[str, ...]]:
+    """The deletions that cover an object, as events."""
+    events = [("account-deleted", user_id)]
+    if group not in ("PNT_USERS", "PNT_API_KEYS_GROUP_ID"):
+        events += [("chats-deleted", user_id), ("chat-deleted", user_id, chat_id or "")]
+        if not encrypted:
+            events.append(("plaintext-deleted", user_id))
+    return events
+
+
+def data_deleted_since(user_id: str, chat_id: str | None, since_ms: int, *, encrypted: bool) -> bool:
+    """True when the chat, all chats or the account were deleted after `since_ms`."""
+    events = _deletions(_normalize_user_hash(user_id), chat_id, "", encrypted)
+    return any(_event_ns(*event) // 1_000_000 >= since_ms for event in events)
+
+
+def _is_late_write(form_data: dict) -> bool:
+    keyvalues = json.loads(form_data.get("keyvalues") or "{}")
+    user_id, group_id = keyvalues.get("user_id"), form_data.get("group_id")
+    if not user_id or not group_id:
+        return False
+    group = next((key for key in ACCOUNT_DATA_GROUPS if get_pinata_group_id(key) == group_id), None)
+    if group is None:
+        return False
+    began = _storage_writer.get()[0] or time.time_ns()
+    encrypted = group.startswith("PNT_ENCRYPTED_") or keyvalues.get("format") == "v2"
+    return any(_event_ns(*event) >= began for event in _deletions(user_id, keyvalues.get("chat_id"), group, encrypted))
+
+
+@contextlib.contextmanager
+def storage_write_lock(user_id: str):
+    """Serialize one user's storage checks and writes across this instance's threads and worker processes.
+
+    Re-entrant within a thread. Each enclave instance has its own lock directory, so this assumes one
+    instance serves a user's storage writes at a time (see docs/ACCOUNT_KEYS.md, Concurrency).
+    """
+    path = _storage_lock_path(user_id)
+    held = getattr(_storage_lock_state, "held", None)
+    if held is None:
+        held = _storage_lock_state.held = set()
+    if path in held:
+        yield
         return
+    busy = StorageEpochError(503, "STORAGE_BUSY", "Storage is busy. Try again.")
+    deadline = time.monotonic() + STORAGE_LOCK_TIMEOUT_S
+    thread_lock = _storage_thread_locks[path]
+    if not thread_lock.acquire(timeout=STORAGE_LOCK_TIMEOUT_S):
+        raise busy
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise busy from None
+                    time.sleep(0.01)
+            held.add(path)
+            try:
+                yield
+            finally:
+                held.discard(path)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    finally:
+        thread_lock.release()
 
-    file_id = file.get("id")
-    if isinstance(file_id, str) and file_id:
-        pinata_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file_id}")
+
+def _list_storage_files(config_key: str, keyvalues: dict[str, str]) -> list[dict]:
+    """Every matching object, newest first, across pages. Never cached; raises instead of guessing."""
+    group_id = get_pinata_group_id(config_key)
+    if not group_id and _ensure_groups_initialized([config_key], "Storage"):
+        group_id = get_pinata_group_id(config_key)
+    if not group_id:
+        raise StorageEpochError(503, "STORAGE_UNAVAILABLE", "Storage is not configured.")
+    params = {"group": group_id, "order": "DESC", "limit": 1000}
+    params.update({f"keyvalues[{key}]": value for key, value in keyvalues.items()})
+    files: list[dict] = []
+    seen_tokens: set[str] = set()
+    while True:
+        try:
+            res = pinata_httpx.get(f"{PNT_BASE_URL}/files/{PNT_NETWORK}", params=params)
+            page, error = safe_pinata_response(res, "list_storage_files")
+            next_token = (res.json().get("data") or {}).get("next_page_token") if not error else None
+        except Exception as exc:
+            raise _storage_unavailable() from exc
+        if error or not isinstance(page, list):
+            raise _storage_unavailable()
+        files.extend(file for file in page if isinstance(file, dict))
+        if not page or not isinstance(next_token, str) or not next_token:
+            return files
+        if next_token in seen_tokens:
+            raise _storage_unavailable()  # a repeated page token would end the listing early
+        seen_tokens.add(next_token)
+        params["pageToken"] = next_token
+
+
+def _keyvalues_of(file: dict) -> dict:
+    keyvalues = file.get("keyvalues")
+    return keyvalues if isinstance(keyvalues, dict) else {}
+
+
+def _is_account_version(file: dict) -> bool:
+    return _keyvalues_of(file).get("format") == "account"
+
+
+def _load_json_object(file: dict) -> dict:
+    try:
+        value = get_json_from_cid(file["cid"])
+    except Exception as exc:
+        raise _storage_unavailable() from exc
+    if not isinstance(value, dict):
+        raise _storage_unavailable()
+    return value
+
+
+def _version_revision(file: dict) -> int:
+    try:
+        revision = int(_keyvalues_of(file).get("revision"))
+        if revision > 0:
+            return revision
+    except (TypeError, ValueError):
+        pass
+    return _positive_int(_load_json_object(file).get("revision")) or 0
+
+
+def _upload_storage_object(config_key: str, keyvalues: dict[str, str], name: str, json_data: dict) -> str:
+    try:
+        file_id = replace_json(
+            json_data=json_data,
+            form_data={
+                "network": PNT_NETWORK,
+                "group_id": get_pinata_group_id(config_key),
+                "keyvalues": json.dumps(keyvalues),
+                "name": name,
+            },
+        )
+    except StorageEpochError:
+        raise
+    except Exception as exc:
+        raise _storage_unavailable() from exc
+    if not isinstance(file_id, str) or not file_id:
+        raise _storage_unavailable()
+    return file_id
+
+
+def _delete_storage_objects(files: list[dict], *, attempt_all: bool = False) -> bool:
+    """Delete a newest-first listing, each document's versions oldest first. True when all were deleted.
+
+    Within one document (a chat, the history or the manifest) a failure stops that document's pass,
+    so a partial pass never leaves an older version or manifest as its newest object; the other
+    documents are still deleted. With attempt_all (only non-current versions, as retire and rollback
+    delete), every delete is attempted and the caller verifies.
+    """
+    documents: dict[tuple, list[dict]] = {}
+    for file in files:
+        keyvalues = _keyvalues_of(file)
+        identity = tuple(keyvalues.get(key) for key in ("type", "chat_id", "job_id", "key_id"))
+        documents.setdefault(identity, []).append(file)
+    deleted_all = True
+    for versions in documents.values():
+        for file in reversed(versions):
+            file_id = file.get("id")
+            if not isinstance(file_id, str) or not file_id:
+                continue
+            try:
+                ok = pinata_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file_id}").status_code in (200, 204, 404)
+            except Exception:
+                ok = False
+            if not ok:
+                deleted_all = False
+                if not attempt_all:
+                    break
+    return deleted_all
+
+
+def _purge_user_objects(user_id: str, groups: list[tuple[str, dict[str, str]]], *, only=lambda _file: True) -> int:
+    """Delete every listed object that `only` selects, in order, under the storage lock, and re-list to
+    verify."""
+    deleted = 0
+    with storage_write_lock(user_id):
+        try:
+            for config_key, keyvalues in groups:
+                files = [file for file in _list_storage_files(config_key, keyvalues) if only(file)]
+                _delete_storage_objects(files)
+                deleted += len(files)
+                if any(only(file) for file in _list_storage_files(config_key, keyvalues)):
+                    raise StorageEpochError(
+                        503, "STORAGE_UNAVAILABLE", "Some stored chat data could not be deleted. Try again."
+                    )
+        finally:
+            _invalidate_encrypted_user_caches(user_id)
+    return deleted
+
+
+def _may_hold_plaintext(job_file: dict) -> bool:
+    """Job records of encrypted chats carry format=v2; any other may hold an answer in plaintext."""
+    return _keyvalues_of(job_file).get("format") != "v2"
+
+
+def _purge_prompt_jobs(user_id: str, chat_id: str | None = None, *, plaintext_only: bool = False) -> int:
+    """Delete job records: they can hold an answer, and always say when which chat was used."""
+    keyvalues = {"user_id": user_id, **({"chat_id": chat_id} if chat_id else {})}
+    try:
+        return _purge_user_objects(
+            user_id,
+            [("PNT_PROMPT_JOBS_GROUP_ID", keyvalues)],
+            only=_may_hold_plaintext if plaintext_only else lambda _file: True,
+        )
+    finally:
+        _prompt_job_cache.clear()
+
+
+def _document_storage(user_id: str, chat_id: str | None) -> tuple[str, dict[str, str], str]:
+    if chat_id is None:
+        return (
+            "PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID",
+            {"type": _HISTORY_FILTER_TYPE, "user_id": user_id},
+            PNT_ENCRYPTED_CHAT_HISTORY_FILE_NAME,
+        )
+    return (
+        "PNT_ENCRYPTED_CHATS_GROUP_ID",
+        {"type": "encrypted_chat_v2", "user_id": user_id, "chat_id": chat_id},
+        PNT_ENCRYPTED_CHAT_FILE_NAME,
+    )
+
+
+def _chat_versions_by_id(user_id: str) -> dict[str, list[dict]]:
+    chats: dict[str, list[dict]] = {}
+    for file in _list_storage_files("PNT_ENCRYPTED_CHATS_GROUP_ID", {"type": "encrypted_chat_v2", "user_id": user_id}):
+        chat_id = _keyvalues_of(file).get("chat_id")
+        if isinstance(chat_id, str) and chat_id:
+            chats.setdefault(chat_id, []).append(file)
+    return chats
+
+
+def _history_versions(user_id: str) -> list[dict]:
+    return _list_storage_files("PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID", {"type": _HISTORY_FILTER_TYPE, "user_id": user_id})
+
+
+def _history_item_ids(history_file: dict) -> list[str]:
+    items = _load_json_object(history_file).get("items")
+    return [item.get("id") for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+
+def _invalidate_encrypted_user_caches(user_id: str) -> None:
+    _encrypted_chat_file_cache.invalidate_prefix(_scoped_cache_key("encrypted_chat_file", user_id) + ":")
+    _encrypted_chat_payload_cache.invalidate_prefix(_scoped_cache_key("encrypted_chat_payload", user_id) + ":")
     _encrypted_chat_history_cache.invalidate(_scoped_cache_key("encrypted_chat_history", user_id))
 
 
-def delete_chat(user_id: str, chat_id: str, *, include_encrypted: bool = True):
+def _read_manifest(user_id: str) -> tuple[dict | None, list[dict]]:
+    """The current manifest and all manifest objects. Fails closed: no error ever reads as legacy."""
+    files = _list_storage_files(
+        "PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID", {"type": ACCOUNT_KEY_MANIFEST_TYPE, "user_id": user_id}
+    )
+    if not files:
+        return None, []
+    manifest = _load_json_object(files[0])
+    if manifest.get("storage_epoch") not in STORAGE_EPOCHS[1:] or _positive_int(manifest.get("revision")) is None:
+        raise _storage_unavailable()
+    return manifest, files
+
+
+def read_storage_epoch(user_id: str) -> tuple[str, dict | None]:
+    """The user's storage epoch and manifest, read from storage without caches."""
+    manifest, _files = _read_manifest(_normalize_user_hash(user_id))
+    return (manifest["storage_epoch"] if manifest else "legacy"), manifest
+
+
+def _under_account_key(file: dict, manifest: dict) -> bool:
+    keyvalues = _keyvalues_of(file)
+    return _is_account_version(file) and (keyvalues.get("key_epoch"), keyvalues.get("account_key_id")) == (
+        str(manifest["key_epoch"]),
+        manifest["account_key_id"],
+    )
+
+
+ROLLBACK_TOKEN_TTL_MS = 24 * 60 * 60 * 1000
+
+
+def _rollback_token_matches(manifest: dict | None, token: Any) -> bool:
+    """True when a rollback is pending, its reopen is less than 24 hours old, and the token hashes
+    to the one that reopen stored."""
+    expected = manifest.get("rollback_token_hash") if manifest and manifest.get("rollback_pending") else None
+    started = manifest.get("rollback_started_at") if manifest else None
+    if not isinstance(started, int) or not 0 <= now() - started < ROLLBACK_TOKEN_TTL_MS:
+        return False
+    if not isinstance(expected, str) or not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{64}", token):
+        return False
+    return hmac.compare_digest(hashlib.sha256(bytes.fromhex(token)).hexdigest(), expected)
+
+
+def _account_format_data_exists(user_id: str) -> bool:
+    """Any account-format chat or history version is stored (fails closed on listing errors)."""
+    stored = [file for versions in _chat_versions_by_id(user_id).values() for file in versions]
+    return any(_is_account_version(file) for file in [*stored, *_history_versions(user_id)])
+
+
+def guard_encrypted_document_write(
+    user_id: str,
+    document: dict,
+    *,
+    chat_id: str | None = None,
+    history: bool = False,
+    rollback_token: Any = None,
+) -> str:
+    """Apply the per-epoch format rules and return the epoch. Hold storage_write_lock around the write."""
+    user_id = _normalize_user_hash(user_id)
+    epoch, manifest = read_storage_epoch(user_id)
+    if encrypted_document_format(document) == "account":
+        if manifest is None:
+            raise StorageEpochError(
+                409, "ACCOUNT_KEYS_NOT_ACTIVE", "Account-key storage is not active for this account.", storage_epoch=epoch
+            )
+        if (document["key_epoch"], document["account_key_id"]) != (manifest["key_epoch"], manifest["account_key_id"]):
+            raise StorageEpochError(
+                409, "ACCOUNT_KEY_MISMATCH", "This document uses another account key. Reload and try again.", storage_epoch=epoch
+            )
+        if history and epoch in ("committed", "retired"):
+            # Readers hold only the account key now, so every listed chat that exists must be
+            # current under it. Commit established this; refuse writes that would break it.
+            chats = _chat_versions_by_id(user_id)
+            items = document.get("items") if isinstance(document.get("items"), list) else []
+            listed = {item.get("id") for item in items if isinstance(item, dict)}
+            unconverted = sorted(
+                chat_id for chat_id in listed if chats.get(chat_id) and not _under_account_key(chats[chat_id][0], manifest)
+            )
+            if unconverted:
+                raise StorageEpochError(
+                    409,
+                    "LEGACY_CHAT_IN_HISTORY",
+                    "The history lists chats that still use the wallet key. Leave them out of the history.",
+                    chat_ids=unconverted,
+                    storage_epoch=epoch,
+                )
+        return epoch
+    upgrade = StorageEpochError(
+        426,
+        "UPGRADE_REQUIRED",
+        "This account now stores chats with an account key. Update Pryv on this device to keep saving chats.",
+        storage_epoch=epoch,
+    )
+    if epoch in ("committed", "retired"):
+        raise upgrade
+    # A wallet-format write never replaces an account-format version, whatever the manifest says,
+    # unless it carries the secret token of the rollback in progress (its hash is in the manifest).
+    # A withheld or replayed manifest therefore cannot downgrade a document.
+    if not _rollback_token_matches(manifest, rollback_token):
+        config_key, keyvalues, _name = _document_storage(user_id, None if history else chat_id)
+        versions = _list_storage_files(config_key, keyvalues)
+        if versions and _is_account_version(versions[0]):
+            raise upgrade
+    return epoch
+
+
+def put_encrypted_document_version(
+    user_id: str,
+    document: dict,
+    epoch: str,
+    *,
+    chat_id: str | None = None,
+    expected_revision: int | None = None,
+) -> int:
+    """Store a new version of a chat (chat_id) or the history under the conditional-write rules."""
+    user_id = _normalize_user_hash(user_id)
+    revision = _positive_int(document.get("revision"))
+    if revision is None:
+        raise ValueError("document.revision must be a positive integer")
+    with storage_write_lock(user_id):
+        config_key, keyvalues, name = _document_storage(user_id, chat_id)
+        versions = _list_storage_files(config_key, keyvalues)
+        current_revision = _version_revision(versions[0]) if versions else 0
+        if revision <= current_revision or expected_revision not in (None, current_revision):
+            raise StorageEpochError(
+                409,
+                "REVISION_CONFLICT",
+                "This document changed. Reload it and try again.",
+                current_revision=current_revision,
+            )
+        file_id = _upload_storage_object(config_key, _document_keyvalues(document, keyvalues), name, document)
+
+        # Before any migration, keep today's footprint: only the current version.
+        keep = {file.get("id") for file in versions[: 0 if epoch == "legacy" else RETAINED_PRIOR_VERSIONS]}
+        anchor = next((file for file in versions if not _is_account_version(file)), None)
+        if epoch in ("migrating", "committed") and anchor is not None:
+            keep.add(anchor.get("id"))
+        _delete_storage_objects(
+            [
+                file
+                for file in versions
+                if file.get("id") not in keep or (epoch == "retired" and not _is_account_version(file))
+            ]
+        )
+        if chat_id is None:
+            _encrypted_chat_history_cache.invalidate(_scoped_cache_key("encrypted_chat_history", user_id))
+        else:
+            _invalidate_encrypted_chat_read_caches(user_id, chat_id)
+            _encrypted_chat_payload_cache.set(
+                _encrypted_chat_payload_cache_key(user_id, chat_id),
+                {"document": _deep_copy_json(document), "file_id": file_id},
+            )
+        return revision
+
+
+def _validated_manifest_wraps(draft: Any) -> tuple[int, str, list[dict]]:
+    if not isinstance(draft, dict) or draft.get("version") != 1:
+        raise ValueError("manifest.version must be 1")
+    key_epoch = _positive_int(draft.get("key_epoch"))
+    if key_epoch is None:
+        raise ValueError("manifest.keyEpoch must be a positive integer")
+    if not _is_hex_id(draft.get("account_key_id")):
+        raise ValueError("manifest.accountKeyId must be 32 lowercase hex characters")
+    wraps = draft.get("wraps")
+    if not isinstance(wraps, list) or len(wraps) != 1:
+        raise ValueError("manifest.wraps must hold exactly one recovery wrap")
+    wrap = wraps[0]
+    # The account key is wrapped by the recovery key only, never by a wallet-derived key.
+    if not isinstance(wrap, dict) or wrap.get("kind") != "recovery":
+        raise ValueError("manifest.wraps[0].kind must be recovery")
+    if not _is_hex_id(wrap.get("wrap_id")):
+        raise ValueError("manifest.wraps[0].wrapId must be 32 lowercase hex characters")
+    _validate_encrypted_key_envelope(wrap, field_name="manifest.wraps[0]")
+    return key_epoch, draft["account_key_id"], [
+        {key: wrap[key] for key in ("kind", "wrap_id", "algorithm", "nonce", "wrapped_key", "aad")}
+    ]
+
+
+def _store_manifest(user_id: str, manifest: dict) -> dict:
+    keyvalues = {"type": ACCOUNT_KEY_MANIFEST_TYPE, "user_id": user_id, "revision": str(manifest["revision"])}
+    file_id = _upload_storage_object(
+        "PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID", keyvalues, PNT_ACCOUNT_KEY_MANIFEST_FILE_NAME, manifest
+    )
+    # Read the new object back before deleting older ones, so a lost upload never drops the manifest.
+    stored, files = _read_manifest(user_id)
+    if not files or files[0].get("id") != file_id or stored.get("revision") != manifest["revision"]:
+        raise _storage_unavailable()
+    _delete_storage_objects(files[1:])
+    return manifest
+
+
+def _revision_conflict(current_revision: int) -> StorageEpochError:
+    return StorageEpochError(
+        409,
+        "REVISION_CONFLICT",
+        "Account-key settings changed. Reload and try again.",
+        current_revision=current_revision,
+    )
+
+
+def put_account_key_manifest(user_id: str, draft: Any, expected_revision: int) -> tuple[str, dict]:
+    """Create the manifest (legacy -> migrating) or replace its recovery wrap, compare-and-swap on revision."""
+    user_id = _normalize_user_hash(user_id)
+    with storage_write_lock(user_id):
+        current, _files = _read_manifest(user_id)
+        if expected_revision != (current["revision"] if current else 0):
+            raise _revision_conflict(current["revision"] if current else 0)
+        key_epoch, account_key_id, wraps = _validated_manifest_wraps(draft)
+        timestamp = now()
+        if current is None:
+            # No manifest is listed, yet account-format versions exist: storage is withholding it.
+            # A second key here would strand the first key's documents and recovery wrap.
+            if _account_format_data_exists(user_id):
+                raise StorageEpochError(
+                    409,
+                    "ACCOUNT_FORMAT_DATA_EXISTS",
+                    "Chats encrypted with an account key are stored, but their settings could not be read. Try again later.",
+                )
+            manifest = {
+                "version": 1,
+                "revision": 1,
+                "storage_epoch": "migrating",
+                "key_epoch": key_epoch,
+                "account_key_id": account_key_id,
+                "wraps": wraps,
+                "ever_committed": False,
+                "rollback_pending": False,
+                "cleanup_pending": False,
+                "created_at": timestamp,
+                "updated_at": timestamp,
+                "committed_at": None,
+                "retired_at": None,
+            }
+        elif (key_epoch, account_key_id) != (current["key_epoch"], current["account_key_id"]):
+            raise StorageEpochError(
+                409, "ACCOUNT_KEY_MISMATCH", "The account key cannot change.", storage_epoch=current["storage_epoch"]
+            )
+        else:
+            manifest = {**current, "wraps": wraps, "revision": current["revision"] + 1, "updated_at": timestamp}
+        return manifest["storage_epoch"], _store_manifest(user_id, manifest)
+
+
+def _parse_commit_inventory(inventory: Any) -> tuple[int, dict[str, int]]:
+    if not isinstance(inventory, dict):
+        raise ValueError("inventory is required to commit")
+    history_revision = inventory.get("history_revision")
+    if not isinstance(history_revision, int) or isinstance(history_revision, bool) or history_revision < 0:
+        raise ValueError("inventory.historyRevision must be a non-negative integer")
+    entries = inventory.get("chats")
+    if not isinstance(entries, list):
+        raise ValueError("inventory.chats must be an array")
+    chats: dict[str, int] = {}
+    for index, entry in enumerate(entries):
+        chat_id = entry.get("chat_id") if isinstance(entry, dict) else None
+        revision = _positive_int(entry.get("revision")) if isinstance(entry, dict) else None
+        if not isinstance(chat_id, str) or len(chat_id) < MIN_UUID_LENGTH or chat_id in chats or revision is None:
+            raise ValueError(f"inventory.chats[{index}] needs a unique chatId and a positive revision")
+        chats[chat_id] = revision
+    return history_revision, chats
+
+
+def _verify_commit_inventory(user_id: str, manifest: dict, inventory: Any) -> None:
+    history_revision, expected_chats = _parse_commit_inventory(inventory)
+
+    def is_current(file: dict, revision: int) -> bool:
+        return _under_account_key(file, manifest) and _keyvalues_of(file).get("revision") == str(revision)
+
+    history_files = _history_versions(user_id)
+    if not history_files:
+        raise StorageEpochError(
+            409, "INVENTORY_MISMATCH", "Commit needs a stored chat history.", mismatched_chat_ids=[], history_mismatch=True
+        )
+    history_ok = is_current(history_files[0], history_revision)
+    item_ids = _history_item_ids(history_files[0])
+    chats = _chat_versions_by_id(user_id)
+    # A listed chat with no stored version (a deleted one) is ignored, as in the history guard.
+    stored = {chat_id for chat_id in item_ids if chats.get(chat_id)}
+    mismatched = sorted(
+        chat_id
+        for chat_id in stored | set(expected_chats)
+        if chat_id not in expected_chats or chat_id not in stored or not is_current(chats[chat_id][0], expected_chats[chat_id])
+    )
+    if mismatched or not history_ok or len(item_ids) != len(set(item_ids)):
+        raise StorageEpochError(
+            409,
+            "INVENTORY_MISMATCH",
+            "Some chats changed or are not converted yet. Resume the migration.",
+            mismatched_chat_ids=mismatched,
+            history_mismatch=not history_ok,
+        )
+
+
+def _current_formats(user_id: str) -> tuple[dict[str, list[dict]], list[dict], list[str], list[str], bool, bool]:
+    """Versions per chat and of the history, with the chats and history currently in each format."""
+    chats = _chat_versions_by_id(user_id)
+    history_files = _history_versions(user_id)
+    account_chats = sorted(chat_id for chat_id, versions in chats.items() if _is_account_version(versions[0]))
+    legacy_chats = sorted(chat_id for chat_id, versions in chats.items() if not _is_account_version(versions[0]))
+    account_history = bool(history_files) and _is_account_version(history_files[0])
+    legacy_history = bool(history_files) and not account_history
+    return chats, history_files, account_chats, legacy_chats, account_history, legacy_history
+
+
+def _legacy_objects_remain(user_id: str) -> bool:
+    return any(not _is_account_version(file) for file in _history_versions(user_id)) or any(
+        not _is_account_version(file) for versions in _chat_versions_by_id(user_id).values() for file in versions
+    )
+
+
+def transition_storage_epoch(
+    user_id: str, transition: Any, expected_revision: int, inventory: Any = None, rollback_token_hash: Any = None
+) -> tuple[str, dict | None]:
+    """Apply commit, reopen, rollback or retire under the per-user storage lock."""
+    allowed_from = {
+        "commit": ("migrating",),
+        "reopen": ("migrating", "committed"),
+        "rollback": ("migrating",),
+        "retire": ("committed", "retired"),
+    }
+    if transition not in allowed_from:
+        raise ValueError("transition must be commit, reopen, rollback or retire")
+    if transition == "reopen" and not (
+        isinstance(rollback_token_hash, str) and re.fullmatch(r"[0-9a-f]{64}", rollback_token_hash)
+    ):
+        raise ValueError("reopen needs rollbackTokenHash, the hex SHA-256 of a random 32-byte token")
+    user_id = _normalize_user_hash(user_id)
+    with storage_write_lock(user_id):
+        manifest, files = _read_manifest(user_id)
+        epoch = manifest["storage_epoch"] if manifest else "legacy"
+        if epoch not in allowed_from[transition]:
+            raise StorageEpochError(
+                409, "INVALID_TRANSITION", f"Cannot {transition} while storage is {epoch}.", storage_epoch=epoch
+            )
+        if expected_revision != manifest["revision"]:
+            raise _revision_conflict(manifest["revision"])
+        timestamp = now()
+
+        def advance(**changes: Any) -> tuple[str, dict]:
+            updated = {**manifest, **changes, "revision": manifest["revision"] + 1, "updated_at": timestamp}
+            return updated["storage_epoch"], _store_manifest(user_id, updated)
+
+        if transition == "commit":
+            _verify_commit_inventory(user_id, manifest, inventory)
+            return advance(
+                storage_epoch="committed",
+                committed_at=timestamp,
+                ever_committed=True,
+                rollback_pending=False,
+                rollback_token_hash=None,
+                rollback_started_at=None,
+            )
+        if transition == "reopen":
+            # Rolling back starts here: wallet-format writes that carry the reopening device's token
+            # may replace account-format versions.
+            return advance(
+                storage_epoch="migrating",
+                committed_at=None,
+                rollback_pending=True,
+                rollback_token_hash=rollback_token_hash,
+                rollback_started_at=timestamp,  # the token is honoured for 24 hours after this
+            )
+        chats, history_files, account_chats, legacy_chats, account_history, legacy_history = _current_formats(user_id)
+        if transition == "rollback":
+            # The client converts everything back first. Restoring older wallet-format copies here
+            # could drop newer account-format writes, so the server never does.
+            if account_chats or account_history:
+                raise StorageEpochError(
+                    409,
+                    "ROLLBACK_INCOMPLETE",
+                    "Convert these chats back to the wallet key before rolling back.",
+                    chat_ids=account_chats,
+                    history=account_history,
+                )
+            versions = [file for group in [*chats.values(), history_files] for file in group]
+            # A failed delete keeps the manifest, so the retry finishes instead of leaving orphans.
+            if not _delete_storage_objects([file for file in versions if _is_account_version(file)], attempt_all=True):
+                raise _storage_unavailable()
+            _invalidate_encrypted_user_caches(user_id)
+            # Oldest manifest first, the current one last, then list again: a partial pass can never
+            # expose an older epoch over wallet-format data.
+            if not _delete_storage_objects(files) or _read_manifest(user_id)[1]:
+                raise _storage_unavailable()
+            return "legacy", None
+
+        # retire: never delete a current version, so every chat and the history must be converted first,
+        # and pre-V2 plaintext chats and job records deleted (the client's legacy cleanup) or migrated.
+        legacy_plaintext = bool(
+            _list_storage_files("PNT_CHATS_GROUP_ID", {"user_id": user_id})
+            or _list_storage_files("PNT_CHAT_HISTORIES_GROUP_ID", {"user_id": user_id})
+            or any(map(_may_hold_plaintext, _list_storage_files("PNT_PROMPT_JOBS_GROUP_ID", {"user_id": user_id})))
+        )
+        if legacy_chats or legacy_history or legacy_plaintext:
+            raise StorageEpochError(
+                409,
+                "RETIRE_INCOMPLETE",
+                "Convert these chats to the account key, list them in the history and delete pre-V2 plaintext chats before retiring.",
+                chat_ids=legacy_chats,
+                history=legacy_history,
+                legacy_plaintext=legacy_plaintext,
+            )
+        if epoch == "committed":
+            epoch, manifest = advance(storage_epoch="retired", retired_at=timestamp, cleanup_pending=True)
+        elif not manifest.get("cleanup_pending"):
+            return epoch, manifest
+        versions = [file for group in [*chats.values(), history_files] for file in group]
+        _delete_storage_objects([file for file in versions if not _is_account_version(file)], attempt_all=True)
+        _invalidate_encrypted_user_caches(user_id)
+        _current, manifests = _read_manifest(user_id)
+        _delete_storage_objects(manifests[1:])  # older manifest objects an earlier failed delete left
+        _current, remaining = _read_manifest(user_id)
+        if len(remaining) != 1 or _legacy_objects_remain(user_id):
+            raise _storage_unavailable()  # cleanup_pending stays set; repeating retire finishes it
+        return advance(cleanup_pending=False)
+
+
+def delete_chat(user_id: str, chat_id: str) -> int:
+    """Legacy DELETE /chat: every plaintext object of one chat, its job records included, paginated and
+    verified under the lock.
+
+    Legacy routes never touch V2 objects. Those go only through DELETE /v2/chat, whose signature
+    binds the chat (pryv-chat-ui docs/ACCOUNT_KEYS.md §7).
+    """
     if (
         not isinstance(user_id, str)
         or not isinstance(chat_id, str)
@@ -2145,149 +3155,31 @@ def delete_chat(user_id: str, chat_id: str, *, include_encrypted: bool = True):
         or len(chat_id) < MIN_UUID_LENGTH
     ):
         raise ValueError("Invalid parameters.")
-
-    if not get_pinata_group_id("PNT_CHATS_GROUP_ID"):
-        if not ensure_pinata_groups_initialized():
-            dbg("Pinata not configured; skipping delete_chat")
-            _invalidate_chat_read_caches(user_id, chat_id)
-            if include_encrypted:
-                delete_encrypted_chat_document(user_id, chat_id)
-            return
-
-    # Get all files associated with chat
-    get_res = pinata_httpx.get(
-        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
-        params={
-            "group": get_pinata_group_id("PNT_CHATS_GROUP_ID"),
-            "keyvalues[chat_id]": chat_id,
-            "keyvalues[user_id]": user_id,
-            "order": "DESC",
-        },
-    )
-    
-    # Use safe response parsing
-    files, error = safe_pinata_response(get_res, f"delete_chat({user_id}, {chat_id})")
-    if error:
-        dbg(f"❌ delete_chat error: {error}")
+    try:
+        with _deleting("chat-deleted", user_id, chat_id):
+            return _purge_user_objects(
+                user_id, [("PNT_CHATS_GROUP_ID", {"user_id": user_id, "chat_id": chat_id})]
+            ) + _purge_prompt_jobs(user_id, chat_id)
+    finally:
         _invalidate_chat_read_caches(user_id, chat_id)
-        return
-
-    dbg(f"Found {len(files)} chat message files for deletion.")
-
-    # Delete all files associated with chat
-    for file in files:
-        file_id = file["id"]
-        res = pinata_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file_id}")
-        dbg("File deletion", res.status_code)
-
-    _invalidate_chat_read_caches(user_id, chat_id)
-    if include_encrypted:
-        delete_encrypted_chat_document(user_id, chat_id)
 
 
 def delete_all_chats(user_id: str, *, include_encrypted: bool = True) -> int:
-    """Delete all chat files for a user and return number of deleted files."""
+    """Delete every chat object of a user and return how many objects were deleted.
+
+    Pages through every listing under the storage lock and lists again to verify. Raises
+    StorageEpochError when storage cannot be listed or objects remain, so no caller reports success.
+    """
     if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
         raise ValueError("Invalid parameters.")
-
-    if not get_pinata_group_id("PNT_CHATS_GROUP_ID"):
-        if not ensure_pinata_groups_initialized():
-            dbg("Pinata not configured; skipping delete_all_chats")
-            _chat_file_cache.invalidate_prefix(f"chat_file:{user_id}:")
-            _chat_payload_cache.invalidate_prefix(f"chat_payload:{user_id}:")
-            if include_encrypted and (
-                get_pinata_group_id("PNT_ENCRYPTED_CHATS_GROUP_ID")
-                or ensure_encrypted_chat_groups_initialized()
-            ):
-                _encrypted_chat_file_cache.invalidate_prefix(f"encrypted_chat_file:{user_id}:")
-                _encrypted_chat_payload_cache.invalidate_prefix(f"encrypted_chat_payload:{user_id}:")
-            return 0
-
-    get_res = pinata_httpx.get(
-        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
-        params={
-            "group": get_pinata_group_id("PNT_CHATS_GROUP_ID"),
-            "keyvalues[user_id]": user_id,
-            "limit": 999,
-            "order": "DESC",
-        },
-    )
-    files, error = safe_pinata_response(get_res, f"delete_all_chats({user_id})")
-    if error:
-        dbg(f"❌ delete_all_chats error: {error}")
-        _chat_file_cache.invalidate_prefix(f"chat_file:{user_id}:")
-        _chat_payload_cache.invalidate_prefix(f"chat_payload:{user_id}:")
-        return 0
-
-    deleted_file_count = 0
-    deleted_chat_ids: set[str] = set()
-    touched_chat_ids: set[str] = set()
-    dbg(f"Found {len(files)} chat files for user-wide deletion.")
-
-    for file in files:
-        file_id = file.get("id")
-        if not isinstance(file_id, str) or not file_id:
-            continue
-        res = pinata_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file_id}")
-        dbg("File deletion", res.status_code)
-        if res.status_code in (200, 204):
-            deleted_file_count += 1
-
-        kv = file.get("keyvalues") or {}
-        if isinstance(kv, dict):
-            chat_id = kv.get("chat_id")
-            if isinstance(chat_id, str) and len(chat_id) >= MIN_UUID_LENGTH:
-                touched_chat_ids.add(chat_id)
-                if res.status_code in (200, 204):
-                    deleted_chat_ids.add(chat_id)
-
-    for chat_id in touched_chat_ids:
-        _invalidate_chat_read_caches(user_id, chat_id)
-    _chat_file_cache.invalidate_prefix(f"chat_file:{user_id}:")
-    _chat_payload_cache.invalidate_prefix(f"chat_payload:{user_id}:")
-    if deleted_chat_ids:
-        deleted_count = len(deleted_chat_ids)
-    else:
-        deleted_count = deleted_file_count
-
-    encrypted_deleted = 0
-    if include_encrypted and (
-        get_pinata_group_id("PNT_ENCRYPTED_CHATS_GROUP_ID") or ensure_encrypted_chat_groups_initialized()
-    ):
-        get_res = pinata_httpx.get(
-            f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
-            params={
-                "group": get_pinata_group_id("PNT_ENCRYPTED_CHATS_GROUP_ID"),
-                "keyvalues[user_id]": user_id,
-                "limit": 999,
-                "order": "DESC",
-            },
-        )
-        files, error = safe_pinata_response(get_res, f"delete_all_encrypted_chats({user_id})")
-        if not error:
-            touched_ids: set[str] = set()
-            deleted_ids: set[str] = set()
-            for file in files:
-                file_id = file.get("id")
-                if not isinstance(file_id, str) or not file_id:
-                    continue
-                res = pinata_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file_id}")
-                kv = file.get("keyvalues") or {}
-                chat_id = kv.get("chat_id") if isinstance(kv, dict) else None
-                if isinstance(chat_id, str) and len(chat_id) >= MIN_UUID_LENGTH:
-                    touched_ids.add(chat_id)
-                    if res.status_code in (200, 204):
-                        deleted_ids.add(chat_id)
-                if res.status_code in (200, 204):
-                    encrypted_deleted += 1
-            for chat_id in touched_ids:
-                _invalidate_encrypted_chat_read_caches(user_id, chat_id)
-            _encrypted_chat_file_cache.invalidate_prefix(f"encrypted_chat_file:{user_id}:")
-            _encrypted_chat_payload_cache.invalidate_prefix(f"encrypted_chat_payload:{user_id}:")
-            if deleted_ids:
-                deleted_count += len(deleted_ids)
-
-    return deleted_count if deleted_count > 0 else encrypted_deleted
+    groups = [("PNT_CHATS_GROUP_ID", {"user_id": user_id})]
+    if include_encrypted:
+        groups.append(("PNT_ENCRYPTED_CHATS_GROUP_ID", {"type": "encrypted_chat_v2", "user_id": user_id}))
+    try:
+        return _purge_user_objects(user_id, groups)
+    finally:
+        _chat_file_cache.invalidate_prefix(_scoped_cache_key("chat_file", user_id) + ":")
+        _chat_payload_cache.invalidate_prefix(_scoped_cache_key("chat_payload", user_id) + ":")
 
 
 def _coerce_int(value: Any, default: int) -> int:
@@ -2364,6 +3256,15 @@ def _sort_chat_history(chat_history: ChatHistory) -> ChatHistory:
     return sorted(chat_history, key=_sort_key)
 
 
+def generate_title(clean_context: str, pii_parameters: dict[str, str] | None) -> str:
+    """The beginning of the message, which is how the clients title encrypted chats. No provider is asked:
+    the text can hold what the user redacted, and the user chose a provider for the chat, not for this."""
+    title = multireplace(clean_context, pii_parameters or {}).strip()
+    if not title:
+        return "New Chat"
+    return title if len(title) <= 80 else f"{title[:77]}..."
+
+
 def update_chat_history(
     user_id: str,
     chat_id: str,
@@ -2422,15 +3323,11 @@ def update_chat_history(
                 **lineage_fields,
             }
 
-            save_res = save_json(
+            replace_json(
                 [chat_history_item],
                 form_data=form_data,
             )
             _chat_history_cache.invalidate(_scoped_cache_key("chat_history", user_id))
-            dbg(
-                "✨ update_chat_history: Created new chat history for "
-                f"user_id={user_id} with 1 chat, status={save_res.status_code}"
-            )
             return
 
         # Get complete chat history from existing file
@@ -2562,7 +3459,26 @@ def get_chat_history(user_id: str):
     return chat_history
 
 
+def has_legacy_chats(user_id: str) -> bool:
+    """Whether the legacy plaintext chat history lists any chat (GET /user hasLegacyChats).
+
+    When that cannot be established the answer is true. A wrong false would let a verified-only
+    client activate encrypted chat V2 and leave legacy chats out of its reach (never exposed); a
+    wrong true only asks the user to finish the migration in a standard build first. One history
+    read, cached like get_chat_history; never a per-chat listing.
+    """
+    try:
+        if not ensure_chat_history_groups_initialized():
+            return True
+        file = get_chat_history_file(user_id)
+        return file is not None and bool(_normalize_chat_history(get_json_from_cid(file["cid"])))
+    except Exception:
+        return True
+
+
 def get_chat_history_file(user_id: str, bypass_cache: bool = False):
+    """The legacy chat history file, or None. A failed lookup raises (503) instead of reading as "no
+    history": a caller would save a new list with one entry. Only a lookup that succeeded is cached."""
     validate_user_id(user_id)
     
     # Check cache first
@@ -2578,27 +3494,12 @@ def get_chat_history_file(user_id: str, bypass_cache: bool = False):
     if not get_pinata_group_id("PNT_CHAT_HISTORIES_GROUP_ID"):
         if not ensure_chat_history_groups_initialized():
             dbg("Pinata not configured; returning no chat history file from get_chat_history_file")
-            return None
+            return _require_no_storage()
 
-    try:
-        res = pinata_httpx.get(
-            f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
-            params={
-                "group": get_pinata_group_id("PNT_CHAT_HISTORIES_GROUP_ID"),
-                "keyvalues[user_id]": user_id,
-                "order": "DESC",
-            },
-        )
-    except Exception as e:
-        dbg(f"❌ get_chat_history_file transport error for user_id={user_id}: {e}")
-        return None
+    files = _listed_files(
+        "PNT_CHAT_HISTORIES_GROUP_ID", {"user_id": user_id}, f"get_chat_history_file({user_id})"
+    )
 
-    # Use safe response parsing
-    files, error = safe_pinata_response(res, f"get_chat_history_file({user_id})")
-    if error:
-        dbg(f"❌ get_chat_history_file error for user_id={user_id}: {error}")
-        return None
-    
     dbg(f"📁 get_chat_history_file: Found {len(files)} files for user_id={user_id}")
 
     if len(files) == 0:
@@ -2627,27 +3528,12 @@ def get_chat_history_file(user_id: str, bypass_cache: bool = False):
 
 
 def _get_chat_history_file_from_legacy_chat_group(user_id: str):
+    """The history file kept in the legacy chats group, or None. Raises when the lookup fails."""
     if not get_pinata_group_id("PNT_CHATS_GROUP_ID"):
         if not ensure_chat_groups_initialized():
-            return None
+            raise _storage_unavailable()
 
-    try:
-        res = pinata_httpx.get(
-            f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
-            params={
-                "group": get_pinata_group_id("PNT_CHATS_GROUP_ID"),
-                "keyvalues[user_id]": user_id,
-                "limit": 999,
-                "order": "DESC",
-            },
-        )
-    except Exception as e:
-        dbg(f"❌ legacy chat group history lookup transport error for user_id={user_id}: {e}")
-        return None
-
-    files, error = safe_pinata_response(res, f"legacy_chat_group_history({user_id})")
-    if error or not files:
-        return None
+    files = _list_storage_files("PNT_CHATS_GROUP_ID", {"user_id": user_id})
 
     history_file = next(
         (
@@ -2696,30 +3582,21 @@ def remove_from_chat_history(user_id: str, chat_id: str):
 
 
 def delete_chat_history(user_id: str, *, include_encrypted: bool = True):
-    """Delete all chats for a user and remove the chat history file."""
+    """Delete all chats for a user, their job records and the chat history file."""
     if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
         raise ValueError("Invalid parameters.")
 
-    deleted_chat_files = delete_all_chats(user_id, include_encrypted=include_encrypted)
-    file = get_chat_history_file(user_id, bypass_cache=True)
-
-    if file is None:
-        _chat_history_cache.invalidate(_scoped_cache_key("chat_history", user_id))
+    # Every listing is paginated and verified; a partial delete raises instead of reporting success.
+    with _deleting("chats-deleted" if include_encrypted else "plaintext-deleted", user_id):
+        deleted = delete_all_chats(user_id, include_encrypted=include_encrypted)
+        try:
+            deleted += _purge_user_objects(user_id, [("PNT_CHAT_HISTORIES_GROUP_ID", {"user_id": user_id})])
+        finally:
+            _chat_history_cache.invalidate(_scoped_cache_key("chat_history", user_id))
         if include_encrypted:
-            delete_encrypted_chat_history_document(user_id)
-        return deleted_chat_files
-
-    # Delete the chat history file
-    delete_res = pinata_httpx.delete(
-        f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file['id']}"
-    )
-    dbg("Delete chat history", delete_res.status_code)
-    
-    # Invalidate chat history cache after deletion
-    _chat_history_cache.invalidate(_scoped_cache_key("chat_history", user_id))
-    if include_encrypted:
-        delete_encrypted_chat_history_document(user_id)
-    return deleted_chat_files
+            deleted += delete_encrypted_chat_history_document(user_id)
+        deleted += _purge_prompt_jobs(user_id, plaintext_only=not include_encrypted)
+    return deleted
 
 
 # ============================================================================
@@ -2729,22 +3606,12 @@ def delete_chat_history(user_id: str, *, include_encrypted: bool = True):
 
 def find_user_id_by_subscription_id(subscription_id: str) -> Optional[str]:
     """Try to locate the userId for a given Stripe subscription by scanning the subscription files group.
-    This is a fallback in case a webhook lacks metadata.user_id.
+    This is a fallback in case a webhook lacks metadata.user_id. Raises when storage cannot tell.
     """
-    try:
-        res = pinata_httpx.get(
-            f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
-            params={
-                "limit": 999,
-                "group": get_pinata_group_id("PNT_USER_SUBSCRIPTIONS_GROUP_ID"),
-                "order": "DESC",
-            },
-        )
-        files = res.json().get("data", {}).get("files", [])
-    except Exception:
-        files = []
-
-    for file in files:
+    if not get_pinata_group_id("PNT_USER_SUBSCRIPTIONS_GROUP_ID"):
+        return _require_no_storage()
+    unreadable = False
+    for file in _list_storage_files("PNT_USER_SUBSCRIPTIONS_GROUP_ID", {}):
         try:
             cid = file.get("cid")
             if not cid:
@@ -2757,30 +3624,26 @@ def find_user_id_by_subscription_id(subscription_id: str) -> Optional[str]:
                 if uid and isinstance(uid, str) and len(uid) >= MIN_USER_ID_LENGTH:
                     return uid
         except Exception:
-            continue
+            unreadable = True
+    if unreadable:
+        raise _storage_unavailable()
     return None
 
 
 def find_user_id_by_original_transaction_id(original_transaction_id: str) -> Optional[str]:
-    """Locate the userId for an Apple subscription by original_transaction_id via metadata query."""
+    """Locate the userId for an Apple subscription by original_transaction_id via metadata query.
+    Raises when storage cannot tell: "nobody has it" would let another account claim it."""
     if not isinstance(original_transaction_id, str) or not original_transaction_id.strip():
         return None
+    if not get_pinata_group_id("PNT_USER_SUBSCRIPTIONS_GROUP_ID"):
+        return _require_no_storage()
     normalized_tx_id = original_transaction_id.strip()
-    try:
-        res = pinata_httpx.get(
-            f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
-            params={
-                "limit": 10,
-                "group": get_pinata_group_id("PNT_USER_SUBSCRIPTIONS_GROUP_ID"),
-                "keyvalues[original_transaction_id]": normalized_tx_id,
-                "order": "DESC",
-            },
-        )
-        files = res.json().get("data", {}).get("files", [])
-    except Exception:
-        files = []
-
-    for file in files:
+    unreadable = False
+    for file in _listed_files(
+        "PNT_USER_SUBSCRIPTIONS_GROUP_ID",
+        {"original_transaction_id": normalized_tx_id},
+        "find_user_id_by_original_transaction_id",
+    ):
         try:
             kv = file.get("keyvalues") or {}
             uid = kv.get("user_id")
@@ -2792,32 +3655,25 @@ def find_user_id_by_original_transaction_id(original_transaction_id: str) -> Opt
             if uid and isinstance(uid, str) and len(uid) >= MIN_USER_ID_LENGTH:
                 return uid
         except Exception:
-            continue
+            unreadable = True
+    if unreadable:
+        raise _storage_unavailable()
     return None
 
 
 def find_user_id_by_app_account_token(app_account_token: str) -> Optional[str]:
     """Try to locate the userId for an Apple subscription by app_account_token.
-    Used by ASSN webhooks to map notifications back to users.
+    Used by ASSN webhooks to map notifications back to users. Raises when storage cannot tell.
     """
     if not isinstance(app_account_token, str) or len(app_account_token) < MIN_UUID_LENGTH:
         return None
+    if not get_pinata_group_id("PNT_USERS"):
+        return _require_no_storage()
 
-    try:
-        res = pinata_httpx.get(
-            f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
-            params={
-                "limit": 1,
-                "group": get_pinata_group_id("PNT_USERS"),
-                "keyvalues[apple_app_account_token]": app_account_token,
-                "order": "DESC",
-            },
-        )
-        files = res.json().get("data", {}).get("files", [])
-    except Exception:
-        files = []
-
-    for file in files:
+    unreadable = False
+    for file in _listed_files(
+        "PNT_USERS", {"apple_app_account_token": app_account_token}, "find_user_id_by_app_account_token"
+    ):
         try:
             kv = file.get("keyvalues") or {}
             uid = kv.get("user_id")
@@ -2826,20 +3682,7 @@ def find_user_id_by_app_account_token(app_account_token: str) -> Optional[str]:
         except Exception:
             continue
 
-    try:
-        res = pinata_httpx.get(
-            f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
-            params={
-                "limit": 999,
-                "group": get_pinata_group_id("PNT_USER_SUBSCRIPTIONS_GROUP_ID"),
-                "order": "DESC",
-            },
-        )
-        files = res.json().get("data", {}).get("files", [])
-    except Exception:
-        files = []
-
-    for file in files:
+    for file in _list_storage_files("PNT_USER_SUBSCRIPTIONS_GROUP_ID", {}):
         try:
             cid = file.get("cid")
             if not cid:
@@ -2853,7 +3696,9 @@ def find_user_id_by_app_account_token(app_account_token: str) -> Optional[str]:
                     if uid and isinstance(uid, str) and len(uid) >= MIN_USER_ID_LENGTH:
                         return uid
         except Exception:
-            continue
+            unreadable = True
+    if unreadable:
+        raise _storage_unavailable()
     return None
 
 
@@ -3078,8 +3923,8 @@ def save_user_subscription(
     idem_key = _make_event_key(subscription_id, status, current_period_end, event_id)
 
     # Take lock, then dedupe to ensure first write is not skipped
-    lock = _subscription_write_locks[user_id]
-    with lock:
+    with storage_write_lock(user_id):
+        _forget_cached_profile(user_id)
         if _recent_event_seen(user_id, idem_key, now_ms):
             dbg_stripe(f"⏭️ Skipping duplicate (inside lock) for {user_id}: {idem_key}")
             return get_user_subscription(user_id) or {
@@ -3092,6 +3937,48 @@ def save_user_subscription(
         existing_data = (
             get_json_from_cid(existing_file["cid"]) if existing_file else None
         )
+
+        # A customer can have several subscriptions over time, and events about any of them arrive late or
+        # out of order. The end of one, or a sandbox purchase, never replaces another one that still runs.
+        def standing(of_provider: str, of_status: str | None, terms: dict) -> int:
+            """3 gives access and renews, 2 gives access until it ends, 1 is unpaid but still billed, 0 has ended."""
+            if _subscription_status_has_entitlement(of_provider, of_status):
+                return 2 if terms.get("cancel_at_period_end") or terms.get("auto_renew_status") is False else 3
+            return 0 if str(of_status or "").lower() in ENDED_SUBSCRIPTION_STATUSES else 1
+
+        other_subscription = False
+        if isinstance(existing_data, dict):
+            stored_provider = existing_data.get("provider") or "stripe"
+            stored_id, incoming_id = (
+                (existing_data.get("original_transaction_id"), original_transaction_id)
+                if provider == "apple"
+                else (existing_data.get("subscription_id"), subscription_id)
+            )
+            other_subscription = stored_provider != provider or (
+                not {stored_id, incoming_id} & {None, "", "0"} and str(stored_id) != str(incoming_id)
+            )
+            from_sandbox = (
+                provider == "apple"
+                and _normalize_apple_environment_name((webhook_data or {}).get("environment")) == "Sandbox"
+                and not (stored_provider == "apple" and _apple_subscription_environment(existing_data) == "Sandbox")
+            )
+            stored_standing = standing(stored_provider, existing_data.get("status"), existing_data)
+            if other_subscription and stored_standing and (
+                from_sandbox or stored_standing > standing(provider, status, webhook_data or {})
+            ):
+                runtime_log(
+                    "subscription.save.other_subscription_skip",
+                    {
+                        "uid_ref": compact_id(user_id),
+                        "existing_provider": stored_provider,
+                        "existing_status": existing_data.get("status"),
+                        "incoming_provider": provider,
+                        "incoming_status": status,
+                        "incoming_sub_ref": compact_id(subscription_id, 10, 4),
+                    },
+                    level="WARNING",
+                )
+                return existing_data
 
         if provider == "apple" and isinstance(existing_data, dict):
             existing_provider = existing_data.get("provider") or "stripe"
@@ -3132,7 +4019,7 @@ def save_user_subscription(
                     )
                     return existing_data
 
-            if existing_provider == "apple":
+            if existing_provider == "apple" and not other_subscription:
                 existing_has_entitlement = _subscription_status_has_entitlement(
                     "apple",
                     existing_data.get("status"),
@@ -3141,15 +4028,22 @@ def save_user_subscription(
                     "apple",
                     status,
                 )
-                existing_period_end = _subscription_record_period_end(existing_data)
+                existing_period_end = _subscription_record_period_end({**existing_data, "cancel_at": None})
                 incoming_period_end = _subscription_record_period_end(
                     webhook_data if isinstance(webhook_data, dict) else None
                 )
-                if existing_has_entitlement and not incoming_has_entitlement and (
+                # Apple dates what it signs. An older statement says nothing new, and the end of an earlier
+                # period says nothing about the current one. The end of the stored period itself (expired,
+                # refunded, revoked) always counts, and so does a live answer of the App Store.
+                live_answer = bool((webhook_data or {}).get("last_reconciled_at"))
+                signed_at = _coerce_epoch_ms((webhook_data or {}).get("last_seen_at"))
+                last_signed_at = _coerce_epoch_ms(existing_data.get("last_seen_at"))
+                signed_before = bool(signed_at and last_signed_at and signed_at < last_signed_at)
+                earlier_period = existing_has_entitlement and not incoming_has_entitlement and (
                     incoming_period_end is None
-                    or existing_period_end is None
-                    or incoming_period_end <= existing_period_end
-                ):
+                    or (existing_period_end is not None and incoming_period_end < existing_period_end)
+                )
+                if not live_answer and (signed_before or earlier_period):
                     runtime_log(
                         "subscription.save.apple_stale_inactive_skip",
                         {
@@ -3167,8 +4061,15 @@ def save_user_subscription(
                     )
                     return existing_data
 
+        if str(status or "").lower() in ENDED_SUBSCRIPTION_STATUSES and _account_stays_deleted(user_id):
+            # The subscription that outlived its account has ended too: there is nothing left to manage.
+            if provider == "apple" or (existing_data or {}).get("subscription_id") in (None, subscription_id):
+                _purge_user_objects(user_id, [("PNT_USER_SUBSCRIPTIONS_GROUP_ID", {"user_id": user_id})])
+                _subscription_cache.invalidate(_scoped_cache_key("subscription", user_id))
+            return {"subscription_id": subscription_id, "status": status, "provider": provider}
+
         # Start from previous data to avoid zeroing-out fields when webhook omits them
-        subscription_record = dict(existing_data or {})
+        subscription_record = {} if other_subscription else dict(existing_data or {})
         subscription_record.update(
             {
                 "subscription_id": subscription_id,
@@ -3528,6 +4429,7 @@ def save_user_subscription(
                 # Still perform cleanup to reduce duplicates if any
                 if existing_file:
                     remove_older_subscription_files(user_id, keep_file_id=existing_file.get("id"))
+                _recent_event_seen(user_id, idem_key, now_ms, saved=True)
                 return subscription_record
         except Exception:
             pass
@@ -3546,39 +4448,16 @@ def save_user_subscription(
 
         saved_file_id = None
         try:
-            if existing_file:
-                # Update existing record
-                dbg_stripe(f"📝 Updating existing subscription file: {existing_file['id']}")
-                saved_file_id = replace_json(
-                    subscription_record,
-                    form_data={
-                        "network": PNT_NETWORK,
-                        "group_id": get_pinata_group_id("PNT_USER_SUBSCRIPTIONS_GROUP_ID"),
-                        "keyvalues": json.dumps(subscription_keyvalues),
-                        "name": PNT_STRIPE_SUB_FILE_NAME,
-                    },
-                    old_file_id=existing_file["id"],
-                )
-                dbg_stripe(f"✅ Subscription updated successfully: file_id={saved_file_id}")
-            else:
-                # Create new record
-                dbg_stripe(f"📝 Creating new subscription file")
-                res_id = save_json(
-                    subscription_record,
-                    form_data={
-                        "network": PNT_NETWORK,
-                        "group_id": get_pinata_group_id("PNT_USER_SUBSCRIPTIONS_GROUP_ID"),
-                        "keyvalues": json.dumps(subscription_keyvalues),
-                        "name": PNT_STRIPE_SUB_FILE_NAME,
-                    },
-                )
-                try:
-                    # save_json returns response; extract id if possible for cleanup
-                    saved_file_id = res_id.json()["data"]["id"]
-                    dbg_stripe(f"✅ Subscription created successfully: file_id={saved_file_id}")
-                except Exception as e:
-                    dbg_stripe(f"⚠️ Could not extract file_id from save response: {e}")
-                    saved_file_id = None
+            saved_file_id = replace_json(
+                subscription_record,
+                form_data={
+                    "network": PNT_NETWORK,
+                    "group_id": get_pinata_group_id("PNT_USER_SUBSCRIPTIONS_GROUP_ID"),
+                    "keyvalues": json.dumps(subscription_keyvalues),
+                    "name": PNT_STRIPE_SUB_FILE_NAME,
+                },
+                old_file_id=existing_file["id"] if existing_file else None,
+            )
 
             # Best-effort cleanup of older duplicates
             try:
@@ -3595,7 +4474,9 @@ def save_user_subscription(
             dbg_stripe(f"   User: {user_id[:16]}..., Status: {status}")
             # Re-raise to let caller handle the error
             raise
-        
+
+        _recent_subscription_events[user_id].clear()  # only what is stored now can be a duplicate
+        _recent_event_seen(user_id, idem_key, now_ms, saved=True)
         return subscription_record
 
 
@@ -3702,49 +4583,16 @@ def get_user_subscription_file(user_id: str, bypass_cache: bool = False):
             )
             return cached if cached != "__NONE__" else None
 
-    try:
-        res = pinata_httpx.get(
-            f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
-            params={
-                "group": get_pinata_group_id("PNT_USER_SUBSCRIPTIONS_GROUP_ID"),
-                "keyvalues[user_id]": user_id,
-                "order": "DESC",
-            },
-        )
-    except Exception as e:
-        dbg_stripe(f"❌ get_user_subscription_file transport error: {e}")
-        runtime_log(
-            "subscription.file_lookup.transport_error",
-            {
-                "uid_ref": compact_id(user_id),
-                "error": str(e),
-            },
-            level="ERROR",
-        )
-        return None
-
-    runtime_log(
-        "subscription.file_lookup.response",
-        {
-            "uid_ref": compact_id(user_id),
-            "http_status": getattr(res, "status_code", None),
-        },
+    # A failed lookup raises (503): it must not tell a paying user that there is no subscription. Nor may one
+    # that comes while the enclave still looks up its groups (see get_user_file).
+    if not get_pinata_group_id("PNT_USER_SUBSCRIPTIONS_GROUP_ID"):
+        if not os.environ.get("PNT_JWT"):
+            return _require_no_storage()
+        if not _ensure_groups_initialized(["PNT_USER_SUBSCRIPTIONS_GROUP_ID"], "Subscription"):
+            raise _storage_unavailable()
+    files = _listed_files(
+        "PNT_USER_SUBSCRIPTIONS_GROUP_ID", {"user_id": user_id}, f"get_user_subscription_file({user_id})"
     )
-
-    # Use safe response parsing
-    files, error = safe_pinata_response(res, f"get_user_subscription_file({user_id})")
-    if error:
-        dbg_stripe(f"❌ get_user_subscription_file error for {str(user_id)[:16]}...: {error}")
-        runtime_log(
-            "subscription.file_lookup.error",
-            {
-                "uid_ref": compact_id(user_id),
-                "http_status": getattr(res, "status_code", None),
-                "error": error,
-            },
-            level="ERROR",
-        )
-        return None
 
     if len(files) == 0:
         _subscription_cache.set(cache_key, "__NONE__")
@@ -3752,7 +4600,6 @@ def get_user_subscription_file(user_id: str, bypass_cache: bool = False):
             "subscription.file_lookup.empty",
             {
                 "uid_ref": compact_id(user_id),
-                "http_status": getattr(res, "status_code", None),
             },
         )
         return None
@@ -3932,6 +4779,11 @@ def check_user_has_active_subscription(
     if allow_live_refresh:
         try:
             need_periods = not user_subscription.get("current_period_end") or not user_subscription.get("current_period_start")
+            # The paid period ended after the last word from Stripe or Apple. Their message about the renewal
+            # or the end can get lost, so ask them once.
+            paid_until, heard_at = user_subscription.get("current_period_end"), user_subscription.get("updated_at")
+            if paid_until and heard_at and heard_at < paid_until < now():
+                need_periods = True
             subscription_id = user_subscription.get("subscription_id")
 
             # Attempt to recover a missing/invalid Apple original_transaction_id from stored JWS
@@ -4277,21 +5129,26 @@ def get_available_price_ids():
     return prices
 
 
-def remove_user_subscription(user_id: str):
-    """Remove user subscription record (when cancelled/expired)."""
+@_one_change_at_a_time
+def remove_user_subscription(user_id: str, subscription_id: str | None = None):
+    """Remove user subscription record (when cancelled/expired). With `subscription_id`, only when the
+    record is that Stripe subscription: the customer may have another one by now."""
     if not isinstance(user_id, str) or len(user_id) < MIN_USER_ID_LENGTH:
         raise ValueError("Invalid user_id")
 
     # Normalize wallet input to stored hash format
     user_id = _normalize_user_hash(user_id)
 
-    file = get_user_subscription_file(user_id)
+    subscription_file = get_user_subscription_file(user_id)
+    if subscription_file and subscription_id:
+        record = _load_json_object(subscription_file)
+        if (record.get("provider") or "stripe") != "stripe" or record.get("subscription_id") != subscription_id:
+            return
 
-    if file:
-        delete_res = pinata_httpx.delete(
-            f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file['id']}"
-        )
-        dbg_stripe("Removed user subscription record", delete_res.status_code)
+    _recent_subscription_events.pop(user_id, None)
+    if subscription_file:
+        _purge_user_objects(user_id, [("PNT_USER_SUBSCRIPTIONS_GROUP_ID", {"user_id": user_id})])
+        _subscription_cache.invalidate(_scoped_cache_key("subscription", user_id))
 
     # Update user data
     #
@@ -4449,7 +5306,16 @@ def verify_webhook_signature(payload: bytes | str, signature: str) -> bool:
 # =============================================================================
 
 
+class UserLookupError(Exception):
+    """The user record could not be read. Never answered with a default user: saving one would
+    reset the tier and the encrypted-chat flag."""
+
+
 def get_user(user_id: str) -> tuple[User, str | None]:
+    """The user record, or a new default user when none is listed. Fails closed (UserLookupError)
+    when the record cannot be read. The default for an account that already stores encrypted chats
+    (a new account before its record exists, or a withheld listing) carries the encrypted-chat flag,
+    so saving it can never turn the account back to plaintext (docs/ACCOUNT_KEYS.md §7)."""
     validate_user_id(user_id)
     runtime_log(
         "user.lookup.start",
@@ -4468,13 +5334,23 @@ def get_user(user_id: str) -> tuple[User, str | None]:
                 "uid_ref": compact_id(user_id),
             },
         )
-        return (create_new_user(), None)
+        user = create_new_user()
+        if get_pinata_group_id("PNT_USERS"):
+            # A deleted account whose plan is still paid for goes on where it was.
+            plan_file = get_user_subscription_file(user_id, bypass_cache=True)
+            user.update((_load_json_object(plan_file).get("usage_before_deletion") or {}) if plan_file else {})
+            if has_encrypted_chat_data(user_id):
+                user["encrypted_chat_v2_enabled"] = True
+                user["encrypted_chat_v2_enabled_at"] = now()
+        return (user, None)
 
     try:
         user: User = get_json_from_cid(file["cid"])
+        if not isinstance(user, dict):
+            raise ValueError("user record is not an object")
     except Exception as e:
         dbg(f"get_user transport error: {e}")
-        # Gracefully fall back to a new user to avoid 500s on transient errors
+        # Fail closed: a default user saved by any caller would reset the account.
         runtime_log(
             "user.lookup.error",
             {
@@ -4485,7 +5361,7 @@ def get_user(user_id: str) -> tuple[User, str | None]:
             },
             level="ERROR",
         )
-        return (create_new_user(), None)
+        raise UserLookupError("The user record could not be read.") from e
 
     runtime_log(
         "user.lookup.ok",
@@ -4526,11 +5402,18 @@ def get_user_file(user_id: str, bypass_cache: bool = False):
             )
             return cached if cached != "__NONE__" else None
 
+    # The enclave takes requests while its groups are still being looked up. A default user returned
+    # then, and saved later, would reset the account.
+    users_group = get_pinata_group_id("PNT_USERS")
+    if not users_group:
+        if not os.environ.get("PNT_JWT") or not _ensure_groups_initialized(["PNT_USERS"], "User"):
+            return _require_no_storage()
+        users_group = get_pinata_group_id("PNT_USERS")
     try:
         res = pinata_httpx.get(
             f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
             params={
-                "group": get_pinata_group_id("PNT_USERS"),
+                "group": users_group,
                 "keyvalues[user_id]": user_id,
                 "order": "DESC",
             },
@@ -4545,7 +5428,7 @@ def get_user_file(user_id: str, bypass_cache: bool = False):
             },
             level="ERROR",
         )
-        return None
+        raise UserLookupError("The user record could not be listed.") from e
 
     runtime_log(
         "user.file_lookup.response",
@@ -4568,7 +5451,7 @@ def get_user_file(user_id: str, bypass_cache: bool = False):
             },
             level="ERROR",
         )
-        return None
+        raise UserLookupError("The user record could not be listed.")
 
     if len(files) == 0:
         _user_cache.set(cache_key, "__NONE__")
@@ -4614,6 +5497,9 @@ def save_user(user: User, user_id: str, old_file_id: str = None):
             dbg("Pinata not configured; skipping save_user")
             return old_file_id
 
+    if old_file_id is None and _account_stays_deleted(user_id):
+        return None
+
     dbg(f"Replacing user file on IPFS")
 
     keyvalues = {"user_id": user_id}
@@ -4638,13 +5524,52 @@ def save_user(user: User, user_id: str, old_file_id: str = None):
     return result
 
 
+ACCOUNT_DELETED_TYPE = "account_deleted"
+
+
+def account_deleted_at(user_id: str) -> int | None:
+    """When the account was last deleted (ms), also after its owner signed up again. Access that was
+    approved for MCP apps before then is over."""
+    user_id = _normalize_user_hash(user_id)
+    if not get_pinata_group_id("PNT_USERS"):
+        return None
+    markers = _listed_files("PNT_USERS", {"type": ACCOUNT_DELETED_TYPE, "deleted_user_id": user_id}, "account_deleted_at")
+    return _positive_int(_load_json_object(markers[0]).get("deleted_at")) if markers else None
+
+
+def _account_stays_deleted(user_id: str) -> bool:
+    """True for a deleted account while someone other than its owner writes: a late webhook, an old
+    checkout link. Such a write must not create the account again. Its owner may, by signing in."""
+    if _storage_writer.get()[1] == user_id or not get_pinata_group_id("PNT_USERS"):
+        return False
+    return get_user_file(user_id) is None and bool(
+        _listed_files("PNT_USERS", {"type": ACCOUNT_DELETED_TYPE, "deleted_user_id": user_id}, "account_deleted")
+    )
+
+
 def is_user_encrypted_chat_v2_enabled(user_id: str) -> bool:
     validate_user_id(user_id)
     user_id = _normalize_user_hash(user_id)
     user, _old_user_file_id = get_user(user_id)
-    return bool(user.get("encrypted_chat_v2_enabled"))
+    return is_encrypted_chat_only(user_id, user)
 
 
+def is_encrypted_chat_only(user_id: str, user: dict) -> bool:
+    """True when the account's chats must stay encrypted: the V2 flag was ever set, or it stores
+    any encrypted history or account-key manifest. Fails closed with StorageEpochError (503)."""
+    if user.get("encrypted_chat_v2_enabled") or isinstance(user.get("encrypted_chat_v2_enabled_at"), int):
+        return True
+    return has_encrypted_chat_data(user_id)
+
+
+def has_encrypted_chat_data(user_id: str) -> bool:
+    """Any stored encrypted history version or account-key manifest. Raises 503 when the group
+    cannot be resolved or listed, never reading as "none"."""
+    user_id = _normalize_user_hash(user_id)
+    return bool(_list_storage_files("PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID", {"user_id": user_id}))
+
+
+@_one_change_at_a_time
 def set_user_encrypted_chat_v2_enabled(
     user_id: str,
     *,
@@ -4665,6 +5590,13 @@ def set_user_encrypted_chat_v2_enabled(
         if not isinstance(user.get("encrypted_chat_v2_enabled_at"), int):
             user["encrypted_chat_v2_enabled_at"] = timestamp
             changed = True
+        # Activation also leaves a marker in encrypted storage, so the account stays encrypted-only
+        # even if its user record is later withheld before any chat exists (§7).
+        marker = {"type": ENCRYPTED_CHAT_V2_MARKER_TYPE, "user_id": user_id}
+        if not _list_storage_files("PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID", marker):
+            _upload_storage_object(
+                "PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID", marker, "encrypted-chat-v2.json", {"activated_at": timestamp}
+            )
     elif "encrypted_chat_v2_enabled_at" in user:
         user["encrypted_chat_v2_enabled_at"] = None
         changed = True
@@ -4675,8 +5607,12 @@ def set_user_encrypted_chat_v2_enabled(
 
 
 def get_or_create_user_apple_app_account_token(user_id: str) -> str:
+    return get_user_apple_app_account_token(user_id) or _create_user_apple_app_account_token(user_id)
+
+
+@_one_change_at_a_time
+def _create_user_apple_app_account_token(user_id: str) -> str:
     validate_user_id(user_id)
-    user_id = _normalize_user_hash(user_id)
     user, old_user_file_id = get_user(user_id)
     existing = user.get("apple_app_account_token")
     if isinstance(existing, str) and len(existing) >= MIN_UUID_LENGTH:
@@ -4697,6 +5633,7 @@ def get_user_apple_app_account_token(user_id: str) -> str | None:
     return None
 
 
+@_one_change_at_a_time
 def set_user_apple_app_account_token(user_id: str, token: str) -> str:
     validate_user_id(user_id)
     user_id = _normalize_user_hash(user_id)
@@ -4730,170 +5667,120 @@ def delete_user(user_id: str):
 
 
 def delete_user_account(user_id: str) -> dict:
-    """
-    Completely delete a user account and all associated data.
-    
-    This function performs a comprehensive deletion of:
-    - All chat messages and conversations
-    - Chat history file
-    - User subscription records
-    - User profile/account data
-    - All related caches
-    
-    Args:
-        user_id: The user ID to delete (must be hashed user ID, not raw wallet)
-        
-    Returns:
-        dict with deletion summary:
-        {
-            "success": bool,
-            "deleted": {
-                "chats": int,
-                "chat_history": bool,
-                "subscription": bool,
-                "user": bool
-            },
-            "errors": list[str]
-        }
-        
-    Raises:
-        ValueError: If user_id is invalid
+    """Delete everything ACCOUNT_DATA_GROUPS holds of the account, under one storage lock, so no storage
+    write lands between its steps. Requests and jobs that began before it ended can write nothing back.
+
+    Billing is not touched: nothing here cancels a Stripe or Apple subscription, and the prepaid balance
+    and its ledger stay. The subscription record goes only once the subscription has ended; until then
+    its owner needs it to reach the billing portal. `remaining` says what is left.
+
+    Returns {"success": bool, "deleted": {...}, "remaining": {...}, "errors": [...]}. When something
+    could not be deleted, success is False and calling it again finishes the rest.
     """
     validate_user_id(user_id)
-    
-    dbg(f"🗑️ Starting complete account deletion for user_id={user_id[:16]}...")
-    
-    result = {
-        "success": True,
-        "deleted": {
-            "chats": 0,
-            "chat_history": False,
-            "subscription": False,
-            "user": False
-        },
-        "errors": []
+    with storage_write_lock(user_id), _deleting("account-deleted", user_id):
+        return _delete_user_account_locked(user_id)
+
+
+def _delete_user_account_locked(user_id: str) -> dict:
+    deleted: dict[str, Any] = {
+        "chats": 0, "chat_history": False, "subscription": False, "user": False, "api_keys": 0, "prompt_jobs": 0,
     }
-    
-    # Step 1: Delete all chats and chat history
-    try:
-        result["deleted"]["chats"] = delete_all_chats(user_id)
-    except Exception as e:
-        error_msg = f"Error deleting chats: {e}"
-        dbg(f"❌ {error_msg}")
-        result["errors"].append(error_msg)
-        result["success"] = False
+    remaining: dict[str, Any] = {}
+    errors: list[str] = []
+
+    def step(what: str, action) -> Any:
+        try:
+            return action()
+        except Exception as exc:
+            dbg(f"❌ Error deleting {what}: {exc}")
+            errors.append(f"Could not delete {what}.")
+            return None
+
+    def api_keys() -> int:
+        group = ("PNT_API_KEYS_GROUP_ID", {"user_id": user_id})
+        files = _list_storage_files(*group)
+        count = _purge_user_objects(user_id, [group])
+        for file in files:  # every worker drops its cached verification
+            _mark_event("api-key-revoked", str(_keyvalues_of(file).get("key_index_hash")))
+        return count
+
+    def chat_history() -> bool:
+        # Every version, paginated and verified. The account-key manifest goes last, below.
+        _purge_user_objects(user_id, [("PNT_CHAT_HISTORIES_GROUP_ID", {"user_id": user_id})])
+        delete_encrypted_chat_history_document(user_id)
+        return True
+
+    def subscription() -> bool:
+        file = get_user_subscription_file(user_id, bypass_cache=True)
+        record = _load_json_object(file) if file else {}
+        status = str(record.get("status") or "").lower()
+        if file and status not in ENDED_SUBSCRIPTION_STATUSES:
+            remaining["subscription"] = {
+                "provider": record.get("provider") or "stripe",
+                "status": status or None,
+                "cancel_at_period_end": bool(record.get("cancel_at_period_end")),
+                "current_period_end": record.get("current_period_end"),
+            }
+            # Its owner can sign in again. Without this, every deletion would start a new monthly cap (get_user).
+            _forget_cached_profile(user_id)
+            user, _file_id = get_user(user_id)
+            record["usage_before_deletion"] = {key: user[key] for key in ("usd_spent_in_period", "period_begin_time")}
+            replace_json(
+                record,
+                form_data={
+                    "network": PNT_NETWORK,
+                    "group_id": get_pinata_group_id("PNT_USER_SUBSCRIPTIONS_GROUP_ID"),
+                    "keyvalues": json.dumps(_keyvalues_of(file)),
+                    "name": PNT_STRIPE_SUB_FILE_NAME,
+                },
+                old_file_id=file["id"],
+            )
+            return False
+        _purge_user_objects(user_id, [("PNT_USER_SUBSCRIPTIONS_GROUP_ID", {"user_id": user_id})])
+        return True
+
+    def profile() -> bool:
+        # A marker without any other data, so that a late webhook does not create the account again.
+        marker = {"type": ACCOUNT_DELETED_TYPE, "deleted_user_id": user_id}
+        older = _list_storage_files("PNT_USERS", marker)
+        _upload_storage_object("PNT_USERS", marker, "account-deleted.json", {"deleted_at": now()})
+        _delete_storage_objects(older, attempt_all=True)
+        # Every record, not just the newest: parallel prompts can leave more than one.
+        _purge_user_objects(user_id, [("PNT_USERS", {"user_id": user_id})])
+        return True
+
+    deleted["api_keys"] = step("API keys", api_keys) or 0
+    deleted["chats"] = step("chats", lambda: delete_all_chats(user_id)) or 0
+    deleted["chat_history"] = bool(step("the chat history", chat_history))
+    deleted["prompt_jobs"] = step("prompt job records", lambda: _purge_prompt_jobs(user_id)) or 0
+    deleted["subscription"] = bool(step("the subscription record", subscription))
+    deleted["user"] = bool(step("the profile", profile))
+
+    # The account-key manifest goes last, and only once everything else is gone, so a retry still
+    # finds the storage epoch that protects any document left behind.
+    if not errors:
+        step("the account keys", lambda: _purge_user_objects(
+            user_id,
+            # The manifest, then the activation marker and anything else left in that group.
+            [
+                ("PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID", {"type": ACCOUNT_KEY_MANIFEST_TYPE, "user_id": user_id}),
+                ("PNT_ENCRYPTED_CHAT_HISTORIES_GROUP_ID", {"user_id": user_id}),
+            ],
+        ))
 
     try:
-        file = get_chat_history_file(user_id, bypass_cache=True)
-        if file:
-            try:
-                delete_res = pinata_httpx.delete(
-                    f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{file['id']}"
-                )
-                if delete_res.status_code in (200, 204):
-                    result["deleted"]["chat_history"] = True
-                    dbg(f"✅ Deleted chat history file for user_id={user_id[:16]}...")
-                else:
-                    error_msg = f"Chat history deletion returned {delete_res.status_code}"
-                    dbg(f"⚠️ {error_msg}")
-                    result["errors"].append(error_msg)
-                    result["success"] = False
-            except Exception as e:
-                error_msg = f"Failed to delete chat history file: {e}"
-                dbg(f"⚠️ {error_msg}")
-                result["errors"].append(error_msg)
-                result["success"] = False
-        else:
-            dbg(f"ℹ️ No chat history file found for user_id={user_id[:16]}...")
-            result["deleted"]["chat_history"] = True  # Already deleted/non-existent
-    except Exception as e:
-        error_msg = f"Error during chat history deletion: {e}"
-        dbg(f"❌ {error_msg}")
-        result["errors"].append(error_msg)
-        result["success"] = False
-    
-    # Step 2: Delete subscription
-    try:
-        subscription_file = get_user_subscription_file(user_id, bypass_cache=True)
-        if subscription_file:
-            try:
-                delete_res = pinata_httpx.delete(
-                    f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{subscription_file['id']}"
-                )
-                if delete_res.status_code in (200, 204):
-                    result["deleted"]["subscription"] = True
-                    dbg(f"✅ Deleted subscription for user_id={user_id[:16]}...")
-                else:
-                    error_msg = f"Subscription deletion returned {delete_res.status_code}"
-                    dbg(f"⚠️ {error_msg}")
-                    result["errors"].append(error_msg)
-                    result["success"] = False
-            except Exception as e:
-                error_msg = f"Failed to delete subscription: {e}"
-                dbg(f"⚠️ {error_msg}")
-                result["errors"].append(error_msg)
-                result["success"] = False
-        else:
-            dbg(f"ℹ️ No subscription found for user_id={user_id[:16]}...")
-            result["deleted"]["subscription"] = True  # Already deleted/non-existent
-    except Exception as e:
-        error_msg = f"Error during subscription deletion: {e}"
-        dbg(f"❌ {error_msg}")
-        result["errors"].append(error_msg)
-        result["success"] = False
-    
-    # Step 3: Delete user profile/account
-    try:
-        user_file = get_user_file(user_id, bypass_cache=True)
-        if user_file:
-            try:
-                delete_res = pinata_httpx.delete(
-                    f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{user_file['id']}"
-                )
-                if delete_res.status_code in (200, 204):
-                    result["deleted"]["user"] = True
-                    dbg(f"✅ Deleted user profile for user_id={user_id[:16]}...")
-                else:
-                    error_msg = f"User deletion returned {delete_res.status_code}"
-                    dbg(f"⚠️ {error_msg}")
-                    result["errors"].append(error_msg)
-                    result["success"] = False
-            except Exception as e:
-                error_msg = f"Failed to delete user profile: {e}"
-                dbg(f"⚠️ {error_msg}")
-                result["errors"].append(error_msg)
-                result["success"] = False
-        else:
-            dbg(f"ℹ️ No user profile found for user_id={user_id[:16]}...")
-            result["deleted"]["user"] = True  # Already deleted/non-existent
-    except Exception as e:
-        error_msg = f"Error during user profile deletion: {e}"
-        dbg(f"❌ {error_msg}")
-        result["errors"].append(error_msg)
-        result["success"] = False
-    
-    # Step 4: Invalidate all caches
-    try:
-        _chat_history_cache.invalidate(_scoped_cache_key("chat_history", user_id))
-        _subscription_cache.invalidate(_scoped_cache_key("subscription", user_id))
-        _user_cache.invalidate(_scoped_cache_key("user", user_id))
-        # Also invalidate by prefix in case there are other cached entries
-        _chat_history_cache.invalidate_prefix(_scoped_cache_key("chat_history", user_id))
-        _subscription_cache.invalidate_prefix(_scoped_cache_key("subscription", user_id))
-        _user_cache.invalidate_prefix(_scoped_cache_key("user", user_id))
-        dbg(f"✅ Invalidated all caches for user_id={user_id[:16]}...")
-    except Exception as e:
-        error_msg = f"Error invalidating caches: {e}"
-        dbg(f"⚠️ {error_msg}")
-        result["errors"].append(error_msg)
-        # Don't mark as failed for cache issues
-    
-    if result["success"]:
-        dbg(f"✅ Complete account deletion successful for user_id={user_id[:16]}...")
-    else:
-        dbg(f"⚠️ Account deletion completed with errors for user_id={user_id[:16]}...")
-    
-    return result
+        account, file_id = get_api_account(user_id, bypass_cache=True)
+        if file_id:
+            remaining["api_credit_microusd"] = int(account.get("balance_microusd") or 0)
+    except StorageEpochError:
+        remaining["api_credit_microusd"] = None  # there may be one: it could not be read
+
+    for cache, key in (
+        (_chat_history_cache, "chat_history"), (_subscription_cache, "subscription"), (_user_cache, "user"),
+    ):
+        cache.invalidate(_scoped_cache_key(key, user_id))
+    return {"success": not errors, "deleted": deleted, "remaining": remaining, "errors": errors}
 
 
 # =============================================================================
@@ -4945,20 +5832,11 @@ def get_prompt_job_file(job_id: str, bypass_cache: bool = False):
 
     if not get_pinata_group_id("PNT_PROMPT_JOBS_GROUP_ID"):
         if not ensure_pinata_groups_initialized():
-            return None
+            return _require_no_storage()
 
-    res = pinata_httpx.get(
-        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
-        params={
-            "group": get_pinata_group_id("PNT_PROMPT_JOBS_GROUP_ID"),
-            "keyvalues[type]": "prompt_job",
-            "keyvalues[job_id]": job_id,
-            "order": "DESC",
-        },
+    files = _listed_files(
+        "PNT_PROMPT_JOBS_GROUP_ID", {"type": "prompt_job", "job_id": job_id}, f"get_prompt_job_file({job_id})"
     )
-    files, error = safe_pinata_response(res, f"get_prompt_job_file({job_id})")
-    if error:
-        return None
     if len(files) == 0:
         _prompt_job_cache.set(cache_key, "__NONE__")
         return None
@@ -4979,6 +5857,8 @@ def get_prompt_job(job_id: str) -> tuple[dict | None, str | None]:
 
 
 def get_prompt_job_file_by_request_id(request_id: str, bypass_cache: bool = False):
+    """The job file for a request id, or None. A failed lookup raises instead of reading as
+    "no job", so the status route never answers 404 for a lookup it could not make."""
     if not isinstance(request_id, str) or len(request_id) < 8:
         raise ValueError("Invalid request_id")
 
@@ -4990,20 +5870,13 @@ def get_prompt_job_file_by_request_id(request_id: str, bypass_cache: bool = Fals
 
     if not get_pinata_group_id("PNT_PROMPT_JOBS_GROUP_ID"):
         if not ensure_pinata_groups_initialized():
-            return None
+            raise RuntimeError("prompt job storage is not configured")
 
-    res = pinata_httpx.get(
-        f"{PNT_BASE_URL}/files/{PNT_NETWORK}",
-        params={
-            "group": get_pinata_group_id("PNT_PROMPT_JOBS_GROUP_ID"),
-            "keyvalues[type]": "prompt_job",
-            "keyvalues[request_id]": request_id,
-            "order": "DESC",
-        },
+    files = _listed_files(
+        "PNT_PROMPT_JOBS_GROUP_ID",
+        {"type": "prompt_job", "request_id": request_id},
+        f"get_prompt_job_file_by_request_id({request_id})",
     )
-    files, error = safe_pinata_response(res, f"get_prompt_job_file_by_request_id({request_id})")
-    if error:
-        return None
     if len(files) == 0:
         _prompt_job_cache.set(cache_key, "__NONE__")
         return None
@@ -5058,6 +5931,8 @@ def save_prompt_job(
         }
         if isinstance(request_id, str) and request_id:
             kv["request_id"] = request_id
+        if job.get("encryptedChatV2") is True and not {"assistantMessage", "outputText", "outputPreview"} & job.keys():
+            kv["format"] = "v2"  # no plaintext in it (_may_hold_plaintext)
 
         result = replace_json(
             json_data=job,
@@ -5103,10 +5978,19 @@ def create_file_access_link(cid: str, expires=1800):
 
 
 def get_json_from_cid(cid: str):
+    """The stored JSON. Raises 503 unless the download succeeded: an error body is not the content."""
     cached_json = _cid_json_cache.get(cid)
     if cached_json is not None:
         return _deep_copy_json(cached_json)
+    try:
+        return _download_json(cid)
+    except StorageEpochError:
+        raise
+    except Exception as exc:
+        raise _storage_unavailable() from exc
 
+
+def _download_json(cid: str):
     t0 = time.time()
     dl_url = _cid_download_link_cache.get(cid)
     if not isinstance(dl_url, str) or not dl_url:
@@ -5126,12 +6010,18 @@ def get_json_from_cid(cid: str):
         dbg("pinata.get_json_ms", int((t2 - t1) * 1000))
     except Exception:
         pass
+    if not 200 <= res.status_code < 300:
+        raise _storage_unavailable()
     data = res.json()
-    _cid_json_cache.set(cid, _deep_copy_json(data))
+    raw = getattr(res, "content", None)
+    size = len(raw) if isinstance(raw, (bytes, bytearray)) else len(str(getattr(res, "text", "")))
+    _cid_json_cache.set(cid, _deep_copy_json(data), size)
     return data
 
 
 def save_json(json_data: dict, form_data: dict):
+    if _is_late_write(form_data):
+        raise DataDeletedError()
     file_name = form_data["name"] or "data.json"
     json_bytes = json.dumps(json_data).encode("utf-8")
     files = {"file": (file_name, io.BytesIO(json_bytes), "application/json")}
@@ -5146,6 +6036,11 @@ def save_json(json_data: dict, form_data: dict):
         dbg("pinata.save_json_ms", int((t1 - t0) * 1000))
     except Exception:
         pass
+    if res.status_code == 200 and _is_late_write(form_data):
+        # Deleted during the upload, perhaps after the deletion listed what to remove: take it back.
+        with contextlib.suppress(Exception):
+            pinata_httpx.delete(f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{res.json()['data']['id']}")
+        raise DataDeletedError()
     return res
 
 
@@ -5153,38 +6048,23 @@ def replace_json(
     json_data: dict,
     form_data: dict,
     old_file_id: str = None,
-    *,
-    raise_on_error: bool = False,
 ):
+    """Upload a new version, then delete the old one. Raises 503 when the upload did not succeed, so
+    no caller reports or caches a version that is not stored."""
     save_file_id = None
-    save_res_ok = False
 
     # Upload the new JSON
     if json_data:  # Upload only non-empty JSONs
         t0 = time.time()
-        save_res = save_json(json_data=json_data, form_data=form_data)
         try:
-            save_json_body = save_res.json()
-        except Exception as e:
-            dbg(f"❌ Failed to parse save_json response: {e}")
-            save_json_body = {}
-
-        if save_res.status_code != 200:
-            dbg(f"❌ save_json failed", {"status": save_res.status_code, "body": save_json_body})
-            if raise_on_error:
-                raise RuntimeError(f"Pinata save_json failed with status {save_res.status_code}")
-            return old_file_id  # Gracefully fall back without deleting previous file
-
-        save_data = save_json_body.get("data") if isinstance(save_json_body, dict) else None
-        if not save_data or "id" not in save_data:
-            dbg(f"⚠️ Unexpected save_json response structure", {"body": save_json_body})
-            if raise_on_error:
-                raise RuntimeError("Pinata save_json response missing file id")
-            return old_file_id  # Avoid crashing on unexpected structure
-
-        save_file_id = save_data["id"]
-        save_res_ok = True
-        dbg(f"Save new json", save_res.status_code)
+            save_res = save_json(json_data=json_data, form_data=form_data)
+            save_file_id = save_res.json()["data"]["id"] if save_res.status_code == 200 else None
+        except StorageEpochError:
+            raise
+        except Exception as exc:
+            raise _storage_unavailable() from exc
+        if not save_file_id:
+            raise _storage_unavailable()
         try:
             dbg("pinata.replace_upload_ms", int((time.time() - t0) * 1000))
         except Exception:
@@ -5197,21 +6077,23 @@ def replace_json(
         return save_file_id
 
     # Delete the old JSON
-    if (not json_data or save_res_ok) and old_file_id:
+    if old_file_id:
         tdel0 = time.time()
-        delete_res = pinata_httpx.delete(
-            f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{old_file_id}"
-        )
-        dbg(f"Delete old json", delete_res.status_code)
+        try:
+            deleted = pinata_httpx.delete(
+                f"{PNT_BASE_URL}/files/{PNT_NETWORK}/{old_file_id}"
+            ).status_code in (200, 204, 404)
+        except Exception:
+            deleted = False
+        # A leftover older version is harmless next to a newer one, but not when it was the change.
+        if not deleted and not json_data:
+            raise _storage_unavailable()
         try:
             dbg("pinata.replace_delete_ms", int((time.time() - tdel0) * 1000))
         except Exception:
             pass
 
     return save_file_id
-
-
-_DEFAULT_REPLACE_JSON = replace_json
 
 
 def remove_older_subscription_files(user_id: str, keep_file_id: str | None = None):

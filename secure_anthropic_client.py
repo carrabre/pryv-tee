@@ -12,9 +12,12 @@ from anthropic import Anthropic
 import httpx2
 
 from secure_openai_client import (
+    ANTHROPIC_BASE_URL,
     _maybe_log_proxy_resolution,
+    _outbound_verify,
     _request_with_retry_and_tracing,
-    _resolve_verified_ssl_param,
+    check_egress,
+    provider_host,
     resolve_proxy_url_from_env,
     strip_tracking_headers,
 )
@@ -31,8 +34,8 @@ class SecureAnthropicHTTPXClient(httpx2.Client):
         retry_on_methods: Iterable[str] | None = None,
         **kwargs,
     ):
-        _resolve_verified_ssl_param(kwargs)
         kwargs["cookies"] = CookieJar(policy=DefaultCookiePolicy(allowed_domains=[]))
+        kwargs["verify"] = _outbound_verify(kwargs.get("verify", True))
         kwargs.setdefault("http2", False)
         kwargs.setdefault("trust_env", True)
         kwargs.setdefault(
@@ -56,6 +59,10 @@ class SecureAnthropicHTTPXClient(httpx2.Client):
 
     def _merge_headers(self, headers):
         return strip_tracking_headers(super()._merge_headers(headers))
+
+    def send(self, request, **kwargs):  # type: ignore[override]
+        check_egress(request.url.host, frozenset({provider_host(ANTHROPIC_BASE_URL)}))
+        return super().send(request, **kwargs)
 
     def request(self, method, url, **kwargs):  # type: ignore[override]
         return _request_with_retry_and_tracing(
@@ -84,6 +91,7 @@ def create_secure_anthropic_client(api_key: str) -> Anthropic:
         follow_redirects=False,
     )
 
-    return Anthropic(api_key=api_key, http_client=http_client)
+    # A pinned endpoint only: without an explicit base_url the SDK would read ANTHROPIC_BASE_URL.
+    return Anthropic(api_key=api_key, http_client=http_client, base_url=ANTHROPIC_BASE_URL)
 
 

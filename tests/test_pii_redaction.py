@@ -1,8 +1,13 @@
+import re
+import time
 import uuid
+from types import SimpleNamespace
 
 import pytest
+import regex as re_module
 
 from ai_functions import anonymize_prompt
+from pii_recognizers import analyze_private_text, get_aggressive_entities
 from utils import build_presidio_analyzer
 import utils as utils_module
 
@@ -27,6 +32,16 @@ def test_build_presidio_analyzer_detects_ssn_like_values(monkeypatch, tmp_path):
     )
 
     assert any(result.entity_type == "US_SSN" and text[result.start : result.end] == "123-45-6789" for result in results)
+
+
+def test_build_presidio_analyzer_disables_public_suffix_network_fetches(monkeypatch, tmp_path):
+    import tldextract
+
+    _configure_tld_cache(monkeypatch, tmp_path)
+    build_presidio_analyzer()
+
+    assert tldextract.extract.suffix_list_urls == ()
+    assert tldextract.extract("user@example.com").fqdn == "example.com"
 
 
 def test_anonymize_prompt_defaults_focus_on_high_confidence_identifiers(monkeypatch, tmp_path):
@@ -71,45 +86,14 @@ def test_image_redaction_runtime_is_cached(monkeypatch):
     utils_module._reset_image_redaction_runtime_cache_for_tests()
 
 
-def test_build_image_redaction_runtime_uses_explicit_presidio_analyzer(monkeypatch):
-    class FakeAnalyzer:
-        def __init__(self):
-            self.registry = type("Registry", (), {"add_recognizer": lambda self, recognizer: None})()
+def test_text_pictures_and_pdfs_share_one_analyzer(monkeypatch):
+    import ai_functions
 
-    created = {}
+    analyzer = object()
+    monkeypatch.setattr(utils_module, "build_presidio_analyzer", lambda: analyzer)
 
-    class FakeTesseractOCR:
-        pass
-
-    class FakeImageAnalyzerEngine:
-        def __init__(self, *, analyzer_engine, ocr):
-            created["analyzer_engine"] = analyzer_engine
-            created["ocr"] = ocr
-
-    class FakeImageRedactorEngine:
-        def __init__(self, *, image_analyzer_engine):
-            created["image_analyzer_engine"] = image_analyzer_engine
-
-    monkeypatch.setattr(utils_module, "build_presidio_analyzer", lambda: FakeAnalyzer())
-    monkeypatch.delitem(__import__("sys").modules, "presidio_image_redactor", raising=False)
-
-    fake_module = type(
-        "FakePresidioImageRedactorModule",
-        (),
-        {
-            "ImageRedactorEngine": FakeImageRedactorEngine,
-            "ImageAnalyzerEngine": FakeImageAnalyzerEngine,
-            "TesseractOCR": FakeTesseractOCR,
-        },
-    )()
-    monkeypatch.setitem(__import__("sys").modules, "presidio_image_redactor", fake_module)
-
-    runtime = utils_module._build_image_redaction_runtime()
-
-    assert isinstance(created["analyzer_engine"], FakeAnalyzer)
-    assert isinstance(created["ocr"], FakeTesseractOCR)
-    assert created["image_analyzer_engine"] is not None
-    assert runtime["redactor"] is not None
+    assert utils_module._build_image_redaction_runtime()["redactor"]._analyzer is analyzer
+    assert ai_functions.get_analyzer() is analyzer
 
 
 def test_scrub_file_metadata_with_exiftool_invokes_expected_command(monkeypatch):
@@ -156,3 +140,236 @@ def test_scrub_file_metadata_with_exiftool_raises_on_subprocess_failure(monkeypa
             b"broken-image-bytes",
             media_type="image/png",
         )
+
+
+@pytest.mark.parametrize(("entity", "value", "prefix", "suffix"), [
+    ("EMAIL_ADDRESS", "desk＠exam\u200bple.org", "メール：", "です。"),
+    ("EMAIL_ADDRESS", "ｈｅｌｐ@example.net", "📬 ", "!"),
+    ("PHONE_NUMBER", "０８０-２２２２-３３３３", "電話 ", "。"),
+    ("PERSON", "小川百合", "お名前は", "です。"),
+    ("PERSON", "André Morel", "Je m'appelle ", "."),
+    ("DATE", "٢٨ يناير ١٩٨٠", "تاريخ ", "،"),
+    ("DATE", "13 de febrero de 1975", "Fecha: ", "."),
+    ("ADDRESS", "Postplatz 18", "Anschrift: ", "."),
+    ("ADDRESS", "99 rue du Lac", "Domicile: ", "!"),
+    ("ADDRESS", "01234", "ZIP code: ", "."),
+    ("RECEIPT_NUMBER", "NN982742", "Ticket ", "."),
+])
+def test_multilingual_spans_round_trip(entity, value, prefix, suffix):
+    from utils import multireplace
+
+    text = prefix + value + suffix
+    result = anonymize_prompt(text, entities=[entity])
+    assert value not in result["clean_prompt"]
+    assert multireplace(result["clean_prompt"], result["pii_parameters"]) == text
+
+
+def test_literal_placeholder_and_repeated_email_preserve_exact_source():
+    from utils import multireplace
+
+    text = "Replace <EMAIL_ADDRESS_1> with qa@example.com or qa@example.com."
+    result = anonymize_prompt(text, entities=["EMAIL_ADDRESS"])
+    assert result["pii_parameters"] == {"<EMAIL_ADDRESS_2>": "qa@example.com"}
+    assert result["clean_prompt"].count("<EMAIL_ADDRESS_2>") == 2
+    assert multireplace(result["clean_prompt"], result["pii_parameters"]) == text
+
+
+def test_ordinary_words_and_counts_are_not_receipts_or_postal_addresses():
+    text = "The workstation completed 47862 operations."
+    assert anonymize_prompt(text, entities=["RECEIPT_NUMBER", "ADDRESS"])["clean_prompt"] == text
+
+
+def test_overlapping_detections_cannot_leave_visible_suffix():
+    from types import SimpleNamespace
+    from utils import analyze_line
+
+    def analyze(**options):
+        return [
+            SimpleNamespace(start=0, end=6, score=1.0, entity_type="PERSON"),
+            SimpleNamespace(start=2, end=11, score=0.8, entity_type="EMAIL_ADDRESS"),
+        ]
+
+    results = analyze_line(SimpleNamespace(analyze=analyze), "qa@test.org", ["PERSON", "EMAIL_ADDRESS"], 0.4)
+    assert [r.text for r in results] == ["qa@test.org"]
+
+
+def test_missing_custom_recognizers_abort_initialization(monkeypatch):
+    import pii_recognizers
+
+    def unavailable(*args):
+        raise RuntimeError("Recognizers unavailable")
+
+    monkeypatch.setattr(pii_recognizers, "add_custom_recognizers_to_analyzer", unavailable)
+    with pytest.raises(RuntimeError, match="Recognizers unavailable"):
+        build_presidio_analyzer()
+
+
+def _visible_part(text: str, value: str, entities: list[str] | None = None) -> str:
+    """Letters and digits of the value that a model provider would still receive."""
+    result = anonymize_prompt(text, entities or get_aggressive_entities())
+    start, position, visible = text.index(value), 0, ""
+    for part in re.split(r"(<[A-Z0-9_]+_\d+>)", result["clean_prompt"]):
+        original = result["pii_parameters"].get(part, part)
+        if part not in result["pii_parameters"]:
+            visible += part[max(0, start - position):max(0, start + len(value) - position)]
+        position += len(original)
+    assert position == len(text)
+    return "".join(filter(str.isalnum, visible))
+
+
+@pytest.mark.parametrize(("text", "value"), [
+    # Card, account and ID numbers in ordinary formatting
+    ("Pay with 2221-0000-0000-0009 today", "2221-0000-0000-0009"),
+    ("カード番号は4111111111111111です", "4111111111111111"),
+    ("我的手机号是13812345678，请回电", "13812345678"),
+    ("服务器192.0.2.44无法访问", "192.0.2.44"),
+    ("SSN 219\u201109\u20119999 on file", "219\u201109\u20119999"),
+    ("SSN: _219-09-9999_", "219-09-9999"),
+    ("SSN 219&#45;09&#45;9999 on file", "219&#45;09&#45;9999"),
+    ("the card 4111 1111\n1111 1111 was declined", "4111 1111\n1111 1111"),
+    ("Seen from 2001:db8:85a3::8a2e:370:7334 today", "2001:db8:85a3::8a2e:370:7334"),
+    ("NI number QQ 12 34 56 C".replace("QQ", "AB"), "AB 12 34 56 C"),
+    ("Sort code 12-34-56, account 12345678", "12-34-56"),
+    ("MAC 00:1A:2B:3C:4D:5E joined", "00:1A:2B:3C:4D:5E"),
+    ("CPF 529.982.247-25 do cliente", "529.982.247-25"),
+    ("My Aadhaar is 2345 6789 0124", "2345 6789 0124"),
+    ("Kennzeichen B-AB 1234 gesehen", "B-AB 1234"),
+    ("write to ann [at] example [dot] com", "ann [at] example [dot] com"),
+    ("ping me at ann_lee92 on discord: @ann.lee92", "ann.lee92"),
+    # Names, addresses and dates that the English model misses or cuts short
+    ("Me llamo Lucía Fernández y vivo en Calle Mayor 12, 28013 Madrid.", "Lucía Fernández"),
+    ("Me llamo Lucía Fernández y vivo en Calle Mayor 12, 28013 Madrid.", "Calle Mayor 12, 28013 Madrid"),
+    ("Sehr geehrte Frau Zimmermann, Ihre Rechnung ist fällig.", "Zimmermann"),
+    ("고객 김민수님이 전화했습니다", "김민수"),
+    ("Send it to 12 Church Lane, Leeds LS6 2AB please", "12 Church Lane, Leeds LS6 2AB"),
+    ("DOB 14.03.1986, room 4", "14.03.1986"),
+])
+def test_private_values_are_hidden_completely_in_everyday_formats(text, value):
+    assert _visible_part(text, value) == ""
+
+
+# Built from pieces so that no scanner takes these made-up values for leaked ones.
+_KEY = "aB3dE6gH9jK2" * 4
+
+
+@pytest.mark.parametrize("entities", [None, ["PERSON", "SECRET"]])
+@pytest.mark.parametrize("secret", [
+    "sk-" + "proj-" + _KEY,
+    "ghp_" + _KEY[:36],
+    "AKIA" + "Q3EXAMPLE7TESTK2",
+    "eyJhbGciOiJIUzI1NiJ9." + "eyJzdWIiOiIxMjM0In0." + _KEY[:43],
+    "-----BEGIN RSA " + "PRIVATE KEY-----\n" + "\n".join([_KEY] * 3) + "\n-----END RSA " + "PRIVATE KEY-----",
+])
+def test_credentials_are_hidden_by_default(secret, entities):
+    assert _visible_part(f"This fails:\n{secret}\nWhat is wrong?", secret, entities) == ""
+
+
+def test_passwords_are_hidden_but_password_questions_are_not():
+    assert _visible_part("The password is Tr0ub4dor&3 for now", "Tr0ub4dor&3") == ""
+    assert _visible_part("postgres://app:s3cretpw@db.example.com/main", "s3cretpw") == ""
+    assert _visible_part("login admin, pass maplewood47", "maplewood47") == ""
+    for question in ("How do I reset my password if the token has expired?", "Is password argon2 hashing better than password sha256?"):
+        assert anonymize_prompt(question, get_aggressive_entities())["clean_prompt"] == question
+
+
+@pytest.mark.parametrize(("text", "value"), [
+    ("la contraseña del wifi es gatonegro88, hazme un cartel", "gatonegro88"),
+    ("le mot de passe c'est Citronnelle#5 mais ça marche pas", "Citronnelle#5"),
+    ("das passwort für den drucker lautet Lavendel2024!", "Lavendel2024!"),
+    ("hasło do routera to Borsuk_1410, jak zmienić", "Borsuk_1410"),
+    ("lösenordet är Blåbär1999 men det strular", "Blåbär1999"),
+    ("Wi-Fiのパスワードはmikanbako55です", "mikanbako55"),
+    ("비번이 tteokbokki!7 인데 자꾸 틀리대", "tteokbokki!7"),
+    ("my login for the school portal is mrs.thackeray / Conker$Fight12 but it says invalid", "Conker$Fight12"),
+    ("the alarm code is 7719 and the sitter comes on saturday", "7719"),
+    ("el pin de mi tarjeta es 3390 y no me deja", "3390"),
+    ("my pin is 1987", "1987"),
+    ("The one-time code they texted me is 609 214, scam?", "609 214"),
+    ("2fa backup codes: 8391 2204, 5517 0932, 2046 7718. where do i keep them", "8391 2204, 5517 0932, 2046 7718"),
+    ("seed phrase is ladder ocean velvet cousin tomato bridge gravity pencil hollow winter magnet absurd and it fails",
+     "ladder ocean velvet cousin tomato bridge gravity pencil hollow winter magnet absurd"),
+    ("is this mail real? it names my card ending 4417", "4417"),
+    ("mi curp es GAEL920314MDFRSN07", "GAEL920314MDFRSN07"),
+])
+def test_credentials_in_a_sentence_are_hidden(text, value):
+    assert _visible_part(text, value) == ""
+
+
+@pytest.mark.parametrize("text", [
+    "What is a good password policy for a small company? length, rotation, 2fa",
+    "password must contain 8 to 64 characters, one number and one symbol",
+    "password reset on windows11 fails, is password hashing with SHA-256 enough?",
+    "pin 13 on the arduino uno blinks twice at boot, status code 502",
+    "access codes for the building in 2019 were longer",
+    "what are recovery phrases in crypto and why 12 words",
+    "how much for the fiscal year ending 2024",
+    "Give me 5 different ways to say thank you in an email.",
+    "List 10 healthy snacks please.",
+    "What is 12500 divided by 8?",
+    "One day has 86400 seconds, or 24 of 3600.",
+    "console.log(`Total: ${total.toFixed(2)}`)",
+    "from fastapi import FastAPI\n\n@app.get('/items')\ndef read_items(): return items",
+    "Upgrade from v1 to v2.3.1 in Q3, please.",
+    "Summarize the 3 main points in two sentences by Monday.",
+    "Translate this sentence into French and explain the grammar.",
+    "Bitte erkläre mir die Bedeutung dieser Fehlermeldung und gib ein Beispiel.",
+    "¿Cuál es la diferencia entre una lista y una tupla en Python?",
+])
+def test_ordinary_prompts_reach_the_model_unchanged(text):
+    assert anonymize_prompt(text, get_aggressive_entities())["clean_prompt"] == text
+
+
+def test_placeholders_do_not_swallow_the_spaces_around_a_value():
+    result = anonymize_prompt("My NI number is AB 12 34 56 C and I live at Flat 7, 12 Church Lane", get_aggressive_entities())
+    assert result["clean_prompt"] == "My NI number is <UK_NINO_1> and I live at <ADDRESS_2>, <ADDRESS_1>"
+
+
+def test_later_mentions_of_a_known_person_are_hidden_too():
+    text = "John Smith called. Smith's lease ends soon, so john smith wants a reply."
+    clean = anonymize_prompt(text, get_aggressive_entities())["clean_prompt"].lower()
+    assert "smith" not in clean and "john" not in clean
+
+
+def test_replacement_leaves_longer_words_alone():
+    text = "Ann Lee called. Ann wants the Announcement today. Paris is fine, the Parish is not. ID user_Ann, Ann's."
+    result = anonymize_prompt(text, get_aggressive_entities())
+    assert "the Announcement today" in result["clean_prompt"] and "the Parish is not" in result["clean_prompt"]
+    assert not re.search(r"\bAnn\b|_Ann\b|\bParis\b", result["clean_prompt"])
+
+    # Chinese has no spaces between words, so a repeat inside a run of characters still counts.
+    clean = anonymize_prompt("联系人：王小明。请告诉王小明明天来。", get_aggressive_entities())["clean_prompt"]
+    assert "王小明" not in clean
+
+
+@pytest.mark.parametrize("unit", ["A.", "a-", "1.", "a at a ", "`", "मकान नंबर 1 अ ", "Aa ", "1 "])
+def test_no_rule_needs_quadratic_time(unit):
+    from pii_recognizers import get_custom_recognizers
+
+    text = unit * (20_000 // len(unit))
+    started = time.process_time()
+    for recognizer in get_custom_recognizers():
+        for pattern in getattr(recognizer, "patterns", None) or []:
+            for _ in re_module.finditer(pattern.regex, text, re_module.I | re_module.M | re_module.S):
+                pass
+    assert time.process_time() - started < 5
+
+
+@pytest.mark.parametrize("text", [
+    "My password is <SECRET_1> and it works",
+    "Remember: password is <SECRET_1>. What is it?",
+    "token: <SECRET_12>",
+])
+def test_a_label_from_an_earlier_turn_is_not_hidden_again(text):
+    result = anonymize_prompt(text, entities=get_aggressive_entities())
+    assert result == {"clean_prompt": text, "pii_parameters": {}}
+    # A real value beside a label still is.
+    mixed = anonymize_prompt("My password is <SECRET_1>hunter2-Blue!", entities=get_aggressive_entities())
+    assert "hunter2" not in mixed["clean_prompt"]
+
+
+def test_equal_scores_give_the_same_label_in_every_process():
+    # Presidio returns hits in the order of a set, which another process can order differently.
+    hits = [SimpleNamespace(start=4, end=12, entity_type=entity, score=0.7) for entity in ("RECEIPT_NUMBER", "NATIONAL_ID")]
+    for order in (hits, hits[::-1]):
+        analyzer = SimpleNamespace(analyze=lambda text, order=order, **_: order, registry=SimpleNamespace(recognizers=[]))
+        assert [hit.entity_type for hit in analyze_private_text(analyzer, "MRN 00482913", entities=["NATIONAL_ID"])] == ["NATIONAL_ID"]

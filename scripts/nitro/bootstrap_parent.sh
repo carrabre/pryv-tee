@@ -4,14 +4,16 @@ umask 027
 
 usage() {
   cat <<'EOF'
-Usage: bootstrap_parent.sh [--configure-only] [env-file]
+Usage: bootstrap_parent.sh [--packages-only | --configure-only] [env-file]
 EOF
 }
 
+PACKAGES_ONLY=0
 CONFIGURE_ONLY=0
 ENV_FILE="/etc/pryv-tee/nitro.env"
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --packages-only) PACKAGES_ONLY=1; shift ;;
     --configure-only) CONFIGURE_ONLY=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) ENV_FILE="$1"; shift ;;
@@ -44,10 +46,10 @@ install_packages() {
   [[ "$CONFIGURE_ONLY" -eq 0 ]] || return
   case "$DISTRO_FAMILY" in
     amzn2023)
+      # Amazon Linux 2023 has curl from curl-minimal, and dnf refuses to install curl next to it.
       dnf install -y \
         aws-nitro-enclaves-cli \
         aws-nitro-enclaves-cli-devel \
-        curl \
         haproxy \
         jq \
         openssl \
@@ -55,10 +57,13 @@ install_packages() {
         socat
       ;;
     ubuntu)
+      # Ubuntu does not package the Nitro Enclaves CLI: https://github.com/aws/aws-nitro-enclaves-cli
+      command -v nitro-cli >/dev/null 2>&1 || {
+        echo "Ubuntu has no package for nitro-cli and vsock-proxy. Build and install them from source first." >&2
+        exit 1
+      }
       apt-get update
       DEBIAN_FRONTEND=noninteractive apt-get install -y \
-        aws-nitro-enclaves-cli \
-        aws-nitro-enclaves-cli-devel \
         ca-certificates \
         curl \
         haproxy \
@@ -74,7 +79,7 @@ write_allocator_config() {
   install -d -m 0755 /etc/nitro_enclaves
   cat > /etc/nitro_enclaves/allocator.yaml <<EOF
 ---
-memory_mib: ${ALLOCATOR_MEMORY_MIB:-${ENCLAVE_MEMORY_MIB:-2048}}
+memory_mib: ${ALLOCATOR_MEMORY_MIB:-${ENCLAVE_MEMORY_MIB:-5908}}
 cpu_count: ${ALLOCATOR_CPU_COUNT:-${ENCLAVE_CPU_COUNT:-4}}
 EOF
   chmod 0644 /etc/nitro_enclaves/allocator.yaml
@@ -112,7 +117,8 @@ require_binaries() {
 
 detect_distro
 install_packages
+require_binaries
+[[ "$PACKAGES_ONLY" -eq 0 ]] || exit 0
 ensure_runtime_dirs
 write_allocator_config
 ensure_group_membership
-require_binaries

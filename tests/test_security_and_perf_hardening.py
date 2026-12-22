@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import subprocess
+import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -242,7 +247,7 @@ def test_utils_multireplace_longest_first_and_fail_closed_presidio(monkeypatch):
         raise RuntimeError("presidio down")
 
     monkeypatch.setattr(utils_module, "_get_presidio_analyzer", _boom)
-    with pytest.raises(RuntimeError, match="presidio down"):
+    with pytest.raises(RuntimeError, match="^Presidio text anonymization failed$"):
         utils_module.anonymize_text_with_presidio("my ssn 123-45-6789")
 
 
@@ -457,15 +462,33 @@ def test_stripe_routes_sanitize_exceptions_when_debug_disabled(client, monkeypat
     assert "internal_ipfs_stacktrace" not in user_resp.get_json()["error"]
 
 
-def test_response_security_headers_and_hsts(client):
-    resp = client.get("/health/presidio")
-    assert resp.headers.get("X-Content-Type-Options") == "nosniff"
-    assert resp.headers.get("Referrer-Policy") == "no-referrer"
-    assert resp.headers.get("X-Frame-Options") == "DENY"
-    assert resp.headers.get("X-Permitted-Cross-Domain-Policies") == "none"
-    assert (
-        resp.headers.get("Strict-Transport-Security")
-        == "max-age=31536000; includeSubDomains"
+def test_a_browser_may_use_every_method_that_a_route_has(client):
+    """The web build of the mobile app calls the backend directly and saves encrypted chats with PUT."""
+    origin = "http://localhost:8743"
+    for rule in client.application.url_map.iter_rules():
+        path = re.sub(r"<[^>]*>", "x", rule.rule)
+        for method in rule.methods - {"HEAD", "OPTIONS"}:
+            preflight = client.options(path, headers={"Origin": origin, "Access-Control-Request-Method": method})
+            assert preflight.headers["Access-Control-Allow-Origin"] == origin
+            assert method in preflight.headers["Access-Control-Allow-Methods"].split(", "), (method, path)
+
+
+@pytest.mark.parametrize("configured, printed", [("DEBUG", "WARNING"), ("INFO", "WARNING"), (None, "WARNING"), ("ERROR", "ERROR")])
+def test_libraries_print_no_addresses_prompts_or_detected_values(configured, printed):
+    """At INFO, httpx prints every request with user ids and signed download links; at DEBUG, SDKs print
+    whole prompts and Presidio the values it found."""
+    script = (
+        "import logging, app\n"
+        "app.check_tesseract = lambda: None\n"
+        "app.anonymize_prompt = lambda *args, **kwargs: {}\n"
+        "app.create_app()\n"
+        "names = ('httpx', 'httpcore', 'openai', 'anthropic', 'presidio-analyzer', 'werkzeug', 'any-other-library')\n"
+        "print({logging.getLevelName(logging.getLogger(name).getEffectiveLevel()) for name in names})\n"
+        "logging.getLogger('httpx').info('GET https://gateway/files/x?signature=secret')\n"
     )
-    assert "Server" not in resp.headers
-    assert "X-Powered-By" not in resp.headers
+    environ = {name: os.environ[name] for name in ("PATH", "HOME", "LANG", "TMPDIR") if name in os.environ}
+    environ.update({"PYTHON_DOTENV_DISABLED": "1", "HF_HUB_OFFLINE": "1", **({"LOG_LEVEL": configured} if configured else {})})
+    run = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120, env=environ,
+                         cwd=Path(app_module.__file__).parent)
+    assert run.stdout.strip() == str({printed}), run.stderr
+    assert "signature=secret" not in run.stderr

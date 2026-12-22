@@ -1,64 +1,26 @@
-# Private Agent Security
+# Coding agent: security boundary
 
-This document covers the private server-side agent path added for MCP clients.
+The tool `agent.command` of the [MCP sidecar](MCP_REMOTE_SIDECAR.md) lets an MCP client ask a model for code. The [enclave deployment](NITRO_DEPLOYMENT.md#7-feature-impact) disables the sidecar, so this is not available in production today.
 
-## Current server path
+**It writes text, it runs nothing.** No shell command is executed and no file is written on the server. The answer holds `assistantText` and, if the model returned valid JSON, `structured` with `summary`, `commands`, `files`, `patches`, `tests` and `risks`. Whether to run any of it is up to the client and its user.
 
-- Public clients do not call model providers directly for agent work.
-- The exposed MCP tool is `agent.command` in `pryv_mcp/server.py`.
-- The MCP sidecar sends agent requests only to `http://127.0.0.1:<parent_proxy_port>/internal/mcp/agent-command`.
-- `/internal/mcp/agent-command` requires `X-Pryv-Mcp-*` HMAC headers, timestamp skew checks, body digest validation, and nonce replay protection before it accepts a request.
-- The route also requires an active Basic or Pro subscription through `_require_internal_mcp_subscription`.
+## What happens to a request
 
-## Open Agents guidance applied
+1. The sidecar sends it only to `http://127.0.0.1:<PARENT_PROXY_PORT>/internal/mcp/agent-command`, signed as described [there](MCP_REMOTE_SIDECAR.md#between-sidecar-and-backend). The client never talks to a model provider.
+2. The backend checks the signature, the plan, the monthly cap, and that an outgoing proxy is set if one is required (always in the enclave, elsewhere with `MODEL_PROXY_REQUIRED=1`). Otherwise it answers `503 model_proxy_required`.
+3. Command, instruction, context and files become one text. At most 50 files; longer files and lists are cut and marked (`AGENT_COMMAND_MAX_FILE_CHARS`, `AGENT_COMMAND_MAX_TOTAL_FILE_CHARS`).
+4. The text goes through the same [redaction](TEXT_PII_REDACTION_README.md) as every prompt. Requests to skip it are refused.
+5. The model gets the text with labels, and `piiParameters` tells the client what they stand for. The labels in the answer are **not** replaced.
 
-The Vercel Labs Open Agents reference describes a three-layer shape:
+## Limits
 
-```text
-Web -> Agent workflow -> Sandbox VM
-```
+- **No preview.** The caller sees what was sent only afterwards, in `preview.cleanPrompt`. With `PRYV_REQUIRE_PREVIEW=true` the tool is refused.
+- **Code is hard to redact.** Credentials next to a label and in links are found, names inside file names and identifiers mostly not. See [often missed](TEXT_PII_REDACTION_README.md#often-missed). Do not send files with real customer data.
+- **The answer is not checked.** It can contain wrong or harmful commands.
+- **It is synchronous.** A connection that breaks loses the answer, and the cost still counts.
 
-It also separates the durable agent controller from the execution sandbox. The Pryv implementation uses the same boundary principle, adapted to the current Python service:
+If commands are ever to run on a server, that belongs into a separate sandbox behind the same checks, not into this process.
 
-- MCP/web clients submit commands to a server-side control path.
-- Model calls happen inside the Pryv server process, after auth and redaction.
-- Code-writing output is returned as structured data (`summary`, `commands`, `files`, `patches`, `tests`, `risks`) instead of giving clients a direct model-provider channel.
-- Any future shell or filesystem execution must remain behind the same authenticated internal route and must not be exposed as a browser-to-provider or browser-to-sandbox path.
+## Tests
 
-Reference: https://github.com/vercel-labs/open-agents
-
-## PII redaction order
-
-The agent path formats the command, instruction, context, and attached file snippets into one agent prompt, then runs the shared redaction builder before `stream_ai_response` is called.
-
-Important implementation points:
-
-- `_normalize_agent_command_request` ignores caller-provided `skipPiiRedaction` unless `ALLOW_AGENT_NO_PII_REDACTION=1`.
-- `_execute_agent_command` calls `_build_redacted_payload_and_content_for_model`.
-- `content_for_model` is the only prompt passed to `stream_ai_response`.
-- `piiParameters` are returned for auditability, but the model-bound content contains placeholders.
-
-Covered by `tests/test_mcp_internal_routes.py`:
-
-- `test_internal_mcp_agent_command_redacts_before_model_call`
-- `test_internal_mcp_agent_command_cannot_bypass_redaction_by_default`
-
-## Model proxy requirement
-
-Model-bound MCP traffic uses the normal server-side provider client stack. When `MODEL_PROXY_REQUIRED=1`, `AGENT_MODEL_PROXY_REQUIRED=1`, or `NITRO_ENCLAVE_MODE=1`, the internal MCP chat and agent routes call `_ensure_model_proxy_ready` before model execution.
-
-Proxy resolution is centralized in `secure_openai_client.resolve_proxy_url_from_env`:
-
-- explicit `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY`, or `http_proxy`
-- Nitro fallback to `http://127.0.0.1:${PARENT_EGRESS_PROXY_PORT:-3128}`
-
-Covered by `tests/test_mcp_internal_routes.py`:
-
-- `test_internal_mcp_agent_command_requires_configured_proxy_when_policy_requires_it`
-- `test_internal_mcp_chat_requires_configured_proxy_when_policy_requires_it`
-
-## Current limitations
-
-- The agent route returns code-writing artifacts; it does not execute shell commands or write files on the server today.
-- If server-side execution is added later, it must run only after the same MCP HMAC, subscription, redaction, and proxy checks.
-- The route is synchronous today. For long-running code execution, add a durable job record before execution so request disconnects do not cancel work.
+`tests/test_mcp_internal_routes.py` checks that redaction comes before the model call, that it cannot be bypassed, and that the proxy requirement holds for chat and agent calls.

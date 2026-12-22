@@ -3,12 +3,12 @@ set -Eeuo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: benchmark_live_preview.sh --ssh-host <user@host> [options]
+Usage: benchmark_live_preview.sh --ssh-host <user@host> --base-url <url> [options]
 
 Options:
   --ssh-host <user@host>         Required Nitro parent host SSH target.
   --ssh-identity-file <path>     Optional SSH identity file.
-  --base-url <url>               Preview URL to benchmark. Default: https://api.pryv.ai
+  --base-url <url>               Required preview URL to benchmark.
   --python-bin <path>            Python binary for benchmark_pii_preview.py.
   --cold-runs <n>                Cold run count after enclave restart. Default: 1
   --warm-runs <n>                Warm run count. Default: 5
@@ -19,7 +19,7 @@ EOF
 
 SSH_HOST=""
 SSH_IDENTITY_FILE=""
-BASE_URL="https://api.pryv.ai"
+BASE_URL=""
 PYTHON_BIN="${PRYV_BENCHMARK_PYTHON:-}"
 COLD_RUNS=1
 WARM_RUNS=5
@@ -77,6 +77,11 @@ if [[ -z "$SSH_HOST" ]]; then
   exit 1
 fi
 
+if [[ -z "$BASE_URL" ]]; then
+  echo "--base-url is required." >&2
+  exit 1
+fi
+
 if [[ -z "$PYTHON_BIN" ]]; then
   if [[ -x "./.venv/bin/python" ]]; then
     PYTHON_BIN="./.venv/bin/python"
@@ -102,8 +107,8 @@ if [[ "$RESTART_ENCLAVE" -eq 1 ]]; then
   "${SSH_CMD[@]}" "sudo systemctl restart pryv-enclave.service"
 fi
 
-echo "[INFO] waiting for local Nitro health on $SSH_HOST"
-"${SSH_CMD[@]}" "sh -lc 'source /etc/pryv/nitro.env; port=\${PARENT_PROXY_PORT:-5000}; for _ in \$(seq 1 60); do code=\$(curl -sS -o /tmp/pryv-health.json -w \"%{http_code}\" http://127.0.0.1:\${port}/health/presidio || true); if [ \"\$code\" = \"200\" ]; then exit 0; fi; sleep 2; done; exit 1'"
+echo "[INFO] waiting for pinned enclave TLS health on $SSH_HOST"
+"${SSH_CMD[@]}" "sh -lc 'source /etc/pryv-tee/nitro.env; for _ in \$(seq 1 60); do code=\$(curl -sS --resolve \"\${DOMAIN_NAME}:443:127.0.0.1\" --pinnedpubkey \"\${TLS_SPKI_PIN_SHA256}\" -o /tmp/pryv-health.json -w \"%{http_code}\" \"https://\${DOMAIN_NAME}/health/presidio\" || true); if [ \"\$code\" = \"200\" ]; then exit 0; fi; sleep 2; done; exit 1'"
 
 echo "[COLD] base_url=${BASE_URL} runs=${COLD_RUNS}"
 "$PYTHON_BIN" "$BENCHMARK_SCRIPT" \

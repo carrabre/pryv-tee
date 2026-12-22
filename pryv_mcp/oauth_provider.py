@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import secrets
 import time
 from dataclasses import dataclass
@@ -28,6 +29,9 @@ from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from pryv_mcp.config import DEFAULT_REQUIRED_SCOPE, OFFLINE_ACCESS_SCOPE, MCPConfig
 from pryv_mcp.internal_client import InternalAPIClient
 from pryv_mcp.oauth_store import SQLiteOAuthStore
+
+
+MAX_CLIENT_METADATA_CHARS = 8_000
 
 
 def _now_s() -> int:
@@ -109,6 +113,8 @@ class PryvOAuthProvider(
         payload = client_info.model_dump(mode="json", by_alias=True)
         if not payload.get("scope"):
             payload["scope"] = " ".join(self.config.allowed_registration_scopes())
+        if len(json.dumps(payload)) > MAX_CLIENT_METADATA_CHARS:  # anyone can register, and this is kept
+            raise RegistrationError("invalid_client_metadata", f"Client metadata is limited to {MAX_CLIENT_METADATA_CHARS} characters")
         self.store.save_client(payload)
 
     async def authorize(
@@ -260,6 +266,9 @@ class PryvOAuthProvider(
         )
         if not _status_allows_mcp(status):
             raise TokenError("invalid_grant", "Active Pryv subscription required")
+        if int(grant["created_at"]) * 1000 <= int(status.get("accountDeletedAt") or 0):
+            self.store.disconnect(user_id=refresh_token.user_id, client_id=client.client_id)
+            raise TokenError("invalid_grant", "The account was deleted after this access was approved")
 
         normalized_scopes = _normalize_scopes(scopes)
         resource = grant.get("resource") or self.config.resource_server_url
@@ -338,14 +347,9 @@ class PryvOAuthProvider(
             subscription_active=subscription_active,
         )
 
-    async def revoke_token(self, token: str) -> None:
-        refresh_payload = self.store.get_refresh_token(token)
-        if refresh_payload is not None:
-            self.store.revoke_refresh_token(token)
-            return
-        access_token = await self.load_access_token(token)
-        if access_token is not None:
-            self.store.revoke_grant(access_token.grant_id)
+    async def revoke_token(self, token: PryvAccessToken | PryvRefreshToken) -> None:
+        """An app signs out (RFC 7009): its access and refresh tokens end, and it has to ask again."""
+        self.store.disconnect(user_id=token.user_id, client_id=token.client_id)
 
     def get_auth_request(self, request_id: str) -> dict[str, Any] | None:
         return self.store.get_auth_request(request_id)
@@ -360,7 +364,9 @@ class PryvOAuthProvider(
 
         wallet_nonce = str(uuid4())
         client = self.store.get_client(auth_request["client_id"]) or {}
-        client_name = client.get("client_name") or auth_request["client_id"]
+        # Bounded and single-line: the whole message must stay under the 1 KiB wallet-auth cap.
+        raw_name = str(client.get("client_name") or auth_request["client_id"])
+        client_name = "".join(ch for ch in raw_name if ch.isprintable())[:64]
         wallet_message = "\n".join(
             [
                 "Pryv MCP authorization",

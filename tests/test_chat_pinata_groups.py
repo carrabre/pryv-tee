@@ -65,10 +65,7 @@ def test_update_chat_history_bootstraps_only_history_group(monkeypatch):
         captured["json_data"] = json_data
         captured["form_data"] = form_data
 
-        class _FakeResponse:
-            status_code = 200
-
-        return _FakeResponse()
+        return _FakeResponse(200, {"data": {"id": "file_history_123"}})
 
     monkeypatch.setattr(pinata, "setup_pinata", fake_setup_pinata)
     monkeypatch.setattr(pinata, "get_chat_history_file", fake_get_chat_history_file)

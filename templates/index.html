@@ -3,19 +3,18 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Pryv - Privacy-First AI Copilot with PII Redaction</title>
-    <meta name="description" content="Privacy-first AI copilot with a TEE-protected gateway. Automatic PII redaction and metadata scrubbing for secure AI chat across GPT, Claude, Gemini, and Grok.">
-    <meta name="keywords" content="privacy ai, secure ai chat, PII redaction, TEE, AI copilot, GPT-5, Claude, Gemini, Grok, metadata scrub, OCR redaction, PDF redaction">
-    <meta property="og:title" content="Pryv - Privacy-First AI Copilot">
-    <meta property="og:description" content="Secure AI chat with PII redaction, metadata scrubbing, and multi-model access.">
+    <title>Pryv TEE</title>
+    <meta name="description" content="Self-hosted AI gateway with configurable PII redaction.">
+    <meta name="keywords" content="self-hosted AI gateway, PII redaction, confidential computing">
+    <meta property="og:title" content="Pryv TEE">
+    <meta property="og:description" content="Self-hosted AI gateway with configurable PII redaction.">
     <meta property="og:type" content="website">
-    <link rel="icon" href="{{ url_for('static', filename='favicon.png') }}" type="image/png">
     <style>
         :root { --primary:#87CEEE; --primary-dark:#76CFF8; --ink:#0b1f33; --muted:#4b617a; --bg:#f4f7ff; }
         * { box-sizing:border-box; }
         body { margin:0; font-family:"Inter","SF Pro Display","SF Pro Text","Segoe UI",system-ui,sans-serif; color:var(--ink); background:linear-gradient(180deg,#ffffff 0%,var(--bg) 100%); min-height:100vh; }
         .page { max-width:980px; margin:0 auto; padding:48px 22px; text-align:center; }
-        .brand img { width:140px; height:auto; }
+        .brand-name { font-size:24px; font-weight:800; letter-spacing:.02em; }
         .tagline { margin-top:6px; color:var(--muted); font-weight:600; }
         h1 { margin:18px 0 10px; font-size:32px; line-height:1.15; }
         .lead { margin:0 auto 18px; max-width:560px; color:var(--muted); font-size:16px; }
@@ -33,15 +32,15 @@
 <body>
     <div class="page">
         <div class="brand">
-            <img src="{{ url_for('static', filename='pryv-logo-blue-hd.png') }}" alt="Pryv logo" width="160" height="64" loading="lazy">
-            <div class="tagline">Privacy-first AI copilot</div>
+            <div class="brand-name">Pryv TEE</div>
+            <div class="tagline">Self-hosted AI gateway</div>
         </div>
 
-        <h1>Private AI chat with PII redaction</h1>
-        <p class="lead">Secure AI chat routed through a TEE gateway with automatic PII redaction.</p>
+        <h1>Configurable PII redaction for AI requests</h1>
+        <p class="lead">Review the documented trust boundaries before connecting this service to external providers or untrusted clients.</p>
 
         <div class="actions">
-            <a class="btn btn-primary" href="https://pryv.xyz" target="_blank" rel="noopener">Open Pryv Chat</a>
+            <a class="btn btn-primary" href="/health/presidio">Check service health</a>
         </div>
     </div>
 </body>

@@ -83,6 +83,11 @@ def _manifest(eif_path: Path) -> dict:
             "artifactSigningKeyArn": SIGNING_KEY,
             "artifactBuildRoleArn": BUILD_ROLE_ARN,
             "manifestSigningAlgorithm": "ECDSA_SHA_384",
+            "pqManifestSigner": {
+                "keyArn": "arn:aws:kms:us-east-1:123456789012:key/33333333-3333-3333-3333-333333333333",
+                "keySpec": "ML_DSA_65",
+                "algorithm": "ML_DSA_SHAKE_256",
+            },
             "signingCertificateSha384": "d" * 96,
         },
         "measurements": dict(PCRS),
@@ -100,8 +105,7 @@ def _describe(*, signed: bool = True) -> dict:
 
 
 def _required_env() -> dict[str, str]:
-    return {
-        "PNT_GATEWAY_HOST": "https://pinata.example",
+    return {  # secrets only: settings are measured (enclave-runtime.json)
         "PNT_JWT": "pinata",
         "OPENAI_API_KEY": "openai",
         "XAI_API_KEY": "xai",
@@ -109,11 +113,6 @@ def _required_env() -> dict[str, str]:
         "GOOGLE_API_KEY": "google",
         "STRIPE_SECRET_KEY": "stripe",
         "STRIPE_WEBHOOK_SECRET": "webhook",
-        "STRIPE_PRICE_ID_BASIC": "basic",
-        "STRIPE_PRICE_ID_PRO": "pro",
-        "PLAN_MAX_USD_SPENT_FREE": "1",
-        "PLAN_MAX_USD_SPENT_BASIC": "10",
-        "PLAN_MAX_USD_SPENT_PRO": "100",
         "WALLET_HASH_SALT": "wallet",
         "PII_APPROVAL_HMAC_SECRET": "pii",
         "API_KEY_INDEX_PEPPER": "pepper",
@@ -164,7 +163,7 @@ def test_signed_release_manifest_binds_digest_pcrs_and_tls_pin(tmp_path: Path) -
 
 
 @pytest.mark.parametrize(
-    "attack", ["artifact", "pcr", "unsigned", "debug", "parent_tls", "epoch", "missing_profile", "wrong_group", "old_schema"]
+    "attack", ["artifact", "pcr", "unsigned", "debug", "parent_tls", "epoch", "missing_profile", "missing_pq", "wrong_pq", "wrong_group", "old_schema"]
 )
 def test_release_verification_rejects_security_downgrades(tmp_path: Path, attack: str) -> None:
     eif_path = tmp_path / "pryv-tee.eif"
@@ -181,6 +180,10 @@ def test_release_verification_rejects_security_downgrades(tmp_path: Path, attack
         described["DebugMode"] = True
     elif attack == "parent_tls":
         manifest["transport"]["termination"] = "parent"
+    elif attack == "missing_pq":
+        del manifest["kms"]["pqManifestSigner"]
+    elif attack == "wrong_pq":
+        manifest["kms"]["pqManifestSigner"]["keyArn"] = SIGNING_KEY
     elif attack == "missing_profile":
         del manifest["transport"]["profile"]
     elif attack == "wrong_group":
@@ -191,65 +194,6 @@ def test_release_verification_rejects_security_downgrades(tmp_path: Path, attack
         manifest["release"]["securityEpoch"] = "not-an-epoch"
     with pytest.raises(ReleaseVerificationError):
         validate_manifest(manifest, eif_path=eif_path, describe_eif=described)
-
-
-def test_release_verification_enforces_required_mldsa65_signer_and_tls_profile(tmp_path: Path) -> None:
-    eif_path = tmp_path / "pryv-tee.eif"
-    eif_path.write_bytes(b"immutable-eif")
-    pq_key = "arn:aws:kms:us-east-1:123456789012:key/33333333-3333-3333-3333-333333333333"
-    manifest = _manifest(eif_path)
-    manifest["transport"]["profile"] = "strict"
-    manifest["kms"]["pqManifestSigner"] = {
-        "keyArn": pq_key,
-        "keySpec": "ML_DSA_65",
-        "algorithm": "ML_DSA_SHAKE_256",
-    }
-
-    validate_manifest(
-        manifest,
-        eif_path=eif_path,
-        describe_eif=_describe(),
-        expected_pq_signing_key_arn=pq_key,
-        expected_tls_profile="strict",
-    )
-
-    # Downgrading TLS profile from strict -> compatibility must fail.
-    compat_manifest = deepcopy(manifest)
-    compat_manifest["transport"]["profile"] = "compatibility"
-    with pytest.raises(ReleaseVerificationError, match="TLS profile"):
-        validate_manifest(
-            compat_manifest,
-            eif_path=eif_path,
-            describe_eif=_describe(),
-            expected_pq_signing_key_arn=pq_key,
-            expected_tls_profile="strict",
-        )
-
-    # Stripping the ML-DSA-65 secondary signer when required must fail.
-    stripped = deepcopy(manifest)
-    del stripped["kms"]["pqManifestSigner"]
-    with pytest.raises(ReleaseVerificationError, match="ML-DSA-65"):
-        validate_manifest(
-            stripped,
-            eif_path=eif_path,
-            describe_eif=_describe(),
-            expected_pq_signing_key_arn=pq_key,
-            expected_tls_profile="strict",
-        )
-
-    # Swapping the ML-DSA-65 signer ARN or algorithm must fail.
-    wrong_pq = deepcopy(manifest)
-    wrong_pq["kms"]["pqManifestSigner"]["keyArn"] = (
-        "arn:aws:kms:us-east-1:123456789012:key/44444444-4444-4444-4444-444444444444"
-    )
-    with pytest.raises(ReleaseVerificationError, match="ML-DSA-65"):
-        validate_manifest(
-            wrong_pq,
-            eif_path=eif_path,
-            describe_eif=_describe(),
-            expected_pq_signing_key_arn=pq_key,
-            expected_tls_profile="strict",
-        )
 
 
 def _strict_kms_policy() -> dict:
@@ -331,6 +275,39 @@ def test_kms_policy_rejects_parent_usable_decrypt_paths(attack: str) -> None:
         )
     with pytest.raises(PolicyVerificationError):
         verify_policy(policy, enclave_role_arn=ROLE_ARN, pcrs=PCRS)
+
+
+ADMIN_ARN = "arn:aws:iam::123456789012:role/kms-admin"
+NOT_AN_ADMINISTRATOR = [
+    {"AWS": "*"},
+    "*",
+    {"AWS": "arn:aws:iam::123456789012:root"},
+    {"AWS": "arn:aws:iam::123456789012:role/*"},
+    {"AWS": [ADMIN_ARN, "*"]},
+    {"Service": "ec2.amazonaws.com"},
+]
+
+
+@pytest.mark.parametrize("principal", [*NOT_AN_ADMINISTRATOR, {"AWS": ROLE_ARN}])
+def test_only_named_administrators_may_replace_the_recipient_key_policy(principal) -> None:
+    policy = _strict_kms_policy()
+    administration = {"Effect": "Allow", "Principal": {"AWS": ADMIN_ARN}, "Action": "kms:Put*", "Resource": "*"}
+    policy["Statement"].append(administration)
+    verify_policy(policy, enclave_role_arn=ROLE_ARN, pcrs=PCRS)
+    administration["Principal"] = principal
+    with pytest.raises(PolicyVerificationError, match="administrators"):
+        verify_policy(policy, enclave_role_arn=ROLE_ARN, pcrs=PCRS)
+
+
+@pytest.mark.parametrize("principal", NOT_AN_ADMINISTRATOR)
+def test_only_named_administrators_may_replace_the_signing_key_policy(principal) -> None:
+    policy = _strict_signing_policy()
+    administration = {"Effect": "Allow", "Principal": {"AWS": ADMIN_ARN}, "Action": ["kms:PutKeyPolicy"], "Resource": "*"}
+    policy["Statement"].append(administration)
+    verify_signing_policy(policy, build_role_arn=BUILD_ROLE_ARN)
+    administration["Principal"] = principal
+    with pytest.raises(SigningPolicyVerificationError, match="administrators"):
+        verify_signing_policy(policy, build_role_arn=BUILD_ROLE_ARN)
 
 
 def test_instance_credentials_are_limited_to_recipient_key_operations() -> None:
@@ -507,6 +484,11 @@ def test_secret_bundle_rejects_runtime_override_and_path_escape() -> None:
     [
         "APP_PORT",
         "PRYV_RELEASE_SECURITY_EPOCH",
+        "PRYV_REQUIRE_VERIFIED_INFERENCE",
+        "PRYV_REQUIRE_PREVIEW",
+        "PII_NYM_DIRECTORY",
+        "PII_MODEL_NAME",
+        "PII_MODEL_SHA256",
         "PYTHONPATH",
         "GUNICORN_CMD_ARGS",
         "HTTPS_PROXY",

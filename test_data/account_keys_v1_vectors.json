@@ -1,0 +1,553 @@
+{
+  "spec": "docs/ACCOUNT_KEYS.md",
+  "version": 1,
+  "inputs": {
+    "userHash": "3402694f9aaf51d8fd91449e2aef71aa3379e6fd9be2978c3cae11849fd08c3b",
+    "accountKey": "0c4759581e84139c1c127ce4d2eec810c09b369b7a35234c301adade7268925c",
+    "keyEpoch": 1,
+    "accountKeyId": "5ef2c4c101fe1f1275ffdc9522022ddf",
+    "recoveryKey": "dda85eadc1646226609db3ac15213e6b14629a7547b5d651e41766840a444aae"
+  },
+  "wraps": {
+    "recovery": {
+      "aad": "[\"pryv.account-key-wrap\",1,\"3402694f9aaf51d8fd91449e2aef71aa3379e6fd9be2978c3cae11849fd08c3b\",1,\"5ef2c4c101fe1f1275ffdc9522022ddf\",\"recovery\",\"8ec6a90cc97bdb4aac65932dc3fcdf76\"]",
+      "wrap": {
+        "kind": "recovery",
+        "wrapId": "8ec6a90cc97bdb4aac65932dc3fcdf76",
+        "algorithm": "xchacha20poly1305",
+        "nonce": "ZjCv26tEq6H8fWz-XxJ-9y-hpI9CrXQi",
+        "wrappedKey": "_7HPeuy-JDPNmlBQMroJOjN7UN-IE9Wt3iwkD0jihlK9KY0ZVHMnM4DQIueqVD6R",
+        "aad": "WyJwcnl2LmFjY291bnQta2V5LXdyYXAiLDEsIjM0MDI2OTRmOWFhZjUxZDhmZDkxNDQ5ZTJhZWY3MWFhMzM3OWU2ZmQ5YmUyOTc4YzNjYWUxMTg0OWZkMDhjM2IiLDEsIjVlZjJjNGMxMDFmZTFmMTI3NWZmZGM5NTIyMDIyZGRmIiwicmVjb3ZlcnkiLCI4ZWM2YTkwY2M5N2JkYjRhYWM2NTkzMmRjM2ZjZGY3NiJd"
+      }
+    },
+    "randomStream": [
+      "8ec6a90cc97bdb4aac65932dc3fcdf76",
+      "6630afdbab44aba1fc7d6cfe5f127ef72fa1a48f42ad7422"
+    ]
+  },
+  "chat": {
+    "plaintext": {
+      "chatId": "6f1c2b4e-8d3a-4b5f-9e7a-1c2d3e4f5a6b",
+      "revision": 3,
+      "createdAt": 1766000000000,
+      "updatedAt": 1766000005000,
+      "parentChatId": null,
+      "branchedFromMessageId": null,
+      "messages": [
+        {
+          "id": "message-0001",
+          "role": "user",
+          "createdAt": 1766000000000,
+          "content": "Grüße! Is [PERSON_1] free?"
+        },
+        {
+          "id": "message-é-0002",
+          "role": "assistant",
+          "createdAt": 1766000005000,
+          "content": "Yes 👋, [PERSON_1] is free at noon.",
+          "summary": "Availability confirmed"
+        }
+      ],
+      "piiParameters": {
+        "[PERSON_1]": "Ada Lovelace"
+      }
+    },
+    "documentKey": "21e51666de8ae5a309b3443421431daab3922f7f3935933ec48821a1d16dc8fc",
+    "aads": {
+      "documentKey": "[\"pryv.document-key\",1,\"3402694f9aaf51d8fd91449e2aef71aa3379e6fd9be2978c3cae11849fd08c3b\",1,\"5ef2c4c101fe1f1275ffdc9522022ddf\",\"chat\",\"6f1c2b4e-8d3a-4b5f-9e7a-1c2d3e4f5a6b\",3]",
+      "fields": [
+        "[\"pryv.chat-field\",1,\"6f1c2b4e-8d3a-4b5f-9e7a-1c2d3e4f5a6b\",\"message-0001\",\"user\",\"content\"]",
+        "[\"pryv.chat-field\",1,\"6f1c2b4e-8d3a-4b5f-9e7a-1c2d3e4f5a6b\",\"message-é-0002\",\"assistant\",\"content\"]",
+        "[\"pryv.chat-field\",1,\"6f1c2b4e-8d3a-4b5f-9e7a-1c2d3e4f5a6b\",\"message-é-0002\",\"assistant\",\"summary\"]",
+        "[\"pryv.chat-field\",1,\"6f1c2b4e-8d3a-4b5f-9e7a-1c2d3e4f5a6b\",\"\",\"\",\"piiParameters\"]"
+      ]
+    },
+    "randomStream": [
+      "21e51666de8ae5a309b3443421431daab3922f7f3935933ec48821a1d16dc8fc",
+      "f283cdf5c3fc97fc073afb6f12400b096b5f7b313b3f0ecf",
+      "73646688f6ccf274f2ac8de34fdab3f6b633b9e69ee50597",
+      "588c93adb8e36cd4d9dbaf39a25c5bbddb23638cf1db48fd",
+      "c27f13a5937a14f8f5446651dfcc75b4cda07e90f396eea3",
+      "bd4b43a409541a70d8a57f0fec38d988c7bc59e71335c870"
+    ],
+    "document": {
+      "version": 2,
+      "chatId": "6f1c2b4e-8d3a-4b5f-9e7a-1c2d3e4f5a6b",
+      "revision": 3,
+      "createdAt": 1766000000000,
+      "updatedAt": 1766000005000,
+      "parentChatId": null,
+      "branchedFromMessageId": null,
+      "keyEpoch": 1,
+      "accountKeyId": "5ef2c4c101fe1f1275ffdc9522022ddf",
+      "encryption": {
+        "algorithm": "xchacha20poly1305",
+        "nonce": "8oPN9cP8l_wHOvtvEkALCWtfezE7Pw7P",
+        "wrappedKey": "OGBMD0qdD6eppYS-RJ0IhR7GjB3C7_sfsVTdxzH3x3lTgUXVGSjPOjZvyemsSGCQ",
+        "aad": "WyJwcnl2LmRvY3VtZW50LWtleSIsMSwiMzQwMjY5NGY5YWFmNTFkOGZkOTE0NDllMmFlZjcxYWEzMzc5ZTZmZDliZTI5NzhjM2NhZTExODQ5ZmQwOGMzYiIsMSwiNWVmMmM0YzEwMWZlMWYxMjc1ZmZkYzk1MjIwMjJkZGYiLCJjaGF0IiwiNmYxYzJiNGUtOGQzYS00YjVmLTllN2EtMWMyZDNlNGY1YTZiIiwzXQ"
+      },
+      "messages": [
+        {
+          "id": "message-0001",
+          "role": "user",
+          "createdAt": 1766000000000,
+          "content": {
+            "algorithm": "xchacha20poly1305",
+            "nonce": "c2RmiPbM8nTyrI3jT9qz9rYzueae5QWX",
+            "ciphertext": "6RXfkDLiR6vyZeam61nW12Du3UJcUnlVbFbtw-9ERBY53FnnfMvc8GgITyY",
+            "aad": "WyJwcnl2LmNoYXQtZmllbGQiLDEsIjZmMWMyYjRlLThkM2EtNGI1Zi05ZTdhLTFjMmQzZTRmNWE2YiIsIm1lc3NhZ2UtMDAwMSIsInVzZXIiLCJjb250ZW50Il0"
+          }
+        },
+        {
+          "id": "message-é-0002",
+          "role": "assistant",
+          "createdAt": 1766000005000,
+          "content": {
+            "algorithm": "xchacha20poly1305",
+            "nonce": "WIyTrbjjbNTZ2685olxbvdsjY4zx20j9",
+            "ciphertext": "fnEKuLAwsZjvsgj3bml-6fnB5h0DOQ5a27bKB-13O_UJjyrLsjvlXMamCrzjUf_3fHY9UPg",
+            "aad": "WyJwcnl2LmNoYXQtZmllbGQiLDEsIjZmMWMyYjRlLThkM2EtNGI1Zi05ZTdhLTFjMmQzZTRmNWE2YiIsIm1lc3NhZ2Utw6ktMDAwMiIsImFzc2lzdGFudCIsImNvbnRlbnQiXQ"
+          },
+          "summary": {
+            "algorithm": "xchacha20poly1305",
+            "nonce": "wn8TpZN6FPj1RGZR38x1tM2gfpDzlu6j",
+            "ciphertext": "PgJ6_7-W1FYq28YGAEblonhMw6BddLs_Zm4d10q2cxNa9mJWWps",
+            "aad": "WyJwcnl2LmNoYXQtZmllbGQiLDEsIjZmMWMyYjRlLThkM2EtNGI1Zi05ZTdhLTFjMmQzZTRmNWE2YiIsIm1lc3NhZ2Utw6ktMDAwMiIsImFzc2lzdGFudCIsInN1bW1hcnkiXQ"
+          }
+        }
+      ],
+      "piiParameters": {
+        "algorithm": "xchacha20poly1305",
+        "nonce": "vUtDpAlUGnDYpX8P7DjZiMe8WecTNchw",
+        "ciphertext": "0u2KG2UmcfUhdgMvYsy6rENh6P9yV7rClIU-hePiGgm8thKb3jW6Qb9BrOBb",
+        "aad": "WyJwcnl2LmNoYXQtZmllbGQiLDEsIjZmMWMyYjRlLThkM2EtNGI1Zi05ZTdhLTFjMmQzZTRmNWE2YiIsIiIsIiIsInBpaVBhcmFtZXRlcnMiXQ"
+      }
+    }
+  },
+  "history": {
+    "plaintext": {
+      "revision": 7,
+      "createdAt": 1766000000000,
+      "updatedAt": 1766000005000,
+      "items": [
+        {
+          "id": "6f1c2b4e-8d3a-4b5f-9e7a-1c2d3e4f5a6b",
+          "title": "Grüße! Is [PERSON_1] free?",
+          "createdAt": 1766000000000,
+          "updatedAt": 1766000005000,
+          "parentChatId": null,
+          "branchedFromMessageId": null,
+          "isPinned": true,
+          "pinnedAt": 1766000001000
+        },
+        {
+          "id": "0a9b8c7d-6e5f-4a3b-8c1d-2e3f4a5b6c7d",
+          "title": "Second chat",
+          "createdAt": 1765000000000,
+          "updatedAt": 1765000000000,
+          "parentChatId": null,
+          "branchedFromMessageId": null,
+          "isPinned": false,
+          "pinnedAt": null
+        }
+      ]
+    },
+    "documentKey": "5c8dbd2e152542135c6314778cb49de5c870fbbad26d2707b3b518f7b7b00a88",
+    "aads": {
+      "documentKey": "[\"pryv.document-key\",1,\"3402694f9aaf51d8fd91449e2aef71aa3379e6fd9be2978c3cae11849fd08c3b\",1,\"5ef2c4c101fe1f1275ffdc9522022ddf\",\"history\",\"\",7]",
+      "fields": [
+        "[\"pryv.history-field\",1,\"6f1c2b4e-8d3a-4b5f-9e7a-1c2d3e4f5a6b\",\"title\"]",
+        "[\"pryv.history-field\",1,\"0a9b8c7d-6e5f-4a3b-8c1d-2e3f4a5b6c7d\",\"title\"]"
+      ]
+    },
+    "randomStream": [
+      "5c8dbd2e152542135c6314778cb49de5c870fbbad26d2707b3b518f7b7b00a88",
+      "2365de327bb78528cc95e710a3b341d9feb2d89a1e44ce93",
+      "10e4d0b88b8089c086f5f203a5ae9dc8445971be9a1cbac2",
+      "da00f4c89a3ae84c02f31b997ff9039b0f8915e5eaefbcec"
+    ],
+    "document": {
+      "version": 2,
+      "revision": 7,
+      "createdAt": 1766000000000,
+      "updatedAt": 1766000005000,
+      "keyEpoch": 1,
+      "accountKeyId": "5ef2c4c101fe1f1275ffdc9522022ddf",
+      "encryption": {
+        "algorithm": "xchacha20poly1305",
+        "nonce": "I2XeMnu3hSjMlecQo7NB2f6y2JoeRM6T",
+        "wrappedKey": "O8lV-sNaGoTtgJnE4CimE-6Q-X9fauvTXlcc689LXP_Zjw8mnyix-06iks6HJHBB",
+        "aad": "WyJwcnl2LmRvY3VtZW50LWtleSIsMSwiMzQwMjY5NGY5YWFmNTFkOGZkOTE0NDllMmFlZjcxYWEzMzc5ZTZmZDliZTI5NzhjM2NhZTExODQ5ZmQwOGMzYiIsMSwiNWVmMmM0YzEwMWZlMWYxMjc1ZmZkYzk1MjIwMjJkZGYiLCJoaXN0b3J5IiwiIiw3XQ"
+      },
+      "items": [
+        {
+          "id": "6f1c2b4e-8d3a-4b5f-9e7a-1c2d3e4f5a6b",
+          "createdAt": 1766000000000,
+          "updatedAt": 1766000005000,
+          "parentChatId": null,
+          "branchedFromMessageId": null,
+          "isPinned": true,
+          "pinnedAt": 1766000001000,
+          "title": {
+            "algorithm": "xchacha20poly1305",
+            "nonce": "EOTQuIuAicCG9fIDpa6dyERZcb6aHLrC",
+            "ciphertext": "Yg7eRlJV3fVyqmlaIpuOfDcQZVDK_DxrRtBnG2Ga8zWVgrGEkNK3boVk1Kk",
+            "aad": "WyJwcnl2Lmhpc3RvcnktZmllbGQiLDEsIjZmMWMyYjRlLThkM2EtNGI1Zi05ZTdhLTFjMmQzZTRmNWE2YiIsInRpdGxlIl0"
+          }
+        },
+        {
+          "id": "0a9b8c7d-6e5f-4a3b-8c1d-2e3f4a5b6c7d",
+          "createdAt": 1765000000000,
+          "updatedAt": 1765000000000,
+          "parentChatId": null,
+          "branchedFromMessageId": null,
+          "isPinned": false,
+          "pinnedAt": null,
+          "title": {
+            "algorithm": "xchacha20poly1305",
+            "nonce": "2gD0yJo66EwC8xuZf_kDmw-JFeXq77zs",
+            "ciphertext": "7Fa1h5z2KTnEXndPdo8QI-eIETmNQ6U6ncDR",
+            "aad": "WyJwcnl2Lmhpc3RvcnktZmllbGQiLDEsIjBhOWI4YzdkLTZlNWYtNGEzYi04YzFkLTJlM2Y0YTViNmM3ZCIsInRpdGxlIl0"
+          }
+        }
+      ]
+    }
+  },
+  "tampered": [
+    {
+      "name": "role flipped",
+      "kind": "chat",
+      "document": {
+        "version": 2,
+        "chatId": "6f1c2b4e-8d3a-4b5f-9e7a-1c2d3e4f5a6b",
+        "revision": 3,
+        "createdAt": 1766000000000,
+        "updatedAt": 1766000005000,
+        "parentChatId": null,
+        "branchedFromMessageId": null,
+        "keyEpoch": 1,
+        "accountKeyId": "5ef2c4c101fe1f1275ffdc9522022ddf",
+        "encryption": {
+          "algorithm": "xchacha20poly1305",
+          "nonce": "8oPN9cP8l_wHOvtvEkALCWtfezE7Pw7P",
+          "wrappedKey": "OGBMD0qdD6eppYS-RJ0IhR7GjB3C7_sfsVTdxzH3x3lTgUXVGSjPOjZvyemsSGCQ",
+          "aad": "WyJwcnl2LmRvY3VtZW50LWtleSIsMSwiMzQwMjY5NGY5YWFmNTFkOGZkOTE0NDllMmFlZjcxYWEzMzc5ZTZmZDliZTI5NzhjM2NhZTExODQ5ZmQwOGMzYiIsMSwiNWVmMmM0YzEwMWZlMWYxMjc1ZmZkYzk1MjIwMjJkZGYiLCJjaGF0IiwiNmYxYzJiNGUtOGQzYS00YjVmLTllN2EtMWMyZDNlNGY1YTZiIiwzXQ"
+        },
+        "messages": [
+          {
+            "id": "message-0001",
+            "role": "assistant",
+            "createdAt": 1766000000000,
+            "content": {
+              "algorithm": "xchacha20poly1305",
+              "nonce": "c2RmiPbM8nTyrI3jT9qz9rYzueae5QWX",
+              "ciphertext": "6RXfkDLiR6vyZeam61nW12Du3UJcUnlVbFbtw-9ERBY53FnnfMvc8GgITyY",
+              "aad": "WyJwcnl2LmNoYXQtZmllbGQiLDEsIjZmMWMyYjRlLThkM2EtNGI1Zi05ZTdhLTFjMmQzZTRmNWE2YiIsIm1lc3NhZ2UtMDAwMSIsInVzZXIiLCJjb250ZW50Il0"
+            }
+          },
+          {
+            "id": "message-é-0002",
+            "role": "assistant",
+            "createdAt": 1766000005000,
+            "content": {
+              "algorithm": "xchacha20poly1305",
+              "nonce": "WIyTrbjjbNTZ2685olxbvdsjY4zx20j9",
+              "ciphertext": "fnEKuLAwsZjvsgj3bml-6fnB5h0DOQ5a27bKB-13O_UJjyrLsjvlXMamCrzjUf_3fHY9UPg",
+              "aad": "WyJwcnl2LmNoYXQtZmllbGQiLDEsIjZmMWMyYjRlLThkM2EtNGI1Zi05ZTdhLTFjMmQzZTRmNWE2YiIsIm1lc3NhZ2Utw6ktMDAwMiIsImFzc2lzdGFudCIsImNvbnRlbnQiXQ"
+            },
+            "summary": {
+              "algorithm": "xchacha20poly1305",
+              "nonce": "wn8TpZN6FPj1RGZR38x1tM2gfpDzlu6j",
+              "ciphertext": "PgJ6_7-W1FYq28YGAEblonhMw6BddLs_Zm4d10q2cxNa9mJWWps",
+              "aad": "WyJwcnl2LmNoYXQtZmllbGQiLDEsIjZmMWMyYjRlLThkM2EtNGI1Zi05ZTdhLTFjMmQzZTRmNWE2YiIsIm1lc3NhZ2Utw6ktMDAwMiIsImFzc2lzdGFudCIsInN1bW1hcnkiXQ"
+            }
+          }
+        ],
+        "piiParameters": {
+          "algorithm": "xchacha20poly1305",
+          "nonce": "vUtDpAlUGnDYpX8P7DjZiMe8WecTNchw",
+          "ciphertext": "0u2KG2UmcfUhdgMvYsy6rENh6P9yV7rClIU-hePiGgm8thKb3jW6Qb9BrOBb",
+          "aad": "WyJwcnl2LmNoYXQtZmllbGQiLDEsIjZmMWMyYjRlLThkM2EtNGI1Zi05ZTdhLTFjMmQzZTRmNWE2YiIsIiIsIiIsInBpaVBhcmFtZXRlcnMiXQ"
+        }
+      }
+    },
+    {
+      "name": "contents swapped",
+      "kind": "chat",
+      "document": {
+        "version": 2,
+        "chatId": "6f1c2b4e-8d3a-4b5f-9e7a-1c2d3e4f5a6b",
+        "revision": 3,
+        "createdAt": 1766000000000,
+        "updatedAt": 1766000005000,
+        "parentChatId": null,
+        "branchedFromMessageId": null,
+        "keyEpoch": 1,
+        "accountKeyId": "5ef2c4c101fe1f1275ffdc9522022ddf",
+        "encryption": {
+          "algorithm": "xchacha20poly1305",
+          "nonce": "8oPN9cP8l_wHOvtvEkALCWtfezE7Pw7P",
+          "wrappedKey": "OGBMD0qdD6eppYS-RJ0IhR7GjB3C7_sfsVTdxzH3x3lTgUXVGSjPOjZvyemsSGCQ",
+          "aad": "WyJwcnl2LmRvY3VtZW50LWtleSIsMSwiMzQwMjY5NGY5YWFmNTFkOGZkOTE0NDllMmFlZjcxYWEzMzc5ZTZmZDliZTI5NzhjM2NhZTExODQ5ZmQwOGMzYiIsMSwiNWVmMmM0YzEwMWZlMWYxMjc1ZmZkYzk1MjIwMjJkZGYiLCJjaGF0IiwiNmYxYzJiNGUtOGQzYS00YjVmLTllN2EtMWMyZDNlNGY1YTZiIiwzXQ"
+        },
+        "messages": [
+          {
+            "id": "message-0001",
+            "role": "user",
+            "createdAt": 1766000000000,
+            "content": {
+              "algorithm": "xchacha20poly1305",
+              "nonce": "WIyTrbjjbNTZ2685olxbvdsjY4zx20j9",
+              "ciphertext": "fnEKuLAwsZjvsgj3bml-6fnB5h0DOQ5a27bKB-13O_UJjyrLsjvlXMamCrzjUf_3fHY9UPg",
+              "aad": "WyJwcnl2LmNoYXQtZmllbGQiLDEsIjZmMWMyYjRlLThkM2EtNGI1Zi05ZTdhLTFjMmQzZTRmNWE2YiIsIm1lc3NhZ2Utw6ktMDAwMiIsImFzc2lzdGFudCIsImNvbnRlbnQiXQ"
+            }
+          },
+          {
+            "id": "message-é-0002",
+            "role": "assistant",
+            "createdAt": 1766000005000,
+            "content": {
+              "algorithm": "xchacha20poly1305",
+              "nonce": "c2RmiPbM8nTyrI3jT9qz9rYzueae5QWX",
+              "ciphertext": "6RXfkDLiR6vyZeam61nW12Du3UJcUnlVbFbtw-9ERBY53FnnfMvc8GgITyY",
+              "aad": "WyJwcnl2LmNoYXQtZmllbGQiLDEsIjZmMWMyYjRlLThkM2EtNGI1Zi05ZTdhLTFjMmQzZTRmNWE2YiIsIm1lc3NhZ2UtMDAwMSIsInVzZXIiLCJjb250ZW50Il0"
+            },
+            "summary": {
+              "algorithm": "xchacha20poly1305",
+              "nonce": "wn8TpZN6FPj1RGZR38x1tM2gfpDzlu6j",
+              "ciphertext": "PgJ6_7-W1FYq28YGAEblonhMw6BddLs_Zm4d10q2cxNa9mJWWps",
+              "aad": "WyJwcnl2LmNoYXQtZmllbGQiLDEsIjZmMWMyYjRlLThkM2EtNGI1Zi05ZTdhLTFjMmQzZTRmNWE2YiIsIm1lc3NhZ2Utw6ktMDAwMiIsImFzc2lzdGFudCIsInN1bW1hcnkiXQ"
+            }
+          }
+        ],
+        "piiParameters": {
+          "algorithm": "xchacha20poly1305",
+          "nonce": "vUtDpAlUGnDYpX8P7DjZiMe8WecTNchw",
+          "ciphertext": "0u2KG2UmcfUhdgMvYsy6rENh6P9yV7rClIU-hePiGgm8thKb3jW6Qb9BrOBb",
+          "aad": "WyJwcnl2LmNoYXQtZmllbGQiLDEsIjZmMWMyYjRlLThkM2EtNGI1Zi05ZTdhLTFjMmQzZTRmNWE2YiIsIiIsIiIsInBpaVBhcmFtZXRlcnMiXQ"
+        }
+      }
+    },
+    {
+      "name": "revision relabelled",
+      "kind": "chat",
+      "document": {
+        "version": 2,
+        "chatId": "6f1c2b4e-8d3a-4b5f-9e7a-1c2d3e4f5a6b",
+        "revision": 4,
+        "createdAt": 1766000000000,
+        "updatedAt": 1766000005000,
+        "parentChatId": null,
+        "branchedFromMessageId": null,
+        "keyEpoch": 1,
+        "accountKeyId": "5ef2c4c101fe1f1275ffdc9522022ddf",
+        "encryption": {
+          "algorithm": "xchacha20poly1305",
+          "nonce": "8oPN9cP8l_wHOvtvEkALCWtfezE7Pw7P",
+          "wrappedKey": "OGBMD0qdD6eppYS-RJ0IhR7GjB3C7_sfsVTdxzH3x3lTgUXVGSjPOjZvyemsSGCQ",
+          "aad": "WyJwcnl2LmRvY3VtZW50LWtleSIsMSwiMzQwMjY5NGY5YWFmNTFkOGZkOTE0NDllMmFlZjcxYWEzMzc5ZTZmZDliZTI5NzhjM2NhZTExODQ5ZmQwOGMzYiIsMSwiNWVmMmM0YzEwMWZlMWYxMjc1ZmZkYzk1MjIwMjJkZGYiLCJjaGF0IiwiNmYxYzJiNGUtOGQzYS00YjVmLTllN2EtMWMyZDNlNGY1YTZiIiwzXQ"
+        },
+        "messages": [
+          {
+            "id": "message-0001",
+            "role": "user",
+            "createdAt": 1766000000000,
+            "content": {
+              "algorithm": "xchacha20poly1305",
+              "nonce": "c2RmiPbM8nTyrI3jT9qz9rYzueae5QWX",
+              "ciphertext": "6RXfkDLiR6vyZeam61nW12Du3UJcUnlVbFbtw-9ERBY53FnnfMvc8GgITyY",
+              "aad": "WyJwcnl2LmNoYXQtZmllbGQiLDEsIjZmMWMyYjRlLThkM2EtNGI1Zi05ZTdhLTFjMmQzZTRmNWE2YiIsIm1lc3NhZ2UtMDAwMSIsInVzZXIiLCJjb250ZW50Il0"
+            }
+          },
+          {
+            "id": "message-é-0002",
+            "role": "assistant",
+            "createdAt": 1766000005000,
+            "content": {
+              "algorithm": "xchacha20poly1305",
+              "nonce": "WIyTrbjjbNTZ2685olxbvdsjY4zx20j9",
+              "ciphertext": "fnEKuLAwsZjvsgj3bml-6fnB5h0DOQ5a27bKB-13O_UJjyrLsjvlXMamCrzjUf_3fHY9UPg",
+              "aad": "WyJwcnl2LmNoYXQtZmllbGQiLDEsIjZmMWMyYjRlLThkM2EtNGI1Zi05ZTdhLTFjMmQzZTRmNWE2YiIsIm1lc3NhZ2Utw6ktMDAwMiIsImFzc2lzdGFudCIsImNvbnRlbnQiXQ"
+            },
+            "summary": {
+              "algorithm": "xchacha20poly1305",
+              "nonce": "wn8TpZN6FPj1RGZR38x1tM2gfpDzlu6j",
+              "ciphertext": "PgJ6_7-W1FYq28YGAEblonhMw6BddLs_Zm4d10q2cxNa9mJWWps",
+              "aad": "WyJwcnl2LmNoYXQtZmllbGQiLDEsIjZmMWMyYjRlLThkM2EtNGI1Zi05ZTdhLTFjMmQzZTRmNWE2YiIsIm1lc3NhZ2Utw6ktMDAwMiIsImFzc2lzdGFudCIsInN1bW1hcnkiXQ"
+            }
+          }
+        ],
+        "piiParameters": {
+          "algorithm": "xchacha20poly1305",
+          "nonce": "vUtDpAlUGnDYpX8P7DjZiMe8WecTNchw",
+          "ciphertext": "0u2KG2UmcfUhdgMvYsy6rENh6P9yV7rClIU-hePiGgm8thKb3jW6Qb9BrOBb",
+          "aad": "WyJwcnl2LmNoYXQtZmllbGQiLDEsIjZmMWMyYjRlLThkM2EtNGI1Zi05ZTdhLTFjMmQzZTRmNWE2YiIsIiIsIiIsInBpaVBhcmFtZXRlcnMiXQ"
+        }
+      }
+    },
+    {
+      "name": "moved to another chat",
+      "kind": "chat",
+      "document": {
+        "version": 2,
+        "chatId": "0a9b8c7d-6e5f-4a3b-8c1d-2e3f4a5b6c7d",
+        "revision": 3,
+        "createdAt": 1766000000000,
+        "updatedAt": 1766000005000,
+        "parentChatId": null,
+        "branchedFromMessageId": null,
+        "keyEpoch": 1,
+        "accountKeyId": "5ef2c4c101fe1f1275ffdc9522022ddf",
+        "encryption": {
+          "algorithm": "xchacha20poly1305",
+          "nonce": "8oPN9cP8l_wHOvtvEkALCWtfezE7Pw7P",
+          "wrappedKey": "OGBMD0qdD6eppYS-RJ0IhR7GjB3C7_sfsVTdxzH3x3lTgUXVGSjPOjZvyemsSGCQ",
+          "aad": "WyJwcnl2LmRvY3VtZW50LWtleSIsMSwiMzQwMjY5NGY5YWFmNTFkOGZkOTE0NDllMmFlZjcxYWEzMzc5ZTZmZDliZTI5NzhjM2NhZTExODQ5ZmQwOGMzYiIsMSwiNWVmMmM0YzEwMWZlMWYxMjc1ZmZkYzk1MjIwMjJkZGYiLCJjaGF0IiwiNmYxYzJiNGUtOGQzYS00YjVmLTllN2EtMWMyZDNlNGY1YTZiIiwzXQ"
+        },
+        "messages": [
+          {
+            "id": "message-0001",
+            "role": "user",
+            "createdAt": 1766000000000,
+            "content": {
+              "algorithm": "xchacha20poly1305",
+              "nonce": "c2RmiPbM8nTyrI3jT9qz9rYzueae5QWX",
+              "ciphertext": "6RXfkDLiR6vyZeam61nW12Du3UJcUnlVbFbtw-9ERBY53FnnfMvc8GgITyY",
+              "aad": "WyJwcnl2LmNoYXQtZmllbGQiLDEsIjZmMWMyYjRlLThkM2EtNGI1Zi05ZTdhLTFjMmQzZTRmNWE2YiIsIm1lc3NhZ2UtMDAwMSIsInVzZXIiLCJjb250ZW50Il0"
+            }
+          },
+          {
+            "id": "message-é-0002",
+            "role": "assistant",
+            "createdAt": 1766000005000,
+            "content": {
+              "algorithm": "xchacha20poly1305",
+              "nonce": "WIyTrbjjbNTZ2685olxbvdsjY4zx20j9",
+              "ciphertext": "fnEKuLAwsZjvsgj3bml-6fnB5h0DOQ5a27bKB-13O_UJjyrLsjvlXMamCrzjUf_3fHY9UPg",
+              "aad": "WyJwcnl2LmNoYXQtZmllbGQiLDEsIjZmMWMyYjRlLThkM2EtNGI1Zi05ZTdhLTFjMmQzZTRmNWE2YiIsIm1lc3NhZ2Utw6ktMDAwMiIsImFzc2lzdGFudCIsImNvbnRlbnQiXQ"
+            },
+            "summary": {
+              "algorithm": "xchacha20poly1305",
+              "nonce": "wn8TpZN6FPj1RGZR38x1tM2gfpDzlu6j",
+              "ciphertext": "PgJ6_7-W1FYq28YGAEblonhMw6BddLs_Zm4d10q2cxNa9mJWWps",
+              "aad": "WyJwcnl2LmNoYXQtZmllbGQiLDEsIjZmMWMyYjRlLThkM2EtNGI1Zi05ZTdhLTFjMmQzZTRmNWE2YiIsIm1lc3NhZ2Utw6ktMDAwMiIsImFzc2lzdGFudCIsInN1bW1hcnkiXQ"
+            }
+          }
+        ],
+        "piiParameters": {
+          "algorithm": "xchacha20poly1305",
+          "nonce": "vUtDpAlUGnDYpX8P7DjZiMe8WecTNchw",
+          "ciphertext": "0u2KG2UmcfUhdgMvYsy6rENh6P9yV7rClIU-hePiGgm8thKb3jW6Qb9BrOBb",
+          "aad": "WyJwcnl2LmNoYXQtZmllbGQiLDEsIjZmMWMyYjRlLThkM2EtNGI1Zi05ZTdhLTFjMmQzZTRmNWE2YiIsIiIsIiIsInBpaVBhcmFtZXRlcnMiXQ"
+        }
+      }
+    },
+    {
+      "name": "other account key id",
+      "kind": "chat",
+      "document": {
+        "version": 2,
+        "chatId": "6f1c2b4e-8d3a-4b5f-9e7a-1c2d3e4f5a6b",
+        "revision": 3,
+        "createdAt": 1766000000000,
+        "updatedAt": 1766000005000,
+        "parentChatId": null,
+        "branchedFromMessageId": null,
+        "keyEpoch": 1,
+        "accountKeyId": "ffffffffffffffffffffffffffffffff",
+        "encryption": {
+          "algorithm": "xchacha20poly1305",
+          "nonce": "8oPN9cP8l_wHOvtvEkALCWtfezE7Pw7P",
+          "wrappedKey": "OGBMD0qdD6eppYS-RJ0IhR7GjB3C7_sfsVTdxzH3x3lTgUXVGSjPOjZvyemsSGCQ",
+          "aad": "WyJwcnl2LmRvY3VtZW50LWtleSIsMSwiMzQwMjY5NGY5YWFmNTFkOGZkOTE0NDllMmFlZjcxYWEzMzc5ZTZmZDliZTI5NzhjM2NhZTExODQ5ZmQwOGMzYiIsMSwiNWVmMmM0YzEwMWZlMWYxMjc1ZmZkYzk1MjIwMjJkZGYiLCJjaGF0IiwiNmYxYzJiNGUtOGQzYS00YjVmLTllN2EtMWMyZDNlNGY1YTZiIiwzXQ"
+        },
+        "messages": [
+          {
+            "id": "message-0001",
+            "role": "user",
+            "createdAt": 1766000000000,
+            "content": {
+              "algorithm": "xchacha20poly1305",
+              "nonce": "c2RmiPbM8nTyrI3jT9qz9rYzueae5QWX",
+              "ciphertext": "6RXfkDLiR6vyZeam61nW12Du3UJcUnlVbFbtw-9ERBY53FnnfMvc8GgITyY",
+              "aad": "WyJwcnl2LmNoYXQtZmllbGQiLDEsIjZmMWMyYjRlLThkM2EtNGI1Zi05ZTdhLTFjMmQzZTRmNWE2YiIsIm1lc3NhZ2UtMDAwMSIsInVzZXIiLCJjb250ZW50Il0"
+            }
+          },
+          {
+            "id": "message-é-0002",
+            "role": "assistant",
+            "createdAt": 1766000005000,
+            "content": {
+              "algorithm": "xchacha20poly1305",
+              "nonce": "WIyTrbjjbNTZ2685olxbvdsjY4zx20j9",
+              "ciphertext": "fnEKuLAwsZjvsgj3bml-6fnB5h0DOQ5a27bKB-13O_UJjyrLsjvlXMamCrzjUf_3fHY9UPg",
+              "aad": "WyJwcnl2LmNoYXQtZmllbGQiLDEsIjZmMWMyYjRlLThkM2EtNGI1Zi05ZTdhLTFjMmQzZTRmNWE2YiIsIm1lc3NhZ2Utw6ktMDAwMiIsImFzc2lzdGFudCIsImNvbnRlbnQiXQ"
+            },
+            "summary": {
+              "algorithm": "xchacha20poly1305",
+              "nonce": "wn8TpZN6FPj1RGZR38x1tM2gfpDzlu6j",
+              "ciphertext": "PgJ6_7-W1FYq28YGAEblonhMw6BddLs_Zm4d10q2cxNa9mJWWps",
+              "aad": "WyJwcnl2LmNoYXQtZmllbGQiLDEsIjZmMWMyYjRlLThkM2EtNGI1Zi05ZTdhLTFjMmQzZTRmNWE2YiIsIm1lc3NhZ2Utw6ktMDAwMiIsImFzc2lzdGFudCIsInN1bW1hcnkiXQ"
+            }
+          }
+        ],
+        "piiParameters": {
+          "algorithm": "xchacha20poly1305",
+          "nonce": "vUtDpAlUGnDYpX8P7DjZiMe8WecTNchw",
+          "ciphertext": "0u2KG2UmcfUhdgMvYsy6rENh6P9yV7rClIU-hePiGgm8thKb3jW6Qb9BrOBb",
+          "aad": "WyJwcnl2LmNoYXQtZmllbGQiLDEsIjZmMWMyYjRlLThkM2EtNGI1Zi05ZTdhLTFjMmQzZTRmNWE2YiIsIiIsIiIsInBpaVBhcmFtZXRlcnMiXQ"
+        }
+      }
+    },
+    {
+      "name": "titles swapped",
+      "kind": "history",
+      "document": {
+        "version": 2,
+        "revision": 7,
+        "createdAt": 1766000000000,
+        "updatedAt": 1766000005000,
+        "keyEpoch": 1,
+        "accountKeyId": "5ef2c4c101fe1f1275ffdc9522022ddf",
+        "encryption": {
+          "algorithm": "xchacha20poly1305",
+          "nonce": "I2XeMnu3hSjMlecQo7NB2f6y2JoeRM6T",
+          "wrappedKey": "O8lV-sNaGoTtgJnE4CimE-6Q-X9fauvTXlcc689LXP_Zjw8mnyix-06iks6HJHBB",
+          "aad": "WyJwcnl2LmRvY3VtZW50LWtleSIsMSwiMzQwMjY5NGY5YWFmNTFkOGZkOTE0NDllMmFlZjcxYWEzMzc5ZTZmZDliZTI5NzhjM2NhZTExODQ5ZmQwOGMzYiIsMSwiNWVmMmM0YzEwMWZlMWYxMjc1ZmZkYzk1MjIwMjJkZGYiLCJoaXN0b3J5IiwiIiw3XQ"
+        },
+        "items": [
+          {
+            "id": "6f1c2b4e-8d3a-4b5f-9e7a-1c2d3e4f5a6b",
+            "createdAt": 1766000000000,
+            "updatedAt": 1766000005000,
+            "parentChatId": null,
+            "branchedFromMessageId": null,
+            "isPinned": true,
+            "pinnedAt": 1766000001000,
+            "title": {
+              "algorithm": "xchacha20poly1305",
+              "nonce": "2gD0yJo66EwC8xuZf_kDmw-JFeXq77zs",
+              "ciphertext": "7Fa1h5z2KTnEXndPdo8QI-eIETmNQ6U6ncDR",
+              "aad": "WyJwcnl2Lmhpc3RvcnktZmllbGQiLDEsIjBhOWI4YzdkLTZlNWYtNGEzYi04YzFkLTJlM2Y0YTViNmM3ZCIsInRpdGxlIl0"
+            }
+          },
+          {
+            "id": "0a9b8c7d-6e5f-4a3b-8c1d-2e3f4a5b6c7d",
+            "createdAt": 1765000000000,
+            "updatedAt": 1765000000000,
+            "parentChatId": null,
+            "branchedFromMessageId": null,
+            "isPinned": false,
+            "pinnedAt": null,
+            "title": {
+              "algorithm": "xchacha20poly1305",
+              "nonce": "EOTQuIuAicCG9fIDpa6dyERZcb6aHLrC",
+              "ciphertext": "Yg7eRlJV3fVyqmlaIpuOfDcQZVDK_DxrRtBnG2Ga8zWVgrGEkNK3boVk1Kk",
+              "aad": "WyJwcnl2Lmhpc3RvcnktZmllbGQiLDEsIjZmMWMyYjRlLThkM2EtNGI1Zi05ZTdhLTFjMmQzZTRmNWE2YiIsInRpdGxlIl0"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

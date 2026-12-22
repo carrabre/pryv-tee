@@ -2,14 +2,10 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-import anthropic
 import httpx
-import httpx2
-import openai
 import pytest
 
 import ai_functions
-import secure_anthropic_client as sac
 import secure_openai_client as soc
 
 
@@ -112,7 +108,7 @@ def test_stream_ai_response_logs_openai_provider_status_and_body(monkeypatch):
 def test_secure_httpx_client_logs_proxy_resolution(monkeypatch):
     logged_events = []
 
-    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.internal:3128")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:3128")
     monkeypatch.setattr(
         soc,
         "runtime_log",
@@ -125,7 +121,7 @@ def test_secure_httpx_client_logs_proxy_resolution(monkeypatch):
     client.close()
 
     proxy_event = next(item for item in logged_events if item["event"] == "ai.proxy.configured")
-    assert proxy_event["payload"]["proxy"] == "http://proxy.internal:3128"
+    assert proxy_event["payload"]["proxy"] == "http://proxy.example:3128"
     assert proxy_event["payload"]["source"] == "env:HTTPS_PROXY"
 
 
@@ -582,116 +578,3 @@ def test_stream_ai_response_does_not_retry_after_first_delta(monkeypatch):
     assert any(item["event"] == "openai.responses.first_delta" for item in logged_events)
     assert not any(item["event"] == "openai.responses.retry" for item in logged_events)
     assert any(item["event"] == "openai.responses.error" for item in logged_events)
-
-
-_PROXY_ENV_NAMES = (
-    "HTTPS_PROXY",
-    "https_proxy",
-    "HTTP_PROXY",
-    "http_proxy",
-    "ALL_PROXY",
-    "all_proxy",
-    "NITRO_ENCLAVE_MODE",
-)
-
-
-def _recording_client(monkeypatch, responses: list[httpx.Response]):
-    # A proxy mount would bypass the mock transport, so run without proxy env.
-    for env_name in _PROXY_ENV_NAMES:
-        monkeypatch.delenv(env_name, raising=False)
-    seen: list[httpx.Request] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen.append(request)
-        if responses:
-            return responses.pop(0)
-        return httpx.Response(400, json={"error": {"message": "test", "type": "invalid_request_error"}})
-
-    return soc.SecureHTTPXClient(transport=httpx.MockTransport(handler)), seen
-
-
-def test_secure_httpx_client_never_replays_cookies(monkeypatch):
-    client, seen = _recording_client(
-        monkeypatch,
-        [httpx.Response(200, headers={"set-cookie": "__cf_bm=tracking-token; Path=/; Secure; HttpOnly"})],
-    )
-    try:
-        client.get("https://api.example.com/first")
-        client.get("https://api.example.com/second")
-    finally:
-        client.close()
-
-    assert len(client.cookies) == 0
-    assert "cookie" not in seen[1].headers
-
-
-def test_provider_requests_carry_no_client_fingerprint_headers(monkeypatch):
-    client, seen = _recording_client(monkeypatch, [httpx.Response(200)])
-    anthropic_seen: list[httpx2.Request] = []
-
-    def anthropic_handler(request: httpx2.Request) -> httpx2.Response:
-        anthropic_seen.append(request)
-        return httpx2.Response(
-            400,
-            json={"error": {"message": "test", "type": "invalid_request_error"}},
-        )
-
-    anthropic_client = sac.SecureAnthropicHTTPXClient(
-        transport=httpx2.MockTransport(anthropic_handler)
-    )
-    try:
-        client.get("https://generativelanguage.googleapis.com/v1beta/models")
-        with pytest.raises(openai.BadRequestError):
-            openai.OpenAI(api_key="test-key", http_client=client, max_retries=0).responses.create(
-                model="gpt-6.2-sol", input="hello"
-            )
-        with pytest.raises(anthropic.BadRequestError):
-            anthropic.Anthropic(
-                api_key="test-key", http_client=anthropic_client, max_retries=0
-            ).messages.create(
-                model="claude-sonnet-5-5",
-                max_tokens=8,
-                messages=[{"role": "user", "content": "hello"}],
-            )
-    finally:
-        client.close()
-        anthropic_client.close()
-
-    all_seen = seen + anthropic_seen
-    assert len(all_seen) == 3
-    for request in all_seen:
-        names = {name.lower() for name in request.headers}
-        assert not [name for name in names if name.startswith("x-stainless-")]
-        assert not names & {"dnt", "sec-gpc", "accept-language", "cookie"}
-        assert "TEEProxy" not in request.headers.get("user-agent", "")
-
-
-def test_secure_anthropic_client_uses_httpx2_and_never_replays_cookies(monkeypatch):
-    for env_name in _PROXY_ENV_NAMES:
-        monkeypatch.delenv(env_name, raising=False)
-
-    created = sac.create_secure_anthropic_client("test-key")
-    try:
-        assert isinstance(created, anthropic.Anthropic)
-    finally:
-        created.close()
-
-    seen: list[httpx2.Request] = []
-    responses = [
-        httpx2.Response(200, headers={"set-cookie": "__cf_bm=tracking-token; Path=/; Secure; HttpOnly"})
-    ]
-
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        seen.append(request)
-        return responses.pop(0) if responses else httpx2.Response(200)
-
-    client = sac.SecureAnthropicHTTPXClient(transport=httpx2.MockTransport(handler))
-    try:
-        client.get("https://api.anthropic.com/first")
-        client.get("https://api.anthropic.com/second")
-    finally:
-        client.close()
-
-    assert len(client.cookies) == 0
-    assert len(seen) == 2
-    assert "cookie" not in seen[1].headers

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ipaddress
 import socket
+import threading
 
 import httpx
 import pytest
@@ -83,9 +84,28 @@ class _OfflineProviderClient:
         return self._response("DELETE", str(url))
 
 
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers", "encrypted_storage: runs the encrypted-chat storage code on the in-memory Pinata fake"
+    )
+
+
+@pytest.fixture(autouse=True)
+def no_encrypted_chat_storage(request, monkeypatch):
+    """With offline Pinata, accounts store no encrypted chats. In production the check fails closed
+    (503) when storage cannot be listed; tests of the storage code opt out with
+    @pytest.mark.encrypted_storage and run it on the in-memory Pinata fake."""
+    if request.node.get_closest_marker("encrypted_storage") is None:
+        monkeypatch.setattr(pinata, "has_encrypted_chat_data", lambda _user_id: False)
+
+
 @pytest.fixture(autouse=True)
 def use_synthetic_provider_backends(monkeypatch):
     """Prevent provider SDK globals from using real HTTP transports in tests."""
     monkeypatch.setattr(pinata, "pinata_httpx", _OfflineProviderClient())
     monkeypatch.setattr(pinata, "stripe_httpx", _OfflineProviderClient())
     monkeypatch.setattr(pinata, "stripe_sandbox_httpx", _OfflineProviderClient())
+    yield
+    for thread in threading.enumerate():
+        if thread.name == "api-key-last-used":
+            thread.join(10)  # before the real storage client is back

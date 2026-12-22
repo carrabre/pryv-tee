@@ -6,6 +6,8 @@ import threading
 import time
 from collections import defaultdict, deque
 
+from utils import ensure_private_db_file
+
 
 class RateLimiter:
     """
@@ -159,9 +161,7 @@ class SQLiteRateLimiter:
         return int(time.time() * 1000)
 
     def _connect(self, db_path: str) -> sqlite3.Connection:
-        db_dir = os.path.dirname(db_path)
-        if db_dir:
-            os.makedirs(db_dir, exist_ok=True)
+        ensure_private_db_file(db_path, wal=True)  # the workers of an instance start together
         conn = sqlite3.connect(db_path, timeout=5.0, check_same_thread=False)
         conn.execute("PRAGMA busy_timeout=5000;")
         conn.execute("PRAGMA journal_mode=WAL;")

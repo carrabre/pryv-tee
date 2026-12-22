@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import threading
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Iterable, Sequence
+
+from pii_recognizers import check_deadline
 
 
 RECOMMENDED_PII_MODEL_ID = "gretelai/gretel-gliner-bi-large-v1.0"
@@ -428,13 +432,6 @@ def normalize_text_redaction_engine(value: object | None) -> str:
     return "presidio"
 
 
-def _env_flag(name: str, default: bool = False) -> bool:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() in ("1", "true", "yes", "on")
-
-
 def _env_int(name: str, default: int) -> int:
     try:
         return int(os.environ.get(name, str(default)))
@@ -454,13 +451,40 @@ def _score_threshold(score_threshold: float | None) -> float:
         return 0.5
 
 
+def model_directory_digest(root: Path) -> str:
+    """Hash names and contents of every file in an immutable, standalone checkpoint."""
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise ModelPiiRedactionUnavailable("The PII checkpoint must not contain symlinks.")
+        if path.is_dir():
+            continue
+        if not path.is_file():
+            raise ModelPiiRedactionUnavailable("Unexpected file in PII checkpoint.")
+        with path.open("rb") as stream:
+            file_hash = hashlib.file_digest(stream, "sha256").digest()
+        digest.update(path.relative_to(root).as_posix().encode() + b"\0" + file_hash)
+    return digest.hexdigest()
+
+
 def _get_model(model_name: str | None = None):
-    model_id = model_name or os.environ.get("PII_MODEL_NAME") or RECOMMENDED_PII_MODEL_ID
+    root = Path(model_name or os.environ.get("PII_MODEL_NAME", ""))
+    expected = os.environ.get("PII_MODEL_SHA256", "")
+    if not root.is_absolute() or not root.is_dir() or root.is_symlink() or not re.fullmatch("[0-9a-f]{64}", expected):
+        raise ModelPiiRedactionUnavailable("Configure an absolute local PII_MODEL_NAME and PII_MODEL_SHA256.")
     with _MODEL_CACHE_LOCK:
-        cached = _MODEL_CACHE.get(model_id)
+        cached = _MODEL_CACHE.get(expected)
         if cached is not None:
             return cached
-
+        if model_directory_digest(root) != expected:
+            raise ModelPiiRedactionUnavailable("PII checkpoint digest mismatch.")
+        if not any(root.glob("*.safetensors")) or any(
+            path.suffix.lower() in {".bin", ".pt", ".pth", ".ckpt", ".pkl", ".pickle", ".py"}
+            for path in root.rglob("*")
+        ):
+            raise ModelPiiRedactionUnavailable("Require a standalone safetensors checkpoint without code or pickle weights.")
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
         try:
             from gliner import GLiNER  # type: ignore
         except Exception as exc:
@@ -469,8 +493,8 @@ def _get_model(model_name: str | None = None):
                 "Install requirements-pii-model.txt before enabling it."
             ) from exc
 
-        model = GLiNER.from_pretrained(model_id)
-        _MODEL_CACHE[model_id] = model
+        model = GLiNER.from_pretrained(str(root), local_files_only=True, trust_remote_code=False)
+        _MODEL_CACHE[expected] = model
         return model
 
 
@@ -490,10 +514,23 @@ def _predict_gliner_entities(
     model = _get_model(model_name)
     label_batch_size = _env_int("PII_MODEL_LABEL_BATCH_SIZE", 1200)
     predictions: list[dict] = []
-    for label_batch in _chunked(list(labels), label_batch_size):
-        batch_predictions = model.predict_entities(text, label_batch, threshold=threshold)
-        if isinstance(batch_predictions, list):
-            predictions.extend([p for p in batch_predictions if isinstance(p, dict)])
+    # A single long sequence may silently lose its tail during tokenization.
+    # Overlap consecutive windows so short entities can cross a boundary.
+    width = 256
+    for offset in range(0, len(text), width // 2):
+        check_deadline()
+        window = text[offset:offset + width]
+        for label_batch in _chunked(list(labels), label_batch_size):
+            batch = model.predict_entities(window, label_batch, threshold=threshold)
+            if not isinstance(batch, list) or not all(isinstance(p, dict) for p in batch):
+                raise ModelPiiRedactionUnavailable("Invalid PII detector output.")
+            for item in _normalize_predictions(window, batch):
+                predictions.append({
+                    "start": item.start + offset, "end": item.end + offset,
+                    "score": item.score, "label": item.label,
+                })
+        if offset + width >= len(text):
+            break
     return predictions
 
 
@@ -503,14 +540,13 @@ def _normalize_predictions(text: str, predictions: Sequence[dict]) -> list[Model
         try:
             start = int(prediction.get("start"))
             end = int(prediction.get("end"))
-        except Exception:
-            continue
+        except (TypeError, ValueError) as exc:
+            raise ModelPiiRedactionUnavailable("Invalid PII detector span.") from exc
         if start < 0 or end <= start or end > len(text):
-            continue
+            raise ModelPiiRedactionUnavailable("PII detector span outside input.")
 
-        span_text = str(prediction.get("text") or text[start:end])
-        if not span_text:
-            continue
+        # Always mask the original characters, even when the tokenizer normalizes them.
+        span_text = text[start:end]
 
         label = str(prediction.get("label") or prediction.get("entity") or "pii").strip()
         try:
@@ -591,16 +627,19 @@ def _labeled_value_detections(text: str, labels: Sequence[str]) -> list[ModelPii
     return detections
 
 
-def _select_non_overlapping(detections: Sequence[ModelPiiDetection]) -> list[ModelPiiDetection]:
+def _merge_overlapping(text: str, detections: Sequence[ModelPiiDetection]) -> list[ModelPiiDetection]:
     selected: list[ModelPiiDetection] = []
-    occupied: list[tuple[int, int]] = []
-    for detection in sorted(detections, key=lambda d: (d.score, d.end - d.start), reverse=True):
-        overlaps = any(detection.start < end and detection.end > start for start, end in occupied)
-        if overlaps:
+    for detection in sorted(detections, key=lambda d: (d.start, -d.end, -d.score)):
+        if not selected or selected[-1].end <= detection.start:
+            selected.append(detection)
             continue
-        selected.append(detection)
-        occupied.append((detection.start, detection.end))
-    return sorted(selected, key=lambda d: d.start)
+        previous = selected[-1]
+        end = max(previous.end, detection.end)
+        best = max(previous, detection, key=lambda d: d.score)
+        selected[-1] = ModelPiiDetection(
+            text[previous.start:end], previous.start, end, best.label, best.score,
+        )
+    return selected
 
 
 def _placeholder_type(label: str) -> str:
@@ -654,8 +693,8 @@ def anonymize_prompt_with_model(
         threshold=threshold,
         model_name=model_name,
     )
-    detections = _select_non_overlapping(
-        [
+    detections = _merge_overlapping(
+        prompt_text, [
             *_labeled_value_detections(prompt_text, label_list),
             *_normalize_predictions(prompt_text, raw_predictions),
         ]
@@ -669,8 +708,11 @@ def anonymize_prompt_with_model(
             continue
         ph_type = _placeholder_type(detection.label)
         next_count = entity_counts.get(ph_type, 0) + 1
-        entity_counts[ph_type] = next_count
         placeholder = _make_placeholder(detection.label, next_count)
+        while placeholder in prompt_text:
+            next_count += 1
+            placeholder = _make_placeholder(detection.label, next_count)
+        entity_counts[ph_type] = next_count
         text_to_placeholder[detection.text] = placeholder
         pii_parameters[placeholder] = detection.text
 
@@ -690,7 +732,3 @@ def anonymize_prompt_with_model(
         "score_threshold": threshold,
         "taxonomy_version": PII_MODEL_TAXONOMY_VERSION,
     }
-
-
-def should_fallback_to_presidio_on_model_error() -> bool:
-    return _env_flag("PII_MODEL_FALLBACK_TO_PRESIDIO", True)

@@ -1,110 +1,117 @@
 # Pryv TEE
 
-Pryv TEE is a self-hosted Flask backend for privacy-aware AI applications. It provides wallet and API-key authentication, text and media PII redaction, streaming model access, encrypted chat storage, subscription billing, an MCP sidecar, and an optional payment gateway.
+Pryv TEE is a self-hosted Flask backend for privacy-aware AI applications. It hides personal data in prompts, pictures, PDFs and tables before a model provider sees them, puts it back into the answers, and handles sign-in, encrypted chat storage, subscriptions and a paid developer API.
 
-The production deployment path targets AWS Nitro Enclaves, but the repository can also run locally for development and testing.
+Production runs in an [AWS Nitro Enclave](docs/NITRO_DEPLOYMENT.md). For development it runs on your computer.
 
 > [!IMPORTANT]
-> This project handles authentication, payments, and sensitive user data. It
-> has not received an independent security audit. Review the
-> [security policy](SECURITY.md), [security model](docs/PRIVATE_AGENT_SECURITY.md),
-> and [privacy limitations](docs/METADATA_PRIVACY.md) before exposing it to
-> untrusted traffic.
+> This project handles sign-in, payments and sensitive data. It has not received an independent security audit, and this version of the enclave deployment has been tested with stand-ins only, not on real Nitro hardware. Redaction misses some values ([measured rates](docs/TEXT_PII_REDACTION_README.md#measured-accuracy)). Read the [security policy](SECURITY.md) and the [architecture](docs/ARCHITECTURE.md) before you expose it to untrusted traffic.
 
 ## What is included
 
-- OpenAI-compatible chat and model endpoints
-- OpenAI, xAI, Anthropic, and Gemini provider adapters
-- Text, image, PDF, CSV, and video PII processing
-- Wallet signatures, API keys, rate limits, and prepaid credit accounting
-- Stripe subscriptions and Apple in-app purchase verification
-- Pinata-backed persistence and encrypted chat v2 envelopes
-- MCP and machine-payment sidecars
-- Nitro enclave TLS with hybrid X25519MLKEM768 key exchange and optional ML-DSA-65 release-manifest co-signing
-- Offline V2 archive migration and V3 recovery rehearsal
+- Redaction of [text and tables](docs/TEXT_PII_REDACTION_README.md), [pictures](docs/IMAGE_PII_REDACTION_README.md) and [PDFs](docs/PDF_PII_REDACTION_README.md), with a preview before anything is sent. Video works only on the older `/prompt` route and has no preview
+- Models of OpenAI, Anthropic, Google and xAI
+- A [paid API](docs/PUBLIC_API_README.md) with OpenAI-style chat requests. It supports part of the OpenAI API, without function calling
+- Sign-in with wallet signatures, and with Clerk for the mobile app
+- [Encrypted chats](docs/ENCRYPTED_CHAT_V2.md) stored at Pinata, with an offline archive tool
+- An attested, post-quantum [sealed channel](docs/SEALED_INFERENCE.md) between client and enclave
+- Stripe subscriptions, Apple in-app purchases and prepaid credits
+- A build with two signatures (one of them ML-DSA-65) and TLS with hybrid X25519MLKEM768 key exchange for incoming and, in strict releases, all outgoing app connections, with [named exceptions](docs/NITRO_DEPLOYMENT.md#outgoing-connections)
+- An [MCP sidecar](docs/MCP_REMOTE_SIDECAR.md) and a [machine-payment gateway](docs/MPP_README.md). The enclave deployment disables both, and the gateway is [not ready for real payments](docs/MPP_README.md#not-ready-for-real-payments)
 
 ```mermaid
 flowchart LR
-    C["Web, mobile, and MCP clients"] --> A["Flask API"]
-    A --> P["PII preview and redaction"]
+    C["Web and mobile clients"] --> A["Flask app"]
+    D["Developer programs"] --> A
+    A --> P["Preview and redaction"]
     P --> M["Model providers"]
     A --> S["Pinata storage"]
-    A --> B["Stripe and Apple billing"]
-    A --> N["Optional MCP and payment gateways"]
+    A --> B["Stripe and Apple"]
 ```
 
-## Requirements
+## Try it without any accounts
 
-- Python 3.12
-- Tesseract OCR
-- A spaCy English model
-- Node.js 20 or newer for `mpp-gateway/`
-- Provider and infrastructure credentials for the features you enable
-
-On macOS, install the native OCR dependency with `brew install tesseract`. Debian and Ubuntu users can install `tesseract-ocr` with `apt`.
-
-## Quick start
+The local server needs no keys: storage is in memory, every wallet has a plan, and a stub answers prompts.
 
 ```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt -r requirements-dev.txt
-cp .env.example .env
-python -m flask --app wsgi run --host 127.0.0.1 --port 5000
+python scripts/dev/sealed_local_server.py --stub-providers
 ```
 
-Populate `.env` for the integrations you intend to use. At minimum, production deployments should set unique values for `WALLET_HASH_SALT`, `PII_APPROVAL_HMAC_SECRET`, `API_KEY_INDEX_PEPPER`, and the applicable internal shared secrets. Never commit `.env` or private key material.
+It listens on `http://127.0.0.1:8787` and prints what a client needs to know. The [API reference](docs/PRYV_TEE_API.md#preview-and-send-a-prompt) has a script that signs in, previews and sends a prompt.
 
-The health endpoint is available at `GET /health/presidio`. Features backed by model providers, Pinata, Stripe, or Apple remain unavailable until their credentials are configured.
+## Requirements
 
-For a containerized local run:
+- Python 3.12. `requirements.txt` also installs the spaCy English model
+- Tesseract, for pictures and PDFs
+- ExifTool, for pictures. Without it every request with a picture fails with `METADATA_SCRUB_FAILED`, although the health check looks fine
+- FFmpeg, only for video
+- Node.js 20 or newer for `mpp-gateway/` and the archive tool
+
+On macOS: `brew install tesseract exiftool ffmpeg`. On Debian and Ubuntu: `sudo apt install tesseract-ocr libimage-exiftool-perl ffmpeg`.
+
+## Run the server itself
 
 ```bash
 cp .env.example .env
+python -m flask --app wsgi run --host 127.0.0.1 --port 5001
+```
+
+Port 5000 is taken by AirPlay on macOS. `GET /health/presidio` answers `200` once redaction works.
+
+Fill in `.env` for the parts you need:
+
+| To use | Set |
+| --- | --- |
+| Sign-in and previews | `WALLET_HASH_SALT`, `PII_APPROVAL_HMAC_SECRET`, `API_KEY_INDEX_PEPPER`: random values |
+| Chats and accounts | `PNT_JWT` and `PNT_GATEWAY_HOST` of a Pinata account |
+| Prompts | The key of at least one provider, and a plan: Stripe's keys and price ids, and `PLAN_MAX_USD_SPENT_BASIC` and `_PRO` above 0 |
+
+[Configuration](docs/CONFIGURATION.md) lists every setting, its default and how the enclave gets it. Production and enclave mode do not start without the five settings named there. Never commit `.env` or private keys.
+
+In a container, with the same `.env`:
+
+```bash
 docker compose up --build
 ```
 
 ## Development
 
-Run the complete Python test suite:
-
 ```bash
-python -m pytest -q
+python -m pytest -q            # the whole suite
+python scripts/check_docs.py   # links between documents
+make help                      # further commands
 ```
 
-Check the Node gateway:
+The payment gateway has tests of its own:
 
 ```bash
 cd mpp-gateway
 npm ci
-npm audit --omit=dev
-node --check src/server.mjs
+node --test test/start.test.mjs
 ```
 
-Additional commands are available through `make help`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the contribution workflow.
+See [CONTRIBUTING.md](CONTRIBUTING.md) and the [test guide](docs/tests/README.md).
 
 ## Documentation
 
-- [Documentation index](docs/README.md)
+The [documentation index](docs/README.md) lists every document. Good places to start:
+
 - [Architecture](docs/ARCHITECTURE.md)
+- [API reference](docs/PRYV_TEE_API.md) and [public API](docs/PUBLIC_API_README.md)
 - [Configuration](docs/CONFIGURATION.md)
-- [Route overview](docs/PRYV_TEE_API.md)
-- [Public API reference](docs/PUBLIC_API_README.md)
-- [MCP sidecar](docs/MCP_REMOTE_SIDECAR.md)
-- [AWS Nitro deployment](docs/NITRO_DEPLOYMENT.md)
-- [Encrypted chat v2](docs/ENCRYPTED_CHAT_V2.md)
-- [Test suite](docs/tests/README.md)
-- [Support](SUPPORT.md)
-- [Third-party notices](THIRD_PARTY_NOTICES.md)
+- [Deployment in an enclave](docs/NITRO_DEPLOYMENT.md)
 - [Changelog](CHANGELOG.md)
 
 ## Security and privacy
 
-PII redaction reduces exposure; it is not a guarantee that sensitive data can never reach an upstream provider or persistence layer. Deployment choices, provider behavior, recognizer coverage, and application-level storage all affect the final privacy boundary. Clients can skip redaction for a request; see the [architecture notes](docs/ARCHITECTURE.md).
+Redaction reduces exposure; it does not guarantee that personal data can never reach a provider or storage. If it cannot run, a request fails instead of being sent as it is. A client can choose which types of data are hidden, and can leave faces visible, but cannot switch redaction off.
 
-Please report vulnerabilities privately as described in [SECURITY.md](SECURITY.md). Do not include secrets, customer data, or exploitable details in public issues.
+Please report vulnerabilities privately as described in [SECURITY.md](SECURITY.md). Do not include secrets, customer data or exploitable details in public issues. [SUPPORT.md](SUPPORT.md) says what to expect.
 
 ## License
 
-Licensed under the [MIT License](LICENSE). The license does not grant rights to project names, logos, or trademarks; see [TRADEMARKS.md](TRADEMARKS.md).
+Licensed under the [MIT License](LICENSE). The license does not grant rights to project names, logos or trademarks; see [TRADEMARKS.md](TRADEMARKS.md). Dependencies are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

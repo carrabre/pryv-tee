@@ -5,15 +5,18 @@ Wants=network-online.target
 Requires=nitro-enclaves-allocator.service pryv-kms-proxy.service pryv-parent-bridge.service
 
 [Service]
-Type=oneshot
-RemainAfterExit=yes
+# Ready once the enclave runs. run_enclave.sh then watches it and fails when it stops.
+Type=notify
+NotifyAccess=all
+Restart=on-failure
+RestartSec=10
 EnvironmentFile=/etc/pryv-tee/nitro.env
 ExecStart=/opt/pryv-tee/current/scripts/nitro/run_enclave.sh
 ExecStop=/opt/pryv-tee/current/scripts/nitro/terminate_enclave.sh
 TimeoutStartSec=1200
 TimeoutStopSec=120
 StandardOutput=null
-StandardError=null
+StandardError=journal
 NoNewPrivileges=yes
 
 [Install]

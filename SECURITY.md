@@ -1,26 +1,39 @@
-# Security Policy
+# Security policy
 
 ## Supported versions
 
-Security fixes are applied to the latest commit on `main`. This project does not currently maintain supported release branches or guarantee production support for tagged versions.
+Security fixes are applied to the latest commit on `main`. There are no supported release branches, and no guarantee for tagged versions or forks.
 
 ## Reporting a vulnerability
 
-Do not open a public issue for a suspected vulnerability. Private
-vulnerability reporting is not enabled on this repository yet; until it is,
-the repository owner must publish a security contact before accepting reports.
-Once it is enabled, use the repository's **Security → Report a vulnerability**
-form.
+Do not open a public issue for a suspected vulnerability. Email privacy@pryv.ai, the address that Pryv's terms of use give for security reports, and put "Security" in the subject. If this repository's **Security** tab offers "Report a vulnerability", you can use that form instead.
 
 Include:
 
 - the affected component and configuration
 - reproduction steps or a minimal proof of concept
-- likely impact
+- the likely impact
 - any suggested mitigation
 
-Do not include live credentials, private keys, customer data, or data copied from a production system. Maintainers will acknowledge reports when available and coordinate disclosure after a fix is ready.
+Leave out live credentials, private keys, customer data and anything copied from a production system. Test only against your own installation (`python scripts/dev/sealed_local_server.py --stub-providers` needs no accounts). Maintainers acknowledge reports when available and coordinate disclosure after a fix is ready.
 
-## Scope notes
+## What this software promises, and what it does not
 
-Authentication, billing, PII redaction, encrypted storage, MCP internals, and Nitro deployment boundaries are security-sensitive. PII redaction and enclave deployment are defense-in-depth controls, not absolute guarantees. Operators remain responsible for provider configuration, network policy, secrets management, data retention, and independent review appropriate to their risk level.
+The project has had internal reviews but no independent security audit.
+
+| It is built so that | It does not promise |
+| --- | --- |
+| a request stops if redaction, a signature check or storage fails | that redaction finds everything. [Measured rates and known misses](docs/TEXT_PII_REDACTION_README.md#measured-accuracy) |
+| in an enclave, the parent host passes on only encrypted traffic, and the secrets open only for the approved image | that this version of the deployment was tested on real Nitro hardware. It was rehearsed with stand-ins |
+| a client of the [sealed channel](docs/SEALED_INFERENCE.md) checks which code answers | the same for clients that use plain TLS. They trust the parent host not to pose as the enclave, unless they check [the pin of its key](docs/NITRO_DEPLOYMENT.md#2-store-the-enclave-secret-bundle) |
+| recorded traffic of a strict release needs more than a future quantum computer to read, with [named exceptions](docs/NITRO_DEPLOYMENT.md#outgoing-connections) | post-quantum signatures everywhere: wallet, certificate and AWS attestation signatures are classical |
+| saved chats of accounts on [account keys](docs/ENCRYPTED_CHAT_V2.md#account-keys) are unreadable to the server and to storage | the same for older plaintext chats, and for a prompt while it is processed |
+
+Known limits that a report does not need to repeat:
+
+- Libraries that decode pictures and PDFs run with the rights of the app ([Media parsers](docs/SEALED_INFERENCE.md#media-parsers)).
+- Many addresses together can keep an enclave busy. That needs protection in front of the parent host.
+- The payment gateway is [not ready for real payments](docs/MPP_README.md#not-ready-for-real-payments), and the MCP sidecar is not part of the enclave deployment.
+- Whoever controls the RPC server in `RPC_URL` can sign in as any user, and whoever controls the Clerk instance as any user of the mobile app. Neither can decrypt encrypted chats ([Architecture](docs/ARCHITECTURE.md#who-is-trusted-with-what)).
+
+Operators remain responsible for provider settings, network policy, secrets, retention and an independent review that fits their risk.

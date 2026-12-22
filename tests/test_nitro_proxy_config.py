@@ -221,7 +221,7 @@ def test_http_connect_proxy_restores_blocking_mode_for_established_tunnel(monkey
         "recv_headers",
         lambda _client: b"CONNECT api.openai.com:443 HTTP/1.1\r\nHost: api.openai.com:443\r\n\r\n",
     )
-    monkeypatch.setattr(proxy_mod.socket, "create_connection", lambda address, timeout=10: upstream)
+    monkeypatch.setattr(proxy_mod, "connect_public_target", lambda host, port: upstream)
     monkeypatch.setattr(
         proxy_mod,
         "pump_bidirectional",

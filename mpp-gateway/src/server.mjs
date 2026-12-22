@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import process from 'node:process'
 import tls from 'node:tls'
+
 import Database from 'better-sqlite3'
 import express from 'express'
 import { Credential } from 'mppx'
@@ -11,55 +12,9 @@ import { createClient, createWalletClient, http } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { tempo as tempoChain, tempoModerato } from 'viem/chains'
 
-// Enforce post-quantum hybrid TLS 1.3 and 256-bit ciphers for outbound RPC/billing calls.
-if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') {
-  throw new Error('MPP gateway requires TLS certificate verification')
-}
-const PRYV_TLS_MODE = (process.env.PRYV_TLS_MODE || 'prefer').trim().toLowerCase()
-if (PRYV_TLS_MODE !== 'prefer' && PRYV_TLS_MODE !== 'require') {
-  throw new Error('PRYV_TLS_MODE must be prefer or require')
-}
-const STRICT_TLS =
-  PRYV_TLS_MODE === 'require' ||
-  (process.env.NITRO_TLS_PROFILE || '').trim().toLowerCase() === 'strict'
-const PQ_TLS13_CIPHERS = 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256'
-const INITIAL_DEFAULT_CIPHERS = tls.DEFAULT_CIPHERS
-const CLASSICAL_CURVES = 'X25519:prime256v1:secp384r1'
-const PREFERRED_CURVES = STRICT_TLS ? 'X25519MLKEM768' : `X25519MLKEM768:${CLASSICAL_CURVES}`
-const TLS_CIPHERS = STRICT_TLS
-  ? PQ_TLS13_CIPHERS
-  : `${PQ_TLS13_CIPHERS}:${INITIAL_DEFAULT_CIPHERS}`
-let activeCurves = PREFERRED_CURVES
-try {
-  tls.createSecureContext({
-    minVersion: 'TLSv1.3',
-    maxVersion: 'TLSv1.3',
-    ecdhCurve: activeCurves,
-    ciphers: TLS_CIPHERS,
-  })
-} catch (error) {
-  if (STRICT_TLS) {
-    throw error
-  }
-  activeCurves = CLASSICAL_CURVES
-  tls.createSecureContext({
-    minVersion: 'TLSv1.3',
-    maxVersion: 'TLSv1.3',
-    ecdhCurve: activeCurves,
-    ciphers: TLS_CIPHERS,
-  })
-  console.warn(
-    `[mpp-gateway] X25519MLKEM768 unavailable in OpenSSL ${process.versions.openssl}; upgrade to Node 24+/OpenSSL 3.5+ for hybrid PQ TLS`,
-  )
-}
-tls.DEFAULT_ECDH_CURVE = activeCurves
-tls.DEFAULT_MIN_VERSION = 'TLSv1.3'
-tls.DEFAULT_MAX_VERSION = 'TLSv1.3'
-tls.DEFAULT_CIPHERS = TLS_CIPHERS
-
 const config = {
   port: Number.parseInt(process.env.MPP_GATEWAY_PORT || '3001', 10),
-  realm: process.env.MPP_REALM || 'pryv.ai',
+  realm: process.env.MPP_REALM || 'localhost',
   secretKey: process.env.MPP_SECRET_KEY || '',
   internalSharedSecret: process.env.MPP_INTERNAL_SHARED_SECRET || '',
   sqlitePath: process.env.MPP_SQLITE_PATH || '/var/lib/pryv/mpp/mpp.db',
@@ -84,6 +39,47 @@ const config = {
   internalFetchTimeoutMs: Number.parseInt(process.env.MPP_INTERNAL_FETCH_TIMEOUT_MS || '45000', 10),
 }
 const baseConfigured = Boolean(config.secretKey && config.internalSharedSecret)
+
+/** Why the gateway cannot start with these settings, in one line, or null. */
+function startupProblem() {
+  if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') return 'NODE_TLS_REJECT_UNAUTHORIZED=0 switches off certificate checks.'
+  if (!['prefer', 'require'].includes(tlsMode)) return 'PRYV_TLS_MODE must be prefer or require.'
+  if (config.tempoRecipient || config.tempoCurrency || config.tempoSettlerPrivateKey) {
+    // Do not add the missing `account` to tempo.session() alone: used payments are only remembered in memory.
+    return 'Tempo payments are switched off, because one payment could be spent many times. Remove the MPP_TEMPO_* settings.'
+  }
+  const required = {
+    MPP_SECRET_KEY: config.secretKey,
+    MPP_INTERNAL_SHARED_SECRET: config.internalSharedSecret,
+    STRIPE_SECRET_KEY: config.stripeSecretKey,
+    MPP_STRIPE_NETWORK_ID: config.stripeNetworkId,
+  }
+  const missing = Object.keys(required).filter((name) => !required[name])
+  return missing.length ? `These settings are missing: ${missing.join(', ')}.` : null
+}
+
+const tlsMode = (process.env.PRYV_TLS_MODE || 'prefer').trim().toLowerCase()
+const problem = startupProblem()
+if (problem) {
+  console.error(`MPP gateway not started. ${problem} See docs/MPP_README.md, "Not ready for real payments".`)
+  process.exit(1)
+}
+
+// Outgoing connections: TLS 1.3 only, with hybrid key exchange first. `require` refuses servers without it,
+// and Node versions whose OpenSSL lacks it (before Node 24).
+const hybridGroup = 'X25519MLKEM768'
+const classicalGroups = 'X25519:prime256v1:secp384r1'
+const ciphers256 = 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256'
+tls.DEFAULT_MIN_VERSION = 'TLSv1.3'
+tls.DEFAULT_MAX_VERSION = 'TLSv1.3'
+tls.DEFAULT_CIPHERS = tlsMode === 'require' ? ciphers256 : `${ciphers256}:${tls.DEFAULT_CIPHERS}`
+tls.DEFAULT_ECDH_CURVE = tlsMode === 'require' ? hybridGroup : `${hybridGroup}:${classicalGroups}`
+try {
+  tls.createSecureContext()
+} catch (error) {
+  if (tlsMode === 'require') throw error
+  tls.DEFAULT_ECDH_CURVE = classicalGroups
+}
 
 const db = new Database(config.sqlitePath)
 db.pragma('journal_mode = WAL')
@@ -430,7 +426,10 @@ function buildInternalAuthHeaders({ method, path, body, payerSource, paymentMeth
   const ts = String(nowMs())
   const nonce = crypto.randomUUID()
   const bodySha256 = crypto.createHash('sha256').update(body).digest('hex')
-  const canonical = [method.toUpperCase(), path, ts, nonce, bodySha256, payerSource, paymentMethod, challengeId].join('\n')
+  // Every value that Flask reads from these headers is signed (_verify_internal_mpp_request in app.py).
+  const canonical = [method.toUpperCase(), path, ts, nonce, bodySha256, payerSource, paymentMethod, challengeId]
+    .concat(paymentReference ? [paymentReference] : [])
+    .join('\n')
   const signature = crypto
     .createHmac('sha256', config.internalSharedSecret)
     .update(canonical)

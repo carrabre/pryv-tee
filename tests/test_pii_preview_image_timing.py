@@ -1,6 +1,5 @@
 import base64
 import io
-import shutil
 
 import app as app_module
 import pytest
@@ -169,24 +168,10 @@ def test_pii_preview_returns_metadata_scrub_error_when_exiftool_fails(client, mo
     assert response.status_code == 500
     body = response.get_json()
     assert body["code"] == "METADATA_SCRUB_FAILED"
+    assert b"exiftool missing" not in response.data
 
 
-def test_pii_preview_scrubs_only_metadata_when_image_redaction_is_skipped(client, monkeypatch):
-    import utils as utils_module
-
-    scrub_calls = []
-
-    def fake_scrub_file_metadata_with_exiftool(file_bytes, *, media_type, keep_orientation=False):
-        scrub_calls.append((media_type, keep_orientation))
-        return b"scrubbed-image-bytes"
-
-    monkeypatch.setattr(utils_module, "scrub_file_metadata_with_exiftool", fake_scrub_file_metadata_with_exiftool)
-    monkeypatch.setattr(
-        utils_module,
-        "redact_image_with_style",
-        lambda *args, **kwargs: pytest.fail("image redaction should not run when it is skipped"),
-    )
-
+def test_pii_preview_rejects_image_redaction_bypass(client):
     model_id = next(iter(app_module.models.keys()))
     payload = _image_payload(model_id, skip_image_redaction=True)
     response = client.post(
@@ -195,47 +180,35 @@ def test_pii_preview_scrubs_only_metadata_when_image_redaction_is_skipped(client
         headers={"X-Request-Id": "preview-corr-image-skip"},
     )
 
-    assert response.status_code == 200
-    body = response.get_json()
-    parts = body["preview"]["contentForModel"]
-    image_part = next(part for part in parts if part["type"] == "input_image")
-    assert image_part["imageUrl"] == "data:image/png;base64," + base64.b64encode(b"scrubbed-image-bytes").decode("ascii")
-    assert scrub_calls == [("image/png", True)]
+    assert response.status_code == 400
+    assert response.get_json()["code"] == "PII_REDACTION_BYPASS_UNSUPPORTED"
 
 
-@pytest.mark.skipif(shutil.which("exiftool") is None, reason="exiftool is not installed")
-def test_pii_preview_skipped_image_keeps_orientation_and_drops_location(client):
-    exif = Image.Exif()
-    exif[0x0112] = 6  # Orientation: rotate 90 degrees clockwise
-    exif[0x010F] = "CanaryCam"  # Make
-    gps = exif.get_ifd(0x8825)
-    gps[1] = "N"  # GPSLatitudeRef
-    gps[2] = (37.0, 46.0, 30.0)  # GPSLatitude
-    source = io.BytesIO()
-    Image.new("RGB", (40, 20), "red").save(source, "JPEG", exif=exif)
+@pytest.mark.parametrize("failure", ["exception", "missing", "detector", "disabled"])
+def test_face_redaction_failure_blocks_image(monkeypatch, failure):
+    from unittest.mock import Mock
+    import utils
 
-    model_id = next(iter(app_module.models.keys()))
-    payload = _image_payload(model_id, skip_image_redaction=True)
-    payload["images"] = [
-        {"url": "data:image/jpeg;base64," + base64.b64encode(source.getvalue()).decode("ascii"), "detail": "auto"}
-    ]
-    response = client.post(
-        "/pii/preview",
-        json=payload,
-        headers={"X-Request-Id": "preview-corr-image-skip-exif"},
-    )
+    redactor = Mock()
+    redactor.redact.side_effect = lambda image, **kwargs: image
+    monkeypatch.setattr(utils, "_get_image_redaction_runtime", lambda: ({"redactor": redactor}, True))
+    data = SAMPLE_IMAGE_DATA_URL.split(",")[1]
+    if failure == "disabled":
+        assert utils.redact_base64_image(data, faces_cfg={"blur": False})
+        return
 
-    assert response.status_code == 200
-    parts = response.get_json()["preview"]["contentForModel"]
-    image_url = next(part for part in parts if part["type"] == "input_image")["imageUrl"]
-    header, encoded = image_url.split(",", 1)
-    assert header == "data:image/jpeg;base64"
-    with Image.open(io.BytesIO(base64.b64decode(encoded))) as scrubbed:
-        scrubbed_exif = scrubbed.getexif()
-        assert scrubbed.size == (40, 20)
-        assert scrubbed_exif.get(0x0112) == 6
-        assert scrubbed_exif.get(0x010F) is None
-        assert not scrubbed_exif.get_ifd(0x8825)
+    def failed_blur(image, **kwargs):
+        if failure == "exception":
+            raise ValueError("private@example.test")
+        return image, {
+            "enabled": True,
+            "method_used": None if failure == "missing" else "opencv",
+            "fallback_reason": "opencv_detect_failed",
+        }
+
+    monkeypatch.setattr(utils, "apply_face_blur", failed_blur)
+    with pytest.raises(RuntimeError, match="^Face redaction failed$"):
+        utils.redact_base64_image(data)
 
 
 def _gif_base64():
@@ -320,3 +293,33 @@ def test_pii_preview_rejects_images_redaction_cannot_read(client, monkeypatch, i
 
     assert response.status_code == 400
     assert response.get_json()["code"] == "UNSUPPORTED_IMAGE_TYPE"
+
+
+def test_one_size_limit_is_enforced_and_advertised(client, monkeypatch):
+    calls = []
+    _record_scrub_and_redaction(monkeypatch, calls)
+    limit = client.get("/v1/chat/completions/capabilities").get_json()["media"]["images"]["maxBytes"]
+    assert limit == 1_572_864  # 1.5 MiB, as in the web app
+
+    def upload(size):
+        data = base64.b64encode(b"\x89PNG\r\n\x1a\n" + bytes(size - 8)).decode("ascii")
+        return _preview_image_url(client, "data:image/png;base64," + data, "preview-corr-image-size")
+
+    assert upload(limit).status_code == 200
+    refused = upload(limit + 1)
+    assert (refused.status_code, refused.get_json()["code"]) == (413, "IMAGE_TOO_LARGE")
+
+
+@pytest.mark.parametrize("code, status", [("IMAGE_TOO_LARGE", 413), ("IMAGE_REDACTION_TIMEOUT", 503)])
+def test_a_picture_over_the_redaction_limits_gets_its_own_error(client, monkeypatch, code, status):
+    import utils as utils_module
+
+    def refuse(*args, **kwargs):
+        raise utils_module.ImageLimitError("over the limit", code=code, status=status)
+
+    monkeypatch.setattr(utils_module, "scrub_file_metadata_with_exiftool", lambda data, *, media_type: data)
+    monkeypatch.setattr(utils_module, "redact_image_with_style", refuse)
+
+    response = _preview_image_url(client, SAMPLE_IMAGE_DATA_URL, "preview-corr-image-limit")
+
+    assert (response.status_code, response.get_json()["code"]) == (status, code)

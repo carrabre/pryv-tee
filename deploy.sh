@@ -38,7 +38,7 @@ KMS_PROXY_PORT="${KMS_PROXY_PORT:-8000}"
 ENCLAVE_CPU_COUNT="${ENCLAVE_CPU_COUNT:-4}"
 ENCLAVE_MEMORY_MIB="${ENCLAVE_MEMORY_MIB:-5908}"
 LIVE_HEALTHCHECK_URL="${LIVE_HEALTHCHECK_URL:-}"
-EXPECTED_NITRO_TLS_PROFILE="${EXPECTED_NITRO_TLS_PROFILE:-compatibility}"
+EXPECTED_NITRO_TLS_PROFILE="${EXPECTED_NITRO_TLS_PROFILE:-strict}"
 PRYV_DEDICATED_HOST="${PRYV_DEDICATED_HOST:-0}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -129,7 +129,8 @@ validate_inputs() {
   for variable_name in \
     AWS_REGION DOMAIN_NAME ENCLAVE_SECRET_ID ENCLAVE_CONFIG_KMS_KEY_ARN \
     ENCLAVE_INSTANCE_ROLE_ARN ENCLAVE_INSTANCE_ROLE_POLICY_ARN \
-    EIF_SIGNING_KMS_KEY_ARN EIF_BUILD_ROLE_ARN EIF_ARTIFACT_PATH EIF_MANIFEST_PATH \
+    EIF_SIGNING_KMS_KEY_ARN PQ_MANIFEST_SIGNING_KMS_KEY_ARN EXPECTED_RELEASE_SECURITY_EPOCH \
+    EIF_BUILD_ROLE_ARN EIF_ARTIFACT_PATH EIF_MANIFEST_PATH \
     EIF_MANIFEST_SIGNATURE_PATH EIF_DESCRIBE_PATH EIF_SBOM_PATH; do
     [[ -n "${!variable_name:-}" ]] || die "$variable_name is required."
   done
@@ -177,10 +178,6 @@ verify_release_artifacts() {
   source "$REPO_ROOT/scripts/nitro/manifest_signatures.sh"
   verify_manifest_signatures "$EIF_MANIFEST_PATH" "$EIF_MANIFEST_SIGNATURE_PATH"
 
-  local verify_extra_args=(--expected-tls-profile "$EXPECTED_NITRO_TLS_PROFILE")
-  if [[ -n "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" ]]; then
-    verify_extra_args+=(--expected-pq-signing-key-arn "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN")
-  fi
   TLS_SPKI_PIN_SHA256="$("$DEPLOY_PYTHON" "$REPO_ROOT/scripts/nitro/verify_release_artifact.py" \
     --manifest "$EIF_MANIFEST_PATH" \
     --eif "$EIF_ARTIFACT_PATH" \
@@ -189,13 +186,14 @@ verify_release_artifacts() {
     --expected-recipient-key-arn "$ENCLAVE_CONFIG_KMS_KEY_ARN" \
     --expected-signing-key-arn "$EIF_SIGNING_KMS_KEY_ARN" \
     --expected-build-role-arn "$EIF_BUILD_ROLE_ARN" \
-    "${verify_extra_args[@]}" \
     --print-field tlsSpkiSha256)" || die "Release artifact verification failed."
   [[ "$(jq -er '.transport.profile' "$EIF_MANIFEST_PATH")" == "$EXPECTED_NITRO_TLS_PROFILE" ]] || \
     die "Signed TLS profile differs from EXPECTED_NITRO_TLS_PROFILE."
   RELEASE_SECURITY_EPOCH="$(jq -er '.release.securityEpoch' "$EIF_MANIFEST_PATH")"
   [[ "$RELEASE_SECURITY_EPOCH" =~ ^[0-9a-f]{32}$ ]] || \
     die "The signed release security epoch is invalid."
+  [[ "$RELEASE_SECURITY_EPOCH" == "$EXPECTED_RELEASE_SECURITY_EPOCH" ]] || \
+    die "Signed release security epoch differs from the operator-approved release."
 
   sbom_expected="$(jq -er '.builder.sbomSha384' "$EIF_MANIFEST_PATH" | tr '[:upper:]' '[:lower:]')"
   sbom_actual="$(openssl dgst -sha384 "$EIF_SBOM_PATH" | awk '{print $NF}')"
@@ -477,10 +475,8 @@ build_parent_probe() {
 
 upload_release_bundle() {
   local signatures=("${TMP_DIR}/release-manifest.sig")
-  if [[ -n "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" ]]; then
-    install -m 0444 "$(dirname "$EIF_MANIFEST_PATH")/release-manifest.mldsa.sig" "${TMP_DIR}/release-manifest.mldsa.sig"
-    signatures+=("${TMP_DIR}/release-manifest.mldsa.sig")
-  fi
+  install -m 0444 "$(dirname "$EIF_MANIFEST_PATH")/release-manifest.mldsa.sig" "${TMP_DIR}/release-manifest.mldsa.sig"
+  signatures+=("${TMP_DIR}/release-manifest.mldsa.sig")
   install -m 0444 "$EIF_ARTIFACT_PATH" "${TMP_DIR}/${EIF_OUTPUT_NAME}"
   install -m 0444 "$EIF_MANIFEST_PATH" "${TMP_DIR}/release-manifest.json"
   install -m 0444 "$EIF_MANIFEST_SIGNATURE_PATH" "${TMP_DIR}/release-manifest.sig"
@@ -532,9 +528,7 @@ main() {
   SSH_TARGET="${SSH_USER}@${EC2_HOST}"
   verify_release_artifacts
   verify_live_signing_key_policy "$EIF_SIGNING_KMS_KEY_ARN" ECC_NIST_P384
-  if [[ -n "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" ]]; then
-    verify_live_signing_key_policy "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" ML_DSA_65
-  fi
+  verify_live_signing_key_policy "$PQ_MANIFEST_SIGNING_KMS_KEY_ARN" ML_DSA_65
   verify_live_kms_attestation_policy
   verify_live_instance_role_policy
   create_parent_runtime_snapshot

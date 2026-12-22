@@ -3,12 +3,16 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 
+# A bundle carries secrets only: credentials and keys. Everything that decides where content goes
+# or how it is handled (endpoints, prompts, redaction, plans, prices, feature flags) is measured
+# instead: it comes from the image or from deployment/nitro/release/enclave-runtime.json, which the
+# release build writes (scripts/nitro/build_release_artifacts.sh).
 REQUIRED_ENV_VARS = (
-    "PNT_GATEWAY_HOST",
     "PNT_JWT",
     "OPENAI_API_KEY",
     "XAI_API_KEY",
@@ -16,14 +20,31 @@ REQUIRED_ENV_VARS = (
     "GOOGLE_API_KEY",
     "STRIPE_SECRET_KEY",
     "STRIPE_WEBHOOK_SECRET",
+    "WALLET_HASH_SALT",
+    "PII_APPROVAL_HMAC_SECRET",
+    "API_KEY_INDEX_PEPPER",
+)
+
+OPTIONAL_SECRET_ENV_VARS = (
+    "APPLE_IAP_PRIVATE_KEY",
+    "MPP_INTERNAL_SHARED_SECRET",
+    "MCP_INTERNAL_SHARED_SECRET",
+    "STRIPE_SANDBOX_SECRET_KEY",
+    "STRIPE_SANDBOX_WEBHOOK_SECRET",
+    "STRIPE_TEST_SECRET_KEY",
+    "STRIPE_TEST_WEBHOOK_SECRET",
+)
+
+SECRET_ENV_VARS = frozenset(REQUIRED_ENV_VARS + OPTIONAL_SECRET_ENV_VARS)
+
+# Settings the app needs that a bundle used to carry; the measured runtime config must hold them.
+MEASURED_REQUIRED_ENV_VARS = (
+    "PNT_GATEWAY_HOST",
     "STRIPE_PRICE_ID_BASIC",
     "STRIPE_PRICE_ID_PRO",
     "PLAN_MAX_USD_SPENT_FREE",
     "PLAN_MAX_USD_SPENT_BASIC",
     "PLAN_MAX_USD_SPENT_PRO",
-    "WALLET_HASH_SALT",
-    "PII_APPROVAL_HMAC_SECRET",
-    "API_KEY_INDEX_PEPPER",
 )
 
 APPLE_REQUIRED_ENV_VARS = (
@@ -32,38 +53,52 @@ APPLE_REQUIRED_ENV_VARS = (
     "APPLE_BUNDLE_ID",
 )
 
-MPP_ENCLAVE_ENV_VARS = (
-    "MPP_INTERNAL_SHARED_SECRET",
-    "MPP_INTERNAL_NONCE_TTL_MS",
-    "MPP_INTERNAL_MAX_SKEW_MS",
-    "MPP_DEFAULT_RPM",
-    "MPP_DEFAULT_TPM",
-)
+# Switches that let a request's Host or headers select sandbox storage. They stay off in the
+# enclave: neither the bundle nor the measured settings may set them.
+SANDBOX_STORAGE_SWITCHES = ("PNT_SANDBOX_STORAGE_ENABLED", "PNT_ALLOW_CLIENT_SANDBOX_HEADER", "PNT_SANDBOX_HOSTS")
 
-MCP_ENCLAVE_ENV_VARS = (
-    "MCP_INTERNAL_SHARED_SECRET",
-    "MCP_INTERNAL_NONCE_TTL_MS",
-    "MCP_INTERNAL_MAX_SKEW_MS",
-    "MCP_DEFAULT_RPM",
-    "MCP_DEFAULT_TPM",
-)
 
-SANDBOX_STORAGE_ENV_VARS = (
-    "PNT_SANDBOX_STORAGE_ENABLED",
-    "PNT_SANDBOX_GROUP_PREFIX",
-    "PNT_SANDBOX_HOSTS",
-)
+def validate_enclave_settings(settings: Any) -> dict[str, str]:
+    """Further measured settings for enclave-runtime.json (ENCLAVE_SETTINGS_FILE in the release
+    build): non-secret strings only (the image is not confidential), https:// for every *_URL, never
+    security switches or sandbox storage."""
+    if not isinstance(settings, dict):
+        raise SecretBundleError("Enclave settings must be a JSON object.")
+    for key, value in settings.items():
+        if not isinstance(key, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]*", key) or not isinstance(value, str):
+            raise SecretBundleError(f"Invalid enclave setting: {key!r}")
+        if (
+            key in SECRET_ENV_VARS
+            or "SECRET" in key
+            or key in SANDBOX_STORAGE_SWITCHES
+            or key.startswith(("NITRO_", "AWS_", "LD_", "PYTHON", "SSL_", "OPENSSL_"))
+        ):
+            raise SecretBundleError(f"{key} cannot be an enclave setting.")
+        if key.endswith("_URL") and not value.startswith("https://"):
+            raise SecretBundleError(f"{key} must be an https:// URL.")
+    return dict(settings)
 
-STRIPE_SANDBOX_ENV_VARS = (
-    "STRIPE_SANDBOX_SECRET_KEY",
-    "STRIPE_SANDBOX_WEBHOOK_SECRET",
-    "STRIPE_SANDBOX_PRICE_ID_BASIC",
-    "STRIPE_SANDBOX_PRICE_ID_PRO",
-    "STRIPE_TEST_SECRET_KEY",
-    "STRIPE_TEST_WEBHOOK_SECRET",
-    "STRIPE_TEST_PRICE_ID_BASIC",
-    "STRIPE_TEST_PRICE_ID_PRO",
-)
+
+def validate_release_settings(settings: Any) -> dict[str, str]:
+    """ENCLAVE_SETTINGS_FILE of a release build: also refuses a file that would only show its gaps
+    after the cutover, when the old enclave is already gone."""
+    settings = validate_enclave_settings(settings)
+    origins: dict[str, list[str]] = {}
+    for key in ("PUBLIC_WEB_APP_URL", "PRYV_ALLOWED_REDIRECT_ORIGINS", "PRYV_ALLOWED_CORS_ORIGINS"):
+        # app.py ignores an entry it cannot use and falls back to http://127.0.0.1:8743.
+        origins[key] = [value.strip() for value in settings.get(key, "").split(",")]
+        if not all(re.fullmatch(r"https://[a-z0-9.-]+(:[0-9]{1,5})?", origin) for origin in origins[key]):
+            raise SecretBundleError(f"{key} must name the web app, such as https://www.example.com, without a path.")
+    if not set(origins["PUBLIC_WEB_APP_URL"]) <= set(origins["PRYV_ALLOWED_REDIRECT_ORIGINS"]):
+        raise SecretBundleError("PRYV_ALLOWED_REDIRECT_ORIGINS must include PUBLIC_WEB_APP_URL.")
+    if settings.get("PRYV_CLASSICAL_TLS_HOSTS", "") not in ("", "api.stripe.com"):
+        raise SecretBundleError("PRYV_CLASSICAL_TLS_HOSTS may name only api.stripe.com.")
+    if _is_truthy(settings.get("APPLE_IAP_ENABLED")):
+        missing = [key for key in (*APPLE_REQUIRED_ENV_VARS, "APPLE_APP_ID") if not settings.get(key)]
+        if missing:
+            raise SecretBundleError("Apple purchases are on, but these settings are missing: " + ", ".join(missing))
+    return settings
+
 
 APPLE_PRIVATE_KEY_FILE_ID = "apple_iap_private_key"
 DEFAULT_APPLE_PRIVATE_KEY_PATH = "/run/secrets/apple/apple_iap_key.p8"
@@ -71,60 +106,14 @@ TLS_CERTIFICATE_FILE_ID = "tls_certificate_chain"
 TLS_PRIVATE_KEY_FILE_ID = "tls_private_key"
 TLS_CERTIFICATE_RELATIVE_PATH = "tls/fullchain.pem"
 TLS_PRIVATE_KEY_RELATIVE_PATH = "tls/private-key.pem"
-
-IMMUTABLE_RUNTIME_ENV_VARS = {
-    "APP_PORT",
-    "APP_VSOCK_PORT",
-    "AWS_REGION",
-    "DOMAIN_NAME",
-    "EXPECTED_TLS_SPKI_SHA256",
-    "HOME",
-    "KMS_PROXY_PORT",
-    "LOGNAME",
-    "NITRO_APP_USER",
-    "PARENT_CREDENTIALS_VSOCK_PORT",
-    "PARENT_EGRESS_PROXY_PORT",
-    "PARENT_SECRET_BUNDLE_VSOCK_PORT",
-    "PARENT_VSOCK_CID",
-    "PATH",
-    "PRYV_BUILD_COMMIT",
-    "PRYV_RELEASE_SECURITY_EPOCH",
-    "USER",
+APPLE_PRIVATE_KEY_RELATIVE_PATH = "apple/apple_iap_key.p8"
+# The only files a bundle may write, each at a fixed path below the secret root, so a bundle
+# cannot plant anything else (such as runtime state) in the enclave.
+SECRET_FILE_PATHS = {
+    TLS_CERTIFICATE_FILE_ID: TLS_CERTIFICATE_RELATIVE_PATH,
+    TLS_PRIVATE_KEY_FILE_ID: TLS_PRIVATE_KEY_RELATIVE_PATH,
+    APPLE_PRIVATE_KEY_FILE_ID: APPLE_PRIVATE_KEY_RELATIVE_PATH,
 }
-
-SECURITY_SENSITIVE_ENV_PREFIXES = (
-    "AWS_",
-    "BASH_",
-    "GUNICORN_",
-    "LD_",
-    "NITRO_",
-    "OPENSSL_",
-    "PYTHON",
-    "REQUESTS_",
-    "SSL_",
-    "WERKZEUG_",
-)
-
-SECURITY_SENSITIVE_ENV_VARS = {
-    "ALL_PROXY",
-    "AWS_ACCESS_KEY_ID",
-    "AWS_CA_BUNDLE",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "CURL_CA_BUNDLE",
-    "ENV",
-    "FLASK_DEBUG",
-    "FLASK_ENV",
-    "HTTPS_PROXY",
-    "HTTP_PROXY",
-    "NO_PROXY",
-    "SSLKEYLOGFILE",
-    "all_proxy",
-    "https_proxy",
-    "http_proxy",
-    "no_proxy",
-}
-
 
 class SecretBundleError(ValueError):
     """Raised when the encrypted Nitro secret bundle is malformed."""
@@ -162,7 +151,10 @@ def validate_secret_bundle(
     expected_source_commit: str | None = None,
     expected_tls_spki_pin: str | None = None,
     expected_release_security_epoch: str | None = None,
+    runtime_env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
+    """Validate a bundle. `runtime_env`, the measured runtime settings (the enclave passes its
+    environment), adds the checks that need both: required settings and Apple IAP."""
     env = bundle.get("env")
     if not isinstance(env, dict):
         raise SecretBundleError("Secret bundle must contain an 'env' object.")
@@ -172,13 +164,10 @@ def validate_secret_bundle(
             raise SecretBundleError("All env keys must be non-empty strings.")
         if not isinstance(value, str):
             raise SecretBundleError(f"Env var '{key}' must be a string.")
-        if (
-            key in IMMUTABLE_RUNTIME_ENV_VARS
-            or key in SECURITY_SENSITIVE_ENV_VARS
-            or key.startswith(SECURITY_SENSITIVE_ENV_PREFIXES)
-        ):
+        if key not in SECRET_ENV_VARS:
             raise SecretBundleError(
-                f"Env var '{key}' is reserved by the immutable enclave runtime."
+                f"Env var '{key}' is reserved: a secret bundle carries only allowlisted "
+                "secrets, and settings belong to the measured runtime config."
             )
         normalized_env[key] = value
 
@@ -198,6 +187,8 @@ def validate_secret_bundle(
     for file_id, spec in files.items():
         if not isinstance(file_id, str) or not file_id:
             raise SecretBundleError("Each secret file id must be a non-empty string.")
+        if file_id not in SECRET_FILE_PATHS:
+            raise SecretBundleError(f"Secret file '{file_id}' is not a known file id.")
         if not isinstance(spec, dict):
             raise SecretBundleError(f"Secret file '{file_id}' must be an object.")
 
@@ -212,6 +203,10 @@ def validate_secret_bundle(
         if path_obj.is_absolute() or ".." in path_obj.parts:
             raise SecretBundleError(
                 f"Secret file '{file_id}' path must be relative and may not traverse directories."
+            )
+        if path != SECRET_FILE_PATHS[file_id]:
+            raise SecretBundleError(
+                f"Secret file '{file_id}' must use the fixed path '{SECRET_FILE_PATHS[file_id]}'."
             )
         if not isinstance(content, str):
             raise SecretBundleError(f"Secret file '{file_id}' must include string content.")
@@ -282,9 +277,17 @@ def validate_secret_bundle(
         if normalized_files[TLS_PRIVATE_KEY_FILE_ID]["mode"] != "0600":
             raise SecretBundleError("The enclave TLS private key mode must be 0600.")
 
-    apple_enabled = _is_truthy(normalized_env.get("APPLE_IAP_ENABLED"))
+    if runtime_env is None:
+        return {"env": normalized_env, "files": normalized_files, "metadata": normalized_metadata}
+    missing_settings = [key for key in MEASURED_REQUIRED_ENV_VARS if not runtime_env.get(key)]
+    if missing_settings:
+        raise SecretBundleError(
+            "The measured runtime config is missing: " + ", ".join(sorted(missing_settings))
+        )
+    settings = {**runtime_env, **normalized_env}
+    apple_enabled = _is_truthy(settings.get("APPLE_IAP_ENABLED"))
     if apple_enabled:
-        missing_apple = [key for key in APPLE_REQUIRED_ENV_VARS if not normalized_env.get(key)]
+        missing_apple = [key for key in APPLE_REQUIRED_ENV_VARS if not settings.get(key)]
         if missing_apple:
             raise SecretBundleError(
                 "Apple IAP is enabled but required env vars are missing: "
@@ -296,10 +299,10 @@ def validate_secret_bundle(
                 f"files.{APPLE_PRIVATE_KEY_FILE_ID} or env.APPLE_IAP_PRIVATE_KEY."
             )
         if (
-            not normalized_env.get("APPLE_APP_ID")
+            not settings.get("APPLE_APP_ID")
             and (
-                _normalize_apple_environment(normalized_env.get("APPLE_ENV_DEFAULT")) == "production"
-                or _is_truthy(normalized_env.get("APPLE_NOTIFICATIONS_PRODUCTION_ENABLED"))
+                _normalize_apple_environment(settings.get("APPLE_ENV_DEFAULT")) == "production"
+                or _is_truthy(settings.get("APPLE_NOTIFICATIONS_PRODUCTION_ENABLED"))
             )
         ):
             raise SecretBundleError(
@@ -322,6 +325,7 @@ def materialize_secret_bundle(
     expected_source_commit: str | None = None,
     expected_tls_spki_pin: str | None = None,
     expected_release_security_epoch: str | None = None,
+    runtime_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     validated = validate_secret_bundle(
         bundle,
@@ -329,8 +333,10 @@ def materialize_secret_bundle(
         expected_source_commit=expected_source_commit,
         expected_tls_spki_pin=expected_tls_spki_pin,
         expected_release_security_epoch=expected_release_security_epoch,
+        runtime_env=runtime_env,
     )
     env = dict(validated["env"])
+    apple_enabled = _is_truthy((runtime_env or {}).get("APPLE_IAP_ENABLED"))
     root = Path(default_root).resolve()
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(root, 0o700)
@@ -361,13 +367,13 @@ def materialize_secret_bundle(
             env["NITRO_TLS_KEY_PATH"] = str(destination)
 
     if (
-        _is_truthy(env.get("APPLE_IAP_ENABLED"))
+        apple_enabled
         and not env.get("APPLE_IAP_PRIVATE_KEY_PATH")
         and APPLE_PRIVATE_KEY_FILE_ID not in validated["files"]
     ):
         env["APPLE_IAP_PRIVATE_KEY_PATH"] = DEFAULT_APPLE_PRIVATE_KEY_PATH
-    if _is_truthy(env.get("APPLE_IAP_ENABLED")):
-        env.setdefault("APPLE_IAP_ENABLE_ONLINE_CHECKS", "true")
+    if apple_enabled and not (runtime_env or {}).get("APPLE_IAP_ENABLE_ONLINE_CHECKS"):
+        env["APPLE_IAP_ENABLE_ONLINE_CHECKS"] = "true"
 
     return env
 

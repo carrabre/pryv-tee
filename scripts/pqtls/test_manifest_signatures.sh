@@ -71,5 +71,5 @@ mv classical.json manifest.json
 rm release-manifest.sig
 sign_manifest classical ECDSA_SHA_384 release-manifest.sig manifest.json signer.der
 reject
-PQ_MANIFEST_SIGNING_KMS_KEY_ARN='' verify_manifest_signatures manifest.json release-manifest.sig
+PQ_MANIFEST_SIGNING_KMS_KEY_ARN='' reject
 echo 'Manifest signature and downgrade checks passed'
