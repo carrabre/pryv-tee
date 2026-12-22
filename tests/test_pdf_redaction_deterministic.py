@@ -9,7 +9,7 @@ import utils
 
 def test_a_redacted_pdf_is_identical_when_rebuilt_later(monkeypatch):
     """A stateless send rebuilds the request and compares its digest with the previewed one."""
-    monkeypatch.setattr(utils, "redact_image_with_style", lambda image, **_kwargs: image)
+    monkeypatch.setattr(utils, "_redact_image", lambda page, *_: page)
     source = io.BytesIO()
     Image.new("RGB", (60, 60), "white").save(source, format="PDF")
     encoded = base64.b64encode(source.getvalue()).decode()

@@ -2018,7 +2018,8 @@ def test_verified_only_blocking_leaves_every_v2_storage_route_open(plain_app, mo
 # Media parsers cannot read sealed state (see Dockerfile.nitro and utils.media_command).
 
 
-def test_media_parsers_run_as_the_media_user_in_the_enclave(tmp_path, monkeypatch):
+def test_media_parsers_run_as_a_media_user_in_the_enclave(tmp_path, monkeypatch):
+    import grp
     import pwd
 
     import utils
@@ -2029,39 +2030,49 @@ def test_media_parsers_run_as_the_media_user_in_the_enclave(tmp_path, monkeypatc
     with utils.media_job(str(tmp_path)):
         pass
     utils.share_with_media(str(tmp_path / "x"))  # no change outside the enclave
+    assert not utils.media_isolated()  # a process of its own, but nothing keeps it from the rest
     monkeypatch.setenv("NITRO_ENCLAVE_MODE", "1")
-    monkeypatch.setenv("NITRO_MEDIA_USER", "pryvmedia-test")
-    with pytest.raises(PermissionError):  # isolation missing: refuse instead of running unisolated
-        utils.media_command(argv, timeout=10)
-    media = pwd.struct_passwd(("pryvmedia-test", "x", 4242, 4243, "", "/nonexistent", "/usr/sbin/nologin"))
+    monkeypatch.setenv("NITRO_MEDIA_GROUP", "pryvmedia-test")
+
+    def refused() -> bool:  # isolation missing: refuse instead of running unisolated
+        with pytest.raises(PermissionError):
+            with utils.media_job():
+                pytest.fail("ran without isolation")
+        with pytest.raises(PermissionError):
+            utils.media_output(argv, b"", timeout=10)
+        with pytest.raises(PermissionError):
+            utils.media_command(argv, timeout=10)
+        return not utils.media_isolated()
+
+    assert refused()
+    group = grp.struct_group(("pryvmedia-test", "x", 4240, ["pryvmedia-test1", "pryvmedia-test2"]))
+    media = {name: pwd.struct_passwd((name, "x", uid, uid + 1, "", "/nonexistent", "/usr/sbin/nologin"))
+             for name, uid in zip(group.gr_mem, (4242, 4244))}
     real_getpwnam, real_stat = pwd.getpwnam, os.stat
-    monkeypatch.setattr(utils.pwd, "getpwnam", lambda name: media if name == "pryvmedia-test" else real_getpwnam(name))
+    monkeypatch.setattr(utils.grp, "getgrnam", {"pryvmedia-test": group}.__getitem__)
+    monkeypatch.setattr(utils.pwd, "getpwnam", lambda name: media.get(name) or real_getpwnam(name))
     sudo = {"value": SimpleNamespace(st_uid=0, st_gid=1000, st_mode=stat.S_IFREG | 0o4750)}
     sandbox = {"value": SimpleNamespace(st_uid=0, st_gid=0, st_mode=stat.S_IFREG | 0o755)}
     files = {utils.MEDIA_SUDO: sudo, utils.MEDIA_SANDBOX: sandbox}
     monkeypatch.setattr(utils.os, "stat", lambda path, *args, **kwargs: files[path]["value"] if path in files
                         else real_stat(path, *args, **kwargs))
-    groups = {"value": [4243]}
+    groups = {"value": [4240, 4243, 4245]}
     monkeypatch.setattr(utils.os, "getgroups", lambda: list(groups["value"]))
-    # Every media-user command starts in the root-owned sandbox, which then runs timeout(1).
-    prefix = [utils.MEDIA_SUDO, "-n", "-u", "pryvmedia-test", "-g", "pryvmedia-test", "--",
-              "/usr/local/lib/pryv-media-sandbox"]
-    assert utils.media_command(argv, timeout=10) == prefix + ["/usr/bin/timeout", "-s", "KILL", "9", *argv]
+    assert utils.media_isolated()
     for target, bad in ((sudo, SimpleNamespace(st_uid=1000, st_gid=0, st_mode=stat.S_IFREG | 0o4750)),  # not root's
                         (sudo, SimpleNamespace(st_uid=0, st_gid=0, st_mode=stat.S_IFREG | 0o750)),  # not setuid
                         (sudo, SimpleNamespace(st_uid=0, st_gid=0, st_mode=stat.S_IFREG | 0o4755)),  # others run it
                         (sandbox, SimpleNamespace(st_uid=1000, st_gid=0, st_mode=stat.S_IFREG | 0o755)),
                         (sandbox, SimpleNamespace(st_uid=0, st_gid=0, st_mode=stat.S_IFREG | 0o775))):
         good, target["value"] = target["value"], bad
-        with pytest.raises(PermissionError):
-            utils.media_command(argv, timeout=10)
+        assert refused()
         target["value"] = good
-    groups["value"] = [4243, 1000]  # an app group would reach the parser
-    with pytest.raises(PermissionError):
-        utils.media_command(argv, timeout=10)
-    groups["value"] = [4243]
-    # A media job: serialized by a lock, directories shared only during the job, every media
-    # process killed afterwards.
+    for wrong in ([4240, 4243, 4245, 1000], [4240, 4243]):  # an app group would reach the parser; one is missing
+        groups["value"] = wrong
+        assert refused()
+    groups["value"] = [4240, 4243, 4245]
+    # A media job: a user of its own, directories shared only during the job, every process of
+    # that user killed afterwards.
     chowns, runs = [], []
     monkeypatch.setattr(utils.os, "chown", lambda path, uid, gid: chowns.append((path, uid, gid)))
     monkeypatch.setattr(utils, "MEDIA_LOCK_PATH", str(tmp_path / "media.lock"))
@@ -2079,17 +2090,36 @@ def test_media_parsers_run_as_the_media_user_in_the_enclave(tmp_path, monkeypatc
     monkeypatch.setattr(utils.subprocess, "run", fake_run)
     job_dir = tmp_path / "job"
     job_dir.mkdir(mode=0o700)
+
+    def as_user(number: int) -> list[str]:  # everything starts in the root-owned sandbox
+        name = f"pryvmedia-test{number}"
+        return [utils.MEDIA_SUDO, "-n", "-u", name, "-g", name, "--", "/usr/local/lib/pryv-media-sandbox"]
+
+    def other_worker_runs() -> list[str]:
+        command = []
+
+        def job():
+            with utils.media_job():
+                command.extend(utils.media_command(argv, timeout=10))
+
+        thread = threading.Thread(target=job)
+        thread.start()
+        thread.join()
+        return command
+
+    prefix = as_user(1)
     with utils.media_job(str(job_dir)):
         assert stat.S_IMODE(job_dir.stat().st_mode) == 0o770
-        import fcntl
-        probe = os.open(utils.MEDIA_LOCK_PATH, os.O_RDWR)
-        with pytest.raises(BlockingIOError):  # another worker would wait here
-            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        os.close(probe)
+        assert utils.media_command(argv, timeout=10) == prefix + ["/usr/bin/timeout", "-s", "KILL", "9", *argv]
+        with utils.media_job():  # a part of the same job
+            assert utils.media_command(argv, timeout=10)[:8] == prefix
+        assert other_worker_runs()[:8] == as_user(2)
+        runs.clear()
     assert stat.S_IMODE(job_dir.stat().st_mode) == 0o700 and chowns == [(str(job_dir), -1, 4243)]
     # Then, also in the sandbox, the kill and the removal of the media user's files in shared /tmp.
     cleanup = ["/usr/bin/find", "/tmp", "/var/tmp", "/dev/shm", "-xdev", "-mindepth", "1", "-uid", "4242", "-delete"]
     assert runs == [(prefix + ["/usr/bin/kill", "-9", "--", "-1"], 10), (prefix + cleanup, 10)]
+    assert other_worker_runs()[:8] == prefix  # the user is free again
     # exiftool goes through it, on a copy in a private directory.
     runs.clear()
     monkeypatch.setattr(utils.shutil, "which", lambda name: "/usr/bin/exiftool")
@@ -2110,28 +2140,32 @@ def test_media_parsers_run_as_the_media_user_in_the_enclave(tmp_path, monkeypatc
     monkeypatch.setattr(utils.subprocess, "run", real_run)
 
 
-def test_bootstrap_keeps_only_the_media_group_when_dropping_privileges(monkeypatch):
+def test_bootstrap_keeps_only_the_media_groups_when_dropping_privileges(monkeypatch):
+    import grp
     import pwd
 
     from scripts.nitro import enclave_bootstrap
 
     users = {"appuser": pwd.struct_passwd(("appuser", "x", 1000, 1000, "", "/home/appuser", "/bin/sh")),
-             "pryvmedia": pwd.struct_passwd(("pryvmedia", "x", 999, 999, "", "/nonexistent", "/usr/sbin/nologin"))}
+             "pryvmedia1": pwd.struct_passwd(("pryvmedia1", "x", 998, 998, "", "/nonexistent", "/usr/sbin/nologin")),
+             "pryvmedia2": pwd.struct_passwd(("pryvmedia2", "x", 997, 997, "", "/nonexistent", "/usr/sbin/nologin"))}
     calls = []
+    monkeypatch.setattr(enclave_bootstrap.grp, "getgrnam", {
+        "pryvmedia": grp.struct_group(("pryvmedia", "x", 999, ["pryvmedia1", "pryvmedia2"]))}.__getitem__)
     monkeypatch.setattr(enclave_bootstrap.os, "geteuid", lambda: 0)
     monkeypatch.setattr(enclave_bootstrap.pwd, "getpwnam", lambda name: users[name])
     for name in ("setgroups", "initgroups", "setgid", "setuid", "chown", "chmod"):
         monkeypatch.setattr(enclave_bootstrap.os, name, lambda *args, name=name: calls.append((name, *args)))
     monkeypatch.setenv("NITRO_APP_USER", "appuser")
-    monkeypatch.setenv("NITRO_MEDIA_USER", "pryvmedia")
+    monkeypatch.setenv("NITRO_MEDIA_GROUP", "pryvmedia")
     for name in ("HOME", "USER", "LOGNAME"):
         monkeypatch.setenv(name, os.environ.get(name, ""))
     enclave_bootstrap.maybe_drop_privileges()
     # Still root: only root and the app group may open the NSM (the driver makes it 0666).
     nsm = [("chown", "/dev/nsm", 0, 1000), ("chmod", "/dev/nsm", 0o660)]
-    assert calls == nsm + [("setgroups", [999]), ("setgid", 1000), ("setuid", 1000)]
+    assert calls == nsm + [("setgroups", [999, 998, 997]), ("setgid", 1000), ("setuid", 1000)]
     calls.clear()
-    monkeypatch.delenv("NITRO_MEDIA_USER")
+    monkeypatch.delenv("NITRO_MEDIA_GROUP")
     enclave_bootstrap.maybe_drop_privileges()
     assert calls == nsm + [("initgroups", "appuser", 1000), ("setgid", 1000), ("setuid", 1000)]
 
@@ -2550,7 +2584,7 @@ def _media_test_setup(tmp_path, monkeypatch):
 
     media = pwd.struct_passwd(("pryvmedia-test", "x", 4242, 4243, "", "/nonexistent", "/usr/sbin/nologin"))
     monkeypatch.setenv("NITRO_ENCLAVE_MODE", "1")
-    monkeypatch.setattr(utils, "_media_user", lambda: media)
+    monkeypatch.setattr(utils, "_media_users", lambda: (4240, [media]))
     monkeypatch.setattr(utils.os, "chown", lambda *args: None)
     monkeypatch.setattr(utils, "MEDIA_LOCK_PATH", str(tmp_path / "media.lock"))
     monkeypatch.setattr(utils, "MEDIA_DISABLED_PATH", str(tmp_path / "media.disabled"))
@@ -2565,7 +2599,7 @@ def test_media_jobs_wait_a_bounded_time_for_the_lock(tmp_path, monkeypatch):
 
     utils, job_dir = _media_test_setup(tmp_path, monkeypatch)
     monkeypatch.setattr(utils, "MEDIA_LOCK_WAIT_S", 0.3)
-    holder = os.open(utils.MEDIA_LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
+    holder = os.open(f"{utils.MEDIA_LOCK_PATH}.pryvmedia-test", os.O_RDWR | os.O_CREAT, 0o600)
     fcntl.flock(holder, fcntl.LOCK_EX)  # a job in another worker that does not finish
     started = time.monotonic()
     with pytest.raises(utils.MediaUnavailable):
@@ -2575,7 +2609,7 @@ def test_media_jobs_wait_a_bounded_time_for_the_lock(tmp_path, monkeypatch):
     os.close(holder)
     # The prompt and video paths answer 503 MEDIA_UNAVAILABLE.
     assert issubclass(utils.MediaUnavailable, utils.MetadataScrubError)
-    holder = os.open(utils.MEDIA_LOCK_PATH, os.O_RDWR)
+    holder = os.open(f"{utils.MEDIA_LOCK_PATH}.pryvmedia-test", os.O_RDWR)
     fcntl.flock(holder, fcntl.LOCK_EX)
     video = Path(tempfile.mkdtemp()) / "video.mp4"
     video.write_bytes(b"v")
@@ -2696,7 +2730,7 @@ def test_media_sandbox_filter_refuses_sockets_other_processes_the_nsm_and_other_
             assert _run_cbpf(program, other, arch) == allow
     dockerfile = (REPO / "Dockerfile.nitro").read_text(encoding="utf-8")
     assert "install -m 0755 /app/scripts/nitro/media_sandbox.py /usr/local/lib/pryv-media-sandbox" in dockerfile
-    assert "'appuser ALL=(pryvmedia : pryvmedia) NOPASSWD: /usr/local/lib/pryv-media-sandbox'" in dockerfile
+    assert "'appuser ALL=(MEDIA : MEDIA) NOPASSWD: /usr/local/lib/pryv-media-sandbox'" in dockerfile
     assert "chown root:appuser /usr/bin/sudo" in dockerfile and "chmod 4750 /usr/bin/sudo" in dockerfile
     assert "find / -xdev -type f -perm /6000 ! -path /usr/bin/sudo -exec chmod ug-s {} +" in dockerfile
     first_line = (REPO / "scripts/nitro/media_sandbox.py").read_text(encoding="utf-8").splitlines()[0]
@@ -2711,10 +2745,11 @@ def test_media_sandbox_runs_a_program_without_sockets():
     for call in ("import socket; socket.socket()", "import socket; socket.socketpair()"):
         result = subprocess.run(sandbox + [call], capture_output=True, text=True, timeout=30)
         assert result.returncode != 0 and "PermissionError" in result.stderr, call
-    check = ("import resource; print(open('/proc/self/status').read().count('NoNewPrivs:\\t1'),"
-             " resource.getrlimit(resource.RLIMIT_NPROC), resource.getrlimit(resource.RLIMIT_FSIZE))")
+    check = ("import json, resource; print(json.dumps([open('/proc/self/status').read().count('NoNewPrivs:\\t1'),"
+             " open('/proc/self/oom_score_adj').read().strip(), *(resource.getrlimit(getattr(resource, 'RLIMIT_' + name))[1]"
+             " for name in ('NPROC', 'FSIZE', 'AS', 'CORE'))]))")
     result = subprocess.run(sandbox + [check], capture_output=True, text=True, timeout=30)
-    assert result.stdout.split() == ["1", "(256,", "256)", "(67108864,", "67108864)"]
+    assert json.loads(result.stdout) == [1, "1000", 256, 64 << 20, 2 << 30, 0]
 
 
 @pytest.mark.parametrize("socket_key", ["gunicorn.socket", "werkzeug.socket"])

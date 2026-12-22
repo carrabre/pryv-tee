@@ -225,27 +225,18 @@ def test_a_pdf_that_cannot_get_a_turn_is_refused_as_too_slow(monkeypatch):
     assert utils.redact_pdf_base64(base64.b64encode(page.getvalue()).decode())  # its own turn was given back
 
 
-def test_pdfium_never_works_on_two_documents_at_once(monkeypatch):
-    # Without the lock the whole process crashes sooner or later, so this counts and draws nothing.
-    running, most = [], []
-
-    def render(_page, **_options):
-        running.append(1)
-        most.append(len(running))
-        time.sleep(0.02)
-        running.pop()
-        return SimpleNamespace(to_pil=lambda: Image.new("RGB", (100, 100), "white"), close=lambda: None)
-
+def test_every_page_is_drawn_in_a_process_of_its_own(monkeypatch):
+    # PDFium is not safe for threads, not even with two documents: the process crashes sooner or later.
     page = io.BytesIO()
-    Image.new("RGB", (100, 100), "white").save(page, format="PDF")
-    monkeypatch.setattr(pypdfium2.PdfPage, "render", render)
-    monkeypatch.setattr(utils, "redact_image_with_style", lambda picture, **_options: picture)
+    Image.new("RGB", (100, 100), "white").save(page, format="PDF", save_all=True, append_images=[Image.new("RGB", (100, 100), "red")])
+    monkeypatch.setattr(pypdfium2, "PdfDocument", lambda *_: pytest.fail("opened a PDF in the app's process"))
+    monkeypatch.setattr(utils, "_redact_image", lambda picture, *_: picture)
     encoded = base64.b64encode(page.getvalue()).decode()
     with ThreadPoolExecutor(6) as pool:
         pdfs = [pool.submit(utils.redact_pdf_base64, encoded) for _ in range(6)]
         pictures = [pool.submit(utils.pdf_bytes_to_page_images_jpeg_b64, page.getvalue()) for _ in range(6)]
-    assert all(job.result() for job in pdfs + pictures)
-    assert max(most) == 1
+    assert len({job.result() for job in pdfs}) == 1 and pdfs[0].result()
+    assert {len(job.result()) for job in pictures} == {2}
 
 
 # What people typed is forgotten, and what is kept says nothing to other accounts
@@ -319,8 +310,8 @@ def test_a_picture_that_was_previewed_is_not_read_again_for_the_send(service, mo
     data = io.BytesIO()
     picture.save(data, format="PNG")
     url = "data:image/png;base64," + base64.b64encode(data.getvalue()).decode()
-    reads, read = [], image_ocr.pytesseract.image_to_data
-    monkeypatch.setattr(image_ocr.pytesseract, "image_to_data", lambda *args, **kwargs: (reads.append(1), read(*args, **kwargs))[1])
+    reads, read = [], image_ocr.image_to_data
+    monkeypatch.setattr(image_ocr, "image_to_data", lambda *args: (reads.append(1), read(*args))[1])
 
     def ask():
         response = service.post("/v1/pii/redact", images=[{"url": url}])

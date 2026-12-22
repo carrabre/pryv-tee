@@ -5,7 +5,7 @@ A PDF never reaches a model as it was. The server draws every page, redacts it l
 ## What happens to a PDF
 
 1. Read the complete document with pypdf and PDFium. Malformed, encrypted, empty and oversized documents, and those with too many pages, are refused before any page is processed.
-2. Draw every page at a resolution that the server sets, with the answers typed into its form fields.
+2. Draw every page at a resolution that the server sets, with the answers typed into its form fields. Steps 1 and 2 happen in processes of their own (`media_decoder.py`, one for each page). The app gets only the pixels and never opens the document ([why](IMAGE_PII_REDACTION_README.md#crafted-files)).
 3. Redact every page, scanned, sideways and mixed ones included: text, faces, QR codes and barcodes.
 4. Build a new PDF from the pictures. No text layer, object, annotation, metadata, JavaScript, form or attachment of the original is copied.
 5. Check that every page is there and that nothing is embedded.
@@ -29,7 +29,7 @@ Everything that [picture redaction misses](IMAGE_PII_REDACTION_README.md#what-is
 | Time | 240 seconds per document (`PII_PDF_TIMEOUT_S`) | `503 PDF_REDACTION_TIMEOUT` |
 | At once | Two documents per worker. The others wait, and their waiting time counts | `503 PDF_REDACTION_TIMEOUT` |
 
-A damaged or encrypted document gets `500 PDF_REDACTION_FAILED`.
+A damaged or encrypted document gets `500 PDF_REDACTION_FAILED`. In the enclave `503 MEDIA_UNAVAILABLE` means that no document can be opened at the moment.
 
 ## Options
 
@@ -44,5 +44,5 @@ The operator sets `PII_PDF_MAX_PAGES`, `PII_PDF_REDACTION_DPI`, `PII_PDF_MAX_BYT
 ## Tests
 
 ```bash
-python -m pytest tests/test_pdf_redaction_security.py tests/test_pdf_redaction_deterministic.py tests/test_image_redaction.py
+python -m pytest tests/test_pdf_redaction_security.py tests/test_pdf_redaction_deterministic.py tests/test_image_redaction.py tests/test_media_decoder.py
 ```

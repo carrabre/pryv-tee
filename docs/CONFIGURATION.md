@@ -280,7 +280,7 @@ The [deployment guide](NITRO_DEPLOYMENT.md) shows them in use. They are read on 
 
 Set by the image, the build or the start-up code. Do not set them: the builder refuses names that start with `NITRO_` and `AWS_`.
 
-- **Mode:** `NITRO_ENCLAVE_MODE`, `NITRO_REQUIRE_ATTESTED_KMS`, `NITRO_REQUIRE_ENCLAVE_TLS`, `NITRO_APP_USER`, `NITRO_MEDIA_USER`. The first three must be `1`, or the enclave does not start.
+- **Mode:** `NITRO_ENCLAVE_MODE`, `NITRO_REQUIRE_ATTESTED_KMS`, `NITRO_REQUIRE_ENCLAVE_TLS`, `NITRO_APP_USER`, `NITRO_MEDIA_GROUP`. The first three must be `1`, or the enclave does not start.
 - **Release:** `PRYV_BUILD_COMMIT`, `PRYV_RELEASE_SECURITY_EPOCH`, `EXPECTED_TLS_SPKI_SHA256`.
 - **Files:** `NITRO_RUNTIME_CONFIG_PATH`, `NITRO_SECRET_ROOT`, `NITRO_SECRET_CIPHERTEXT_PATH`, `NITRO_SECRET_PLAINTEXT_PATH`, `NITRO_TLS_CERT_PATH`, `NITRO_TLS_KEY_PATH`, `NITRO_SEALED_BOOT_ID`, `KMSTOOL_ENCLAVE_CLI_BIN`.
 - **Connections to the parent:** `APP_VSOCK_PORT`, `PARENT_VSOCK_CID`, and the short-lived AWS credentials `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_CREDENTIAL_EXPIRATION`, `AWS_ROLE_NAME`.

@@ -31,7 +31,7 @@ The project has had internal reviews but no independent security audit.
 
 Known limits that a report does not need to repeat:
 
-- Libraries that decode pictures and PDFs run with the rights of the app ([Media parsers](docs/SEALED_INFERENCE.md#media-parsers)).
+- OpenCV works on the raw pixels of pictures with the rights of the app. The programs that open pictures and PDFs run in a sandbox ([Media parsers](docs/SEALED_INFERENCE.md#media-parsers)). A file that gets out of that sandbox is worth a report.
 - Many addresses together can keep an enclave busy. That needs protection in front of the parent host.
 - The payment gateway is [not ready for real payments](docs/MPP_README.md#not-ready-for-real-payments), and the MCP sidecar is not part of the enclave deployment.
 - Whoever controls the RPC server in `RPC_URL` can sign in as any user, and whoever controls the Clerk instance as any user of the mobile app. Neither can decrypt encrypted chats ([Architecture](docs/ARCHITECTURE.md#who-is-trusted-with-what)).

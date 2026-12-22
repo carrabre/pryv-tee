@@ -1,11 +1,13 @@
 #!/usr/local/bin/python3 -IS
-"""Runs one command as the media user with no network (enclave). Installed root-owned and
+"""Runs one command as a media user with no network (enclave). Installed root-owned and
 executable as /usr/local/lib/pryv-media-sandbox, the only command the sudo rule lets the app user
-run as the media user (utils.media_command):  pryv-media-sandbox PROGRAM [ARG ...]
+run as a media user (utils.media_command):  pryv-media-sandbox PROGRAM [ARG ...]
 
 Before PROGRAM starts, it and everything it runs (timeout(1), the parser, its children) get
-RLIMIT_NPROC = MAX_TASKS, RLIMIT_FSIZE = MAX_FILE_BYTES, no_new_privs (setuid and file
-capabilities no longer raise privileges) and a seccomp filter that fails with EACCES:
+RLIMIT_NPROC = MAX_TASKS, RLIMIT_FSIZE = MAX_FILE_BYTES, RLIMIT_AS = MAX_MEMORY_BYTES, no core
+dumps, the first place in line when memory runs out (so the kernel ends a parser and not the app),
+no_new_privs (setuid and file capabilities no longer raise privileges) and a seccomp filter that
+fails with EACCES:
 socket(), socketpair() and io_uring_setup(), so no egress or KMS proxy, local port or vsock to
 the parent; ptrace(), process_vm_readv/writev() and pidfd_getfd(), so no access to another
 process; and the NSM ioctl, so no attestation document even if /dev/nsm could be opened. Any
@@ -19,8 +21,9 @@ import os
 import resource
 import sys
 
-MAX_TASKS = 256  # processes and threads of the media user; ffmpeg starts a few dozen
+MAX_TASKS = 256  # processes and threads of a media user; ffmpeg starts a few dozen
 MAX_FILE_BYTES = 64 * 1024 * 1024  # largest file a parser may write
+MAX_MEMORY_BYTES = 2 * 1024 * 1024 * 1024  # address space of one process
 NSM_IOCTL_RAW = 0xC0200A00  # _IOWR(0x0A, 0, struct nsm_raw), linux/nsm.h
 # seccomp_data.arch, ioctl() and the denied syscalls on each machine.
 _MACHINES = {
@@ -80,6 +83,10 @@ def main(argv: list[str]) -> None:
     fprog = _SockFprog(len(program), ctypes.cast(rules, ctypes.POINTER(_SockFilter)))
     resource.setrlimit(resource.RLIMIT_NPROC, (MAX_TASKS, MAX_TASKS))
     resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_FILE_BYTES, MAX_FILE_BYTES))
+    resource.setrlimit(resource.RLIMIT_AS, (MAX_MEMORY_BYTES, MAX_MEMORY_BYTES))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    with open("/proc/self/oom_score_adj", "w", encoding="ascii") as score:
+        score.write("1000")
     libc = ctypes.CDLL(None, use_errno=True)
     zero = ctypes.c_ulong(0)
     if libc.prctl(_PR_SET_NO_NEW_PRIVS, ctypes.c_ulong(1), zero, zero, zero) != 0 or libc.prctl(

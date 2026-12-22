@@ -28,6 +28,9 @@ RUN apt-get update && \
 # (CVE-2026-2673). Python reports 3.5.6 as (3, 5, 0, 6, 0).
 RUN python -c "import ssl, sys; sys.exit(ssl.OPENSSL_VERSION_INFO < (3, 5, 0, 6))"
 
+# The base image has no bytecode of the standard library, so every media_decoder.py process would compile it again.
+RUN python -m compileall -q -x site-packages --invalidation-mode unchecked-hash /usr/local/lib/python3.12
+
 # Exactly the wheels whose hashes were reviewed (scripts/nitro/lock_requirements.py), with the pip of the
 # digest-pinned base image.
 COPY requirements-enclave.lock ./
@@ -47,17 +50,23 @@ RUN test "$(od -An -t x1 -N4 /app/deployment/nitro/release/kmstool_enclave_cli |
     ldconfig && \
     install -m 0755 /app/deployment/nitro/release/kmstool_enclave_cli /usr/local/bin/kmstool_enclave_cli && \
     chmod +x /app/scripts/nitro/entrypoint.sh /app/scripts/nitro/run_enclave.sh /app/scripts/nitro/run_parent_bridge.sh /app/scripts/nitro/terminate_enclave.sh
-# Media parsers (exiftool, ffprobe, ffmpeg) run as pryvmedia through a root-owned sudo rule that
-# pryvmedia cannot change (utils.media_command and media_job): the app user may run only the
-# root-owned media sandbox as pryvmedia, with a reset environment, and pryvmedia may run nothing.
+# Media parsers (media_decoder.py, tesseract, exiftool, ffprobe, ffmpeg) run as a member of the group
+# pryvmedia through a root-owned sudo rule that these users cannot change (utils.media_command and
+# media_job): the app user may run only the root-owned media sandbox as one of them, with a reset
+# environment, and they may run nothing. Every file has one of them to itself while it is worked on.
+# The two workers take at most two pictures and two PDFs each at once; 16 leave room for videos and metadata.
 # The sandbox installs its seccomp filter, no_new_privs and limits before it runs anything (timeout,
 # the parser, the cleanup kill). Only the app group may run sudo, and no other file keeps a setuid
 # or setgid bit.
 RUN useradd -m -u 1000 appuser && \
-    useradd --system --user-group --no-create-home --shell /usr/sbin/nologin pryvmedia && \
+    groupadd --system pryvmedia && \
+    for n in $(seq 16); do \
+      useradd --system --user-group --groups pryvmedia --no-create-home --shell /usr/sbin/nologin "pryvmedia$n" || exit 1; \
+    done && \
     printf '%s\n' \
+      "Runas_Alias MEDIA = $(seq -s ', ' -f 'pryvmedia%g' 16)" \
       'Defaults:appuser env_reset, !use_pty, !syslog, !lecture, secure_path="/usr/bin:/bin"' \
-      'appuser ALL=(pryvmedia : pryvmedia) NOPASSWD: /usr/local/lib/pryv-media-sandbox' \
+      'appuser ALL=(MEDIA : MEDIA) NOPASSWD: /usr/local/lib/pryv-media-sandbox' \
       > /etc/sudoers.d/pryv-media && \
     chmod 0440 /etc/sudoers.d/pryv-media && \
     visudo -cf /etc/sudoers.d/pryv-media && \
@@ -67,6 +76,6 @@ RUN useradd -m -u 1000 appuser && \
     chmod 4750 /usr/bin/sudo && \
     chown -R appuser:appuser /app
 ENV NITRO_APP_USER=appuser \
-    NITRO_MEDIA_USER=pryvmedia
+    NITRO_MEDIA_GROUP=pryvmedia
 EXPOSE 5000
 CMD ["/usr/local/bin/python3", "/app/scripts/nitro/enclave_bootstrap.py", "/usr/local/bin/gunicorn", "--chdir", "/app", "-w", "2", "--worker-class", "scripts.nitro.gunicorn_worker.DeadlineThreadWorker", "--threads", "32", "--timeout", "300", "--graceful-timeout", "60", "--keep-alive", "75", "--log-level", "warning", "--access-logfile", "/dev/null", "--error-logfile", "-", "-b", "127.0.0.1:5000", "wsgi:app"]

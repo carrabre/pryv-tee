@@ -68,6 +68,8 @@ Request bodies are JSON, and query parameters are camelCase. The routes for prom
 | `POST /v3/sealed` | The attested channel itself. `404 SEALED_UNAVAILABLE` outside an enclave |
 | `GET /v1/chat/completions/capabilities` | Request fields, redaction types, the active text detector (`pii.textDetector`) and limits of the [public API](PUBLIC_API_README.md) |
 
+`mediaDisabled` and `mediaIsolated` in the health answer: whether pictures, PDFs and videos are refused until a restart, and whether the programs that open them run [in the sandbox](SEALED_INFERENCE.md#media-parsers). In production they must be `false` and `true`.
+
 ### Prompts (wallet)
 
 | Route | Action | Takes | Notes |

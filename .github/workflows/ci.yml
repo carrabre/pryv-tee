@@ -90,6 +90,25 @@ jobs:
           python -m pip install -r requirements-dev.txt
           python -m pytest -q -rs tests/test_nitro_guide.py tests/test_enclave_requirements.py tests/test_outbound_tls.py
 
+  image:
+    name: Self-hosted image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: docker build --tag pryv-tee .
+      - name: Open a picture and a PDF in it
+        run: |
+          docker run --rm --interactive pryv-tee python - <<'END'
+          import io, utils
+          from PIL import Image
+          picture, png, pdf = Image.new("RGB", (300, 200), "teal"), io.BytesIO(), io.BytesIO()
+          picture.save(png, "PNG"), picture.save(pdf, "PDF")
+          assert utils.open_image(png.getvalue()).tobytes() == picture.tobytes()
+          assert len(utils.pdf_bytes_to_page_images_jpeg_b64(pdf.getvalue())) == 1
+          END
+
   gateway:
     name: MPP gateway
     runs-on: ubuntu-latest

@@ -178,7 +178,7 @@ export APPLE_ROOT_CERTS_PATH=/secure/input/apple-root-certs
 ./scripts/nitro/build_release_artifacts.sh
 ```
 
-The image installs Python packages only from `requirements-enclave.lock`: 125 wheels, each with its version and hashes, with the versions that the tests run with. pip refuses a wheel with any other hash. After changing `requirements-enclave.txt`, run `python3 scripts/nitro/lock_requirements.py` and review the difference like code.
+The image installs Python packages only from `requirements-enclave.lock`: 124 wheels, each with its version and hashes, with the versions that the tests run with. pip refuses a wheel with any other hash. After changing `requirements-enclave.txt`, run `python3 scripts/nitro/lock_requirements.py` and review the difference like code.
 
 **The text models are part of the image.** The build downloads the two [local text models](TEXT_PII_REDACTION_README.md#the-local-text-models), about 1 GB, from `huggingface.co` at the revisions named in `pii_model_files.py`, checks their SHA-256, and converts one of them to 8 bits, which needs about 2 GB of memory. The result has a fixed SHA-256 too, so a changed file stops the build. Then `scripts/nitro/check_detector.py` runs in the finished image without network, and the build stops unless names that only the models find are hidden. The enclave does not start without the models. `"PII_LOCAL_MODEL": "off"` in the settings file builds a release that works with the rules alone. It misses far more.
 
@@ -224,11 +224,17 @@ The parent controls HAProxy, so these limits are about availability; no confiden
 
 ### Media parsers
 
-exiftool, ffprobe and ffmpeg read files that anybody can send. The image runs them as the `pryvmedia` user, one job at a time, in a root-owned sandbox without network, access to other processes or the NSM. If a job leaves a process behind, media processing stays off (`503 MEDIA_UNAVAILABLE`, `mediaDisabled: true` in `GET /health/presidio`) until the enclave restarts. When you change `Dockerfile.nitro`, keep the sudo rule in `/etc/sudoers.d/pryv-media`, `/usr/bin/sudo` at mode 4750 `root:appuser` as the only setuid file, `NITRO_MEDIA_USER`, and the packages `sudo` and `procps`: in enclave mode media processing fails rather than run a parser outside the sandbox.
+Pictures, PDFs and videos are opened by programs of their own, never by the app: `media_decoder.py` (Pillow, PDFium, pypdf), Tesseract, exiftool, ffprobe and ffmpeg. The image has 16 users for them, the members of the group `pryvmedia`. Each file that is worked on gets one of them to itself, in a root-owned sandbox without network, access to other processes or the NSM, and with limits for memory, time and output. The two workers take at most two pictures and two PDFs each at once, so 16 users leave room for videos and metadata. With more than four workers, raise the number of users in `Dockerfile.nitro` too: a file that finds no free user within 20 seconds gets `503 MEDIA_UNAVAILABLE`.
+
+`GET /health/presidio` must show `mediaIsolated: true` and `mediaDisabled: false`. If a job leaves a process behind, media processing stays off (`503 MEDIA_UNAVAILABLE`, `mediaDisabled: true`) until the enclave restarts. When you change `Dockerfile.nitro`, keep the users and the sudo rule in `/etc/sudoers.d/pryv-media`, `/usr/bin/sudo` at mode 4750 `root:appuser` as the only setuid file, `NITRO_MEDIA_GROUP`, and the packages `sudo` and `procps`: in enclave mode the app opens no file rather than open it outside the sandbox. The builder lets a hostile program try to get out of every image before it is signed. The same by hand:
+
+```sh
+docker run --rm --volume "$PWD/tests:/tests:ro" <image> python3 /tests/media_isolation.py
+```
 
 The bootstrap closes `/dev/nsm` to everyone but root and the app group, and the app refuses to start if it is open. This has been checked only in containers, with a stand-in device node. Confirm it once on a real enclave before release: `ls -l /dev/nsm` must show `crw-rw---- 1 root appuser`, for example in a debug build of the image.
 
-**Residual risk, pending the owner's explicit acceptance.** Pillow, PDFium, pypdf, OpenCV and Tesseract are not in the sandbox. They read pictures and PDFs with the rights of the app. A memory-safety bug in one of them would give a crafted file access to everything the app can reach. Only library updates in the measured image and the request size limits bound this today. [Media parsers](SEALED_INFERENCE.md#media-parsers) has the details.
+**What remains:** OpenCV still works in the app's own process, on raw pixels but never on a file, and the sandbox relies on the enclave's kernel. [Media parsers](SEALED_INFERENCE.md#media-parsers) has the details.
 
 ### TLS profiles
 

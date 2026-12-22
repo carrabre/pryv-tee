@@ -30,6 +30,7 @@ node --test scripts/test_archive_v3.mjs
 | Sign-in and signatures | `test_wallet_auth_messages.py`, `test_clerk_auth.py`, `test_account_status_routes.py`, `test_security_and_perf_hardening.py` |
 | Redaction of text and tables | `test_pii_redaction.py`, `test_pii_restoration.py`, `test_csv_redaction.py`, `test_pii_local_model.py`, `test_pii_model_redaction.py`, `test_redaction_efficiency.py` |
 | Redaction of pictures and PDFs | `test_image_redaction.py`, `test_pdf_redaction_security.py`, `test_pdf_redaction_deterministic.py`, `test_pii_preview_image_timing.py` |
+| Crafted and damaged files | `test_media_decoder.py`, and inside the enclave image [`media_isolation.py`](../SEALED_INFERENCE.md#media-parsers) |
 | Whole requests through the real detector | `test_redaction_requests.py`, `test_redaction_cannot_be_switched_off.py`, `test_provider_request_privacy.py` |
 | Previews and drafts | `test_pii_preview.py`, `test_pii_draft_store.py` |
 | Prompts and jobs | `test_prompt_job_recovery_contract.py`, `test_chat_branching_and_prompt_stream.py`, `test_reasoning_modes.py` |

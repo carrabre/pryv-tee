@@ -4,15 +4,17 @@ from __future__ import annotations
 import hashlib
 import marshal
 import re
+import subprocess
+import sys
 import time
 from collections.abc import Callable
 from typing import NamedTuple
 
 import cv2
 import numpy as np
-import pytesseract
 
 from pii_recognizers import AccountResults, analyze_private_text
+from utils import media_output
 
 Quad = list[tuple[float, float]]  # the corners of an area
 
@@ -48,6 +50,27 @@ class _View(NamedTuple):
 
 class ReadingTimeout(RuntimeError):
     """The text of the picture could not be read within the time limit."""
+
+
+def image_to_data(pixels: np.ndarray, config: str, timeout: float) -> dict[str, list]:
+    """Tesseract's table of words, by column. A crafted picture can crash or take over Tesseract, so it
+    runs as a media parser, and every box has to lie inside the picture."""
+    height, width = pixels.shape[:2]
+    header = b"%s\n%d %d\n255\n" % (b"P6" if pixels.ndim == 3 else b"P5", width, height)
+    # Tesseract reads "stdin" byte by byte, which is slow. Linux has a second name for it.
+    source = "/proc/self/fd/0" if sys.platform == "linux" else "stdin"
+    # More threads find the same words and need more than twice the CPU time.
+    command = ["env", "OMP_THREAD_LIMIT=1", "tesseract", source, "stdout", "-l", "eng", *config.split(), "-c", "tessedit_create_tsv=1"]
+    table = media_output(command, header + pixels.tobytes(), timeout=timeout, max_bytes=8_000_000).decode("utf-8")
+    head, page, *words = [line.split("\t") for line in table.rstrip("\n").split("\n")]  # even an empty page has its line
+    data = {
+        name: values if name == "text" else [int(float(value)) for value in values]
+        for name, *values in zip(head, page, *words, strict=True)
+    }
+    for x, y, w, h in zip(data["left"], data["top"], data["width"], data["height"]):
+        if not (0 <= x <= x + w <= width and 0 <= y <= y + h <= height):
+            raise ValueError("Tesseract sent no valid table")
+    return data
 
 
 class ImageTextRedactor:
@@ -114,13 +137,9 @@ class _Reader:
         if scale != 1:
             pixels = cv2.resize(pixels, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA)
         try:
-            data = pytesseract.image_to_data(
-                pixels, lang="eng", config=config, timeout=max(remaining, 0.01), output_type=pytesseract.Output.DICT,
-            )
-        except RuntimeError as exc:
-            if "timeout" in str(exc):
-                raise ReadingTimeout("Reading the picture takes too long") from exc
-            raise
+            data = image_to_data(pixels, config, max(remaining, 0.01))
+        except subprocess.TimeoutExpired as exc:
+            raise ReadingTimeout("Reading the picture takes too long") from exc
         return [
             _Word(
                 text, float(data["conf"][i]),

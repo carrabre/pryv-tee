@@ -187,6 +187,7 @@ from utils import (
     make_pii_placeholder,
     media_command,
     media_disabled,
+    media_isolated,
     media_job,
     restore_pii,
     StreamingPiiRestorer,
@@ -3176,9 +3177,10 @@ def create_app():
 
     @app.get("/health/presidio")
     def health_presidio():
-        """Report availability of spaCy model and Tesseract for PII redaction, and whether media
-        parsing is off after a parser outlived its job (utils.media_disabled). 503 when this worker
-        cannot redact text, because every request with text then fails."""
+        """Report availability of spaCy model and Tesseract for PII redaction, whether media parsing is
+        off after a parser outlived its job (utils.media_disabled), and whether the programs that open
+        pictures and PDFs are kept away from everything else (utils.media_isolated). 503 when this
+        worker cannot redact text, because every request with text then fails."""
         if text_redactor["ready"] is False and time.monotonic() - text_redactor["checked_at"] > 30:
             _warm_pii_text_redactor()  # the cause may be repaired
         deps = app.config.get("PRESIDIO_DEPS") or {"spacy_model": False, "tesseract": False}
@@ -3188,6 +3190,7 @@ def create_app():
             "textRedaction": text_redactor["ready"],
             "textDetector": text_detector(),
             "mediaDisabled": media_disabled(),
+            "mediaIsolated": media_isolated(),
         }, 503 if text_redactor["ready"] is False else 200
 
     # =========================================================================
@@ -4122,6 +4125,13 @@ def create_app():
                         status=400,
                         extra={"error": str(e), "image": describe_image_item(img)},
                     )
+                except (ImageLimitError, MediaUnavailable) as e:
+                    raise _PromptBuildError(
+                        str(e),
+                        code=getattr(e, "code", "MEDIA_UNAVAILABLE"),
+                        status=getattr(e, "status", 503),
+                        extra={"image": describe_image_item(img)},
+                    )
 
             redacted_images = []
             image_stage_summaries = build_stage_summary["images"]
@@ -4473,6 +4483,8 @@ def create_app():
                                 status=400,
                                 extra={"pdfIndex": idx},
                             )
+                        except MediaUnavailable:
+                            raise _PromptBuildError("PDF redaction is unavailable", code="MEDIA_UNAVAILABLE", status=503, extra={"pdfIndex": idx})
                         except Exception as e:
                             raise _PromptBuildError("PDF redaction failed", code="PDF_REDACTION_FAILED", status=500, extra={"pdfIndex": idx})
                     redacted_list.append(item)
@@ -4748,8 +4760,13 @@ def create_app():
                     content_for_model = built.get("content_for_model", chunk_prompt)
                     for part in content_for_model if isinstance(content_for_model, list) else []:
                         if part.get("type") == "input_image":
-                            # ffmpeg's scale runs from 2 (best) to 31, JPEG quality from 100 down.
-                            part["image_url"] = shrink_image_data_url(part["image_url"], frame_width, max(30, 95 - 2 * frame_quality))
+                            try:
+                                # ffmpeg's scale runs from 2 (best) to 31, JPEG quality from 100 down.
+                                part["image_url"] = shrink_image_data_url(part["image_url"], frame_width, max(30, 95 - 2 * frame_quality))
+                            except MediaUnavailable:
+                                raise _VideoProcessingError(
+                                    "Media processing is unavailable.", code="MEDIA_UNAVAILABLE", status=503
+                                ) from None
                             if estimate_data_uri_bytes(part["image_url"]) > frame_max_bytes:
                                 raise _VideoProcessingError(
                                     "Video frame too large after compression.",

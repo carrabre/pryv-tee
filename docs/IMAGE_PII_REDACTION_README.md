@@ -6,14 +6,18 @@ What the server hides in pictures before a model sees them. All image-capable mo
 
 1. Check number, address, size and type. Pictures on Pinata gateways are fetched by the server.
 2. Run `exiftool`. If it is missing or fails, the request stops with `METADATA_SCRUB_FAILED`.
-3. Decode the picture as a viewer shows it: turned upright, with transparent parts on white, so that erased parts stay erased. Pictures above 9.4 megapixels are scaled down to that size.
+3. Decode the picture in a process of its own, `media_decoder.py`, as a viewer shows it: turned upright, with transparent parts on white, so that erased parts stay erased. Pictures above 9.4 megapixels are scaled down to that size. The app gets only the pixels.
 4. Cover faces with their average colour.
-5. Read the text with Tesseract. Skewed lines are straightened first. If little can be read, the picture is also read turned by 90, 180 and 270 degrees. Small, faint and coloured parts get a second look.
+5. Read the text with Tesseract, also a separate process. Skewed lines are straightened first. If little can be read, the picture is also read turned by 90, 180 and 270 degrees. Small, faint and coloured parts get a second look.
 6. Find private values with the text rules, once as running text and once with lines and columns kept apart, and black out every word a value touches.
 7. Black out QR codes and one-dimensional barcodes.
 8. Write a new file from the pixels: PNG, or JPEG above 5 MB. No metadata of the original survives.
 
-The code is in `utils.py` (`redact_base64_image`, `apply_face_blur`) and `image_ocr.py`. If a step fails, the request fails, and nothing is sent.
+The code is in `utils.py` (`redact_base64_image`, `apply_face_blur`), `image_ocr.py` and `media_decoder.py`. If a step fails, the request fails, and nothing is sent.
+
+## Crafted files
+
+A picture can be made to take over the program that opens it. So the app, which holds keys and everybody's requests, never opens one itself. In the enclave every picture is opened by a user of its own in a sandbox without network and without access to the app, and what comes back has to be exactly as many pixels as announced. [Media parsers](SEALED_INFERENCE.md#media-parsers) describes the sandbox, how CI tests it, and what remains. Elsewhere the programs run as processes of their own, but with the rights of whoever started the app; `mediaIsolated` in `GET /health/presidio` says which of the two it is.
 
 ## Measured accuracy
 
@@ -48,7 +52,7 @@ Show people the redacted picture before it is sent.
 | Time | 45 seconds for reading one picture (`PII_IMAGE_TIMEOUT_S`) | `503 IMAGE_REDACTION_TIMEOUT` |
 | At once | Two pictures per worker, because a large photo needs about 300 MB. One that waits longer than the time limit gets the same `503` | `503 IMAGE_REDACTION_TIMEOUT` |
 
-Other failures: `500 IMAGE_REDACTION_FAILED`, `500 METADATA_SCRUB_FAILED` (also for a damaged file), and in the enclave `503 MEDIA_UNAVAILABLE`.
+Other failures: `500 IMAGE_REDACTION_FAILED` (also when the decoder crashes or needs more than 1.5 GiB of memory), `500 METADATA_SCRUB_FAILED` (also for a damaged file), and in the enclave `503 MEDIA_UNAVAILABLE`.
 
 **Reuse.** The send of a picture that the same account previewed does not read it again if it reaches the same worker within an hour. The worker keeps where the black boxes go, not the picture.
 
@@ -74,5 +78,5 @@ Tesseract 5 with its English data (`tesseract-ocr`), `exiftool` (Debian: `libima
 ## Tests
 
 ```bash
-python -m pytest tests/test_image_redaction.py tests/test_pii_preview_image_timing.py
+python -m pytest tests/test_image_redaction.py tests/test_media_decoder.py tests/test_pii_preview_image_timing.py
 ```

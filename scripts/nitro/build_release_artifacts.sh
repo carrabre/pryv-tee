@@ -247,6 +247,10 @@ log "Checking the text detector in the built image"
 docker run --rm --network none --entrypoint python3 "$IMAGE_TAG" /app/scripts/nitro/check_detector.py || \
   die "The text detector does not work in the built image."
 
+log "Checking that a hostile file cannot get out of its decoder in the built image"
+docker run --rm --network none -v "$REPO_ROOT/tests:/tests:ro" --entrypoint python3 "$IMAGE_TAG" /tests/media_isolation.py || \
+  die "The sandbox of the picture and PDF decoders does not hold in the built image."
+
 log "Checking fresh hybrid TLS and fallback policy in the built image"
 (cd "$REPO_ROOT/scripts/pqtls" && CGO_ENABLED=0 go build -trimpath -o "$BUILD_TMP_DIR/tlscheck" .)
 docker run --rm --network none \

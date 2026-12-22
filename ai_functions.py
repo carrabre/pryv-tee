@@ -38,6 +38,7 @@ from utils import (
     data_url_to_base64,
     fetch_image_to_base64,
     image_media_type,
+    open_image,
     decode_base64_to_bytes,
     pdf_bytes_to_page_images_jpeg_b64,
 )
@@ -908,15 +909,7 @@ def validate_and_compress_image_for_xai(base64_image: str, max_size_bytes: int =
         })
         
         # Load image
-        image = Image.open(BytesIO(image_bytes))
-        
-        # Convert RGBA to RGB if needed (for JPEG compatibility)
-        if image.mode == 'RGBA':
-            rgb_image = Image.new('RGB', image.size, (255, 255, 255))
-            rgb_image.paste(image, mask=image.split()[3])
-            image = rgb_image
-        elif image.mode not in ('RGB', 'L'):
-            image = image.convert('RGB')
+        image = open_image(image_bytes)
         
         # Start with current dimensions and gradually reduce
         width, height = image.size

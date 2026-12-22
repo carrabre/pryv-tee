@@ -2,16 +2,19 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import grp
 import os
 import inspect
 import ipaddress
 import io
+import math
 import pwd
 import re
 import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import pydash
 import regex
@@ -19,11 +22,13 @@ import uuid
 import time
 import threading
 import urllib.parse
+from contextvars import ContextVar
 from urllib.parse import urlparse
 import httpx
 import base64
 from types import SimpleNamespace
 from typing import List, Tuple, Any
+import media_decoder
 from spacy_runtime import detect_spacy_model_name
 
 DEBUG = os.environ.get("FLASK_DEBUG", "0") == "1"
@@ -194,8 +199,6 @@ _IMAGE_REDACTION_RUNTIME: dict[str, Any] | None = None
 # a large photo needs about 300 MB, Tesseract included.
 _PICTURE_SLOTS = threading.BoundedSemaphore(2)
 _PDF_SLOTS = threading.BoundedSemaphore(2)
-# PDFium is not safe for threads, not even with two documents: the process crashes, with everyone's requests.
-_PDFIUM_LOCK = threading.Lock()
 
 
 def now():
@@ -643,47 +646,62 @@ def fetch_image_to_base64(url: str, timeout_s: float = 10.0) -> tuple[str, str]:
         return data_b64, media_type
 
 
-# Media parsers (exiftool, ffprobe, ffmpeg) read attacker-supplied files. In the enclave they run as
-# NITRO_MEDIA_USER through a root-owned sudo rule (Dockerfile.nitro) that the media user cannot
-# change: the app user may run MEDIA_SANDBOX as that user, nothing else, with a reset environment
-# and closed descriptors. The sandbox (scripts/nitro/media_sandbox.py, installed root-owned) sets
-# its limits and seccomp filter (no sockets, no access to other processes, no NSM ioctl) before it
-# runs anything, so every media-user process is filtered, timeout(1) and the cleanup included. The
-# media user has strictly fewer rights than the app user; only the app group may run sudo.
+# Media parsers read files that anybody can send: media_decoder.py (Pillow, PDFium, pypdf), Tesseract,
+# exiftool, ffprobe and ffmpeg. None of them runs in the app's own process, which holds the keys and
+# everyone's requests. In the enclave they run as a media user (a member of NITRO_MEDIA_GROUP)
+# through a root-owned sudo rule (Dockerfile.nitro) that the media users cannot change: the app user
+# may run MEDIA_SANDBOX as one of them, nothing else, with a reset environment and closed
+# descriptors. The sandbox (scripts/nitro/media_sandbox.py, installed root-owned) sets its limits and
+# seccomp filter (no sockets, no access to other processes, no NSM ioctl) before it runs anything, so
+# every media-user process is filtered, timeout(1) and the cleanup included. A media user has
+# strictly fewer rights than the app user; only the app group may run sudo.
 MEDIA_SUDO = "/usr/bin/sudo"
 MEDIA_SANDBOX = "/usr/local/lib/pryv-media-sandbox"
 MEDIA_LOCK_PATH = "/tmp/nitro/media.lock"  # nosec B108: enclave tmpfs, owned by the app user
 MEDIA_DISABLED_PATH = "/tmp/nitro/media.disabled"  # nosec B108: set once a parser outlives its job
 MEDIA_LOCK_WAIT_S = 20.0
 MEDIA_SHARED_TMP = ("/tmp", "/var/tmp", "/dev/shm")  # nosec B108: where a parser could leave files
+MAX_MEDIA_OUTPUT_BYTES = 64 * 1024 * 1024  # as much as the sandbox lets a parser write
 _MEDIA_DISABLED = False  # this worker's copy of MEDIA_DISABLED_PATH, in case the file can't be made
+_MEDIA_JOB_USER: ContextVar[pwd.struct_passwd | None] = ContextVar("media_job_user", default=None)
 
 
 class MediaUnavailable(MetadataScrubError):
-    """No media job can run now (HTTP 503): another one held the lock too long, or a parser
+    """No media job can run now (HTTP 503): the others kept every media user too long, or a parser
     outlived its job and media processing is disabled until the enclave restarts."""
 
 
-def _media_user() -> pwd.struct_passwd:
-    """NITRO_MEDIA_USER, once sudo and the worker groups are as Dockerfile.nitro and the enclave
-    bootstrap set them up."""
+def _media_users() -> tuple[int, list[pwd.struct_passwd]]:
+    """The id of NITRO_MEDIA_GROUP and its members, once sudo and the worker groups are as
+    Dockerfile.nitro and the enclave bootstrap set them up."""
     try:
-        user = pwd.getpwnam(os.environ.get("NITRO_MEDIA_USER", ""))
+        group = grp.getgrnam(os.environ.get("NITRO_MEDIA_GROUP", ""))
+        users = [pwd.getpwnam(name) for name in group.gr_mem]
         sudo = os.stat(MEDIA_SUDO)
         sandbox = os.stat(MEDIA_SANDBOX)
     except (KeyError, OSError):
         raise PermissionError("media isolation is unavailable") from None
     if (
-        user.pw_uid in (0, os.geteuid())
+        not users
+        or {user.pw_uid for user in users} & {0, os.geteuid()}
         or sudo.st_uid != 0
         or not sudo.st_mode & stat.S_ISUID
         or sudo.st_mode & stat.S_IXOTH
         or sandbox.st_uid != 0
         or sandbox.st_mode & 0o022
-        or os.getgroups() != [user.pw_gid]
+        or set(os.getgroups()) != {group.gr_gid, *(user.pw_gid for user in users)}
     ):
         raise PermissionError("media isolation is unavailable")
-    return user
+    return group.gr_gid, users
+
+
+def media_isolated() -> bool:
+    """Whether the media parsers are kept away from the app's memory, files and network. That takes
+    the enclave image: elsewhere they are only processes of their own."""
+    try:
+        return os.environ.get("NITRO_ENCLAVE_MODE") == "1" and bool(_media_users())
+    except PermissionError:
+        return False
 
 
 def _as_media_user(user: pwd.struct_passwd) -> list[str]:
@@ -691,15 +709,50 @@ def _as_media_user(user: pwd.struct_passwd) -> list[str]:
 
 
 def media_command(argv: list[str], *, timeout: int) -> list[str]:
-    """The command line for a media parser reading untrusted input. In the enclave it runs as the
-    media user in MEDIA_SANDBOX, inside media_job(), and timeout(1) stops it a second before the
-    caller's `timeout`. Raises PermissionError if the isolation is not in place; outside the
-    enclave argv is returned unchanged."""
+    """The command line for a media parser reading untrusted input. In the enclave it runs in
+    MEDIA_SANDBOX as the user of the media_job() around it, and timeout(1) stops it a second before
+    the caller's `timeout`. Outside the enclave argv is returned unchanged."""
     if os.environ.get("NITRO_ENCLAVE_MODE") != "1":
         return argv
-    return _as_media_user(_media_user()) + [
+    user = _MEDIA_JOB_USER.get()
+    if user is None:
+        raise PermissionError("media parsers run only in a media job")
+    return _as_media_user(user) + [
         "/usr/bin/timeout", "-s", "KILL", str(max(1, timeout - 1)), *argv,
     ]
+
+
+def media_output(argv: list[str], data: bytes, *, timeout: float, max_bytes: int = MAX_MEDIA_OUTPUT_BYTES) -> bytes:
+    """What a media parser writes to its standard output for `data` on its standard input. It gets
+    nothing else: no other open file, and of the environment only where to find programs. Raises
+    subprocess.TimeoutExpired or CalledProcessError. The output is as untrusted as `data`."""
+    environment = {name: os.environ[name] for name in ("PATH", "LD_LIBRARY_PATH", "TESSDATA_PREFIX") if name in os.environ}
+    in_enclave = os.environ.get("NITRO_ENCLAVE_MODE") == "1"
+    seconds = max(1, math.ceil(timeout)) if in_enclave else timeout
+    with media_job(), tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as output:
+        source.write(data)
+        source.seek(0)
+        os.fchmod(source.fileno(), 0o444)  # Tesseract opens it again; nobody else can, as it has no name
+        started = time.monotonic()
+        process = subprocess.Popen(
+            media_command(argv, timeout=math.ceil(seconds) + 1),
+            stdin=source, stdout=output, stderr=subprocess.DEVNULL, env=environment,
+        )
+        while process.poll() is None:  # Popen.wait() would notice the end up to 50 ms late
+            if time.monotonic() - started > (seconds + 5 if in_enclave else seconds):
+                with contextlib.suppress(PermissionError):  # sudo is root's: the end of the job ends the parser
+                    process.kill()
+                    process.wait()
+                raise subprocess.TimeoutExpired(argv, seconds)
+            time.sleep(0.003)
+        if process.returncode and time.monotonic() - started >= seconds:
+            raise subprocess.TimeoutExpired(argv, seconds)
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, argv)
+        size = os.fstat(output.fileno()).st_size
+        if size > max_bytes:
+            raise ValueError("a media parser wrote too much")
+        return os.pread(output.fileno(), size, 0)
 
 
 def media_disabled() -> bool:
@@ -755,37 +808,47 @@ def _run_as_media_user(user: pwd.struct_passwd, argv: list[str]) -> None:
                    stderr=subprocess.DEVNULL, timeout=10, check=False)
 
 
-@contextlib.contextmanager
-def media_job(*directories: str):
-    """One media job, isolated from the others (enclave only). Jobs run one at a time across all
-    workers (a file lock, waited for at most MEDIA_LOCK_WAIT_S); the given private directories are
-    shared with the media group only for the job; afterwards they are private again, every
-    media-user process is killed, daemons included, and verified gone, and the media user's files
-    in MEDIA_SHARED_TMP are deleted, all before the lock is released. Input files inside are shared
-    with share_with_media(). Raises MediaUnavailable (503)."""
-    if os.environ.get("NITRO_ENCLAVE_MODE") != "1":
-        yield
-        return
-    user = _media_user()
-    lock_fd = os.open(MEDIA_LOCK_PATH, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    try:
-        deadline = time.monotonic() + MEDIA_LOCK_WAIT_S
-        while True:
+def _claim_media_user() -> tuple[pwd.struct_passwd, int]:
+    """A media user that no other job in any worker has, and the lock that keeps it so until closed."""
+    _, users = _media_users()
+    deadline = time.monotonic() + MEDIA_LOCK_WAIT_S
+    while True:
+        for user in users:
+            lock_fd = os.open(f"{MEDIA_LOCK_PATH}.{user.pw_name}", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
+                return user, lock_fd
             except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise MediaUnavailable("media parsers are busy") from None
-                time.sleep(0.05)
+                os.close(lock_fd)
+        if time.monotonic() >= deadline:
+            raise MediaUnavailable("media parsers are busy")
+        time.sleep(0.05)
+
+
+@contextlib.contextmanager
+def media_job(*directories: str):
+    """The work on one file, isolated from all other work (enclave only). The job has a media user of
+    its own, waited for at most MEDIA_LOCK_WAIT_S; the given private directories are shared with
+    that user only for the job; afterwards they are private again, every process of the user is
+    killed, daemons included, and verified gone, and the user's files in MEDIA_SHARED_TMP are
+    deleted, all before another job gets the user. Input files inside are shared with
+    share_with_media(). A job inside a job is a part of it. Raises MediaUnavailable (503), or
+    PermissionError if the isolation is not in place."""
+    if os.environ.get("NITRO_ENCLAVE_MODE") != "1" or (_MEDIA_JOB_USER.get() and not directories):
+        yield
+        return
+    user, lock_fd = _claim_media_user()
+    try:
         if media_disabled():
             raise MediaUnavailable("media processing is disabled")
         for directory in directories:
             os.chown(directory, -1, user.pw_gid)
             os.chmod(directory, 0o770)
+        job = _MEDIA_JOB_USER.set(user)
         try:
             yield
         finally:
+            _MEDIA_JOB_USER.reset(job)
             try:
                 for directory in directories:
                     os.chmod(directory, 0o700)
@@ -796,11 +859,11 @@ def media_job(*directories: str):
 
 
 def share_with_media(path: str) -> None:
-    """Give the media group access to a private temporary file (enclave); its directory is shared
-    only while a media_job() runs."""
+    """Give the media users access to a private temporary file (enclave); its directory is shared
+    with one of them, and only while a media_job() runs."""
     if os.environ.get("NITRO_ENCLAVE_MODE") != "1":
         return
-    os.chown(path, -1, _media_user().pw_gid)
+    os.chown(path, -1, _media_users()[0])
     os.chmod(path, 0o660)
 
 
@@ -961,46 +1024,47 @@ def decode_base64_to_bytes(b64: str) -> bytes:
         return base64.b64decode(b64)
 
 
+def _decoded(mode: str, data: bytes, *arguments, timeout: float) -> bytes:
+    """What media_decoder.py says about a picture or PDF."""
+    command = [sys.executable, "-I", "-B", os.path.abspath(media_decoder.__file__), mode, *map(str, arguments)]
+    return media_output(command, data, timeout=timeout)
+
+
+def _decoded_image(answer: bytes, max_pixels: int):
+    """The picture that media_decoder.py sent. It has to be exactly as large as it says and as allowed."""
+    from PIL import Image
+
+    width, height = (int.from_bytes(answer[start:start + 4], "little") for start in (0, 4))
+    # PDFium rounds the sides of a page up.
+    if not (width and height and (width - 1) * (height - 1) <= max_pixels and len(answer) == 8 + 3 * width * height):
+        raise ValueError("the decoder sent no valid picture")
+    return Image.frombytes("RGB", (width, height), memoryview(answer)[8:])
+
+
+def _pdf_page_count(pdf_bytes: bytes, timeout: float) -> int:
+    count = _decoded("page-count", pdf_bytes, timeout=timeout)
+    if not re.fullmatch(rb"[1-9]\d{0,5}", count):
+        raise ValueError("PDF must contain at least one page")
+    return int(count)
+
+
+def _pdf_page(pdf_bytes: bytes, index: int, dpi: int, max_pixels: int, timeout: float):
+    return _decoded_image(_decoded("page", pdf_bytes, index, dpi, max_pixels, timeout=timeout), max_pixels)
+
+
 def pdf_bytes_to_page_images_jpeg_b64(pdf_bytes: bytes, max_pages: int = 10, dpi: int = 144) -> List[str]:
     """
-    Convert a PDF byte stream into JPEG page images using PDFium.
+    Convert a PDF byte stream into JPEG page images.
     """
-    with _PDFIUM_LOCK:
-        return _pdf_bytes_to_page_images_jpeg_b64(pdf_bytes, max_pages, dpi)
-
-
-def _pdf_bytes_to_page_images_jpeg_b64(pdf_bytes: bytes, max_pages: int, dpi: int) -> List[str]:
-    try:
-        import pypdfium2 as pdfium
-    except Exception as e:
-        dbg("pdf_convert_import_error", str(e))
-        raise RuntimeError("pypdfium2 is not installed; cannot convert PDF to images") from e
-
-    try:
-        doc = pdfium.PdfDocument(pdf_bytes)
-    except Exception as e:
-        dbg("pdf_open_error", str(e))
-        raise
     images_b64: List[str] = []
-    try:
-        page_count = len(doc)
+    with media_job():
+        page_count = _pdf_page_count(pdf_bytes, timeout=60)
         if page_count > max_pages:
             raise ValueError(f"PDF has {page_count} pages; at most {max_pages} can be converted")
-        dbg("pdf_convert_begin", {"total_pages": len(doc), "render_pages": page_count, "dpi": dpi})
-        for i in range(page_count):
-            page = doc[i]
-            try:
-                bitmap = page.render(scale=dpi / 72.0)
-                image = bitmap.to_pil().convert("RGB")
-                bitmap.close()
-                output = io.BytesIO()
-                image.save(output, format="JPEG", quality=90)
-                images_b64.append(base64.b64encode(output.getvalue()).decode("utf-8"))
-            finally:
-                page.close()
-        dbg("pdf_convert_complete", {"rendered": len(images_b64)})
-    finally:
-        doc.close()
+        for index in range(page_count):
+            output = io.BytesIO()
+            _pdf_page(pdf_bytes, index, dpi, MAX_REDACTED_IMAGE_PIXELS, timeout=60).save(output, format="JPEG", quality=90)
+            images_b64.append(base64.b64encode(output.getvalue()).decode("utf-8"))
     return images_b64
 
 
@@ -1446,26 +1510,20 @@ class ImageLimitError(RuntimeError):
         self.status = status
 
 
-def _open_image(data: bytes):
+def open_image(data: bytes, formats: str = "PNG,JPEG,WEBP"):
     """The picture as a viewer shows it: turned upright, and white where it is transparent."""
-    from PIL import Image, ImageOps
-
-    image = Image.open(io.BytesIO(data), formats=("PNG", "JPEG", "WEBP"))
-    pixels = image.width * image.height
-    if pixels > MAX_IMAGE_PIXELS:
-        raise ImageLimitError("image has too many pixels", code="IMAGE_TOO_LARGE", status=413)
-    scale = min(1.0, (MAX_REDACTED_IMAGE_PIXELS / pixels) ** 0.5)
-    image.draft("RGB", (int(image.width * scale), int(image.height * scale)))  # saves memory for JPEGs
-    # The metadata scrub drops the orientation tag, so this must read the picture as it was sent.
-    ImageOps.exif_transpose(image, in_place=True)
-    if image.has_transparency_data:  # erased parts keep their colours under the transparency
-        image = image.convert("RGBA")
-        image = Image.alpha_composite(Image.new("RGBA", image.size, "white"), image)
-    image = image.convert("RGB")
-    if image.width * image.height > MAX_REDACTED_IMAGE_PIXELS:
-        scale = (MAX_REDACTED_IMAGE_PIXELS / (image.width * image.height)) ** 0.5
-        image = image.resize((max(1, int(image.width * scale)), max(1, int(image.height * scale))), Image.Resampling.LANCZOS)
-    return image
+    try:
+        answer = _decoded(
+            "picture", data, formats, MAX_IMAGE_PIXELS, MAX_REDACTED_IMAGE_PIXELS,
+            timeout=float(os.environ.get("PII_IMAGE_TIMEOUT_S", "45")),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ImageLimitError("image takes too long to read", code="IMAGE_REDACTION_TIMEOUT", status=503) from exc
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode == media_decoder.TOO_MANY_PIXELS:
+            raise ImageLimitError("image has too many pixels", code="IMAGE_TOO_LARGE", status=413) from exc
+        raise
+    return _decoded_image(answer, MAX_REDACTED_IMAGE_PIXELS)
 
 
 def convert_image_to_png_base64(image_b64: str) -> str:
@@ -1473,17 +1531,12 @@ def convert_image_to_png_base64(image_b64: str) -> str:
     Re-encode the first frame of any image Pillow can read (a GIF, for example)
     as PNG. Raises ValueError when the data is not a readable image.
     """
-    from PIL import Image as _Image
-
     try:
-        with _Image.open(io.BytesIO(base64.b64decode(image_b64)), formats=("GIF", "PNG", "JPEG", "WEBP", "BMP", "TIFF")) as source:
-            if source.width * source.height > MAX_IMAGE_PIXELS:
-                raise ValueError("too many pixels")
-            frame = source.convert("RGBA" if source.has_transparency_data else "RGB")
-        output = io.BytesIO()
-        frame.save(output, format="PNG")
-    except Exception as exc:
-        raise ValueError(f"unreadable image: {exc}") from exc
+        frame = open_image(base64.b64decode(image_b64), "GIF,PNG,JPEG,WEBP,BMP,TIFF")
+    except (ValueError, subprocess.CalledProcessError) as exc:
+        raise ValueError("unreadable image") from exc
+    output = io.BytesIO()
+    frame.save(output, format="PNG")
     return base64.b64encode(output.getvalue()).decode("ascii")
 
 
@@ -1492,12 +1545,11 @@ def shrink_image_data_url(data_url: str, width: int, quality: int) -> str:
     from PIL import Image as _Image
 
     image_b64, _ = data_url_to_base64(data_url)
-    with _Image.open(io.BytesIO(base64.b64decode(image_b64))) as image:
-        image = image.convert("RGB")
-        if image.width > width:
-            image = image.resize((width, max(1, image.height * width // image.width)), _Image.Resampling.LANCZOS)
-        output = io.BytesIO()
-        image.save(output, format="JPEG", quality=quality)
+    image = open_image(base64.b64decode(image_b64))
+    if image.width > width:
+        image = image.resize((width, max(1, image.height * width // image.width)), _Image.Resampling.LANCZOS)
+    output = io.BytesIO()
+    image.save(output, format="JPEG", quality=quality)
     return parts_to_data_url("image/jpeg", base64.b64encode(output.getvalue()).decode("ascii"))
 
 
@@ -1506,14 +1558,22 @@ def image_media_type(image_b64: str) -> str:
     return "image/jpeg" if image_b64.startswith("/9j/") else "image/png"
 
 
-def redact_base64_image(b64_img: str, entities: list[str] | None = None, score_threshold: float | None = None, **options) -> str:
-    """_redact_base64_image, for a few pictures at a time."""
+@contextlib.contextmanager
+def _picture_turn():
+    """A turn for one picture or PDF page. A worker reads only a few at a time."""
     if not _PICTURE_SLOTS.acquire(timeout=float(os.environ.get("PII_IMAGE_TIMEOUT_S", "45"))):
         raise ImageLimitError("too many pictures at once", code="IMAGE_REDACTION_TIMEOUT", status=503)
     try:
-        return _redact_base64_image(b64_img, entities, score_threshold, **options)
+        with media_job():
+            yield
     finally:
         _PICTURE_SLOTS.release()
+
+
+def redact_base64_image(b64_img: str, entities: list[str] | None = None, score_threshold: float | None = None, **options) -> str:
+    """_redact_base64_image, for a few pictures at a time."""
+    with _picture_turn():
+        return _redact_base64_image(b64_img, entities, score_threshold, **options)
 
 
 def _redact_base64_image(
@@ -1581,13 +1641,62 @@ def _redact_base64_image(
     # Decode and load image
     decode_started_at = time.monotonic()
     try:
-        image = _open_image(base64.b64decode(b64_img))
+        image = open_image(base64.b64decode(b64_img))
     except ImageLimitError:
         raise
     except Exception as e:
         raise RuntimeError(f"Failed to decode image: {e}")
     timings_ms["decode_load_ms"] = int((time.monotonic() - decode_started_at) * 1000)
 
+    redacted = _redact_image(
+        image, entities, score_threshold, faces_cfg=faces_cfg, debug=debug, debug_meta=debug_meta,
+        timings_ms=timings_ms, engine_cache=engine_cache,
+    )
+
+    # Re-encode as PNG (lossless), or as JPEG when that exceeds what providers accept
+    encode_started_at = time.monotonic()
+    buf = BytesIO()
+    redacted.info.clear()  # nothing from the source file goes along
+    redacted.save(buf, format="PNG")
+    if buf.tell() > 5_000_000:
+        buf = BytesIO()
+        redacted.save(buf, format="JPEG", quality=90)
+    output_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    timings_ms["encode_ms"] = int((time.monotonic() - encode_started_at) * 1000)
+    timings_ms["total_ms"] = int((time.monotonic() - started_at) * 1000)
+
+    if isinstance(debug_meta, dict):
+        debug_meta["timings_ms"] = timings_ms
+        debug_meta["engine_cache"] = engine_cache
+
+    try:
+        payload = {
+            "step": "redact_base64_image_complete",
+            "elapsed_ms": timings_ms["total_ms"],
+            "entities_checked": len(entities),
+            "cache_hit": engine_cache["cache_hit"],
+        }
+        dbg("privacy_step", payload)
+    except Exception:
+        pass
+
+    return output_b64
+
+
+def _redact_image(
+    image,
+    entities: list[str],
+    score_threshold: float,
+    *,
+    faces_cfg: dict | None = None,
+    debug: bool = False,
+    debug_meta: dict | None = None,
+    timings_ms: dict | None = None,
+    engine_cache: dict | None = None,
+):
+    """_redact_base64_image for a picture that is already decoded. Returns a new one of the same size."""
+    timings_ms = {} if timings_ms is None else timings_ms
+    engine_cache = {} if engine_cache is None else engine_cache
     engine_setup_started_at = time.monotonic()
     try:
         runtime, cache_hit = _get_image_redaction_runtime()
@@ -1631,35 +1740,7 @@ def _redact_base64_image(
     except Exception as e:
         raise RuntimeError(f"OCR-based PII redaction failed: {e}")
     timings_ms["ocr_redaction_ms"] = int((time.monotonic() - ocr_redaction_started_at) * 1000)
-
-    # Re-encode as PNG (lossless), or as JPEG when that exceeds what providers accept
-    encode_started_at = time.monotonic()
-    buf = BytesIO()
-    redacted.info.clear()  # nothing from the source file goes along
-    redacted.save(buf, format="PNG")
-    if buf.tell() > 5_000_000:
-        buf = BytesIO()
-        redacted.save(buf, format="JPEG", quality=90)
-    output_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-    timings_ms["encode_ms"] = int((time.monotonic() - encode_started_at) * 1000)
-    timings_ms["total_ms"] = int((time.monotonic() - started_at) * 1000)
-
-    if isinstance(debug_meta, dict):
-        debug_meta["timings_ms"] = timings_ms
-        debug_meta["engine_cache"] = engine_cache
-
-    try:
-        payload = {
-            "step": "redact_base64_image_complete",
-            "elapsed_ms": timings_ms["total_ms"],
-            "entities_checked": len(entities),
-            "cache_hit": engine_cache["cache_hit"],
-        }
-        dbg("privacy_step", payload)
-    except Exception:
-        pass
-
-    return output_b64
+    return redacted
 
 
 # ---- PII Redaction Helper Functions ----
@@ -2064,81 +2145,35 @@ def redact_pdf_base64(
     threshold = _pdf_redaction_score_threshold(score_threshold)
 
     try:
-        import pypdfium2 as pdfium
-        from PIL import Image as _Image
-        from pypdf import PdfReader
+        from pypdf import PdfReader  # for the new PDF; the source is opened only by media_decoder.py
     except Exception as exc:
         raise PDFRedactionError("PDF redaction dependencies are unavailable") from exc
 
     time_limit = float(os.environ.get("PII_PDF_TIMEOUT_S", "240"))
+    deadline = started_at + time_limit
     if not _PDF_SLOTS.acquire(timeout=time_limit):
         raise PDFTimeLimitError("Too many PDFs at once")
-    source_doc = None
-    processed_pages = 0
-    total_pages = 0
-    redacted_pages: list[_Image.Image] = []
+    redacted_pages = []
     try:
-        source_reader = PdfReader(_BytesIO(pdf_bytes), strict=True)
-        if source_reader.is_encrypted:
-            raise PDFRedactionError("Encrypted or password-protected PDFs are not supported")
+        with media_job():
+            total_pages = _pdf_page_count(pdf_bytes, timeout=deadline - time.monotonic())
+            if total_pages > page_limit:
+                raise PDFPageLimitError(
+                    f"PDF has {total_pages} pages; the complete-document limit is {page_limit}"
+                )
+            # A few bytes can describe a page of any size, so bound the pixels of each page and of all.
+            page_pixels = min(MAX_REDACTED_IMAGE_PIXELS, 100_000_000 // total_pages)
 
-        total_pages = len(source_reader.pages)
-        if total_pages < 1:
-            raise PDFRedactionError("PDF must contain at least one page")
-        if total_pages > page_limit:
-            raise PDFPageLimitError(
-                f"PDF has {total_pages} pages; the complete-document limit is {page_limit}"
-            )
+            for page_index in range(total_pages):
+                if time.monotonic() > deadline:
+                    raise PDFTimeLimitError("PDF takes too long to redact")
+                page = _pdf_page(pdf_bytes, page_index, dpi, page_pixels, timeout=deadline - time.monotonic())
+                with _picture_turn():
+                    redacted_pages.append(_redact_image(page, entities, threshold))
 
-        with _PDFIUM_LOCK:
-            source_doc = pdfium.PdfDocument(pdf_bytes)
-            if len(source_doc) != total_pages:
-                raise PDFRedactionError("PDF parsers disagree on the page count")
-            source_doc.init_forms()  # without this, answers typed into a form are not drawn
-        # A few bytes can describe a page of any size, so bound the pixels of each page and of all.
-        page_pixels = min(MAX_REDACTED_IMAGE_PIXELS, 100_000_000 // total_pages)
-
-        for page_index in range(total_pages):
-            if time.monotonic() - started_at > time_limit:
-                raise PDFTimeLimitError("PDF takes too long to redact")
-            with _PDFIUM_LOCK:
-                source_page = source_doc[page_index]
-                try:
-                    page_width, page_height = source_page.get_size()
-                    scale = min(dpi / 72.0, (page_pixels / max(1.0, page_width * page_height)) ** 0.5)
-                    bitmap = source_page.render(scale=scale)
-                    rendered_image = bitmap.to_pil().convert("RGB")
-                    bitmap.close()
-                finally:
-                    source_page.close()
-            if rendered_image.width < 1 or rendered_image.height < 1:
-                raise PDFRedactionError(f"PDF page {page_index + 1} has invalid dimensions")
-
-            rendered_output = _BytesIO()
-            rendered_image.save(rendered_output, format="PNG")
-            rendered_b64 = base64.b64encode(rendered_output.getvalue()).decode("ascii")
-            redacted_b64 = redact_image_with_style(
-                rendered_b64,
-                style=style,
-                entities=entities,
-                score_threshold=threshold,
-            )
-            try:
-                redacted_bytes = base64.b64decode(redacted_b64, validate=True)
-                with _Image.open(_BytesIO(redacted_bytes)) as redacted_image:
-                    redacted_image.load()
-                    if redacted_image.width < 1 or redacted_image.height < 1:
-                        raise ValueError("redacted image has invalid dimensions")
-                    redacted_pages.append(redacted_image.convert("RGB").copy())
-            except Exception as exc:
-                raise PDFRedactionError(
-                    f"PDF page {page_index + 1} did not produce a valid redacted image"
-                ) from exc
-            processed_pages += 1
-
-        if processed_pages != total_pages or len(redacted_pages) != total_pages:
+        if len(redacted_pages) != total_pages:
             raise PDFRedactionError(
-                f"PDF page coverage mismatch: processed {processed_pages} of {total_pages}"
+                f"PDF page coverage mismatch: processed {len(redacted_pages)} of {total_pages}"
             )
 
         output_buffer = _BytesIO()
@@ -2173,15 +2208,17 @@ def redact_pdf_base64(
                     "step": "redact_pdf_base64_complete",
                     "elapsed_ms": int((time.monotonic() - started_at) * 1000),
                     "pages_total": total_pages,
-                    "pages_processed": processed_pages,
+                    "pages_processed": len(redacted_pages),
                     "raster_only": True,
                 },
             )
         except Exception:
             pass
         return base64.b64encode(redacted_pdf).decode("ascii")
-    except (PDFRedactionError, PDFRedactionConfigurationError):
+    except (PDFRedactionError, PDFRedactionConfigurationError, MediaUnavailable):
         raise
+    except subprocess.TimeoutExpired as exc:
+        raise PDFTimeLimitError("PDF takes too long to redact") from exc
     except ImageLimitError as exc:  # a page took too long, or waited too long for its turn
         raise PDFTimeLimitError(str(exc)) from exc
     except Exception as exc:
@@ -2190,8 +2227,5 @@ def redact_pdf_base64(
         ) from exc
     finally:
         _PDF_SLOTS.release()
-        if source_doc is not None:
-            with _PDFIUM_LOCK:
-                source_doc.close()
         for redacted_page in redacted_pages:
             redacted_page.close()

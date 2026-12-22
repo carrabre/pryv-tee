@@ -1,8 +1,9 @@
 name: Enclave image
 
 # Builds the image of an enclave release, with the local text models from their pinned addresses, and lets it
-# redact text without network. AWS's two binaries are placeholders here. By hand, or when a file that decides
-# about the image or the detector changes.
+# redact text without network. Then a hostile program takes the place of the picture decoder and tries to get
+# out of its sandbox. AWS's two binaries are placeholders here. By hand, or when a file that decides about the
+# image, the detector or the sandbox changes.
 on:
   workflow_dispatch:
   push:
@@ -10,18 +11,24 @@ on:
       - .dockerignore
       - .github/workflows/enclave-image.yml
       - Dockerfile.nitro
+      - image_ocr.py
+      - media_decoder.py
       - pii_local_model.py
       - pii_model_files.py
       - pii_recognizers.py
       - requirements-enclave.lock
       - scripts/nitro/check_detector.py
+      - scripts/nitro/enclave_bootstrap.py
+      - scripts/nitro/media_sandbox.py
+      - tests/media_isolation.py
+      - utils.py
 
 permissions:
   contents: read
 
 jobs:
   image:
-    name: Image and text detector
+    name: Image, text detector and decoder sandbox
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -37,6 +44,8 @@ jobs:
           docker run --rm --network none --user appuser --entrypoint python3 enclave-image /app/scripts/nitro/check_detector.py
       - name: The same with the rules alone
         run: docker run --rm --network none --user appuser -e PII_LOCAL_MODEL=off --entrypoint python3 enclave-image /app/scripts/nitro/check_detector.py
+      - name: Try to get out of the process that opens a file
+        run: docker run --rm --network none --volume "$PWD/tests:/tests:ro" enclave-image python3 /tests/media_isolation.py
       - name: Size
         run: |
           docker image inspect --format 'Unpacked: {{.Size}} bytes' enclave-image

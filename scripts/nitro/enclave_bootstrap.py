@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import grp
 import hashlib
 import json
 import os
@@ -75,6 +76,8 @@ def main() -> int:
     require_production_security_invariants()
     ensure_loopback_ready()
     maybe_drop_privileges()
+    # No other user may even list it. A later mkdir(parents=True) would create it open to everybody.
+    os.makedirs("/tmp/nitro", mode=0o700, exist_ok=True)  # nosec B108
     ciphertext_path = Path(
         os.environ.get(
             "NITRO_SECRET_CIPHERTEXT_PATH",
@@ -221,14 +224,15 @@ def maybe_drop_privileges() -> None:
 
     passwd_entry = pwd.getpwnam(target_user)
     # The NSM driver creates /dev/nsm with mode 0666. Only root and the app group may request
-    # attestation documents (the app, kmstool), never the media user; the app checks this at start.
+    # attestation documents (the app, kmstool), never a media user; the app checks this at start.
     os.chown(NSM_DEVICE, 0, passwd_entry.pw_gid)
     os.chmod(NSM_DEVICE, 0o660)
-    media_user = os.environ.get("NITRO_MEDIA_USER", "").strip()
-    if media_user:
-        # The media group is the only supplementary group (the workers share media job directories
-        # through it); parsers run as the media user with its own groups (utils.media_command).
-        os.setgroups([pwd.getpwnam(media_user).pw_gid])
+    media_group = os.environ.get("NITRO_MEDIA_GROUP", "").strip()
+    if media_group:
+        # The media groups are the only supplementary groups (the workers share media job files
+        # through them); parsers run as a media user with its own groups (utils.media_command).
+        group = grp.getgrnam(media_group)
+        os.setgroups([group.gr_gid, *(pwd.getpwnam(name).pw_gid for name in group.gr_mem)])
     else:
         os.initgroups(target_user, passwd_entry.pw_gid)
     os.setgid(passwd_entry.pw_gid)

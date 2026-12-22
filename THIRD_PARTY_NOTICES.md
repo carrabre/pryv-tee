@@ -6,14 +6,14 @@ Pryv TEE uses packages from the Python and npm registries and programs from the 
 
 | License | Packages |
 | --- | --- |
-| Apache-2.0 | tokenizers, anthropic, bcrypt, boto3, openai, OpenCV (`opencv-python`, `opencv-python-headless`), PyNaCl, pytesseract, requests, pip-audit (development) |
+| Apache-2.0 | tokenizers, anthropic, bcrypt, boto3, openai, OpenCV (`opencv-python`, `opencv-python-headless`), PyNaCl, requests, pip-audit and pytesseract (development) |
 | Apache-2.0 or BSD-3-Clause | cryptography |
 | BSD-3-Clause | Flask, httpx, pypdf, python-dotenv, uvicorn (MCP sidecar) |
 | BSD-3-Clause and Apache-2.0, plus the licenses of PDFium's own dependencies | pypdfium2 |
 | MIT | app-store-server-library, flask-cors, Gunicorn, mcp (MCP sidecar), ONNX Runtime, presidio-analyzer, presidio-anonymizer, pydash, PyJWT, spaCy, stripe, tiktoken, web3, the spaCy model `en_core_web_md`, pytest (development) |
 | MIT-CMU (HPND) | Pillow |
 
-`requirements-enclave.lock` lists all 125 packages of the enclave image. The ones they bring along have permissive licenses too, except certifi and tqdm (MPL-2.0).
+`requirements-enclave.lock` lists all 124 packages of the enclave image. The ones they bring along have permissive licenses too, except certifi and tqdm (MPL-2.0).
 
 **Bundled libraries.** The wheels of pypdfium2 contain PDFium. The wheels of OpenCV contain FFmpeg (LGPL-2.1) and more, and those of `opencv-python`, which `requirements.txt` installs, also Qt (LGPL-3.0); the enclave uses the `headless` variant without Qt. The full list is in `LICENSE-3RD-PARTY.txt` of the wheel. Whoever passes on an image has to keep these files.
 

@@ -20,6 +20,9 @@ RUN apt-get update && \
 # CVE-2026-2673. Python reports it as (3, 5, 0, 6, 0).
 RUN python -c "import ssl, sys; sys.exit(ssl.OPENSSL_VERSION_INFO < (3, 5, 0, 6))"
 
+# The base image has no bytecode of the standard library, so every media_decoder.py process would compile it again.
+RUN python -m compileall -q -x site-packages /usr/local/lib/python3.12
+
 COPY requirements.txt ./
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt

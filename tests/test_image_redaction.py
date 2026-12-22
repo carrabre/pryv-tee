@@ -16,6 +16,8 @@ from PIL import Image, ImageDraw, ImageFont
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import ArrayObject, DictionaryObject, FloatObject, NameObject, TextStringObject
 
+import image_ocr
+import media_decoder
 import utils
 
 LINES = ["Name: Ann Lee", "Email: ann.lee@example.com", "SSN: 536-22-8841", "Phone: (415) 555-0132", "Topic: garden furniture"]
@@ -106,7 +108,7 @@ def test_an_address_that_was_read_in_pieces_or_without_confidence_is_covered_who
         row = (text, confidence, 10 + 150 * index, 20, 140, 30, 1, 1, 1)
         for key, value in zip(read, row):
             read[key].append(value)
-    monkeypatch.setattr(pytesseract, "image_to_data", lambda *_, **__: read)
+    monkeypatch.setattr(image_ocr, "image_to_data", lambda *_: read)
     page = Image.new("RGB", (500, 200), "white")
     ImageDraw.Draw(page).rectangle((10, 120, 490, 130), fill="grey")  # shows which way is up
     result = np.asarray(_redact(_encode(page)).convert("L"))
@@ -189,12 +191,17 @@ def test_two_pictures_at_once_do_not_mix_up_their_faces(portrait):
     assert min(alone) >= 1 and together == alone
 
 
-def test_a_small_file_with_too_many_pixels_is_refused_before_decoding(monkeypatch):
-    bomb = _encode(Image.new("L", (7000, 7000), 255))
-    monkeypatch.setattr(Image.Image, "load", lambda self: pytest.fail("the picture was decoded"))
+@pytest.mark.parametrize("size", [(7000, 7000), (15_000, 15_000)])  # Pillow itself refuses the second
+def test_a_small_file_with_too_many_pixels_is_refused_before_decoding(monkeypatch, size):
+    bomb = _encode(Image.new("1", size, 1))
     with pytest.raises(utils.ImageLimitError) as error:
         utils.redact_base64_image(bomb)
     assert (error.value.code, error.value.status) == ("IMAGE_TOO_LARGE", 413)
+
+    monkeypatch.setattr(Image.Image, "load", lambda self: pytest.fail("the picture was decoded"))
+    with pytest.raises(SystemExit) as refused:  # what the other process did
+        media_decoder.picture(base64.b64decode(bomb), "PNG", "40000000", "9000000")
+    assert refused.value.code == media_decoder.TOO_MANY_PIXELS
 
 
 def test_reading_stops_at_the_time_limit(monkeypatch):
@@ -268,11 +275,11 @@ def test_a_huge_page_is_drawn_smaller_and_a_slow_document_is_refused(monkeypatch
     huge = base64.b64encode(output.getvalue()).decode("ascii")
     sizes = []
 
-    def redact(page_b64, **_):
-        sizes.append(Image.open(io.BytesIO(base64.b64decode(page_b64))).size)
-        return page_b64
+    def redact(page, *_):
+        sizes.append(page.size)
+        return page
 
-    monkeypatch.setattr(utils, "redact_image_with_style", redact)
+    monkeypatch.setattr(utils, "_redact_image", redact)
     utils.redact_pdf_base64(huge)
     assert sizes[0][0] * sizes[0][1] <= utils.MAX_REDACTED_IMAGE_PIXELS * 1.01
 
