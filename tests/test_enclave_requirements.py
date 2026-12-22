@@ -73,6 +73,13 @@ def test_the_lock_script_takes_new_versions_from_the_requirements(tmp_path, monk
     assert "named-package==2.0" in lock.read_text() and "indirect==1.5" in lock.read_text()
 
 
+def test_nothing_uses_the_pillow_module_with_an_open_advisory():
+    """CI accepts CVE-2026-137940, which has no fixed release: it needs PIL.ImageMath, and only Pillow itself has that word."""
+    installed = Path(importlib.metadata.distribution("Pillow").locate_file(""))
+    sources = [*ROOT.glob("*.py"), *(ROOT / "scripts").rglob("*.py"), *installed.rglob("*.py")]
+    assert [path.name for path in sources if b"ImageMath" in path.read_bytes()] == ["ImageMath.py"]
+
+
 def test_the_image_has_every_package_that_the_app_imports():
     local = {path.stem for path in ROOT.glob("*.py")} | {"scripts"}
     missing = importable_without_the_image() - OPTIONAL
