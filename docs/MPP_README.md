@@ -21,7 +21,7 @@
 - one amount that gateway and backend both use and check;
 - a free check of the request before the charge, and a way to refund;
 - prices above the payment provider's minimum (the preview's $0.05 is below Stripe's $0.50);
-- a current version of the `mppx` library.
+- version 0.8.2 or newer of the `mppx` library: with 0.4, a client can raise the gas that a server pays for it (GHSA-vc9j-9wph-qghj, GHSA-727h-3vm5-qwq6).
 
 The alternative is to remove it. The rest of this page describes the intended behaviour, for whoever takes this on.
 

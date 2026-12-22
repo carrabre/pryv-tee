@@ -124,6 +124,10 @@ jobs:
           cache: npm
           cache-dependency-path: mpp-gateway/package-lock.json
       - run: npm ci
+      # Accepted until 2027-03-31: two moderate advisories for mppx 0.4 (GHSA-vc9j-9wph-qghj, GHSA-727h-3vm5-qwq6). A
+      # client can raise the gas of a transaction that the server pays for. This gateway pays gas for no client, and
+      # test/start.test.mjs checks that it does not start with Tempo payments. The fix is in 0.8.2, with another
+      # interface, and no test here makes a payment that could prove the change.
       - run: npm audit --omit=dev --audit-level=high
       - name: Verify V2 and offline V3 recovery
         run: |
