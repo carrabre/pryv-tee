@@ -85,6 +85,7 @@ jobs:
           python -m pip check
       - name: Build, deploy and start an enclave as the guide says, and test its outgoing connections
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"  # the container is root, the checkout is not
           python -m pip install -r requirements-dev.txt
           python -m pytest -q -rs tests/test_nitro_guide.py tests/test_enclave_requirements.py tests/test_outbound_tls.py
 
