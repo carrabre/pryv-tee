@@ -260,7 +260,7 @@ Answer: Local stub reply (gpt-6.2-sol): I am Ada Lovelace. Write to ada@example.
 | `encryptedChatV2`, `noSave` | with encrypted chats | both `true` |
 | `previewDigest`, `previewReceipt` | `/prompt` with encrypted chats | `draftDigest` and `previewReceipt` of the preview, unchanged |
 | `piiDraftId`, `piiApprovalToken` | `/prompt` with older chats, optional | `draftId` of the preview and `approvalToken` of `/pii/approve` |
-| `resultEncryption` | asynchronous prompts with encrypted chats | `{"version": 1, "algorithm": "xchacha20poly1305", "key": "<32 bytes, base64url>"}`, a new key for every request |
+| `resultEncryption` | encrypted chats: required for asynchronous prompts, useful for streamed ones | `{"version": 1, "algorithm": "xchacha20poly1305", "key": "<32 bytes, base64url>"}`, a new key for every request. With it, a finished answer can still be fetched after the connection broke |
 
 `skipPiiRedaction` and `noPiiRedaction` are refused with `400 PII_REDACTION_BYPASS_UNSUPPORTED`, and `attachmentIds` with `400`, because the server cannot look into a file that it only gets the name of.
 
@@ -347,7 +347,7 @@ An error is a JSON object with `error` (a text that can be shown) and, except fo
 ## What is stored about a prompt
 
 Encrypted chats V2 store nothing readable: a job record holds ids, times, sizes
-and, for an asynchronous prompt, the answer encrypted with the client's key.
+and, for a prompt that came with `resultEncryption`, the answer encrypted with that key.
 Older plaintext chats are stored as readable JSON, with the original values in
 the messages. The job record of such a prompt holds a copy of the answer only
 while the chat could not be saved, and loses it once it is. With `noSave: true`

@@ -31,7 +31,7 @@ This round follows an internal review of security, accuracy, billing and documen
 
 ### Redaction
 
-- Two small multilingual models read every text next to the rules, on this server and without network. In short hand-written prompts, more than 98 of 100 private values are hidden. Without the models it is about 77, and earlier versions hid about 66. [Figures and their limits](docs/TEXT_PII_REDACTION_README.md#measured-accuracy), [what is still missed](docs/TEXT_PII_REDACTION_README.md#often-missed).
+- Two small multilingual models read every text next to the rules, on this server and without network. In 250 prompts that nobody had seen before, 97 of 100 private values are hidden, and 70 without the models. Earlier versions hid about 66 in a comparable test. [Figures and their limits](docs/TEXT_PII_REDACTION_README.md#measured-accuracy), [what is still missed](docs/TEXT_PII_REDACTION_README.md#often-missed).
 - New default types: `SECRET`, `USERNAME`, `NATIONAL_ID`, `VEHICLE_PLATE` and `MAC_ADDRESS`. Every advertised type has a detector.
 - Tables reach every provider in full, up to `PII_CSV_MAX_CHARS`, and are read column by column.
 - Pictures: sideways, skewed, small and faint text is read, faces are filled with one colour, and QR codes and barcodes are covered. PDF form answers are kept and redacted. New limits for pixels and time.

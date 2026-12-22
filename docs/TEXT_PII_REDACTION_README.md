@@ -26,7 +26,7 @@ Every route that can reach a model uses the same code: `/prompt`, `/pii/preview`
 3. **Replace.** `ada@example.com` becomes `<EMAIL_ADDRESS_1>`. Equal values get the same label. A label that already stands in the request keeps its meaning, and new values get higher numbers.
 4. **Send.** The model gets the text with labels. If any step fails, the request fails, and nothing is sent.
 
-It cannot be switched off by a request. It is not perfect either: **in our hand-written test prompts about 1 in 90 private values stayed visible, and about 1 in 4 on a server without the models.** Show people the preview, and do not promise that nothing personal can reach a model.
+It cannot be switched off by a request. It is not perfect either: **in test prompts that nobody had seen before, about 1 in 30 private values stayed visible, and 3 in 10 on a server without the models.** Show people the preview, and do not promise that nothing personal can reach a model.
 
 ## Types
 
@@ -50,19 +50,24 @@ Weekdays, durations, clock times, bare years, "US", "UK" and well-known product 
 
 ## Measured accuracy
 
-**Plan with the first two rows of the first table.** 950 labelled values in 754 short, informal prompts, written by hand in more than 20 languages and mixes of them: often in lower case, with single first names, towns, code, tables and chat logs. The writer of the first set had not seen the rules. The second set was written and frozen before the models were compared. A value counts as hidden only if none of its letters and digits is left.
+**Plan with the first row.** Its 250 prompts in 23 languages and mixes of them were written after everything was finished, by an AI agent that had seen neither the code nor an earlier test. They were measured once, and nothing was changed afterwards.
+
+The prompts of the first three sets are short and informal: often in lower case, with single first names, towns, code, tables, forms and chat logs. A value counts as hidden only if none of its letters and digits is left.
 
 | Test set | Detector | Values hidden | Prompts with a visible part | Clean prompts changed |
 | --- | --- | --- | --- | --- |
-| First hand-written set | Rules and local models | **580 of 584 (99.3%)** | 4 of 286 (1.4%) | 7 of 125 (5.6%) |
-| Second hand-written set | Rules and local models | **305 of 311 (98.1%)** | 6 of 141 (4.3%) | 5 of 79 (6.3%) |
+| **Unseen set** | Rules and local models | **382 of 395 (96.7%)** | 11 of 170 (6.5%) | 8 of 80 (10.0%) |
+| **Unseen set** | Rules and the English model | 278 of 395 (70.4%) | 83 of 170 (48.8%) | 12 of 80 (15.0%) |
+| First hand-written set | Rules and local models | 580 of 584 (99.3%) | 4 of 286 (1.4%) | 7 of 125 (5.6%) |
+| Second hand-written set | Rules and local models | 305 of 311 (98.1%) | 6 of 141 (4.3%) | 5 of 79 (6.3%) |
 | First hand-written set | Rules and the English model | 468 of 584 (80.1%) | 87 of 286 (30.4%) | 9 of 125 (7.2%) |
 | Second hand-written set | Rules and the English model | 216 of 311 (69.5%) | 68 of 141 (48.2%) | 6 of 79 (7.6%) |
 | Passwords and codes in sentences | Rules and local models | 55 of 55 | 0 of 53 | 3 of 40 (7.5%) |
 | Tidier, generated prompts in 15 languages | Rules and local models | 765 of 768 (99.6%) | 3 of 378 (0.8%) | 14 of 123 (11.4%) |
 | Tidier, generated prompts in 15 languages | Rules and the English model | 719 of 768 (93.6%) | 44 of 378 (11.6%) | 6 of 123 (4.9%) |
 
-- **Both hand-written sets flatter the result a little.** The models and their threshold were chosen on them, and a few rules were added after their misses were read: file numbers, logins in addresses, phone numbers in words. Before those rules, the same models hid 98.1% and 97.1% of the values, and 96.4% of the passwords and codes.
+- **In the unseen set,** every email, phone number, card, bank account, national, tax and health number, password, API key, user name and postcode was hidden, and 124 of 127 names. 13 values stayed visible, some only in part: 3 of 5 staff numbers, 3 of 34 dates, 3 names, and one town, order number, PIN and address each. English and the other languages do equally well: 155 of 159 and 227 of 236 values.
+- **The two older hand-written sets flatter the result.** The models and their threshold were chosen on them, and a few rules were added after their misses were read: file numbers, logins in addresses, phone numbers in words. Before those rules, the same models hid 98.1% and 97.1% of the values, and 96.4% of the passwords and codes.
 - **How the models were chosen.** On the same prompts and with the same rules, the 4-bit Nym model that this project offered before hid 94.5% to 96.0% of the values, depending on its threshold, and changed more clean prompts. Each of the two models alone hid 92% to 97%. Together they miss least, because different teams made them from different texts.
 - **Too much is hidden as well.** Something was changed in 84 of 200 (3.2% of the characters) passages from English articles and business texts and in 32 of 206 (1.0% of the characters) pieces of source code: mostly calendar dates, countries, and product names that look like people. Prompts about public people and places are changed in 22 of 30 cases.
 - **Limits of these figures.** The prompts are made up. The figures compare detectors. They do not promise a rate for your text.
@@ -82,7 +87,7 @@ Only new text costs time. In a conversation, each worker reuses what it has read
 With the local models:
 
 - the second half of an unusual name in lower case, or a name that is also an ordinary word
-- a plain user name without a digit, a dot or `@` that nothing introduces
+- staff numbers and other codes of a single organization, and dates without a year
 - codes and numbers of an unusual shape without a label. The rules ignore a bare number of up to five digits on purpose
 - names inside file names and identifiers (`Ann_Lee_tax.pdf`)
 - a private key whose end is missing, inside a JSON document that writes line breaks as `\n`
