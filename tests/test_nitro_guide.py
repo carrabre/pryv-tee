@@ -121,7 +121,7 @@ def release(tmp_path_factory, apple) -> sim.Release:
 def test_the_guide_leads_from_a_clean_commit_to_a_running_parent(release):
     installed = release.state / "parent/opt/pryv-tee/current"
     assert (installed / "artifacts/release-manifest.mldsa.sig").is_file()
-    assert "memory_mib: 5908" in (release.state / "parent/etc/nitro_enclaves/allocator.yaml").read_text()
+    assert "memory_mib: 8192" in (release.state / "parent/etc/nitro_enclaves/allocator.yaml").read_text()
     calls = release.calls().splitlines()
     assert "systemctl start pryv-enclave.service" in calls
     assert calls.index("systemctl start pryv-enclave.service") < calls.index("systemctl enable --now haproxy.service")
@@ -177,7 +177,7 @@ def test_the_enclave_built_from_the_guide_serves_the_web_app_and_apple_purchases
     assert answers["stopped"] == 0
     assert answers["health"]["status"] == 200 and answers["health"]["tls"] == "TLSv1.3"
     assert json.loads(answers["health"]["body"]) == {
-        "mediaDisabled": False, "spacyModel": True, "tesseract": True, "textRedaction": True,
+        "mediaDisabled": False, "spacyModel": True, "tesseract": True, "textRedaction": True, "textDetector": "rules",
     }
     # The web app's address, not the visitor's own computer.
     assert answers["payment page"] == "https://www.example.com/account"

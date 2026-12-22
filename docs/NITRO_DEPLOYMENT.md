@@ -324,7 +324,7 @@ Do not deploy until the live policy contains exactly one `kms:Decrypt` allowance
 
 ## 5. Deploy the immutable release
 
-The parent is a dedicated Amazon Linux 2023 instance that was launched with Nitro Enclaves enabled. It needs at least 6 vCPUs, 4 of them for the enclave, and the enclave's `ENCLAVE_MEMORY_MIB` (5908 by default) besides its own memory. Each of the enclave's four workers uses about 510 MB, and the image itself lives in the enclave's memory. The installer adds the Nitro CLI, HAProxy and socat. Ubuntu 22.04 and 24.04 work only after you build and install `nitro-cli` and `vsock-proxy` from source, because Ubuntu does not package them.
+The parent is a dedicated Amazon Linux 2023 instance that was launched with Nitro Enclaves enabled. It needs at least 6 vCPUs, 4 of them for the enclave, and the enclave's `ENCLAVE_MEMORY_MIB` (8192 by default) besides its own memory. The enclave's memory holds the unpacked image, about 2.3 GB, and two workers of up to 1.4 GB each with the text models. Photos and uploads come on top. The installer adds the Nitro CLI, HAProxy and socat. Ubuntu 22.04 and 24.04 work only after you build and install `nitro-cli` and `vsock-proxy` from source, because Ubuntu does not package them.
 
 The trusted operator needs AWS CLI, Go 1.25 or newer, `jq`, OpenSSL, `curl`, `ssh`, `scp`, and a Python with the `cryptography` package, either as `.venv/bin/python` in this checkout or named in `DEPLOY_PYTHON`. Run from the same clean, reviewed commit represented in the manifest:
 

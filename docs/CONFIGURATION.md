@@ -269,7 +269,7 @@ The [deployment guide](NITRO_DEPLOYMENT.md) shows them in use. They are read on 
 | `EXPECTED_RELEASE_SECURITY_EPOCH`, `EXPECTED_NITRO_TLS_PROFILE` | none, `strict` | What the approved release must say |
 | `EIF_ARTIFACT_PATH`, `EIF_MANIFEST_PATH`, `EIF_MANIFEST_SIGNATURE_PATH`, `EIF_DESCRIBE_PATH`, `EIF_SBOM_PATH` | none | Files of the release |
 | `PRYV_DEDICATED_HOST` | must be `1` | Confirms that the parent may be cleaned of older installations |
-| `ENCLAVE_MEMORY_MIB`, `ENCLAVE_CPU_COUNT` (on the parent also `ALLOCATOR_MEMORY_MIB`, `ALLOCATOR_CPU_COUNT`) | `5908`, `4` | Size of the enclave |
+| `ENCLAVE_MEMORY_MIB`, `ENCLAVE_CPU_COUNT` (on the parent also `ALLOCATOR_MEMORY_MIB`, `ALLOCATOR_CPU_COUNT`) | `8192`, `4` | Size of the enclave. Its memory holds the unpacked image, about 2.3 GB, and two workers of up to 1.4 GB each |
 | `ENCLAVE_NAME`, `ENCLAVE_CID` | `pryv-tee`, `16` | Name and vsock address |
 | `LIVE_HEALTHCHECK_URL` | `https://<DOMAIN_NAME>/health/presidio` | Address that is tested after the cutover |
 | `REMOTE_BASE_DIR`, `REMOTE_RELEASE_NAME`, `DEPLOY_PYTHON` | `/opt/pryv-tee`, time and commit, `.venv/bin/python` | Paths on the parent and the operator's Python |

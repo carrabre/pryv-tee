@@ -79,7 +79,7 @@ write_allocator_config() {
   install -d -m 0755 /etc/nitro_enclaves
   cat > /etc/nitro_enclaves/allocator.yaml <<EOF
 ---
-memory_mib: ${ALLOCATOR_MEMORY_MIB:-${ENCLAVE_MEMORY_MIB:-5908}}
+memory_mib: ${ALLOCATOR_MEMORY_MIB:-${ENCLAVE_MEMORY_MIB:-8192}}
 cpu_count: ${ALLOCATOR_CPU_COUNT:-${ENCLAVE_CPU_COUNT:-4}}
 EOF
   chmod 0644 /etc/nitro_enclaves/allocator.yaml
