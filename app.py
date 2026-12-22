@@ -76,7 +76,7 @@ from models import (
 )
 from api_auth import require_api_key
 from rate_limiter import build_rate_limiter
-from secure_openai_client import resolve_proxy_url_from_env
+from secure_openai_client import classical_tls_hosts, resolve_proxy_url_from_env
 from api_key_functions import generate_api_key
 from wallet_auth import BODY_BOUND_ACTIONS, auth_state_directory, verify_wallet_auth_message, wallet_auth_diagnostics
 from httpx import HTTPError
@@ -3163,6 +3163,8 @@ def create_app():
         return {
             "version": 1,
             "configuredTlsProfile": profile if profile in ("compatibility", "strict") else None,
+            # The hosts a strict release may reach without post-quantum key exchange. Null: no strict release.
+            "classicalTlsHosts": sorted(classical_tls_hosts()) if profile == "strict" else None,
             "clientVerifiedInference": sealed_inference.available(app),
             "requiresVerifiedInference": requires_verified_inference(),
             "statelessPreviewDigest": True,

@@ -42,7 +42,7 @@ With `PRYV_ENV=production` or in an enclave the app does not start without these
 | Variable | Purpose | If it changes | Enclave |
 | --- | --- | --- | --- |
 | `PNT_GATEWAY_HOST` | Pinata gateway of the storage account | | build |
-| `PNT_JWT` | Access to storage. Locally without it nothing is stored, and routes that need storage answer `503` or find nothing | | secret |
+| `PNT_JWT` | Access to storage. Locally without it nothing is stored, and routes that need storage answer `503` or find nothing. [Limit what it may do and replace it regularly](NITRO_DEPLOYMENT.md#pinatas-api) | | secret |
 | `WALLET_HASH_SALT` | Turns wallet addresses into account ids | Every account loses its data: ids no longer match. Plan a migration | secret |
 | `PII_APPROVAL_HMAC_SECRET` | Signs preview receipts and approvals. Locally without it, previews fail | Open previews have to be repeated | secret |
 | `API_KEY_INDEX_PEPPER` | Finds API keys by their hash | All API keys stop working | secret |
@@ -188,11 +188,11 @@ The defaults are right for almost everybody.
 | Variable | Default | Effect | Enclave |
 | --- | --- | --- | --- |
 | `PRYV_OUTBOUND_MIN_TLS_VERSION` | `TLSv1.3` | `TLSv1.2` allows an old server for the model, storage and Stripe clients. Has no effect in a strict release, which never uses TLS 1.2 | settings |
-| `PRYV_CLASSICAL_TLS_HOSTS` | unset | Strict release only: `api.stripe.com` lets the Stripe client use classical key exchange. No other value is accepted. See [Outgoing connections](NITRO_DEPLOYMENT.md#outgoing-connections) | settings |
+| `PRYV_CLASSICAL_TLS_HOSTS` | `api.pinata.cloud` | Strict release only: hosts that may fall back to classical key exchange, separated by commas. An empty value exempts none. Only `api.pinata.cloud` and `api.stripe.com` are accepted. See [Pinata's API](NITRO_DEPLOYMENT.md#pinatas-api) | settings |
 | `HTTPS_PROXY`, `HTTP_PROXY` (also in lower case), `NO_PROXY` | unset | Proxy for outgoing connections | fixed: the parent's proxy |
 | `OPENSSL_CONF` | the system's | OpenSSL profile. The Docker image sets the one that prefers hybrid key exchange | fixed by `NITRO_TLS_PROFILE` |
 | `TIKTOKEN_CACHE_DIR` (or `DATA_GYM_CACHE_DIR`) | the temp directory | Where the tokenizer tables of OpenAI models are kept. They are downloaded on first use | settings |
-| `TIKTOKEN_OFFLINE` | unset | `1` never downloads them. Token counts are then estimates | settings |
+| `TIKTOKEN_OFFLINE` | unset | `1` never downloads them. Token counts are then estimates. A strict release never downloads them either, because their server has no hybrid key exchange | settings |
 | `VSOCK_SOCKET_TIMEOUT_S`, `VSOCK_CONNECT_TIMEOUT_S` | `660`, `15` | Forwarder between parent and enclave: closes a connection after this many seconds without a byte in either direction, or gives up connecting | settings |
 
 `HF_HUB_OFFLINE` and `TRANSFORMERS_OFFLINE` are set to `1` by the GLiNER engine, so that it never goes online.

@@ -136,7 +136,13 @@ def _get_tiktoken_encoding(model_id: str | None = None):
         cached = _TIKTOKEN_ENCODINGS.get(cache_key)
         if cached is not None:
             return cached
-    offline_only = bool(os.environ.get("PYTEST_CURRENT_TEST")) or os.environ.get("TIKTOKEN_OFFLINE") == "1"
+    # A strict release cannot reach the server of the tables, which has no post-quantum key exchange. Without
+    # this, every count would open two connections that fail.
+    offline_only = (
+        bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        or os.environ.get("TIKTOKEN_OFFLINE") == "1"
+        or os.environ.get("NITRO_TLS_PROFILE") == "strict"
+    )
     enc = None
     if model_id and (not offline_only or _has_local_tiktoken_cache("o200k_base") or _has_local_tiktoken_cache("cl100k_base")):
         try:

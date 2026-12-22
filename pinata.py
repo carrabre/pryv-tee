@@ -34,7 +34,7 @@ from data_structures import (
     validate_user_id,
 )
 from plans import get_plan_by_id, plans
-from secure_openai_client import SecureHTTPXClient, outbound_ssl_context
+from secure_openai_client import SecureHTTPXClient
 from user_functions import create_new_user
 from utils import (
     MIN_CID_LENGTH,
@@ -615,7 +615,8 @@ def _apply_apple_subscription_flags(record: dict) -> None:
         record["cancel_at"] = record.get("expires_at") or record.get("current_period_end")
 
 
-PNT_BASE_URL = "https://api.pinata.cloud/v3"
+PNT_API_HOST = "api.pinata.cloud"  # names, ids and links; file contents use the other two hosts
+PNT_BASE_URL = f"https://{PNT_API_HOST}/v3"
 PNT_UPLOADS_BASE_URL = "https://uploads.pinata.cloud/v3"
 PNT_GATEWAY_HOST = os.environ.get("PNT_GATEWAY_HOST")
 PNT_JWT = os.environ.get("PNT_JWT")
@@ -672,6 +673,7 @@ pinata_httpx = SecureHTTPXClient(
     http2=False,
     retries=3,
     backoff_factor=0.25,
+    exempt_host=PNT_API_HOST,
 )
 
 if PNT_JWT:
@@ -682,8 +684,9 @@ else:
 def _build_stripe_httpx(secret_key: str | None) -> SecureHTTPXClient:
     client = SecureHTTPXClient(
         timeout=30.0,
-        verify=outbound_ssl_context(STRIPE_HOST),
-        allowed_hosts={STRIPE_HOST},  # its TLS may be weaker than that of the other clients
+        verify=True,
+        allowed_hosts={STRIPE_HOST},
+        exempt_host=STRIPE_HOST,
         follow_redirects=False,
         http2=False,
         retries=3,

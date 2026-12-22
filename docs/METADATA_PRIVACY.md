@@ -33,6 +33,8 @@ What the server and the services around it learn besides the content of a messag
 
 TLS ends inside the enclave, so the parent sees the size and time of requests, not their content. The [sealed channel](SEALED_INFERENCE.md) pads requests to 4 KiB and answers to 1 KiB steps every 100 ms, so that word lengths do not show.
 
+In a strict release with the default settings, the connection to Pinata's API is the only TLS connection of the app without post-quantum key exchange. It carries the storage token, ids, file names, sizes and times, never contents. Someone who records it and has a quantum computer later can read these. [The full list, and why the token has to be replaced regularly](NITRO_DEPLOYMENT.md#pinatas-api).
+
 ## Do not claim
 
 - that no metadata can leave an enclave;

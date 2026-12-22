@@ -20,7 +20,8 @@ This round follows an internal review of security, accuracy, billing and documen
 **Operators**
 
 - The release builder needs the web app's address and origins, and Apple's root certificates if Apple purchases are on. `deploy.sh` refuses key policies that others may replace.
-- Outgoing connections use TLS 1.3. `PRYV_OUTBOUND_MIN_TLS_VERSION=TLSv1.2` allows an old server, but never in a strict release. Stripe can be exempted from hybrid key exchange by name (`PRYV_CLASSICAL_TLS_HOSTS`), off by default.
+- Outgoing connections use TLS 1.3. `PRYV_OUTBOUND_MIN_TLS_VERSION=TLSv1.2` allows an old server, but never in a strict release.
+- A strict release needs hybrid key exchange from every server except Pinata's API, which does not have it yet and never carries contents ([details](docs/NITRO_DEPLOYMENT.md#pinatas-api)). Replace the storage token regularly. Run `scripts/pqtls/check_dependencies.py` before each release: it finds servers that a strict release could not reach.
 - The parent's HAProxy limits every address to 32 open connections. List the addresses of servers that speak for many users.
 - The release policy is signed only if every added and removed release is named.
 - Release the MCP sidecar and the payment gateway together with the backend: they sign more than before.

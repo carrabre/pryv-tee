@@ -143,6 +143,12 @@ Without the first three the backend would refuse the web app and send buyers to 
 
 For Apple purchases, also download Apple's public root certificates (`.cer`) from <https://www.apple.com/pki/> into one directory and compare their fingerprints with the published ones. The builder copies them into the measured image. They are neither in this repository nor in the secret bundle.
 
+After the `export` lines below and before the last command, check in the same shell that the release will reach every outside server ([what it checks](#outgoing-connections)). Do not build if it exits with 1:
+
+```sh
+python3 scripts/pqtls/check_dependencies.py
+```
+
 ```bash
 export PRYV_TRUSTED_BUILDER=1
 export AWS_REGION=us-east-1
@@ -235,42 +241,65 @@ Keep any compatibility cohort on a separate DNS name and release. Set `NITRO_TLS
 
 #### Outgoing connections
 
-The app applies the same profile to every connection it opens. In a strict release every server below must offer TLS 1.3 with `X25519MLKEM768`, or the feature fails; TLS 1.2 is off completely. In a compatibility release the enclave prefers the hybrid group, and TLS 1.3 is the minimum for the model, storage and Stripe clients (`PRYV_OUTBOUND_MIN_TLS_VERSION=TLSv1.2` as a measured setting lowers it).
+The app applies the same profile to every connection it opens. In a strict release every server below must offer TLS 1.3 with `X25519MLKEM768`, or the feature fails; TLS 1.2 is off completely. One server is exempt: [Pinata's API](#pinatas-api). In a compatibility release the enclave prefers the hybrid group, and TLS 1.3 is the minimum for the model, storage and Stripe clients (`PRYV_OUTBOUND_MIN_TLS_VERSION=TLSv1.2` as a measured setting lowers it).
 
-| Host | Used for | Receives |
-|---|---|---|
-| `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, `api.x.ai` | Answers | Redacted prompts, pictures and tables |
-| `api.pinata.cloud`, `uploads.pinata.cloud`, `PNT_GATEWAY_HOST` | Storage | Encrypted chats, older plaintext chats, account records |
-| `api.stripe.com` | Prices, checkout, billing portal, subscriptions | Price, customer and subscription ids, the salted account id |
-| `api.storekit.itunes.apple.com` | Apple purchases | Transaction ids |
-| `ocsp.apple.com`, plain HTTP on port 80 | Whether Apple revoked a certificate of a purchase | Serial numbers of Apple's certificates. The answers are signed |
-| The host of `RPC_URL` | Sign-in with contract wallets | Wallet address, message hash, signature |
-| `openaipublic.blob.core.windows.net` | Tokenizer tables, downloaded on first use | Nothing. Without them token counts are estimates |
-| `api.pinata.cloud`, `gateway.pinata.cloud` and `PNT_GATEWAY_HOST`, the only hosts whose pictures a client may link to | Downloading the picture before redaction | The picture's address |
+The last column says what each server answered on 2026-12-22 to a client that offers only `X25519MLKEM768`. This can change on any day, in both directions.
+
+| Host | Used for | Receives | Hybrid |
+|---|---|---|---|
+| `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, `api.x.ai` | Answers | Redacted prompts, pictures and tables | Yes |
+| `uploads.pinata.cloud` | Saving | Encrypted chats, older plaintext chats, account records | Yes |
+| `PNT_GATEWAY_HOST` | Loading | The same | Yes for `gateway.pinata.cloud` and four `*.mypinata.cloud` gateways. Check your own |
+| `api.pinata.cloud` | Finding, opening and deleting what is stored | The storage token, ids and file names. [No contents](#pinatas-api) | **No.** Exempt |
+| `api.stripe.com` | Prices, checkout, billing portal, subscriptions | Price, customer and subscription ids, the salted account id | Yes |
+| `api.storekit.apple.com`, `api.storekit-sandbox.apple.com` | Apple purchases | Transaction ids | Yes |
+| `ocsp.apple.com`, plain HTTP on port 80 | Whether Apple revoked a certificate of a purchase | Serial numbers of Apple's certificates. The answers are signed | No TLS |
+| The host of `RPC_URL` | Sign-in with contract wallets | Wallet address, message hash, signature | Yes for Alchemy, Ankr, Cloudflare, PublicNode and thirdweb. **No for Infura** |
+| `openaipublic.blob.core.windows.net` | Tokenizer tables of OpenAI models, downloaded on first use | Nothing | **No.** A strict release does not try. Its token counts for OpenAI and xAI models are estimates |
+| `api.pinata.cloud`, `gateway.pinata.cloud` and `PNT_GATEWAY_HOST`, the only hosts whose pictures a client may link to | Downloading the picture before redaction | The picture's address | As above. Pictures are not exempt |
 
 All of them go through the parent's proxy (`scripts/nitro/http_connect_proxy.py`). It connects only to public addresses on ports 80 and 443, passes TLS through, and forwards unencrypted requests to `ocsp.apple.com` alone.
 
-Check each host before you build a strict release, from any machine with OpenSSL 3.5:
+**Check every server before each strict build,** in the shell with the settings of the build. Any machine will do whose Python links to OpenSSL 3.5 or newer:
 
 ```sh
-for host in api.openai.com api.anthropic.com generativelanguage.googleapis.com api.x.ai api.pinata.cloud \
-    uploads.pinata.cloud gateway.example.com api.stripe.com api.storekit.itunes.apple.com rpc.example.com; do
-  printf '%s: ' "$host"
-  openssl s_client -connect "$host:443" -servername "$host" -tls1_3 -groups X25519MLKEM768 </dev/null 2>/dev/null \
-    | grep 'X25519MLKEM768' || echo 'NOT AVAILABLE'
-done
+python3 scripts/pqtls/check_dependencies.py
 ```
 
-**Stripe.** Three public tests in December 2026 found that `api.stripe.com` offers only classical X25519. If the check above still fails for it, a strict release cannot show prices, take payments or look up subscriptions. There are two ways out, and the choice is the owner's:
+It opens one or a few TLS connections to each server as the strict profile does, and sends nothing. Exit status 1 means that the release could not reach a server it needs. Add other hosts as arguments. The tests of this repository never leave the machine, so nothing else notices when a server changes. Also use each enabled integration once in staging before you promote a release.
 
-- wait with the strict release until Stripe supports the hybrid group, or
-- add `"PRYV_CLASSICAL_TLS_HOSTS": "api.stripe.com"` to the settings file.
+##### Pinata's API
 
-The setting is off by default. It accepts this one host, because Stripe never receives chats, files or their keys, and the builder and the app refuse any other value. With it, only the Stripe client changes. That client can reach no other host and then always uses TLS 1.3 with X25519, so remove the setting once Stripe passes the check. Someone who records these connections could read them with a future quantum computer: the Stripe key, which you should rotate from time to time, and the ids in the table. Storage, sign-in and the model providers stay hybrid-only.
+On 2026-12-22 `api.pinata.cloud` refused a client that offers only `X25519MLKEM768`, and chose X25519 on TLS 1.3 when it had the choice. A strict release that insisted could neither save nor load a chat, so this host is exempt by default, as narrowly as possible:
 
-**AWS KMS at boot.** `kmstool_enclave_cli` has its own TLS stack, so the profile does not apply to it. In its current source it uses classical key exchange, and KMS wraps the data key for the enclave with RSA-2048. Someone who records that connection and keeps the envelope file from the parent could one day recover the secret bundle. No chat depends on it, because the sealing key is made inside the enclave. Rotate the bundle's secrets, and look at `tlsDetails.keyExchange` in CloudTrail.
+- Only the storage client's connections to this one host are exempt. Uploads, downloads, linked pictures, model providers and sign-in still refuse classical key exchange.
+- The enclave asks for the hybrid group first. If that fails, it uses X25519 for the next ten minutes. So it changes to hybrid by itself once Pinata can. Whoever can block the first attempt can keep the connection classical.
+- TLS 1.3 and a valid certificate are required either way.
+- `/.well-known/pryv-capabilities` names the exempt hosts in `classicalTlsHosts`.
 
-Exercise each enabled integration in staging before promoting a release.
+When the check reports `hybrid` for `api.pinata.cloud`, switch the exemption off: put `"PRYV_CLASSICAL_TLS_HOSTS": ""` into the settings file.
+
+Someone who records these connections today and has a quantum computer later can read:
+
+- the storage token (`PNT_JWT`), which goes with every request;
+- account ids (salted hashes), ids of chats, prompt jobs, requests and account keys, revisions, the ids and peppered hashes of API keys, the months of billing records, and for buyers through Apple the transaction ids and Apple's random account token;
+- file names, sizes, times and content ids, which are hashes of the stored file. The names are the same for every user, except that a prompt job's name holds its id;
+- links that each open one file for 30 minutes. They have long expired by then.
+
+No contents of a file are among them. But **the token opens everything in storage for as long as it is valid**: whoever has it can list, read, change and delete. Encrypted chats stay encrypted. Account records and older plaintext chats are readable. A token that was revoked before somebody decrypts the recording gives them nothing. So:
+
+- **Replace the token with every release, and at least every three months.** Create the new key at Pinata, put it into the secret bundle, release with a new epoch as for every secret, check that a chat loads, then revoke the old key at Pinata.
+- Give it only the scopes `org:files:write` and `org:groups:write`. According to [Pinata's documentation](https://docs.pinata.cloud/account-management/api-keys) they include reading. This was not tried with a real key, so test it in staging. An admin key could also create further keys, and those would survive its own revocation.
+
+##### Stripe
+
+A strict release reaches Stripe: since 2026-12-22 at the latest, `api.stripe.com` accepts clients that offer only the hybrid group. It needs no exemption, and none is on. Should Stripe go back, `"PRYV_CLASSICAL_TLS_HOSTS": "api.pinata.cloud,api.stripe.com"` exempts it too, in the same way. The value replaces the default, so name every exempt host. The builder and the app refuse all other hosts. Someone who records exempt connections to Stripe could one day read the Stripe key and the ids in the table, but no chats or files, because Stripe never receives them.
+
+##### AWS KMS at boot
+
+KMS accepts hybrid key exchange (`kms.us-east-1.amazonaws.com` and `kms.us-west-2.amazonaws.com`, measured on 2026-12-22). But `kmstool_enclave_cli` has its own TLS stack, so the profile does not apply to it. In its current source it uses classical key exchange, and KMS wraps the data key for the enclave with RSA-2048. Someone who records that connection and keeps the envelope file from the parent could one day recover the secret bundle. No chat depends on it, because the sealing key is made inside the enclave. Rotate the bundle's secrets, and look at `tlsDetails.keyExchange` in CloudTrail.
+
+#### Checking the public connection
 
 The operator needs Go 1.25 or newer. The deploy procedure builds the probe for the operator and the parent. The parent tests its loopback ingress before cleanup and the operator tests the public endpoint. Both verify the certificate chain, hostname and signed SPKI pin, then check default, forced hybrid and forced classical offers on separate connections. Only the forced hybrid connection sends the health request. To repeat from a trusted staging client:
 
@@ -279,7 +308,7 @@ The operator needs Go 1.25 or newer. The deploy procedure builds the probe for t
   -pin "$TLS_SPKI_PIN_SHA256" -profile "${EXPECTED_NITRO_TLS_PROFILE:-strict}")
 ```
 
-Public discovery at `/.well-known/pryv-capabilities` reports the configured profile, online encrypted archive writer versions and whether client-verified inference is available. Discovery is advisory. Clients must decide their required policy independently and authenticate their own handshake.
+Public discovery at `/.well-known/pryv-capabilities` reports the configured profile, the hosts exempt from it, online encrypted archive writer versions and whether client-verified inference is available. Discovery is advisory. Clients must decide their required policy independently and authenticate their own handshake.
 
 For a private staging CA, configure `SSL_CERT_FILE` with the independently supplied CA bundle. Run each probe against the intended terminator. A TLS policy or SPKI pin alone cannot establish fresh client-verified Nitro identity. That comes from the attested sealed channel (`/v3/sealed`, see `docs/SEALED_INFERENCE.md`), not from TLS. Nitro evidence, P-384 release signatures, WebPKI, wallet signatures, and AWS KMS recipient wrapping retain their existing authentication and key-management dependencies.
 

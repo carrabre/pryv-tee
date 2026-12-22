@@ -44,33 +44,70 @@ def check_egress(host: str | None, allowed_hosts: frozenset[str] | None) -> None
         raise EgressNotAllowed("egress to this host is not allowed for this client")
 
 
-# A strict release refuses every server without post-quantum key exchange. PRYV_CLASSICAL_TLS_HOSTS, a
-# measured setting that is empty by default, exempts a host of this list. Add only hosts that never
-# receive chats, files, search terms or keys, and add them in scripts/nitro/secret_bundle.py too.
-CLASSICAL_TLS_CANDIDATES = frozenset({"api.stripe.com"})
+# A strict release refuses every server without post-quantum key exchange, except the hosts that
+# PRYV_CLASSICAL_TLS_HOSTS names. The setting is measured and may name only hosts of this list: they never
+# receive chats, files, search terms or their keys. scripts/nitro/secret_bundle.py has the same list.
+CLASSICAL_TLS_CANDIDATES = frozenset({"api.pinata.cloud", "api.stripe.com"})
+# Pinata's API had only classical key exchange on 2026-12-22, and without it no chat loads or saves.
+DEFAULT_CLASSICAL_TLS_HOSTS = "api.pinata.cloud"
 
 
 def classical_tls_hosts() -> frozenset[str]:
-    hosts = frozenset(host.strip() for host in os.environ.get("PRYV_CLASSICAL_TLS_HOSTS", "").split(",") if host.strip())
+    """The hosts that may fall back to classical key exchange. Empty without the strict profile, which is
+    what refuses the others."""
+    value = os.environ.get("PRYV_CLASSICAL_TLS_HOSTS", DEFAULT_CLASSICAL_TLS_HOSTS)
+    hosts = frozenset(host.strip() for host in value.split(",") if host.strip())
     if not hosts <= CLASSICAL_TLS_CANDIDATES:
         raise ValueError(f"PRYV_CLASSICAL_TLS_HOSTS may name only {', '.join(sorted(CLASSICAL_TLS_CANDIDATES))}")
-    return hosts
+    return hosts if os.environ.get("NITRO_TLS_PROFILE") == "strict" else frozenset()
 
 
-def outbound_ssl_context(host: str | None = None) -> ssl.SSLContext:
+def outbound_ssl_context(*, classical: bool = False) -> ssl.SSLContext:
     """TLS for the provider, storage and billing clients: certificates are always checked, and TLS 1.3 is
     the minimum unless PRYV_OUTBOUND_MIN_TLS_VERSION=TLSv1.2 allows an old server. A strict release never
-    speaks TLS 1.2 (deployment/nitro/tls/strict.cnf). `host` is for a client of that host only."""
+    speaks TLS 1.2 (deployment/nitro/tls/strict.cnf). `classical` is for ExemptHostTransport only."""
     minimum = os.environ.get("PRYV_OUTBOUND_MIN_TLS_VERSION") or "TLSv1.3"
     if minimum not in ("TLSv1.2", "TLSv1.3"):
         raise ValueError("PRYV_OUTBOUND_MIN_TLS_VERSION must be TLSv1.3 or TLSv1.2")
     context = httpx.create_ssl_context()
     context.minimum_version = ssl.TLSVersion.TLSv1_2 if minimum == "TLSv1.2" else ssl.TLSVersion.TLSv1_3
     context.options |= ssl.OP_NO_TICKET
-    if host in classical_tls_hosts() and os.environ.get("NITRO_TLS_PROFILE") == "strict":
-        # Python can offer a single group here, so this connection is always classical.
+    if classical:
         context.set_ecdh_curve("X25519")
     return context
+
+
+class ExemptHostTransport(httpx.BaseTransport):
+    """The connections to one host of classical_tls_hosts(), and to no other host.
+
+    Each asks for hybrid key exchange first. If that fails, X25519 is used for the next ten minutes. So the
+    host gets hybrid connections as soon as it can take them, without a new release. TLS 1.3 and a valid
+    certificate are required either way. Two attempts, because Python can name only one group per context
+    until SSLContext.set_groups (3.15); whoever can block the first one can keep the connection classical.
+    """
+
+    CLASSICAL_FOR_S = 600.0
+
+    def __init__(self, host: str, **options):
+        self._host = host
+        self._hybrid = httpx.HTTPTransport(verify=outbound_ssl_context(), **options)
+        self._classical = httpx.HTTPTransport(verify=outbound_ssl_context(classical=True), **options)
+        self._classical_until = 0.0
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        check_egress(request.url.host, frozenset({self._host}))
+        if time.monotonic() < self._classical_until:
+            return self._classical.handle_request(request)
+        try:
+            return self._hybrid.handle_request(request)
+        except httpx.ConnectError:  # raised before any part of the request was sent
+            response = self._classical.handle_request(request)
+            self._classical_until = time.monotonic() + self.CLASSICAL_FOR_S
+            return response
+
+    def close(self) -> None:
+        self._hybrid.close()
+        self._classical.close()
 
 
 def _outbound_verify(verify: object) -> object:
@@ -315,8 +352,8 @@ class SecureHTTPXClient(httpx.Client):
     """
 
     def __init__(self, *args, retries: int = 3, backoff_factor: float = 0.2, retry_on_methods: Iterable[str] | None = None,
-                 allowed_hosts: Iterable[str] | None = None, **kwargs):
-        # None: any host (storage and billing clients). Provider clients pass their pinned host.
+                 allowed_hosts: Iterable[str] | None = None, exempt_host: str | None = None, **kwargs):
+        # None: any host (storage client). Provider and billing clients pass their pinned host.
         self._allowed_hosts = None if allowed_hosts is None else frozenset(allowed_hosts)
         # A jar that accepts no cookies. httpx otherwise keeps Set-Cookie values
         # (such as Cloudflare's __cf_bm and _cfuvid) and replays them on later
@@ -335,6 +372,11 @@ class SecureHTTPXClient(httpx.Client):
             if proxy_url:
                 kwargs["proxy"] = proxy_url
             _maybe_log_proxy_resolution(proxy_url, proxy_source)
+
+        # The exemption belongs to the host: the client's other connections never use these.
+        if exempt_host in classical_tls_hosts():
+            options = {name: kwargs[name] for name in ("http2", "trust_env", "limits", "proxy") if name in kwargs}
+            kwargs["mounts"] = {f"https://{exempt_host}": ExemptHostTransport(exempt_host, **options)}
 
         # Retry configuration
         self._retries = max(0, int(retries))

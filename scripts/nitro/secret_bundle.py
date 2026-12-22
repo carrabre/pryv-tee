@@ -57,6 +57,9 @@ APPLE_REQUIRED_ENV_VARS = (
 # enclave: neither the bundle nor the measured settings may set them.
 SANDBOX_STORAGE_SWITCHES = ("PNT_SANDBOX_STORAGE_ENABLED", "PNT_ALLOW_CLIENT_SANDBOX_HEADER", "PNT_SANDBOX_HOSTS")
 
+# The hosts that PRYV_CLASSICAL_TLS_HOSTS may exempt from hybrid key exchange (secure_openai_client.py).
+CLASSICAL_TLS_CANDIDATES = frozenset({"api.pinata.cloud", "api.stripe.com"})
+
 
 def validate_enclave_settings(settings: Any) -> dict[str, str]:
     """Further measured settings for enclave-runtime.json (ENCLAVE_SETTINGS_FILE in the release
@@ -91,8 +94,9 @@ def validate_release_settings(settings: Any) -> dict[str, str]:
             raise SecretBundleError(f"{key} must name the web app, such as https://www.example.com, without a path.")
     if not set(origins["PUBLIC_WEB_APP_URL"]) <= set(origins["PRYV_ALLOWED_REDIRECT_ORIGINS"]):
         raise SecretBundleError("PRYV_ALLOWED_REDIRECT_ORIGINS must include PUBLIC_WEB_APP_URL.")
-    if settings.get("PRYV_CLASSICAL_TLS_HOSTS", "") not in ("", "api.stripe.com"):
-        raise SecretBundleError("PRYV_CLASSICAL_TLS_HOSTS may name only api.stripe.com.")
+    exempt = {host.strip() for host in settings.get("PRYV_CLASSICAL_TLS_HOSTS", "").split(",") if host.strip()}
+    if not exempt <= CLASSICAL_TLS_CANDIDATES:
+        raise SecretBundleError("PRYV_CLASSICAL_TLS_HOSTS may name only " + ", ".join(sorted(CLASSICAL_TLS_CANDIDATES)) + ".")
     if _is_truthy(settings.get("APPLE_IAP_ENABLED")):
         missing = [key for key in (*APPLE_REQUIRED_ENV_VARS, "APPLE_APP_ID") if not settings.get(key)]
         if missing:

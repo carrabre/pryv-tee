@@ -1129,8 +1129,12 @@ def test_capabilities_distinguish_strict_tls_from_verified_inference(client, mon
     assert body["configuredTlsProfile"] == "strict"
     assert body["clientVerifiedInference"] is False
     assert body["archive"]["writeVersions"] == [2]
+    assert body["classicalTlsHosts"] == ["api.pinata.cloud"]
+    monkeypatch.setenv("PRYV_CLASSICAL_TLS_HOSTS", "")
+    assert client.get("/.well-known/pryv-capabilities").get_json()["classicalTlsHosts"] == []
     monkeypatch.setenv("NITRO_ENCLAVE_MODE", "0")
-    assert client.get("/.well-known/pryv-capabilities").get_json()["configuredTlsProfile"] is None
+    body = client.get("/.well-known/pryv-capabilities").get_json()
+    assert body["configuredTlsProfile"] is body["classicalTlsHosts"] is None
 
 
 @pytest.mark.parametrize("route", ["/prompt", "/pii/preview", "/v1/chat/completions", "/v1/pii/preview",
