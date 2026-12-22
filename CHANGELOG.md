@@ -19,6 +19,8 @@ This round follows an internal review of security, accuracy, billing and documen
 
 **Operators**
 
+- Run `python pii_model_files.py` once on a server of your own: it downloads the two [text models](docs/TEXT_PII_REDACTION_README.md#the-local-text-models), about 1 GB. An enclave image already contains them.
+- An enclave needs 8 GB of memory and starts two workers with 32 threads each. Each worker takes about 1.4 GB.
 - The release builder needs the web app's address and origins, and Apple's root certificates if Apple purchases are on. `deploy.sh` refuses key policies that others may replace.
 - Outgoing connections use TLS 1.3. `PRYV_OUTBOUND_MIN_TLS_VERSION=TLSv1.2` allows an old server, but never in a strict release.
 - A strict release needs hybrid key exchange from every server except Pinata's API, which does not have it yet and never carries contents ([details](docs/NITRO_DEPLOYMENT.md#pinatas-api)). Replace the storage token regularly. Run `scripts/pqtls/check_dependencies.py` before each release: it finds servers that a strict release could not reach.
@@ -29,7 +31,7 @@ This round follows an internal review of security, accuracy, billing and documen
 
 ### Redaction
 
-- More private values are hidden and fewer ordinary words changed. On 501 new test prompts in 15 languages 94% of the values are hidden (before: 71%). [What is still missed](docs/TEXT_PII_REDACTION_README.md#often-missed) is documented.
+- Two small multilingual models read every text next to the rules, on this server and without network. In short hand-written prompts, more than 98 of 100 private values are hidden. Without the models it is about 77, and earlier versions hid about 66. [Figures and their limits](docs/TEXT_PII_REDACTION_README.md#measured-accuracy), [what is still missed](docs/TEXT_PII_REDACTION_README.md#often-missed).
 - New default types: `SECRET`, `USERNAME`, `NATIONAL_ID`, `VEHICLE_PLATE` and `MAC_ADDRESS`. Every advertised type has a detector.
 - Tables reach every provider in full, up to `PII_CSV_MAX_CHARS`, and are read column by column.
 - Pictures: sideways, skewed, small and faint text is read, faces are filled with one colour, and QR codes and barcodes are covered. PDF form answers are kept and redacted. New limits for pixels and time.
@@ -37,7 +39,7 @@ This round follows an internal review of security, accuracy, billing and documen
 - If redaction cannot run, the request fails, now also for JSON documents.
 - Titles and summaries ask no model any more, and video frames go only to the provider that the user chose.
 - Long conversations cost far less time and memory, and one user's long text no longer delays others. Text that people typed does not stay in the detector's caches.
-- The optional Nym model reads text of any length.
+- The optional Nym model is gone. A server that still sets `PII_NYM_DIRECTORY` refuses to work and says why.
 
 ### Accounts, storage and deletion
 

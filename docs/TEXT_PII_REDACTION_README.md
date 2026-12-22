@@ -13,7 +13,7 @@ What the server hides in text, tables and links before a model sees them, how we
 - [JSON documents](#json-documents)
 - [Time limits, memory and reuse](#time-limits-memory-and-reuse)
 - [Recommended production settings](#recommended-production-settings)
-- [Nym, an optional local model](#nym-an-optional-local-model)
+- [The local text models](#the-local-text-models)
 - [GLiNER, an optional engine](#gliner-an-optional-engine)
 - [Check it yourself](#check-it-yourself)
 
@@ -21,12 +21,12 @@ What the server hides in text, tables and links before a model sees them, how we
 
 Every route that can reach a model uses the same code: `/prompt`, `/pii/preview`, `/v1/chat/completions`, `/v1/pii/preview`, `/v1/pii/redact` and the internal MCP and MPP routes.
 
-1. **Search.** Rules (Microsoft Presidio's and Pryv's own in `pii_recognizers.py`) look for numbers, codes, addresses and credentials. spaCy's English model finds names, places and dates. They read the message, the earlier messages (`context`), tables and links.
+1. **Search.** Rules (Microsoft Presidio's and Pryv's own in `pii_recognizers.py`) look for numbers, codes, addresses and credentials. Two small multilingual [models](#the-local-text-models) find names, places, dates and whatever the rules do not know. They run on this server; nothing is sent anywhere. A server without them uses spaCy's English model instead. All of them read the message, the earlier messages (`context`), tables and links.
 2. **Three forms of the text.** The original, its Unicode-normalized form, and a form in which typographic dashes, Markdown marks and line breaks inside a number read as ordinary separators. What is found in any of them is hidden in the original.
 3. **Replace.** `ada@example.com` becomes `<EMAIL_ADDRESS_1>`. Equal values get the same label. A label that already stands in the request keeps its meaning, and new values get higher numbers.
 4. **Send.** The model gets the text with labels. If any step fails, the request fails, and nothing is sent.
 
-It cannot be switched off by a request. It is not perfect either: **about 1 in 16 private values in our test prompts stayed visible.** Show people the preview, and do not promise that nothing personal can reach a model.
+It cannot be switched off by a request. It is not perfect either: **in our hand-written test prompts about 1 in 90 private values stayed visible, and about 1 in 4 on a server without the models.** Show people the preview, and do not promise that nothing personal can reach a model.
 
 ## Types
 
@@ -40,63 +40,58 @@ It cannot be switched off by a request. It is not perfect either: **about 1 in 1
 | Official numbers | `US_SSN`, `US_ITIN`, `US_EIN`, `US_PASSPORT`, `US_DRIVER_LICENSE`, `UK_NHS`, `UK_NINO`, `MEDICAL_LICENSE`, `NATIONAL_ID` (other countries), `VEHICLE_PLATE` |
 | Technical | `IP_ADDRESS`, `MAC_ADDRESS`, `SECRET` (API keys, tokens, private keys, passwords next to their label or in a link) |
 
-**The short list** applies to older plaintext chats (`/prompt` and `/pii/preview` without `privacyMode: "confidential_compute"`) that send no `piiEntities`: cards, bank and wallet numbers, emails, phones, IP addresses, street addresses, receipt numbers, `SECRET`, and the US and UK numbers above. **It hides no names, places, dates, links or other countries' numbers.** In 575 test documents it hid 44% of the values.
+**The short list** applies only on a server without the local models, to older plaintext chats (`/prompt` and `/pii/preview` without `privacyMode: "confidential_compute"`) that send no `piiEntities`: cards, bank and wallet numbers, emails, phones, IP addresses, street addresses, receipt numbers, `SECRET`, and the US and UK numbers above. **It hides no names, places, dates, links or other countries' numbers.** In 575 test documents it hid 44% of the values.
 
 **On request:** `ORGANIZATION`, and 20 national formats such as `ES_NIF`, `IT_FISCAL_CODE`, `IN_AADHAAR` and `AU_TFN`. The default covers most of them as `NATIONAL_ID`; name them to get the exact label.
 
 `GET /v1/chat/completions/capabilities` lists all 50. Each has a detector. Any other name is refused with `400 UNSUPPORTED_PII_ENTITY`, because a silently ignored name would leave the value visible.
 
-Weekdays, durations, clock times, bare years, "US", "UK" and well-known product names are not hidden.
+Weekdays, durations, clock times, bare years, "US", "UK" and well-known product names are not hidden. Neither are ages, job titles, amounts of money and illnesses, although the models recognize them: an answer needs them, and they rarely identify somebody alone.
 
 ## Measured accuracy
 
-**Plan with the first table.** A reviewer who had not seen the rules wrote 441 short, informal prompts by hand, in 21 languages and mixes of them, often in lower case, with single first names, towns, code, tables and chat logs. On such text the default detector misses about one value in four or five. Nym makes the difference, not more rules.
+**Plan with the first two rows of the first table.** 950 labelled values in 754 short, informal prompts, written by hand in more than 20 languages and mixes of them: often in lower case, with single first names, towns, code, tables and chat logs. The writer of the first set had not seen the rules. The second set was written and frozen before the models were compared. A value counts as hidden only if none of its letters and digits is left.
 
-| Detector | Values hidden | Prompts with a visible part | Clean prompts changed | Prompts about public people and places changed |
+| Test set | Detector | Values hidden | Prompts with a visible part | Clean prompts changed |
 | --- | --- | --- | --- | --- |
-| Default: rules and the English model | 456 of 584 (78.1%) | 95 of 286 (33.2%) | 9 of 125 (7.2%) | 21 of 30 |
-| Rules and [Nym](#nym-an-optional-local-model) | 560 of 584 (95.9%) | 20 of 286 (7.0%) | 9 of 125 (7.2%) | 22 of 30 |
+| First hand-written set | Rules and local models | **580 of 584 (99.3%)** | 4 of 286 (1.4%) | 7 of 125 (5.6%) |
+| Second hand-written set | Rules and local models | **305 of 311 (98.1%)** | 6 of 141 (4.3%) | 5 of 79 (6.3%) |
+| First hand-written set | Rules and the English model | 468 of 584 (80.1%) | 87 of 286 (30.4%) | 9 of 125 (7.2%) |
+| Second hand-written set | Rules and the English model | 216 of 311 (69.5%) | 68 of 141 (48.2%) | 6 of 79 (7.6%) |
+| Passwords and codes in sentences | Rules and local models | 55 of 55 | 0 of 53 | 3 of 40 (7.5%) |
+| Tidier, generated prompts in 15 languages | Rules and local models | 765 of 768 (99.6%) | 3 of 378 (0.8%) | 14 of 123 (11.4%) |
+| Tidier, generated prompts in 15 languages | Rules and the English model | 719 of 768 (93.6%) | 44 of 378 (11.6%) | 6 of 123 (4.9%) |
 
-The rules for credentials in sentences were completed after the first run, which hid 432 (74.0%) and 556 (95.2%) values. By default, 14 of 28 English first names, 6 of 16 names in lower case or capitals and 29 of 43 towns were hidden.
+- **Both hand-written sets flatter the result a little.** The models and their threshold were chosen on them, and a few rules were added after their misses were read: file numbers, logins in addresses, phone numbers in words. Before those rules, the same models hid 98.1% and 97.1% of the values, and 96.4% of the passwords and codes.
+- **How the models were chosen.** On the same prompts and with the same rules, the 4-bit Nym model that this project offered before hid 94.5% to 96.0% of the values, depending on its threshold, and changed more clean prompts. Each of the two models alone hid 92% to 97%. Together they miss least, because different teams made them from different texts.
+- **Too much is hidden as well.** Something was changed in 84 of 200 (3.2% of the characters) passages from English articles and business texts and in 32 of 206 (1.0% of the characters) pieces of source code: mostly calendar dates, countries, and product names that look like people. Prompts about public people and places are changed in 22 of 30 cases.
+- **Limits of these figures.** The prompts are made up. The figures compare detectors. They do not promise a rate for your text.
 
-**Tidier, made-up prompts give better figures.** Measured in December 2026 on 501 made-up prompts in 15 languages. Their templates were written before the rules were changed, and their misses were never used to improve the rules. "Hidden" means every letter and digit.
+**Cost.** Measured on two processors of GitHub's free runners, AMD EPYC 9V74 (first figure) and 7763 (second), two threads. An enclave's processor will need other times; `scripts/nitro/check_detector.py` prints them for a built image.
 
-| Detector | Private values hidden | Prompts with a visible part | Credentials hidden | Clean prompts changed | CPU per prompt |
-| --- | --- | --- | --- | --- | --- |
-| Default: rules and the English model | 679 of 724 (93.8%) | 40 of 346 (11.6%) | 40 of 44 | 6 of 123 (4.9%) | about 5 ms |
-| Rules and [Nym](#nym-an-optional-local-model) | 708 of 724 (97.8%) | 16 of 346 (4.6%) | 44 of 44 | 13 of 123 (10.6%) | about 145 ms |
-
-- **Too much is hidden as well.** Something was changed in 31% of 928 passages from English articles and business texts, but only 2% of their characters: mostly calendar dates, countries and product names that look like people. In 206 pieces of source code it was 10% (0.4% of the characters).
-- **Long texts:** 8,537 of 9,176 values hidden (93.0%) in 67 made-up texts with 1.2 million characters together. In 61 of the 67 at least one value stayed visible: the longer a text, the more likely something is left.
-- **Tables:** 1,105 of 1,111 private cells hidden in 13 made-up tables that were not used during development, and 1 of 1,054 cells changed in tables without private data.
-- **Limits of these figures.** Made-up prompts are tidier than real ones. The figures compare versions of the detector. They do not promise a rate for your text.
-
-**Cost.** Measured on 22 December 2026 on an Apple M1 Pro that was busy with other work. An enclave's processor will need other times. The accuracy rows cover 1,346 prompts: the 501 above, and 845 that were in view while the rules were written, so they are optimistic.
-
-| | Default | Rules and Nym |
+| | Rules and local models | Rules and the English model |
 | --- | --- | --- |
-| Values and credentials hidden (2,353 in 988 prompts) | 2,258 (96.0%) | 2,326 (98.9%) |
-| Prompts with a visible part | 90 of 988 (9.1%) | 27 of 988 (2.7%) |
-| Clean prompts changed | 16 of 358 (4.5%) | 32 of 358 (8.9%) |
-| CPU for one prompt of about 100 characters | 4 ms | 145 ms |
-| CPU for 4,000 new characters | 0.06 to 0.3 s | 4.5 s |
-| CPU for 100,000 new characters | 1.7 s for ordinary answers, 8 s for a list of dates | over the time limit; the next attempt continues |
-| CPU for a chat of 30 turns, each previewed and sent (59,000 characters of history) | 3 s | 72 s |
-| Memory of one worker after its start | 0.5 GB | 1.0 GB |
-| The same at most, with 8 photos of 12 megapixels sent at once | 1.0 GB, and 0.3 GB for Tesseract | 1.5 GB, and 0.3 GB for Tesseract |
+| Processor time for one short prompt, on average | 70 to 150 ms | 5 ms |
+| Processor time for 1,000 new characters | 0.5 to 1.2 s | 0.02 to 0.03 s |
+| Memory of one worker after its start | 1.4 GB | 0.5 GB |
 
-A chat of 50 turns with 100,000 characters of history costs 6 CPU seconds with one worker, 9 with two and 13 with four, because each worker has to read a history once.
+Only new text costs time. In a conversation, each worker reuses what it has read before for the same account.
 
 ## Often missed
 
-By default:
+With the local models:
 
-- a single first name or a city in a language other than English, without a title, greeting or label next to it ("Thomas hat angerufen", "J'habite à Lyon"). English is the only language model; other languages rely on the rules
-- a plain user name without a digit, a dot or `@` ("my username is sparrowhawk")
-- names inside file names and identifiers (`Ann_Lee_tax.pdf`), and some names in capitals
-- numbers spelled out in words, and codes of an unusual shape without a label
+- the second half of an unusual name in lower case, or a name that is also an ordinary word
+- a plain user name without a digit, a dot or `@` that nothing introduces
+- codes and numbers of an unusual shape without a label. The rules ignore a bare number of up to five digits on purpose
+- names inside file names and identifiers (`Ann_Lee_tax.pdf`)
 - a private key whose end is missing, inside a JSON document that writes line breaks as `\n`
 - details that identify someone only through their meaning, such as a job title at a named company
+
+On a server without the models also:
+
+- a single first name or a city in a language other than English, without a title, greeting or label next to it ("Thomas hat angerufen", "J'habite à Lyon")
+- many English names and towns in lower case
 
 A later mention of a person can get a label of its own: "John Smith" and "Smith" become `<PERSON_1>` and `<PERSON_2>`. The model then cannot tell that both are the same person.
 
@@ -135,8 +130,8 @@ Previews return the list that is left.
 A table is read one column at a time, each cell together with its column title. A bare "219099999" under "SSN" is recognized that way. The table keeps its rows, columns and delimiter, and equal cells get equal labels.
 
 - **Every provider gets the redacted table as text.** The file name is not sent.
-- **Size limit:** all tables of a request together may hold `PII_CSV_MAX_CHARS` characters, 200,000 by default and 10,000 with Nym. Whole rows beyond it are left out. The preview then contains `sentRowCount` next to `rowCount`, and the model is told how many rows it got. `/v1/pii/redact` returns the table itself, so it answers `413 CSV_TOO_LARGE` instead of a part of it.
-- **Time limit:** all tables of a request together get `PII_CSV_TIMEOUT_S`, 30 seconds by default, and each part of a table also has the limit of a text. Longer gets `503 PII_REDACTION_TIMEOUT`. 200,000 characters take about 7 CPU seconds.
+- **Size limit:** all tables of a request together may hold `PII_CSV_MAX_CHARS` characters, 25,000 by default and 200,000 on a server without the local models. Whole rows beyond it are left out. The preview then contains `sentRowCount` next to `rowCount`, and the model is told how many rows it got. `/v1/pii/redact` returns the table itself, so it answers `413 CSV_TOO_LARGE` instead of a part of it.
+- **Time limit:** all tables of a request together get `PII_CSV_TIMEOUT_S`, 30 seconds by default, and each part of a table also has the limit of a text. Longer gets `503 PII_REDACTION_TIMEOUT`. Without the models, 200,000 characters take about 7 CPU seconds.
 
 ## JSON documents
 
@@ -147,10 +142,10 @@ Values become plain labels such as `[NAME]`, `[EMAIL]` or `[PII]`, which cannot 
 ## Time limits, memory and reuse
 
 - **Long texts are read in overlapping parts** of up to 4,000 characters, so time and memory grow with the length and not with its square. Private keys, tokens and links can be longer than two parts overlap. Their rules read the whole text.
-- **The time limit stops the work, too.** After `PII_TEXT_REDACTION_TIMEOUT_MS` (8 seconds, 30 with Nym) the request fails with `503 PII_REDACTION_TIMEOUT` and its thread is free for others.
-- **Results are reused within one account, until an hour after their last use.** A preview, its send and every later turn hold the same text. Each worker keeps the results of its last 2,000 parts, 8,192 Nym windows and 500 pictures or PDF pages: positions and types under a digest with a random key, never text or pictures. A request that timed out continues where the last one stopped. Accounts never share results, because a faster answer would tell one of them what another one sent. MPP and MCP requests reuse nothing.
-- **No cache keeps what people type.** spaCy, the regular expressions and the Nym tokenizer would otherwise hold names, addresses and passwords until the worker restarts. Freed memory is not wiped.
-- **Each worker works on two pictures and two PDFs at a time** and runs one Nym inference at a time. The others wait.
+- **The time limit stops the work, too.** After `PII_TEXT_REDACTION_TIMEOUT_MS` (30 seconds, 8 without the local models) the request fails with `503 PII_REDACTION_TIMEOUT` and its thread is free for others.
+- **Results are reused within one account, until an hour after their last use.** A preview, its send and every later turn hold the same text. Each worker keeps the results of its last 2,000 parts, 8,192 windows of the local models and 500 pictures or PDF pages: positions and types under a digest with a random key, never text or pictures. A request that timed out continues where the last one stopped. Accounts never share results, because a faster answer would tell one of them what another one sent. MPP and MCP requests reuse nothing.
+- **No cache keeps what people type.** spaCy, the regular expressions and the models' tokenizer would otherwise hold names, addresses and passwords until the worker restarts. Freed memory is not wiped.
+- **Each worker works on two pictures and two PDFs at a time** and runs one inference of the local models at a time. The others wait.
 
 ## Recommended production settings
 
@@ -158,30 +153,34 @@ These are starting points. No enclave was measured: repeat the figures above on 
 
 | Setting | Recommendation |
 | --- | --- |
-| Detector | Rules and Nym, once the three model files and `requirements-nym.txt` are in the measured image. Until then the default |
-| Gunicorn | 2 workers with 16 threads. Each worker loads its own models and keeps its own results, so 4 workers need twice the memory and reuse half as much. `Dockerfile.nitro` starts 4 |
-| Enclave memory for the workers | 2 workers: 3 GB, or 4 GB with Nym. 4 workers: 6 GB, or 8 GB with Nym. Add the unpacked image and the uploads. For a first try with Nym and 2 workers, plan 8 GB for the whole enclave and measure. The default of `ENCLAVE_MEMORY_MIB` is 5,908 MiB |
+| Detector | Rules and local models. An enclave release has them, and does not start without them. On a server of your own, run `python pii_model_files.py` once |
+| Gunicorn | 2 workers with 32 threads, as `Dockerfile.nitro` starts them. Each worker loads its own models and keeps its own results, so more workers need more memory and reuse less |
+| Enclave memory | 1.4 GB for each worker, up to 1 GB more while several photos are read, plus the unpacked image. The default of `ENCLAVE_MEMORY_MIB`, 8,192 MiB, has room for all of this |
 | `PII_TEXT_REDACTION_TIMEOUT_MS`, `PII_CSV_TIMEOUT_S` | Leave unset. Raise them if `503 PII_REDACTION_TIMEOUT` appears for ordinary chats. The web app waits 45 seconds |
-| `PROMPT_FETCH_WORKERS` | Leave unset: 16, as many as the threads of a worker |
-| Health check | `GET /health/presidio` must answer 200. It answers 503 with `"textRedaction": false` when the detector cannot run |
+| `PROMPT_FETCH_WORKERS` | As many as the threads of a worker. The image sets 32 |
+| Health check | `GET /health/presidio` must answer 200 and say `"textDetector": "rules-and-local-models"`. It answers 503 with `"textRedaction": false` when the detector cannot run |
 
-## Nym, an optional local model
+## The local text models
 
-Nym is a multilingual model that runs locally on the CPU. With it, the rules find numbers and codes, and Nym finds names, places and dates. The English spaCy names are not used: adding them hid 4 more of the 724 values in the test above and changed 3 more of the 123 clean prompts. It is off by default.
+| Model | Size here | License |
+| --- | --- | --- |
+| [Horizon-Labs/pii-redactor-base](https://huggingface.co/Horizon-Labs/pii-redactor-base), converted to 8 bits | 313 MB | Apache-2.0 |
+| [bardsai/eu-pii-anonimization-multilang-v3](https://huggingface.co/bardsai/eu-pii-anonimization-multilang-v3), in 8 bits as published | 309 MB | Apache-2.0 |
 
-1. Install `requirements-nym.txt` with the existing dependencies.
-2. Set `PII_NYM_DIRECTORY` to a trusted absolute directory with the exact `tokenizer.json`, `model_q4.onnx` and `model_q4.onnx_data` pinned in `nym_redaction.py`. Use a read-only directory separate from untrusted uploads.
-3. Keep `PII_TEXT_REDACTION_ENGINE=presidio`, and restart the workers after a change.
+Both came out of mmBERT, know more than 20 languages well and run on the processor. `pii_model_files.py` names the exact revision and SHA-256 of every file. What they were trained on is in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
 
-- **Coverage:** prompt text, earlier messages, tables and JSON documents. Pictures and PDFs are read without Nym.
-- **Entity list:** the operator's setting wins. A request with fewer `piiEntities` still gets the whole default set.
-- **Speed:** long text is read in windows of 254 tokens, about 650 tokens a second with the model's two threads on an Apple M1 Pro. Each worker reuses the windows that the same account sent before, so only the new part of a conversation is read. An English conversation of 16,000 characters took 7 seconds the first time and 0.2 seconds with the next message. One of 60,000 took 26 seconds and 0.9. Chinese and Japanese take about twice as long.
-- **Memory:** about 400 MB more per worker.
-- **Int8 is off:** ONNX Runtime can multiply the same 4-bit weights in int8, which needs less than half of the CPU time. But a few values that the present arithmetic hides became visible, and the result depends on the processor.
-- **Failures:** missing or altered files, unexpected output and a conflicting engine stop the request. So does text that cannot be read within the time limit. A retry continues where the first attempt stopped.
-- **Over-redaction:** about twice as many clean prompts are changed as without Nym. Keep the review step.
+```bash
+python pii_model_files.py    # about 1 GB of downloads and 2 GB of memory, once
+```
 
-The secret bundle of the enclave cannot switch Nym on, and `requirements-enclave.txt` does not contain its packages. It needs an image that was built with the reviewed files, the packages and this setting. No hosted deployment has run it.
+The files land in `pii-models/`, and the server uses them from its next start. `PII_LOCAL_MODEL` names another directory, or says `off`.
+
+- **How they decide.** Each model gives every piece of a word a chance to be nothing personal. It stays visible only if the average of both is at least 85%. A hit always covers the whole word.
+- **What they read:** prompts, earlier messages, tables and JSON documents. Pictures and PDFs are read with the rules and the English model, because their text is read several times.
+- **What they never do:** go online, or run code from the model files. An altered or missing file stops every request, and an enclave does not start.
+- **Types:** the models follow `piiEntities` like the rules do. They do not hide a bare number of up to five digits unless another hidden value stands beside it: "15% of 86400" is no address.
+- **Long text** is read in windows of 254 pieces that end at a line break or overlap. A text that cannot be read within the time limit is refused; the next attempt continues where it stopped.
+- **Newer releases:** change the revision and the digests in `pii_model_files.py`, then measure again on prompts that nobody used for the choice.
 
 ## GLiNER, an optional engine
 
@@ -193,7 +192,7 @@ PII_MODEL_NAME=/opt/models/approved-gliner
 PII_MODEL_SHA256='<approved-directory-digest>'
 ```
 
-One request can also ask for it, with `{"piiConfig": {"text": {"engine": "model", "scoreThreshold": 0.5}}}`. `piiEntities` then narrows the label set and may hold any label, unless the request has pictures or PDFs: those always use the rules and their types. It cannot be combined with Nym.
+One request can also ask for it, with `{"piiConfig": {"text": {"engine": "model", "scoreThreshold": 0.5}}}`. `piiEntities` then narrows the label set and may hold any label, unless the request has pictures or PDFs: those always use the rules and their types. It cannot be combined with the local text models: set `PII_LOCAL_MODEL=off`.
 
 - **The checkpoint** is a read-only local directory with safetensors weights at its root. Symlinks, Python files and pickle formats are rejected. The service checks its digest on first load, does not go online and runs no code from it. Compute the digest at build time and approve it independently:
 
@@ -220,7 +219,7 @@ curl -sS "$PRYV_API/v1/pii/redact" \
 Run the tests:
 
 ```bash
-python -m pytest tests/test_pii_redaction.py tests/test_pii_restoration.py tests/test_csv_redaction.py tests/test_nym_redaction.py
+python -m pytest tests/test_pii_redaction.py tests/test_pii_restoration.py tests/test_csv_redaction.py tests/test_pii_local_model.py
 python -m pytest tests/test_redaction_requests.py tests/test_redaction_efficiency.py tests/test_redaction_cannot_be_switched_off.py
 ```
 
