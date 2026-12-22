@@ -532,6 +532,13 @@ def test_video_frames_are_redacted_at_full_size_and_then_shrunk(service, provide
     assert set(asked) == {(1920, utils.MAX_IMAGE_BYTES)} and set(redacted) == {(1920, 1080)}
     assert len(sizes) == len(redacted) and set(sizes) == {(640, 360)}
 
+    def busy(*_):
+        raise utils.MediaUnavailable("media parsers are busy")
+
+    monkeypatch.setattr(app_module, "shrink_image_data_url", busy)
+    response = _video_request(service)
+    assert response.status_code == 503 and "MEDIA_UNAVAILABLE" in response.get_data(as_text=True)
+
 
 # Placeholders
 

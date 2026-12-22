@@ -4,6 +4,7 @@ That it cannot get out of its sandbox is tested in test_media_isolation.py."""
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import json
 import os
@@ -152,6 +153,26 @@ def test_a_decoder_that_never_ends_is_stopped(service, monkeypatch, tmp_path):  
     for pid in pids.read_text().split():
         with pytest.raises(ProcessLookupError):
             os.kill(int(pid), 0)
+
+
+def test_files_are_refused_for_now_while_no_sandbox_is_free(service, monkeypatch):  # noqa: F811
+    @contextlib.contextmanager
+    def busy(*_directories):
+        raise utils.MediaUnavailable("media parsers are busy")
+        yield
+
+    monkeypatch.setattr(utils, "media_job", busy)
+    monkeypatch.setattr(utils, "scrub_file_metadata_with_exiftool", lambda data, **_: data)
+    gif = f"data:image/gif;base64,{_b64(_file(_picture(), 'GIF'))}"
+    for files in ({"images": [{"url": gif}]}, {"images": [{"url": f"data:image/png;base64,{_b64(PNG)}"}]}, {"pdfs": [{"base64": _b64(PDF)}]}):
+        response = service.post("/v1/pii/redact", **files)
+        assert (response.status_code, response.get_json()["error"]["code"]) == (503, "MEDIA_UNAVAILABLE")
+
+
+def test_a_gif_with_too_many_pixels_gets_the_same_answer_as_other_pictures(service):  # noqa: F811
+    gif = _file(Image.new("P", (6400, 6400)), "GIF")
+    response = service.post("/v1/pii/redact", images=[{"url": f"data:image/gif;base64,{_b64(gif)}"}])
+    assert (response.status_code, response.get_json()["error"]["code"]) == (413, "IMAGE_TOO_LARGE")
 
 
 # So can Tesseract
