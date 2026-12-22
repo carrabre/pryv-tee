@@ -60,6 +60,7 @@ This round follows an internal review of security, accuracy, billing and documen
 
 ### Billing
 
+- An enclave counts the tokens of OpenAI and xAI models with OpenAI's own table, which is now part of its image. It could only estimate them before, because it cannot reach the server that publishes the table.
 - Long requests count at the provider's higher price: Claude Haiku 5.5 above 100,000 tokens and Grok from 200,000.
 - Balances, monthly use and purchases stay exact when many requests, workers or repeated payment events arrive at once.
 - A call without an answer costs nothing. When credits run out, the answer ends and what was paid for is delivered.

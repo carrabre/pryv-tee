@@ -38,7 +38,7 @@ HOSTS = {
     "api.storekit-sandbox.apple.com": "Apple purchases, test environment",
 }
 # The enclave does without these.
-OPTIONAL_HOSTS = {"openaipublic.blob.core.windows.net": "tokenizer tables; without them token counts are estimates"}
+OPTIONAL_HOSTS = {"openaipublic.blob.core.windows.net": "tokenizer tables, which the enclave image already contains"}
 
 
 def key_exchange(host: str) -> tuple[str, str]:

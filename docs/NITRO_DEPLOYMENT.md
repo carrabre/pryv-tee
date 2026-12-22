@@ -263,7 +263,7 @@ The last column says what each server answered on 2026-12-22 to a client that of
 | `api.storekit.apple.com`, `api.storekit-sandbox.apple.com` | Apple purchases | Transaction ids | Yes |
 | `ocsp.apple.com`, plain HTTP on port 80 | Whether Apple revoked a certificate of a purchase | Serial numbers of Apple's certificates. The answers are signed | No TLS |
 | The host of `RPC_URL` | Sign-in with contract wallets | Wallet address, message hash, signature | Yes for Alchemy, Ankr, Cloudflare, PublicNode and thirdweb. **No for Infura** |
-| `openaipublic.blob.core.windows.net` | Tokenizer tables of OpenAI models, downloaded on first use | Nothing | **No.** A strict release does not try. Its token counts for OpenAI and xAI models are estimates |
+| `openaipublic.blob.core.windows.net` | Tokenizer tables of OpenAI models, downloaded on first use | Nothing | **No.** A strict release does not try, because its image already contains the table |
 | `api.pinata.cloud`, `gateway.pinata.cloud` and `PNT_GATEWAY_HOST`, the only hosts whose pictures a client may link to | Downloading the picture before redaction | The picture's address | As above. Pictures are not exempt |
 
 All of them go through the parent's proxy (`scripts/nitro/http_connect_proxy.py`). It connects only to public addresses on ports 80 and 443, passes TLS through, and forwards unencrypted requests to `ocsp.apple.com` alone.

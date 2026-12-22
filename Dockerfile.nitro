@@ -7,6 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     RATE_LIMIT_DB_PATH=/tmp/nitro/rate-limits.sqlite3 \
     SPACY_MODEL_NAME=en_core_web_md \
     PII_LOCAL_MODEL=/opt/pii-models \
+    TIKTOKEN_CACHE_DIR=/opt/tiktoken \
     PROMPT_JOB_WORKERS=16 \
     PROMPT_FETCH_WORKERS=32 \
     PROMPT_POST_WORKERS=4
@@ -42,6 +43,9 @@ RUN pip install --no-cache-dir --no-deps --only-binary=:all: --require-hashes -r
 # enclave that works with the rules alone.
 COPY pii_model_files.py ./
 RUN python pii_model_files.py /opt/pii-models && chmod -R a+rX,go-w /opt/pii-models
+# OpenAI's tokenizer table, which tiktoken checks against its own SHA-256. It sets the price of OpenAI and xAI
+# answers, and a strict enclave cannot reach the server that publishes it.
+RUN python -c "import tiktoken; tiktoken.get_encoding('o200k_base')" && chmod -R a+rX,go-w /opt/tiktoken
 
 COPY . .
 RUN test "$(od -An -t x1 -N4 /app/deployment/nitro/release/kmstool_enclave_cli | tr -d ' \n')" = "7f454c46" && \

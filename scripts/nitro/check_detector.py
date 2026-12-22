@@ -20,7 +20,7 @@ load_static_runtime_env()
 if not os.environ.get("PII_LOCAL_MODEL"):
     raise SystemExit("PII_LOCAL_MODEL is not set in this image")
 
-from ai_functions import anonymize_prompt  # noqa: E402  (after the measured settings)
+from ai_functions import _get_tiktoken_encoding, anonymize_prompt  # noqa: E402  (after the measured settings)
 from pii_local_model import text_detector  # noqa: E402
 from pii_recognizers import get_aggressive_entities  # noqa: E402
 
@@ -37,6 +37,11 @@ for text, values in HIDDEN.items():
     answer = anonymize_prompt(text, get_aggressive_entities())["clean_prompt"]
     if any(value in answer for value in values):
         raise SystemExit(f"Still visible: {answer}")
+
+# Without the table that is part of the image, prices rest on a rough estimate of the tokens.
+table = _get_tiktoken_encoding("o200k_base")
+if table is None or len(table.encode("I moved to a new flat last month.")) != 9:
+    raise SystemExit("The tokenizer table is missing or wrong")
 
 message = ("I moved flats last month and the new landlord wants the deposit again, although the old agency never paid it back. "
            "Please write a friendly but firm letter that asks for the money within two weeks. ") * 5

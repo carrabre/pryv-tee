@@ -191,8 +191,8 @@ The defaults are right for almost everybody.
 | `PRYV_CLASSICAL_TLS_HOSTS` | `api.pinata.cloud` | Strict release only: hosts that may fall back to classical key exchange, separated by commas. An empty value exempts none. Only `api.pinata.cloud` and `api.stripe.com` are accepted. See [Pinata's API](NITRO_DEPLOYMENT.md#pinatas-api) | settings |
 | `HTTPS_PROXY`, `HTTP_PROXY` (also in lower case), `NO_PROXY` | unset | Proxy for outgoing connections | fixed: the parent's proxy |
 | `OPENSSL_CONF` | the system's | OpenSSL profile. The Docker image sets the one that prefers hybrid key exchange | fixed by `NITRO_TLS_PROFILE` |
-| `TIKTOKEN_CACHE_DIR` (or `DATA_GYM_CACHE_DIR`) | the temp directory | Where the tokenizer tables of OpenAI models are kept. They are downloaded on first use | settings |
-| `TIKTOKEN_OFFLINE` | unset | `1` never downloads them. Token counts are then estimates. A strict release never downloads them either, because their server has no hybrid key exchange | settings |
+| `TIKTOKEN_CACHE_DIR` (or `DATA_GYM_CACHE_DIR`) | the temp directory | Where the tokenizer tables of OpenAI models are kept. They are downloaded on first use. The enclave image contains the one that current models need | fixed: `/opt/tiktoken` |
+| `TIKTOKEN_OFFLINE` | unset | `1` never downloads them. Token counts are then estimates, unless the tables are already in `TIKTOKEN_CACHE_DIR`. A strict release never downloads them either, because their server has no hybrid key exchange | settings |
 | `VSOCK_SOCKET_TIMEOUT_S`, `VSOCK_CONNECT_TIMEOUT_S` | `660`, `15` | Forwarder between parent and enclave: closes a connection after this many seconds without a byte in either direction, or gives up connecting | settings |
 
 `HF_HUB_OFFLINE` and `TRANSFORMERS_OFFLINE` are set to `1` by the GLiNER engine, so that it never goes online.
