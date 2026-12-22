@@ -196,7 +196,7 @@ dbg_stripe = _noop_logger
 _IMAGE_REDACTION_RUNTIME_LOCK = threading.Lock()
 _IMAGE_REDACTION_RUNTIME: dict[str, Any] | None = None
 # Pictures and PDFs in progress in this process. Every request thread could otherwise work on one, and
-# a large photo needs about 300 MB, Tesseract included.
+# a large photo needs up to 450 MB, Tesseract included.
 _PICTURE_SLOTS = threading.BoundedSemaphore(2)
 _PDF_SLOTS = threading.BoundedSemaphore(2)
 

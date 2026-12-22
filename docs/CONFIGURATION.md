@@ -109,7 +109,7 @@ The [text](TEXT_PII_REDACTION_README.md), [picture](IMAGE_PII_REDACTION_README.m
 | `PII_MODEL_NAME`, `PII_MODEL_SHA256` | empty | Directory of the GLiNER model and its approved digest. Without both, the `model` engine fails | settings. The image also needs its files and packages, and `PII_LOCAL_MODEL` must be `off` |
 | `PII_MODEL_SCORE_THRESHOLD`, `PII_MODEL_LABEL_BATCH_SIZE`, `PII_MODEL_LABEL_LIMIT` | `0.5`, `1200`, `0` (all) | Tuning of the GLiNER engine | settings |
 | `PII_DRAFT_TTL_MS` | `600000` (10 minutes) | How long a preview can be approved. For older chats the draft holds the original values that long | settings |
-| `SPACY_MODEL_NAME` | the first of `en_core_web_lg`, `_md` and `_sm` that is installed | English model for names, places and dates in pictures and PDFs, and in text where the local models are off | fixed: `en_core_web_md` |
+| `SPACY_MODEL_NAME` | the first of `en_core_web_lg`, `_md` and `_sm` that is installed | English model for names, places and dates where the local models are off. Beside them it finds nationalities, organizations and names in links | fixed: `en_core_web_md` |
 | `SPACY_VERIFY_LOAD` | `0` | `1` loads the model at start to check it | settings |
 | `PII_STYLE` | `placeholders` | No effect any more. Private text is always blacked out | settings |
 

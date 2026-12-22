@@ -9,7 +9,7 @@ What the server hides in pictures before a model sees them. All image-capable mo
 3. Decode the picture in a process of its own, `media_decoder.py`, as a viewer shows it: turned upright, with transparent parts on white, so that erased parts stay erased. Pictures above 9.4 megapixels are scaled down to that size. The app gets only the pixels.
 4. Cover faces with their average colour.
 5. Read the text with Tesseract, also a separate process. Skewed lines are straightened first. If little can be read, the picture is also read turned by 90, 180 and 270 degrees. Small, faint and coloured parts get a second look.
-6. Find private values with the text rules, once as running text and once with lines and columns kept apart, and black out every word a value touches.
+6. Find private values, and black out every word a value touches. The text is searched twice: as running text with the rules, and with lines and columns kept apart with the rules and the two [local text models](TEXT_PII_REDACTION_README.md#the-local-text-models). A server without the models uses the rules and the small English model for both.
 7. Black out QR codes and one-dimensional barcodes.
 8. Write a new file from the pixels: PNG, or JPEG above 5 MB. No metadata of the original survives.
 
@@ -21,14 +21,32 @@ A picture can be made to take over the program that opens it. So the app, which 
 
 ## Measured accuracy
 
-Measured in December 2026 with Tesseract 5.5 on synthetic pictures: chats, forms, receipts, ID cards, tables, photos of paper, small print, skewed and turned pages. A value counts as readable if a second, stronger text recognition (Apple Vision) can still read it in the redacted picture.
+Measured on 22 December 2026 in the enclave image (Tesseract 5.5) on synthetic pictures with invented people. A value counts as hidden only if black covers at least 90% of its letters: a covered street with the town still visible beside it counts as visible. The last column is the share of harmless words that Apple's text recognition, a second and stronger reader, could read before and still can.
 
-| Pictures | Private values still readable | Pictures with a readable value | Harmless words still readable |
-| --- | --- | --- | --- |
-| 39 pictures with layouts that were not used during development | 11 of 263 (4.2%) | 10 of 39 | 87% |
-| 87 pictures used during development | 8 of 614 (1.3%), all in other scripts than Latin | 5 of 87 | 89% |
+| Pictures | Detector | Private values hidden | Pictures that still show something | Harmless words still readable |
+| --- | --- | --- | --- | --- |
+| **29 new pages in 15 languages** | Rules and local models | 217 of 219 (99.1%) | 2 of 29 | 96% |
+| **29 new pages in 15 languages** | Rules and the English model | 161 of 219 (73.5%) | 26 of 29 | 86% |
+| 41 more that the picture reader was not developed on | Rules and local models | 251 of 252 (99.6%) | 1 of 41 | 93% |
+| 41 more that the picture reader was not developed on | Rules and the English model | 239 of 252 (94.8%) | 10 of 41 | 91% |
+| 87 used during development | Rules and local models | 611 of 621 (98.4%) | 7 of 87 | 82% |
+| 87 used during development | Rules and the English model | 607 of 621 (97.7%) | 8 of 87 | 88% |
 
-One picture takes about 0.7 to 1.3 CPU seconds, a photo of 12 megapixels up to 5.
+- **The 29 new pages** are letters, CVs, invoices, forms, minutes and chats in lower case, three of them as phone photos, in Czech, Danish, Dutch, English, Finnish, French, German, Indonesian, Italian, Polish, Portuguese, Romanian, Spanish, Swedish and Turkish. They were written and frozen before any detector had seen them. Two names in chats stayed visible: "solveig" and half of "cauã nogueira".
+- **The second reader agrees.** It could read 213 of these 219 values before redaction. Afterwards it could still read 1 in full, and 29 without the local models.
+- **How the detectors are combined** was chosen from seven ways on these pictures. That does not flatter the first figure: every way that uses the models hid 217 of the 219 values. They differed in how many harmless words they covered.
+- **Lost accents do little harm.** Tesseract has only its English data and reads "Población" as "Poblacién". The models still recognize the names and addresses around such errors.
+- **Too much is covered as well:** calendar dates, places, names of medicines, a time after "Today". The 87 pictures repeat one receipt and one chat with such words a dozen times.
+- **Limits of these figures.** The pictures are made up. The figures compare detectors. They do not promise a rate for your pictures.
+
+**Cost.** Measured on four processors of a GitHub runner (Intel Xeon 6973P-C), sandbox included. Slower processors can need twice as long.
+
+| 157 pictures | Rules and local models | Rules and the English model |
+| --- | --- | --- |
+| Time for one picture | 0.9 s (median), 4.6 s at most | 0.7 s, 3.0 s at most |
+| Processor time for one picture | 1.2 s (median), 6.2 s at most | 0.9 s, 4.2 s at most |
+
+The sandbox accounts for about 0.15 s of that. Tesseract uses one processor for each picture. More would find the same words for more than twice the processor time, and several pictures at once would block each other.
 
 ## What is missed
 
@@ -50,7 +68,7 @@ Show people the redacted picture before it is sent.
 | Pixels | 40 megapixels, checked before decoding, because a small file can describe a picture of any size | `413 IMAGE_TOO_LARGE` |
 | Type | PNG, JPEG, WebP, GIF, BMP and TIFF. A GIF, BMP or TIFF becomes a PNG of its first frame | `400 UNSUPPORTED_IMAGE_TYPE` |
 | Time | 45 seconds for reading one picture (`PII_IMAGE_TIMEOUT_S`) | `503 IMAGE_REDACTION_TIMEOUT` |
-| At once | Two pictures per worker, because a large photo needs about 300 MB. One that waits longer than the time limit gets the same `503` | `503 IMAGE_REDACTION_TIMEOUT` |
+| At once | Two pictures per worker, because a large photo needs up to 450 MB. One that waits longer than the time limit gets the same `503` | `503 IMAGE_REDACTION_TIMEOUT` |
 
 Other failures: `500 IMAGE_REDACTION_FAILED` (also when the decoder crashes or needs more than 1.5 GiB of memory), `500 METADATA_SCRUB_FAILED` (also for a damaged file), and in the enclave `503 MEDIA_UNAVAILABLE`.
 
@@ -61,7 +79,7 @@ Other failures: `500 IMAGE_REDACTION_FAILED` (also when the decoder crashes or n
 | Option | Effect |
 | --- | --- |
 | `piiEntities` | Replaces the default types |
-| `piiConfig.image.scoreThreshold` | 0 to 1; the lower, the stricter. Default 0.35 (`PII_SCORE_THRESHOLD`). Values above 0.5 count as 0.5 |
+| `piiConfig.image.scoreThreshold` | 0 to 1; the lower, the stricter. Default 0.35 (`PII_SCORE_THRESHOLD`). Values above 0.5 count as 0.5. It applies to the rules: what the local text models find is always hidden |
 | `piiConfig.image.faces.blur` | `false` leaves faces visible. Text and codes are still covered |
 | `piiConfig.image.faces.detectionStrength` | 0 to 1: a higher value finds more faces and more false ones |
 

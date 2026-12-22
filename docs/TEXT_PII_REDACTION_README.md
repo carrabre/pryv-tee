@@ -181,7 +181,7 @@ python pii_model_files.py    # about 1 GB of downloads and 2 GB of memory, once
 The files land in `pii-models/`, and the server uses them from its next start. `PII_LOCAL_MODEL` names another directory, or says `off`.
 
 - **How they decide.** Each model gives every piece of a word a chance to be nothing personal. It stays visible only if the average of both is at least 85%. A hit always covers the whole word.
-- **What they read:** prompts, earlier messages, tables and JSON documents. Pictures and PDFs are read with the rules and the English model, because their text is read several times.
+- **What they read:** prompts, earlier messages, tables, JSON documents, and the text of pictures and PDF pages.
 - **What they never do:** go online, or run code from the model files. An altered or missing file stops every request, and an enclave does not start.
 - **Types:** the models follow `piiEntities` like the rules do. They do not hide a bare number of up to five digits unless another hidden value stands beside it: "15% of 86400" is no address.
 - **Long text** is read in windows of 254 pieces that end at a line break or overlap. A text that cannot be read within the time limit is refused; the next attempt continues where it stopped.

@@ -34,6 +34,7 @@ This round follows an internal review of security, accuracy, billing and documen
 - Two small multilingual models read every text next to the rules, on this server and without network. In 250 prompts that nobody had seen before, 97 of 100 private values are hidden, and 70 without the models. Earlier versions hid about 66 in a comparable test. [Figures and their limits](docs/TEXT_PII_REDACTION_README.md#measured-accuracy), [what is still missed](docs/TEXT_PII_REDACTION_README.md#often-missed).
 - New default types: `SECRET`, `USERNAME`, `NATIONAL_ID`, `VEHICLE_PLATE` and `MAC_ADDRESS`. Every advertised type has a detector.
 - Tables reach every provider in full, up to `PII_CSV_MAX_CHARS`, and are read column by column.
+- Pictures and PDF pages are searched with the two local text models as well. On 29 new pages in 15 languages 99% of the private values are hidden (with the small English model: 74%), and fewer harmless words are covered. [Figures and cost](docs/IMAGE_PII_REDACTION_README.md#measured-accuracy).
 - Pictures: sideways, skewed, small and faint text is read, faces are filled with one colour, and QR codes and barcodes are covered. PDF form answers are kept and redacted. New limits for pixels and time.
 - Links that redaction hides are no longer given to Gemini, and private values are not put back into link or picture addresses of an answer.
 - If redaction cannot run, the request fails, now also for JSON documents.
@@ -82,6 +83,7 @@ This round follows an internal review of security, accuracy, billing and documen
 - Slow, huge and oddly shaped requests are cut before they can hold memory or threads.
 - Pictures and PDFs are opened by processes of their own (`media_decoder.py`, Tesseract), each as a separate user in the sandbox that ExifTool and FFmpeg already had. A crafted file that takes one of them over no longer reaches keys, memory, network or other requests. CI builds the image and tries. An image of your own needs the users and `NITRO_MEDIA_GROUP` of `Dockerfile.nitro` instead of `NITRO_MEDIA_USER`.
 - `GET /health/presidio` says as `mediaIsolated` whether that sandbox is in place.
+- Several pictures or PDFs at once no longer block each other. Tesseract keeps to one processor for each. Before, four at the same moment were mostly refused after 45 seconds, on four processors.
 - `GET /health/presidio` answers `503` when text redaction cannot run.
 
 ### Documentation

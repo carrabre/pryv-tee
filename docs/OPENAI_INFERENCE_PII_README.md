@@ -18,7 +18,7 @@ The key to the labels (`piiParameters`) stays in the server and goes back to the
 
 ## What this does not guarantee
 
-- **Redaction misses values.** The guides give measured rates: about 1 in 16 private values in test prompts, and 1 in 24 in test pictures, stayed visible.
+- **Redaction misses values.** The guides give measured rates: about 1 in 30 private values in unseen test prompts, and 1 in 110 on test pages, stayed visible with the local text models.
 - **A client can ask for less.** It can choose which types are hidden, and leave faces visible. It cannot switch redaction off.
 - **Older plaintext chats without an entity list** use a [short list](TEXT_PII_REDACTION_README.md#types) that hides no names, places or dates.
 - **Storage is a separate question.** Older plaintext chats are stored as readable JSON at Pinata. Encrypted chats are not readable there. See [Encrypted chat V2](ENCRYPTED_CHAT_V2.md).
