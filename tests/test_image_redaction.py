@@ -6,6 +6,7 @@ import concurrent.futures
 import io
 import pathlib
 import re
+import time
 
 import cv2
 import matplotlib
@@ -13,11 +14,14 @@ import numpy as np
 import pytesseract
 import pytest
 from PIL import Image, ImageDraw, ImageFont
+from presidio_analyzer import RecognizerResult
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import ArrayObject, DictionaryObject, FloatObject, NameObject, TextStringObject
 
 import image_ocr
 import media_decoder
+import pii_local_model
+import pii_recognizers
 import utils
 
 LINES = ["Name: Ann Lee", "Email: ann.lee@example.com", "SSN: 536-22-8841", "Phone: (415) 555-0132", "Topic: garden furniture"]
@@ -115,6 +119,56 @@ def test_an_address_that_was_read_in_pieces_or_without_confidence_is_covered_who
 
     for index in range(len(words)):
         assert result[25:45, 15 + 150 * index:145 + 150 * index].max() < 10
+
+
+@pytest.fixture
+def local_models(monkeypatch):
+    """Stand-ins for the local text models: they know a name that no rule knows. Returns what they read."""
+    texts = []
+
+    def detect(text, directory):
+        texts.append(text)
+        return [RecognizerResult("PERSON", *match.span(), 0.4) for match in re.finditer("zorblat", text)]
+
+    monkeypatch.setattr(pii_local_model, "configured_directory", lambda: "/models")
+    monkeypatch.setattr(pii_local_model, "detect", detect)
+    return texts
+
+
+NOTE = ["please ask zorblat about it", "topic garden furniture"]
+
+
+def test_pictures_and_pages_are_searched_with_the_local_models_too(local_models):
+    # The loosest threshold a request can choose: it is for the rules.
+    picture = _read(_redact(_encode(_draw(NOTE)), score_threshold=0.5))
+    assert "zorblat" not in picture and "please" in picture and "topicgardenfurniture" in picture
+    # Every look is read once, with its lines kept apart
+    assert local_models and len(local_models) == len(set(local_models)) and all("\n" in text for text in local_models)
+
+    page = _read(_pages(utils.redact_pdf_base64(_pdf(_draw(NOTE))))[0])
+    assert "zorblat" not in page and "topicgardenfurniture" in page
+
+
+def test_without_the_local_models_the_english_model_searches_both_forms(monkeypatch):
+    with_language_model = []
+    rule_hits = pii_recognizers._rule_hits
+    monkeypatch.setattr(pii_recognizers, "_rule_hits", lambda *args: with_language_model.append(args[3]) or rule_hits(*args))
+    assert "zorblat" in _read(_redact(_encode(_draw(NOTE))))
+    assert with_language_model and all(with_language_model)
+
+
+def test_local_models_that_take_too_long_stop_the_picture(local_models, monkeypatch):
+    monkeypatch.setattr(pii_local_model, "detect", lambda *_: pii_recognizers.check_deadline())
+    monkeypatch.setattr(image_ocr, "find_codes", lambda _: [])
+    find = image_ocr.find_private_text
+    monkeypatch.setattr(image_ocr, "find_private_text", lambda *args, **options: time.sleep(0.1) or find(*args, **options))
+    picture = np.asarray(_draw(NOTE))
+    redactor = image_ocr.ImageTextRedactor(utils._get_presidio_analyzer())
+    monkeypatch.setattr(image_ocr, "image_to_data", lambda *_: {
+        "text": ["zorblat"], "conf": [90], "left": [10], "top": [10], "width": [90], "height": [20], "block_num": [1], "par_num": [1], "line_num": [1]})
+    with pytest.raises(image_ocr.ReadingTimeout):
+        redactor.redact(_draw(NOTE), source=picture, entities=["PERSON"], score_threshold=0.35, timeout_s=0.05)
+    assert pii_recognizers.REDACTION_DEADLINE.get() is None
 
 
 def test_numbers_in_table_columns_are_not_taken_for_one_long_number():

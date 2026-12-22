@@ -357,10 +357,12 @@ def _long_values(analyzer, text: str, entities: list | None):
                         yield RecognizerResult(entity, *match.span(), pattern.score)
 
 
-def analyze_private_text(analyzer, text: str, *, with_models: bool = True, **options):
-    """Everything private in the text: merged ranges in original string coordinates."""
+def analyze_private_text(analyzer, text: str, *, with_models: bool | str = True, **options):
+    """Everything private in the text: merged ranges in original string coordinates. `with_models` is
+    "elsewhere" if the local models read the same text in another form. Then only the rules run here,
+    without the English model, as they do beside the local models."""
     models = None
-    if with_models:  # the text of a picture is read several times, which would take the models minutes
+    if with_models:
         from pii_local_model import configured_directory
 
         models = configured_directory()
@@ -380,7 +382,7 @@ def analyze_private_text(analyzer, text: str, *, with_models: bool = True, **opt
                 results.append(RecognizerResult(entity, start + a, start + b, score))
     if len(text) > _PIECE:
         results += _long_values(analyzer, text, options.get("entities"))
-    if models is not None:
+    if models is not None and with_models != "elsewhere":
         results += _model_hits(text, models, options.get("entities"), results)
     if "PERSON" in (options.get("entities") or ["PERSON"]):
         results += _name_repeats(text, results)

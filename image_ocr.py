@@ -13,7 +13,7 @@ from typing import NamedTuple
 import cv2
 import numpy as np
 
-from pii_recognizers import AccountResults, analyze_private_text
+from pii_recognizers import REDACTION_DEADLINE, AccountResults, analyze_private_text
 from utils import media_output
 
 Quad = list[tuple[float, float]]  # the corners of an area
@@ -81,9 +81,12 @@ class ImageTextRedactor:
         """`image` with black boxes over the private text and the codes found in `source`."""
         from PIL import ImageDraw
 
-        def find_spans(text: str) -> list[tuple[int, int]]:
+        def find_spans(text: str, is_running_text: bool) -> list[tuple[int, int]]:
+            # The local models take about a second for 1,000 characters, so they read one form of the text. What
+            # they find is hidden whatever the threshold, which is for the scores of the rules.
             results = analyze_private_text(
-                self._analyzer, text, language="en", entities=entities, score_threshold=score_threshold, with_models=False,
+                self._analyzer, text, language="en", entities=entities, score_threshold=score_threshold,
+                with_models="elsewhere" if is_running_text else True,
             )
             spans = [(result.start, result.end) for result in results]
             if "EMAIL_ADDRESS" in entities:
@@ -91,10 +94,16 @@ class ImageTextRedactor:
             return spans
 
         pixels = np.asarray(source)
-        quads = marshal.loads(_picture_results.get(
-            lambda: marshal.dumps([*find_private_text(pixels, find_spans, timeout_s=timeout_s), *find_codes(pixels)]),
-            hashlib.sha256(pixels).digest(), pixels.shape, sorted(entities), score_threshold,
-        ))
+        limit = REDACTION_DEADLINE.set(time.monotonic() + timeout_s)
+        try:
+            quads = marshal.loads(_picture_results.get(
+                lambda: marshal.dumps([*find_private_text(pixels, find_spans, timeout_s=timeout_s), *find_codes(pixels)]),
+                hashlib.sha256(pixels).digest(), pixels.shape, sorted(entities), score_threshold,
+            ))
+        except TimeoutError as exc:
+            raise ReadingTimeout("Reading the picture takes too long") from exc
+        finally:
+            REDACTION_DEADLINE.reset(limit)
         redacted = image.copy()
         draw = ImageDraw.Draw(redacted)
         for quad in quads:
@@ -102,7 +111,7 @@ class ImageTextRedactor:
         return redacted
 
 
-def find_private_text(pixels: np.ndarray, find_spans: Callable[[str], list[tuple[int, int]]], *, timeout_s: float) -> list[Quad]:
+def find_private_text(pixels: np.ndarray, find_spans: Callable[[str, bool], list[tuple[int, int]]], *, timeout_s: float) -> list[Quad]:
     """The areas of an RGB picture whose text find_spans() calls private."""
     reader = _Reader(find_spans, time.monotonic() + timeout_s)
     height, width = pixels.shape[:2]
@@ -181,7 +190,7 @@ class _Reader:
     def _private_boxes(self, words: list[_Word]) -> list[tuple[float, float, float, float]]:
         """Every word that a private value touches, whole: OCR glues "Name:Ann" and quotes together."""
         boxes = set()
-        # Read once as running text, because a label and its value can stand apart, and once with
+        # Searched once as running text, because a label and its value can stand apart, and once with
         # lines and columns kept apart, because two values can as well.
         for is_running_text in (True, False):
             text, starts = "", []
@@ -192,7 +201,7 @@ class _Reader:
                 starts.append(len(text))
                 text += word.text
             # One misread digit breaks the checksum of a card number, but not its shape.
-            spans = [*self._find_spans(text), *(match.span() for match in _CARD_SHAPE.finditer(text))]
+            spans = [*self._find_spans(text, is_running_text), *(match.span() for match in _CARD_SHAPE.finditer(text))]
             for a, b in spans:
                 touched = [word for word, start in zip(words, starts) if a < start + len(word.text) and start < b]
                 if _are_columns(touched):
