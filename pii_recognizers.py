@@ -104,6 +104,10 @@ def _language(text: str) -> str:
 _WHOLE_TEXT_LANGUAGE: ContextVar[str | None] = ContextVar("whole_text_language", default=None)
 
 
+# The types that spaCy still looks for when the local models find the names, places and dates.
+_BESIDE_MODELS: ContextVar[frozenset | None] = ContextVar("beside_models", default=None)
+
+
 def _languages(part: str) -> set[str]:
     """The language of a part and of the whole text. A conversation can change its language, so a
     name counts if it is plausible in either."""
@@ -172,6 +176,8 @@ class _ModelRecognizer(predefined_recognizers.SpacyRecognizer):
 
     def analyze(self, text, entities, nlp_artifacts=None):
         hits = super().analyze(text, entities, nlp_artifacts)
+        if (wanted := _BESIDE_MODELS.get()) is not None:
+            hits = [hit for hit in hits if hit.entity_type in wanted]
         languages = _languages(text) if hits else ()
         return [part for hit in hits for language in languages for part in _trusted_parts(hit, text, language)]
 
@@ -351,14 +357,13 @@ def _long_values(analyzer, text: str, entities: list | None):
                         yield RecognizerResult(entity, *match.span(), pattern.score)
 
 
-def analyze_private_text(analyzer, text: str, *, with_nym: bool = True, **options):
+def analyze_private_text(analyzer, text: str, *, with_models: bool = True, **options):
     """Everything private in the text: merged ranges in original string coordinates."""
-    nym = os.environ.get("PII_NYM_DIRECTORY")
-    if nym is not None:
-        # Operator policy cannot be narrowed by a caller choosing fewer entities.
-        options["entities"] = list(dict.fromkeys([*get_aggressive_entities(), *(options.get("entities") or [])]))
-    if not with_nym:  # the text of a picture is read several times: Nym would take minutes
-        nym = None
+    models = None
+    if with_models:  # the text of a picture is read several times, which would take the models minutes
+        from pii_local_model import configured_directory
+
+        models = configured_directory()
 
     results = []
     language = _language(text) if len(text) > _PIECE else None
@@ -366,8 +371,8 @@ def analyze_private_text(analyzer, text: str, *, with_nym: bool = True, **option
         check_deadline()
         piece = text[start:end]
         hits = marshal.loads(_piece_results.get(
-            lambda: marshal.dumps(copy_context().run(_rule_hits, analyzer, piece, language, nym is None, options)),
-            piece, language, nym is None, sorted(options.items(), key=str),
+            lambda: marshal.dumps(copy_context().run(_rule_hits, analyzer, piece, language, models is None, options)),
+            piece, language, models is None, sorted(options.items(), key=str),
         ))
         for a, b, entity, score in hits:
             # A place near a cut belongs to the part that also shows what stands around it.
@@ -375,12 +380,8 @@ def analyze_private_text(analyzer, text: str, *, with_nym: bool = True, **option
                 results.append(RecognizerResult(entity, start + a, start + b, score))
     if len(text) > _PIECE:
         results += _long_values(analyzer, text, options.get("entities"))
-    if nym is not None:
-        from nym_redaction import detect
-        readable, starts, ends = _readable_form(text)
-        for hit in detect(readable, nym):
-            hit.start, hit.end = starts[hit.start], ends[hit.end - 1]
-            results.append(hit)
+    if models is not None:
+        results += _model_hits(text, models, options.get("entities"), results)
     if "PERSON" in (options.get("entities") or ["PERSON"]):
         results += _name_repeats(text, results)
 
@@ -396,6 +397,63 @@ def analyze_private_text(analyzer, text: str, *, with_nym: bool = True, **option
             hit.start += 1
     # A label from an earlier turn ("my password is <SECRET_1>") is not a new value.
     return [hit for hit in merged if not _ONLY_A_LABEL.fullmatch(text[hit.start:hit.end])]
+
+
+def _model_hits(text: str, directory: str, entities: list | None, rule_hits: list) -> list:
+    """What the local models find of the wanted types, in original string coordinates."""
+    from pii_local_model import detect
+
+    readable, starts, ends = _readable_form(text)
+    wanted = {*entities, *(["DATE"] if "DATE_TIME" in entities else [])} if entities else None
+    hits, numbers = [], []
+    for hit in detect(readable, directory):
+        hit.start, hit.end = starts[hit.start], ends[hit.end - 1]
+        value = text[hit.start:hit.end].lower()
+        if (wanted is not None and hit.entity_type not in wanted) or value in _NOT_A_PERSON or value in _NOT_AN_ACCOUNT:
+            continue
+        if hit.entity_type == "DATE" and not _is_calendar_date(value) or hit.entity_type == "LOCATION" and value.replace(".", "") in ("us", "usa", "uk", "eu"):
+            continue
+        if hit.entity_type in ("PERSON", "USERNAME", "NRP") and (initials := _INITIALS.search(text, max(0, hit.start - 12), hit.start)):
+            hit.start = initials.start()  # "a. petrossian"
+        (numbers if _is_bare_number(hit.entity_type, value) else hits).append(hit)
+    # The models take many a bare number for a postcode, a flat or a card code: "15% of 86400", "bake at 350 F".
+    # A real one stands beside another hidden value, or after a word such as "pin" that the rules know.
+    hidden = bytearray(len(text))
+    for hit in [*rule_hits, *hits]:
+        hidden[hit.start:hit.end] = b"\1" * (hit.end - hit.start)
+    return hits + [hit for hit in numbers if any(hidden[max(0, hit.start - 3):hit.end + 3])]
+
+
+# Technical words that the models take for user names
+_NOT_AN_ACCOUNT = frozenset("md5 sha1 sha256 sha512 base64 utf8 http https ssh ssl tls tcp udp dns jwt oauth localhost admin root".split())
+_INITIALS = regex.compile(r"(?<![\p{L}\p{N}.])(?:\p{L}\.\h?){1,3}$")
+_DAY_AND_MONTH = regex.compile(r"(?:0?[1-9]|[12]\d|3[01])\h?[./-]\h?(?:0?[1-9]|1[0-2])\.?|(?:0?[1-9]|1[0-2])[/-](?:0?[1-9]|[12]\d|3[01])")
+_LETTERS = regex.compile(r"\p{L}+")
+# "45 minutes", "3 Tage", "2026年"
+_PERIODS = frozenset(
+    "s sec secs second seconds min mins minute minutes h hr hrs hour hours day days week weeks month months year years yr yrs old ago "
+    "sekunde sekunden minuten stunde stunden tag tage tagen woche wochen monat monate monaten jahr jahre jahren uhr "
+    "segundo segundos minuto minutos hora horas día días dia dias semana semanas mes meses mês año años ano anos "
+    "seconde secondes heure heures jour jours semaine semaines mois an ans année années ora ore minuti giorno giorni settimana settimane mese mesi anno anni "
+    "uur dag dagen week weken maand maanden jaar 秒 分 分钟 時間 小时 日間 天 周 週間 か月 個月 个月 年 分间 초 분 시간 일 주 개월 년".split()
+)
+
+
+def _is_calendar_date(value: str) -> bool:
+    """A calendar date identifies someone. "Monday", "45 minutes" and "2026" do not."""
+    words = _LETTERS.findall(value)
+    return any(map(str.isnumeric, value)) and not (words and all(word in _PERIODS for word in words))
+
+
+def _is_bare_number(entity: str, value: str) -> bool:
+    """At most five digits and one letter, or a single letter or mark. Not a day with its month, a code of four
+    characters, or a single character of a script in which it can be a name."""
+    letters, digits = [char for char in value if char.isalpha()], sum(map(str.isdigit, value))
+    if digits > 5 or len(letters) > 1 or (letters and not digits and not letters[0].isascii()):
+        return False
+    if entity == "DATE" and _DAY_AND_MONTH.fullmatch(value):
+        return False
+    return not (entity == "SECRET" and digits + len(letters) > 3)
 
 
 _ONLY_A_LABEL = regex.compile(r"\W*<[A-Z][A-Z0-9_]*_\d{1,4}>\W*")
@@ -423,10 +481,15 @@ def _rule_hits(analyzer, text: str, whole_text_language: str | None, with_langua
     if plain is not None:
         forms.append((plain[0], [starts[i] for i in plain[1]], [ends[max(i, 1) - 1] for i in plain[2]]))
 
+    if not with_language_model:
+        # The local models replace spaCy's names, places and dates. They know no organizations that the product
+        # should hide, and fewer nationalities than spaCy in English.
+        types = {"ORGANIZATION", *(["NRP"] if _languages(text) == {"en"} else [])} & {*(options.get("entities") or ["NRP"])}
+        _BESIDE_MODELS.set(frozenset(types))
     hits = []
     for form, starts, ends in forms:
-        # The language model reads the normalized text once. Nym replaces its names, places and dates.
-        rules_only = {} if with_language_model and form is readable else {"nlp_artifacts": _NO_NLP}
+        # The language model reads the normalized text once.
+        rules_only = {} if form is readable and (with_language_model or types) else {"nlp_artifacts": _NO_NLP}
         for hit in analyzer.analyze(text=form, **options, **rules_only):
             if not _is_code_or_count(hit, form):
                 hits.append((starts[hit.start], ends[hit.end - 1], hit.entity_type, hit.score))
@@ -512,6 +575,9 @@ class _PhoneRecognizer(predefined_recognizers.PhoneRecognizer):
         return super().analyze(text, entities, nlp_artifacts) if _SEVEN_DIGITS.search(text) else []
 
 
+_DIGIT_WORD = r"\b(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)\b"
+
+
 def create_phone_recognizer() -> PatternRecognizer:
     """
     Enhanced phone number recognizer with comprehensive pattern coverage.
@@ -533,6 +599,8 @@ def create_phone_recognizer() -> PatternRecognizer:
         Pattern("PHONE_CONTINUOUS", r"\b\d{10}\b", 0.7),
         # National numbers written with their leading zero: 0171 3920045, 06 39 98 12 34, 030/23125-12
         Pattern("PHONE_NATIONAL", r"(?<![\d.,/-])(?:\(0\d{1,4}\)|0\d{1,4})(?:\h?[-./ ]\h?\d{2,8}){1,5}(?![\d/]|[.,]\d)", 0.6),
+        # "eight four seven, five five five, oh one two eight", but not counting
+        Pattern("PHONE_IN_WORDS", rf"(?<!{_DIGIT_WORD}[\h,.-]{{1,3}})\b(?!one\W+two\W+three\W+four\b)(?:(?:{_DIGIT_WORD}|double|triple)[\h,.-]{{1,3}}){{6,14}}{_DIGIT_WORD}\b", 0.8),
         Pattern("PHONE_CN_MOBILE", r"(?<!\d)1[3-9]\d(?:[- ]?\d{4}){2}(?!\d)", 0.8),
         # Written after its label, whatever the grouping
         Pattern(
@@ -730,6 +798,8 @@ def create_name_context_recognizer() -> PatternRecognizer:
         ),
         # "J. Smith", but not the list item "B. Results"
         Pattern("NAME_WITH_INITIAL", r"(?:(?<=[:,;(]\h)|(?<=\b(?:and|by|from|with|to|dr\.?|mr\.?|ms\.?|mrs\.?)\h))(?-i:\p{Lu}\.(?:\h?\p{Lu}\.)?\h?\p{Lu}[\p{L}’'-]{2,30})\b", 0.7),
+        # As a network lists it: "Delphine's-iPhone", but not "Apple's iPhone"
+        Pattern("NAME_OF_DEVICE", r"(?-i:\b\p{Lu}\p{Ll}{1,20}(?=['’]?s-(?:iPhone|iPad|MacBook|Mac|PC|Laptop|Phone|Galaxy|Pixel|AirPods|Watch)\b))", 0.8),
         Pattern("PERSON_RU", r"(?-i:\p{Lu}\p{Ll}+(?:\h+\p{Lu}\p{Ll}+(?:вич|вна|ична)(?:а|у|ем|ом|ой|е)?)?\h+\p{Lu}\p{Ll}+(?:[оеё]в|[иы]н|ск(?:ий|ого|ому|им|ая|ой)|ко|ук|юк|[оеё]ва|[иы]на)(?:а|у|ым|ом|е|ой|ых)?)\b", 0.8),
         Pattern("PERSON_JA", r"(?:名前|氏名|担当者?|お客様|申請者|受取人|差出人|宛名|代表者|患者|友達)(?:は|の|：|:|\h)*\K(?!様|さん)[\p{Han}\p{Hiragana}\p{Katakana}ー・　 ]{2,35}?(?=です|でござ|さん|様|に|と|へ|が|を|(?:は|の)|[。、，,\r\n]|$)", 0.9),
         Pattern("PERSON_JA_HONORIFIC", rf"(?<![\p{{Han}}]){_JA_NOT_NAME}\p{{Han}}{{1,3}}[\h　]?[\p{{Han}}\p{{Hiragana}}\p{{Katakana}}ー]{{0,4}}?(?=(?:さん|様|さま|氏|先生|くん|君|ちゃん|殿|課長|部長|社長)(?!々))", 0.85),
@@ -781,6 +851,9 @@ def create_date_recognizer() -> PatternRecognizer:
         Pattern("DATE_JA", r"(?:\d{4}|(?:昭和|平成|令和)\d{1,2})年\h?\d{1,2}月\h?\d{1,2}日", 0.9),
         Pattern("DATE_KO", r"\d{4}년\h?\d{1,2}월\h?\d{1,2}일", 0.9),
         Pattern("DATE_LOCAL", rf"(?<!\d)(?:\d{{1,2}}|1er)[.º]?\h+(?:de\h+)?{_MONTH_LOCAL}\h+(?:de\h+)?\d{{4}}(?!\d)(?:\h+(?:года|г\.))?", 0.9),
+        # Without a year, as birthdays are given: "8th of May", "23 january", "3 de enero", "March 9". Small "may 3" can be a verb.
+        Pattern("DATE_DAY_MONTH", rf"(?<![\d.,/-])(?:{_DAY}(?:(?:st|nd|rd|th)?\h+(?:of\h+)?(?!(?-i:may)\b){_MONTH_EN}|(?:(?:st|nd|rd|th)\h+(?:of\h+)?|\h+of\h+)may)\b|(?:{_DAY}|1er)[.º]?\h+(?:de\h+)?{_MONTH_LOCAL}(?!\p{{L}}))", 0.6),
+        Pattern("DATE_MONTH_DAY", rf"\b(?!(?-i:may|mar|dec)\b){_MONTH_EN}\.?\h+{_DAY}(?:st|nd|rd|th)?\b(?!\h?[%:.,]?\d|\h?%)|\bmay\h+{_DAY}(?:st|nd|rd|th)\b", 0.6),
         # YYYY-MM-DD, YYYY/MM/DD, YYYY.MM.DD
         Pattern("DATE_ISO", rf"(?<![\d./-]){_YEAR}([/.-]){_MONTH}\1{_DAY}(?![\d/-]|\.\d)", 0.7),
     ]
@@ -881,7 +954,7 @@ def create_number_recognizers() -> List[PatternRecognizer]:
         _LuhnRecognizer("CREDIT_CARD", name="card_any_range_recognizer", patterns=[
             Pattern("CARD", r"(?<![\d.])(?:[2-6]\d{3}([ -]?)\d{4}\1\d{4}\1\d{4}|3[47]\d{2}[ -]?\d{6}[ -]?\d{5})(?!\d)", 0.5)]),
         PatternRecognizer("CREDIT_CARD", name="card_details_recognizer", patterns=[
-            Pattern("CARD_CVV", r"\b(?:cvv2?|cvc2?|security code)\W{0,3}(?:is\h+)?\K\d{3,4}\b", 0.8),
+            Pattern("CARD_CVV", r"\b(?:cvv2?|cvc2?|security code)(?:\h+on\h+the\h+back)?\W{0,3}(?:is\h+)?\K\d{3,4}\b", 0.8),
             Pattern("CARD_LABELLED", r"\b(?:card|visa|mastercard|amex)\b\D{0,16}\K\d(?:[^\w\n]{0,3}\d){12,18}(?!\d)", 0.8),
             Pattern("CARD_EXPIRY", r"\bexp(?:iry|ires|iration)?(?:\h+date)?\W{0,3}\K(?:0[1-9]|1[0-2])\h?/\h?\d{2,4}\b|\b(?:0[1-9]|1[0-2])/\d{2}(?=,?\h+cvv)", 0.8)]),
         # Without the checksum: one mistyped or misread digit must not show the other twenty.
@@ -930,6 +1003,7 @@ def create_number_recognizers() -> List[PatternRecognizer]:
             Pattern("MRZ", r"(?-i:(?<![A-Z0-9<])(?=[A-Z0-9<]*<<)[A-Z0-9<]{25,44}(?![A-Z0-9<])|^[PVIAC][A-Z<]\p{Lu}{4,}<[^\n]{8,60}$)", 0.9),
             Pattern("US_MBI", r"\b[1-9][ac-hj-km-np-rt-y][ac-hj-km-np-rt-y0-9]\d-?[ac-hj-km-np-rt-y][ac-hj-km-np-rt-y0-9]\d-?[ac-hj-km-np-rt-y]{2}\d{2}\b", 0.8),
             Pattern("LABELLED_ID", r"\b(?:mrn|medical\h+record|chart|member|policy|insurance|patient|customer|claim|employee|student|case|passport|visa|tax\h?payer|tax|id\h+card|identity\h+card)\h*(?:(?:id|no|nr|number|num|file|\#)\b\.?|\#)\W{0,3}(?:is\h+|was\h+)?\K(?=[\w.-]*\d)[a-z0-9][a-z0-9.-]{3,}\d*(?:\h\d{3}){0,3}\b", 0.7),
+            Pattern("LABELLED_FILE", r"\b(?:(?:case|docket|matter|file|dossier|expediente|historia(?:\h+clínica)?|pratica|processo|sprawa|sygn)\b\.?\h*(?:(?:no|nr|number|num)\b\.?|n[º°]\.?|\#)|(?:aktenzeichen|az\.|docket|expediente)\h*:)\W{0,3}\K(?=[\w/.-]*\d{3})[a-z0-9][\w/.-]{3,24}\b", 0.7),
             Pattern("LABELLED_RECORD", r"\b(?:mrn|medical record|policy|insurance|chart)\W{1,3}\K(?-i:(?=[\w-]*\d)[A-Z0-9][A-Z0-9-]{4,}(?:\h\d{3}){0,3})\b", 0.6)]),
         PatternRecognizer("CRYPTO", name="crypto_shapes_recognizer", patterns=[
             Pattern("ETH", r"\b0x[a-f0-9]{40}\b", 0.9),
@@ -942,6 +1016,7 @@ def create_number_recognizers() -> List[PatternRecognizer]:
             Pattern("PLATE_UK", r"(?-i:\b[A-Z]{2}\d{2}\h?[A-Z]{3}\b)", 0.7),
             Pattern("PLATE_FR_BR", r"(?-i:\b(?:[A-HJ-NP-TV-Z]{2}-\d{3}-[A-HJ-NP-TV-Z]{2}|[A-Z]{3}\d[A-Z]\d{2})\b)", 0.7),
             Pattern("VIN", r"(?-i:\b(?=[A-HJ-NPR-Z0-9]*\d{4}\b)(?=[A-HJ-NPR-Z0-9]*[A-HJ-NPR-Z])[A-HJ-NPR-Z0-9]{17}\b)", 0.7),
+            Pattern("PLATE_PL", r"\bnr\h+rej(?:estracyjny)?\b\.?:?\h*\K(?-i:[A-Z]{1,3}\h?(?=[A-Z]*\d)[A-Z\d]{4,5})\b", 0.7),
             Pattern("PLATE_LABELLED", r"\b(?:plates?|registration|reg|kennzeichen|matrícula|immatriculée?|plaque|targata|targa|placa)\b\W{0,3}(?:is\h+|no\.?\h*|number\h+|nr\.?\h*)?\K(?-i:(?=[A-ZÄÖÜ\d -]*\d)(?=[\d -]*[A-ZÄÖÜ])[A-ZÄÖÜ\d]{1,8}(?:[ -][A-Z\d]{1,5}){0,2})\b", 0.7)]),
     ]
 
@@ -966,7 +1041,8 @@ def create_username_recognizer() -> PatternRecognizer:
         ),
         # "user=mnelson" needs no digit; "ssh ann@host" and "linkedin.com/in/ann" name the account
         Pattern("USERNAME_ASSIGNED", r"\b(?:user(?:name)?|login)=[\"']?\K[a-z][\w.-]{2,31}\b(?![(@])|\bssh\h+(?:-\w+\h+\S+\h+)?\K[a-z][\w.-]{1,31}(?=@)|\b(?:linkedin\.com/in|github\.com|x\.com|twitter\.com|instagram\.com|t\.me)/\K[\w.-]{3,39}\b(?!/)", 0.7),
-        Pattern("USERNAME_IN_LOG", r"(?<=\d\h-\h)[a-z][\w.-]{2,31}(?=\h\[)", 0.7),
+        Pattern("USERNAME_IN_LOG", r"(?<=\d\h-\h)[a-z][\w.-]{2,31}(?=\h\[)|\b(?:accepted|failed)\h+(?:publickey|password|none|hostbased|keyboard-interactive\S*|gssapi\S*)\h+for\h+(?:invalid\h+user\h+)?\K[\w.-]{2,32}(?=\h+from\h)", 0.7),
+        Pattern("USERNAME_IN_URL", r"\b[a-z][a-z\d+.-]{1,20}://\K[^\s:/@]{2,64}(?=:[^\s@/]{3,}@)", 0.8),
     ])
 
 
@@ -983,7 +1059,7 @@ _PASSWORD_SHAPE = (
 _CODE_WORD = (
     r"(?:pin(?:[ -]?code)?s?|otp|passcode|(?:one[ -]time|door|gate|garage|keypad|building|alarm|entry|access|verification|login|security|sms|2fa|mfa|backup|recovery|unlock|lock|safe|locker|phone|tablet|ipad)[ -](?:pass)?codes?"
     r"|(?:key|lock)[ -]?box|(?:safe|lock|locker)\h+comb(?:o|ination)"
-    r"|(?:código|codice|code)(?:\h+(?:de|di|da|d['’]|del|della|do))?\h*(?:la\h+|l['’])?(?:acceso|seguridad|verificación|alarma|puerta|portón|sicurezza|verifica|accesso|allarme|cancello|portone|sécurité|vérification|accès|alarme|porte|portail|segurança|verificação|acesso|portão)"
+    r"|digicode|(?:código|codice|code)(?:\h+(?:de|di|da|d['’]|del|della|do|du))?\h*(?:la\h+|l['’])?(?:acceso|seguridad|verificación|alarma|puerta|portón|sicurezza|verifica|accesso|allarme|cancello|portone|sécurité|vérification|accès|alarme|porte|portail|segurança|verificação|acesso|portão)"
     r"|(?:sicherheits|bestätigungs|zugangs|tür|alarm|einmal|toegangs|beveiligings|verificatie)-?code|geheimzahl|kod\h+do\h+\p{L}+|kapı\h+kodu|пин(?:-?код)?|код\h+(?:домофона|подъезда|двери|сейфа)|暗証番号|验证码|認証コード|인증번호)"
 )
 
@@ -1014,11 +1090,15 @@ def create_secret_recognizer() -> PatternRecognizer:
             r"[\"']?\h*(?:(?:[:=]|=>|：)\h*|\h(?:is|was|ist|es|est|é|è)\h+)[\"'`]?\K(?=[^\s\"'`]{0,200}[\d!@#$%^&*])[^\s\"'`,;)]{4,}",
             0.8,
         ),
+        # What a leaked user table holds: bcrypt, SHA-crypt, Argon2, scrypt, yescrypt
+        Pattern("PASSWORD_HASH", r"(?-i:\$(?:2[abxy]|[156y]|argon2(?:id?|d)|scrypt)\$[^\s'\"`]{20,400})", 0.9),
         # "la contraseña del wifi es gatonegro88", "hasło do routera to Borsuk_1410", "パスワードはmikan55box"
         Pattern("PASSWORD_IN_SENTENCE", rf"(?V1){_PASSWORD_WORD}(?:(?:\h+[\p{{L}}\p{{M}}'’.-]{{1,15}}){{0,5}}?(?:\h*[:=：]\h*|\h+(?:is|was|ist|lautet|es|est|é|è|to|är|er|adalah|là|είναι|это)\h+|\h+c['’]est\h+)|\h*(?:は|是|为|는|은|이|가)[\h：:]*|\h+)\K{_PASSWORD_SHAPE}", 0.8),
         # "login for the portal is mrs.thackeray / Conker$Fight12"
         Pattern("LOGIN_PAIR", rf"(?V1)\b(?:log-?\h?ins?|credentials?|zugangsdaten|identifiants?|credenziali|credenciales)\b[^\n/]{{0,80}}\h/\h\K{_PASSWORD_SHAPE}", 0.8),
         Pattern("CODE_IN_SENTENCE", rf"(?<!\p{{L}}){_CODE_WORD}(?!\p{{L}})[^\d\n]{{0,40}}?\K(?<![\d.,])(?:(?<=(?:is|es|est|é|è|ist|:|=)\h?)|(?!(?:19|20)\d\d(?!\d)))\d(?:[\h-]?\d){{3,9}}(?:\h*[,;/]\h*\d(?:[\h-]?\d){{3,9}})*(?![\d%]|[.,]\d)", 0.8),
+        # "le digicode est 7A42"
+        Pattern("CODE_WITH_LETTER", rf"(?<!\p{{L}}){_CODE_WORD}(?!\p{{L}})[^\d\n]{{0,30}}?(?:\h(?:is|es|est|é|è|ist|to)\h+|\h+c['’]est\h+|[:=]\h*)\K(?-i:(?=[A-Z]*\d[A-Z]*\d)(?=\d*[A-Z])[A-Z\d]{{4,8}})\b", 0.8),
         # The words of a wallet: 12 to 24 lower-case words in a row
         Pattern("SEED_PHRASE", r"(?-i:(?i:\b(?:seed|recovery|mnemonic)(?:\h+(?:phrase|words?))?\b)\W{0,3}(?:\h*(?:is|are)\h+)?\K(?:(?!(?:and|but|the|for|with|not|does|are|was|has)\b)[a-z]{3,8}\s+){11,23}(?!(?:and|but|the|for|with|not|does|are|was|has)\b)[a-z]{3,8}\b)", 0.8),
         # "log in with password Winter!2024x": no separator, so it must look like a password.

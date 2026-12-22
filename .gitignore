@@ -108,6 +108,7 @@ test_clueless_poster.py
 uploads/
 user-content/
 local-data/
+/pii-models/
 artifacts/
 *.zip
 *.7z

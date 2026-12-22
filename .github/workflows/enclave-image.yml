@@ -1,0 +1,44 @@
+name: Enclave image
+
+# Builds the image of an enclave release, with the local text models from their pinned addresses, and lets it
+# redact text without network. AWS's two binaries are placeholders here. By hand, or when a file that decides
+# about the image or the detector changes.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .dockerignore
+      - .github/workflows/enclave-image.yml
+      - Dockerfile.nitro
+      - pii_local_model.py
+      - pii_model_files.py
+      - pii_recognizers.py
+      - requirements-enclave.lock
+      - scripts/nitro/check_detector.py
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: Image and text detector
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: |
+          for binary in kmstool_enclave_cli libnsm.so; do printf '\177ELF' > "deployment/nitro/release/$binary"; done
+          docker build -f Dockerfile.nitro -t enclave-image .
+      - name: Start-up test, without network
+        run: |
+          grep -m1 'model name' /proc/cpuinfo
+          grep -om1 'avx512_vnni\|avx_vnni' /proc/cpuinfo || echo 'no VNNI instructions'
+          docker run --rm --network none --user appuser --entrypoint python3 enclave-image /app/scripts/nitro/check_detector.py
+      - name: The same with the rules alone
+        run: docker run --rm --network none --user appuser -e PII_LOCAL_MODEL=off --entrypoint python3 enclave-image /app/scripts/nitro/check_detector.py
+      - name: Size
+        run: |
+          docker image inspect --format 'Unpacked: {{.Size}} bytes' enclave-image
+          docker run --rm --entrypoint du enclave-image -sm /opt/pii-models /usr /app
+          echo "Compressed, about as in an EIF: $(docker save enclave-image | gzip -1 | wc -c) bytes"

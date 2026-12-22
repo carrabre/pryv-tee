@@ -5,7 +5,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     NITRO_ENCLAVE_MODE=1 \
     RATE_LIMIT_DB_PATH=/tmp/nitro/rate-limits.sqlite3 \
-    SPACY_MODEL_NAME=en_core_web_md
+    SPACY_MODEL_NAME=en_core_web_md \
+    PII_LOCAL_MODEL=/opt/pii-models \
+    PROMPT_JOB_WORKERS=16 \
+    PROMPT_FETCH_WORKERS=32 \
+    PROMPT_POST_WORKERS=4
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
@@ -29,6 +33,12 @@ RUN python -c "import ssl, sys; sys.exit(ssl.OPENSSL_VERSION_INFO < (3, 5, 0, 6)
 COPY requirements-enclave.lock ./
 RUN pip install --no-cache-dir --no-deps --only-binary=:all: --require-hashes -r requirements-enclave.lock && \
     pip check
+
+# The local text models, from pinned revisions and checked by SHA-256. They are part of the measured image, root
+# owns them, and the app does not start without them. "PII_LOCAL_MODEL": "off" in ENCLAVE_SETTINGS_FILE builds an
+# enclave that works with the rules alone.
+COPY pii_model_files.py ./
+RUN python pii_model_files.py /opt/pii-models && chmod -R a+rX,go-w /opt/pii-models
 
 COPY . .
 RUN test "$(od -An -t x1 -N4 /app/deployment/nitro/release/kmstool_enclave_cli | tr -d ' \n')" = "7f454c46" && \
@@ -59,4 +69,4 @@ RUN useradd -m -u 1000 appuser && \
 ENV NITRO_APP_USER=appuser \
     NITRO_MEDIA_USER=pryvmedia
 EXPOSE 5000
-CMD ["/usr/local/bin/python3", "/app/scripts/nitro/enclave_bootstrap.py", "/usr/local/bin/gunicorn", "--chdir", "/app", "-w", "4", "--worker-class", "scripts.nitro.gunicorn_worker.DeadlineThreadWorker", "--threads", "16", "--timeout", "300", "--graceful-timeout", "60", "--keep-alive", "75", "--log-level", "warning", "--access-logfile", "/dev/null", "--error-logfile", "-", "-b", "127.0.0.1:5000", "wsgi:app"]
+CMD ["/usr/local/bin/python3", "/app/scripts/nitro/enclave_bootstrap.py", "/usr/local/bin/gunicorn", "--chdir", "/app", "-w", "2", "--worker-class", "scripts.nitro.gunicorn_worker.DeadlineThreadWorker", "--threads", "32", "--timeout", "300", "--graceful-timeout", "60", "--keep-alive", "75", "--log-level", "warning", "--access-logfile", "/dev/null", "--error-logfile", "-", "-b", "127.0.0.1:5000", "wsgi:app"]

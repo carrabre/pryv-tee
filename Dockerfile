@@ -24,6 +24,8 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
+# With the local text models, which python3 pii_model_files.py puts into pii-models/ before the build. Without
+# them the server finds names, places and dates with the rules and an English model, much less well.
 COPY . .
 RUN useradd --create-home --uid 1000 appuser && \
     chown -R appuser:appuser /app

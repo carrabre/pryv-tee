@@ -57,6 +57,7 @@ from ai_functions import (
     requires_verified_inference,
 )
 import sealed_inference
+from pii_local_model import configured_directory, text_detector
 from pii_recognizers import REDACTION_ACCOUNT, REDACTION_DEADLINE
 from pii_model_redaction import (
     anonymize_prompt_with_model,
@@ -1110,7 +1111,6 @@ def _prompt_job_mark_cancel_requested(
 # FAST_STREAM_CLOSE has no effect any more.
 FAST_STREAM_CLOSE = os.environ.get("FAST_STREAM_CLOSE", "1") == "1"
 FAST_STREAM_CLOSE_SSE = os.environ.get("FAST_STREAM_CLOSE_SSE", "1") == "1"
-PII_TEXT_REDACTION_TIMEOUT_MS = int(os.environ.get("PII_TEXT_REDACTION_TIMEOUT_MS", "8000"))
 # At most five minutes: SealedReplayCache keeps a nonce for eleven, longer than its request stays valid.
 _MPP_MAX_SKEW_MS = min(int(os.environ.get("MPP_INTERNAL_MAX_SKEW_MS", "300000")), 300_000)
 _MCP_MAX_SKEW_MS = min(int(os.environ.get("MCP_INTERNAL_MAX_SKEW_MS", "300000")), 300_000)
@@ -1415,7 +1415,7 @@ def _anonymize_prompt_with_timeout(
     """Redact a text within its own time limit and before the `deadline` of the caller."""
     started_at = time.monotonic()
     engine = normalize_text_redaction_engine(redaction_engine or os.environ.get("PII_TEXT_REDACTION_ENGINE"))
-    timeout_ms = text_redaction_timeout_ms() if "PII_NYM_DIRECTORY" in os.environ else PII_TEXT_REDACTION_TIMEOUT_MS
+    timeout_ms = text_redaction_timeout_ms()
 
     def _run_anonymizer():
         if engine == "model":
@@ -2845,10 +2845,10 @@ def create_app():
         text_redactor["checked_at"] = time.monotonic()
         sample = "warmup@example.com"
         try:
-            results = [anonymize_prompt(sample)]
+            results = [anonymize_prompt(sample)]  # loads the local models too, if this server uses them
             if normalize_text_redaction_engine(os.environ.get("PII_TEXT_REDACTION_ENGINE")) == "model":
-                if "PII_NYM_DIRECTORY" in os.environ:
-                    raise RuntimeError("PII_NYM_DIRECTORY needs PII_TEXT_REDACTION_ENGINE=presidio")
+                if configured_directory():
+                    raise RuntimeError("PII_TEXT_REDACTION_ENGINE=model needs PII_LOCAL_MODEL=off")
                 results.append(anonymize_prompt_with_model(sample))
             text_redactor["ready"] = not any(sample in str(result.get("clean_prompt")) for result in results)
         except Exception as e:
@@ -2863,6 +2863,9 @@ def create_app():
     if os.environ.get("NITRO_ENCLAVE_MODE") == "1":
         threading.Thread(target=_run_pinata_setup, name="pinata-setup", daemon=True).start()
         _warm_pii_text_redactor()
+        if not text_redactor["ready"]:
+            # Better no enclave than one that refuses every text, or that someone "repairs" by switching models off.
+            raise RuntimeError("The text detector of this image cannot run (PII_LOCAL_MODEL)")
     else:
         _run_pinata_setup()
         threading.Thread(target=_warm_pii_text_redactor, name="pii-redaction-warmup", daemon=True).start()
@@ -3183,6 +3186,7 @@ def create_app():
             "spacyModel": bool(deps.get("spacy_model")),
             "tesseract": bool(deps.get("tesseract")),
             "textRedaction": text_redactor["ready"],
+            "textDetector": text_detector(),
             "mediaDisabled": media_disabled(),
         }, 503 if text_redactor["ready"] is False else 200
 
@@ -3522,7 +3526,7 @@ def create_app():
             if any(address in name or name in spelled or any(value in form for form in forms) for value, name in hidden):
                 continue
             if entities and any(
-                analyze_private_text(get_analyzer(), form, entities=entities, language="en", score_threshold=0.75, with_nym=False)
+                analyze_private_text(get_analyzer(), form, entities=entities, language="en", score_threshold=0.75, with_models=False)
                 for form in forms
             ):
                 continue
@@ -3669,14 +3673,15 @@ def create_app():
             pii_config = {}
 
         text_redaction_engine = resolve_pii_text_redaction_engine(pii_config)
-        if "PII_NYM_DIRECTORY" in os.environ and text_redaction_engine != "presidio":
+        if configured_directory() and text_redaction_engine != "presidio":
             raise _PromptBuildError("This service requires combined text redaction.",
                                     code="REDACTION_ENGINE_REQUIRED", status=409)
         pii_entities = [name.strip().upper() for name in pii_entities or [] if name.strip()] or None
-        # Preserve legacy chat behavior. Protected chat and the API default to
-        # the broader Presidio set. GLiNER uses its own full taxonomy.
+        # Preserve legacy chat behavior where only the rules run. Protected chat, the API and every server
+        # with the local models default to the broader Presidio set. GLiNER uses its own full taxonomy.
         if not pii_entities and text_redaction_engine == "presidio" and (
-            request.path not in ("/prompt", "/pii/preview")
+            configured_directory()
+            or request.path not in ("/prompt", "/pii/preview")
             or _get_prompt_privacy_mode(json_data) == PROMPT_PRIVACY_MODE_CONFIDENTIAL_COMPUTE
         ):
             from pii_recognizers import get_aggressive_entities
@@ -11377,6 +11382,7 @@ def create_app():
                 "allSupportedEntityTypes": all_entities,
                 "defaultEntityCount": len(_DEFAULT_PII_ENTITY_TYPES),
                 "totalSupportedEntityCount": len(all_entities),
+                "textDetector": text_detector(),
                 "textRedactionEngines": ["presidio", "model"],
                 "defaultTextRedactionEngine": resolve_pii_text_redaction_engine(),
                 "modelRedaction": model_pii_taxonomy_metadata(),

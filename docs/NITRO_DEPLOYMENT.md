@@ -178,7 +178,9 @@ export APPLE_ROOT_CERTS_PATH=/secure/input/apple-root-certs
 ./scripts/nitro/build_release_artifacts.sh
 ```
 
-The image installs Python packages only from `requirements-enclave.lock`: 118 wheels, each with its version and hashes, with the versions that the tests run with. pip refuses a wheel with any other hash. After changing `requirements-enclave.txt`, run `python3 scripts/nitro/lock_requirements.py` and review the difference like code.
+The image installs Python packages only from `requirements-enclave.lock`: 125 wheels, each with its version and hashes, with the versions that the tests run with. pip refuses a wheel with any other hash. After changing `requirements-enclave.txt`, run `python3 scripts/nitro/lock_requirements.py` and review the difference like code.
+
+**The text models are part of the image.** The build downloads the two [local text models](TEXT_PII_REDACTION_README.md#the-local-text-models), about 1 GB, from `huggingface.co` at the revisions named in `pii_model_files.py`, checks their SHA-256, and converts one of them to 8 bits, which needs about 2 GB of memory. The result has a fixed SHA-256 too, so a changed file stops the build. Then `scripts/nitro/check_detector.py` runs in the finished image without network, and the build stops unless names that only the models find are hidden. The enclave does not start without the models. `"PII_LOCAL_MODEL": "off"` in the settings file builds a release that works with the rules alone. It misses far more.
 
 The builder emits:
 

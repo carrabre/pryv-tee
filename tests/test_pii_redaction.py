@@ -264,6 +264,23 @@ def test_credentials_are_hidden_by_default(secret, entities):
     assert _visible_part(f"This fails:\n{secret}\nWhat is wrong?", secret, entities) == ""
 
 
+@pytest.mark.parametrize(("text", "value"), [
+    ("the report job fails: mysql://etl_runner:Quartz-77x@10.3.0.8/stats", "etl_runner"),
+    ("sshd[811]: Accepted publickey for build-karin from 198.51.100.7 port 50122 ssh2", "build-karin"),
+    ("the router lists \"Katinka's-iPad\", whose is it", "Katinka"),
+    ("my sister turns 30 on the 9th of June, any ideas", "9th of June"),
+    ("su cumpleaños es el 4 de abril", "4 de abril"),
+    ("please answer the court in case no. 2025/CV/0417 for me", "2025/CV/0417"),
+    ("INSERT INTO users VALUES ('$2b$12$" + _KEY + "');", "$2b$12$" + _KEY),
+    ("le digicode est 4B71, préviens le livreur", "4B71"),
+    ("the security code on the back is 518, card declined", "518"),
+    ("nr rej. KR 5521M stoi na moim miejscu", "KR 5521M"),
+    ("call me at five five oh, nine one two, four four seven one", "five five oh, nine one two, four four seven one"),
+])
+def test_values_that_hand_written_prompts_left_visible(text, value):
+    assert _visible_part(text, value) == ""
+
+
 def test_passwords_are_hidden_but_password_questions_are_not():
     assert _visible_part("The password is Tr0ub4dor&3 for now", "Tr0ub4dor&3") == ""
     assert _visible_part("postgres://app:s3cretpw@db.example.com/main", "s3cretpw") == ""
@@ -312,6 +329,10 @@ def test_credentials_in_a_sentence_are_hidden(text, value):
     "Upgrade from v1 to v2.3.1 in Q3, please.",
     "Summarize the 3 main points in two sentences by Monday.",
     "Translate this sentence into French and explain the grammar.",
+    "10 may be enough for the sauce, 12 is too much",
+    "applications are accepted only for students from abroad",
+    "open file: report2024.pdf, then jump to case 1000 in the switch",
+    "count with me: one two three four five six seven eight nine",
     "Bitte erkläre mir die Bedeutung dieser Fehlermeldung und gib ein Beispiel.",
     "¿Cuál es la diferencia entre una lista y una tupla en Python?",
 ])

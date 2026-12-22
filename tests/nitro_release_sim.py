@@ -122,7 +122,8 @@ class Release:
         assert result.returncode == 0, f"step {section} of the guide stopped:\n{result.stdout[-3000:]}"
 
     def build(self) -> None:
-        settings = json.loads(guide(self.repo, "3", "json")[0])
+        # A test machine does not hold the local text models, so this image works with the rules alone.
+        settings = json.loads(guide(self.repo, "3", "json")[0]) | {"PII_LOCAL_MODEL": "off"}
         (self.state / "input/enclave-settings.json").write_text(json.dumps(settings))
         self._run("3", "build", PYTHON_BASE_IMAGE="python:3.12-slim-trixie@sha256:" + "a" * 64,
                   TLS_SPKI_PIN_SHA256=self.pin())

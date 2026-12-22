@@ -44,15 +44,21 @@ MAX_REDACTED_IMAGE_PIXELS = 3072 * 3072  # larger pictures are scaled down; mode
 MAX_PII_SCORE_THRESHOLD = 0.5
 
 
+def _local_models_configured() -> bool:
+    from pii_local_model import configured_directory
+
+    return configured_directory() is not None
+
+
 def max_csv_chars() -> int:
     """Characters of all CSV tables of one request. Whole rows beyond it are left out and counted."""
-    default = "10000" if "PII_NYM_DIRECTORY" in os.environ else "200000"  # Nym needs far more time
+    default = "25000" if _local_models_configured() else "200000"  # the models need far more time than the rules
     return int(os.environ.get("PII_CSV_MAX_CHARS", default))
 
 
 def text_redaction_timeout_ms() -> int:
-    """Time for one text. Nym reads some 650 tokens a second, and only text that it has not read before."""
-    default = "30000" if "PII_NYM_DIRECTORY" in os.environ else "8000"
+    """Time for one text. The local models read only text that they have not read before."""
+    default = "30000" if _local_models_configured() else "8000"
     return int(os.environ.get("PII_TEXT_REDACTION_TIMEOUT_MS", default))
 
 

@@ -10,7 +10,7 @@ paths = [
 ]
 regexTarget = "line"
 regexes = [
-  '''"tokenizer\.json": "[0-9a-f]{64}"''',
+  '''"tokenizer\.json": (?:\(f"\{_\w+\}/tokenizer\.json", )?"[0-9a-f]{64}"''',
   '''ecdsa_key\.curve, ec\.SECP384R1''',
   '''_KEY = "aB3dE6gH9jK2" \* 4''',
 ]

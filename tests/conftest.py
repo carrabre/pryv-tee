@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import ipaddress
+import os
 import socket
 import threading
 
 import httpx
 import pytest
 
-import pinata
+# The results must not depend on whether this machine holds the local text models.
+os.environ.setdefault("PII_LOCAL_MODEL", "off")
+
+import pinata  # noqa: E402
 
 
 def _is_loopback_host(host: object) -> bool:

@@ -163,7 +163,7 @@ def test_a_redaction_that_timed_out_frees_its_thread(monkeypatch):
 
     analyzer = SimpleNamespace(analyze=analyze, registry=SimpleNamespace(recognizers=[]))
     monkeypatch.setattr(app_module, "anonymize_prompt", lambda text, entities=None: analyze_private_text(analyzer, text))
-    monkeypatch.setattr(app_module, "PII_TEXT_REDACTION_TIMEOUT_MS", 100)
+    monkeypatch.setenv("PII_TEXT_REDACTION_TIMEOUT_MS", "100")
     with app_module.Flask(__name__).test_request_context(), pytest.raises(app_module._PromptBuildError) as error:
         app_module._anonymize_prompt_with_timeout(_prose(400_000))
     assert (error.value.code, error.value.status) == ("PII_REDACTION_TIMEOUT", 503)
@@ -340,16 +340,18 @@ def test_a_picture_that_was_previewed_is_not_read_again_for_the_send(service, mo
 
 
 def test_the_health_check_is_red_while_the_detector_cannot_run(service, monkeypatch, tmp_path):  # noqa: F811
-    monkeypatch.setenv("PII_NYM_DIRECTORY", str(tmp_path / "not-mounted"))
+    monkeypatch.setenv("PII_LOCAL_MODEL", str(tmp_path / "not-mounted"))
     client = app_module.create_app().test_client()
     for thread in threading.enumerate():
         if thread.name == "pii-redaction-warmup":
             thread.join(30)
     response = client.get("/health/presidio")
     assert (response.status_code, response.get_json()["textRedaction"]) == (503, False)
+    assert response.get_json()["textDetector"] == "rules-and-local-models"
 
-    monkeypatch.delenv("PII_NYM_DIRECTORY")
+    monkeypatch.setenv("PII_LOCAL_MODEL", "off")
     now = time.monotonic()
     monkeypatch.setattr(app_module.time, "monotonic", lambda: now + 60)
     response = client.get("/health/presidio")
     assert (response.status_code, response.get_json()["textRedaction"]) == (200, True)
+    assert response.get_json()["textDetector"] == "rules"

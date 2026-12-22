@@ -6,7 +6,7 @@ What the parts are, how a prompt travels through them, and who is trusted with w
 
 | Part | What it does | Where it runs in production |
 | --- | --- | --- |
-| Flask app (`app.py` and its modules) | Sign-in, redaction, prompts, storage, billing | Four Gunicorn workers inside the enclave |
+| Flask app (`app.py` and its modules) | Sign-in, redaction, prompts, storage, billing | Two Gunicorn workers inside the enclave |
 | Sealed channel (`sealed_channel.py`, `sealed_inference.py`) | Decrypts requests that only an attested enclave can open | In every worker |
 | Enclave start-up (`scripts/nitro/`) | Gets the secret bundle, checks TLS, supervises the app | Inside the enclave |
 | Parent host | Passes encrypted bytes between the network and the enclave, and forwards outgoing connections | An EC2 instance that must not see plaintext |
@@ -47,7 +47,7 @@ If redaction, a signature check or storage cannot do its job, the request stops 
 
 ## Processes and state
 
-A worker process has 16 request threads. The workers of one instance share, through files that never leave the enclave's memory: used nonces, rate limits, previews that wait for approval, storage locks and the sealing key. Several instances that serve the same users need sticky routing, because the locks work within one instance.
+A worker process has 32 request threads and its own copy of the text models. The workers of one instance share, through files that never leave the enclave's memory: used nonces, rate limits, previews that wait for approval, storage locks and the sealing key. Several instances that serve the same users need sticky routing, because the locks work within one instance.
 
 Everything lasting is at Pinata. A restart of the enclave loses running requests and open previews, and makes a new sealing key.
 

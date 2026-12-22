@@ -243,6 +243,10 @@ if [[ -n "$APPLE_ROOT_CERTS_PATH" ]]; then
     die "Apple's root certificates are not in the built image."
 fi
 
+log "Checking the text detector in the built image"
+docker run --rm --network none --entrypoint python3 "$IMAGE_TAG" /app/scripts/nitro/check_detector.py || \
+  die "The text detector does not work in the built image."
+
 log "Checking fresh hybrid TLS and fallback policy in the built image"
 (cd "$REPO_ROOT/scripts/pqtls" && CGO_ENABLED=0 go build -trimpath -o "$BUILD_TMP_DIR/tlscheck" .)
 docker run --rm --network none \

@@ -180,7 +180,7 @@ def test_json_mode_without_a_type_list_keeps_ordinary_keys():
 
 def test_json_mode_never_answers_with_the_original_when_redaction_fails(service, monkeypatch, tmp_path):
     text = json.dumps({"patient": "Ann Lee"})
-    monkeypatch.setenv("PII_NYM_DIRECTORY", str(tmp_path / "not-mounted"))
+    monkeypatch.setenv("PII_LOCAL_MODEL", str(tmp_path / "not-mounted"))
 
     for response in (service.post("/v1/pii/redact", text=text, **JSON_MODE), service.chat(text, pii_config={"json_mode": {"enabled": True}})):
         assert response.status_code == 500

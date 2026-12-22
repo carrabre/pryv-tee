@@ -60,13 +60,13 @@ Request bodies are JSON, and query parameters are camelCase. The routes for prom
 
 | Route | Answer |
 | --- | --- |
-| `GET /health/presidio` | `spacyModel`, `tesseract`, `textRedaction` (`null` while the worker starts), `mediaDisabled`. `503` when text redaction cannot run |
+| `GET /health/presidio` | `spacyModel`, `tesseract`, `textRedaction` (`null` while the worker starts), `textDetector` (`rules-and-local-models` or `rules`), `mediaDisabled`. `503` when text redaction cannot run |
 | `GET /.well-known/pryv-capabilities` | TLS profile, the hosts a strict release may reach [without hybrid key exchange](NITRO_DEPLOYMENT.md#pinatas-api) (`classicalTlsHosts`), whether the attested channel is available and required, archive formats |
 | `GET /.well-known/pryv-models` | Display catalog of the models, and older names that still work |
 | `POST /.well-known/pryv-sealed-key` | Attested key for the sealed channel. Send 32 random bytes as `application/octet-stream`. `404` outside an enclave. See [Sealed inference](SEALED_INFERENCE.md) |
 | `POST /.well-known/pryv-attestation` | Attestation document for the TLS key, also for 32 random bytes. `404` outside a strict release |
 | `POST /v3/sealed` | The attested channel itself. `404 SEALED_UNAVAILABLE` outside an enclave |
-| `GET /v1/chat/completions/capabilities` | Request fields, redaction types and limits of the [public API](PUBLIC_API_README.md) |
+| `GET /v1/chat/completions/capabilities` | Request fields, redaction types, the active text detector (`pii.textDetector`) and limits of the [public API](PUBLIC_API_README.md) |
 
 ### Prompts (wallet)
 

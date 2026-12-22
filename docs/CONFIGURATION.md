@@ -92,8 +92,9 @@ The [text](TEXT_PII_REDACTION_README.md), [picture](IMAGE_PII_REDACTION_README.m
 
 | Variable | Default | Effect | Enclave |
 | --- | --- | --- | --- |
-| `PII_TEXT_REDACTION_TIMEOUT_MS` | `8000` (`30000` with Nym) | Time for one text | settings |
-| `PII_CSV_MAX_CHARS` | `200000` (`10000` with Nym) | Characters of all tables of a request. Whole rows beyond it are left out and counted | settings |
+| `PII_LOCAL_MODEL` | `pii-models/` next to the code if it exists, else `off` | Directory of the [local text models](TEXT_PII_REDACTION_README.md#the-local-text-models), or `off` for the rules and an English model alone. With a named directory that does not hold them, every request fails and an enclave does not start | fixed: `/opt/pii-models`. Settings can only say `off` |
+| `PII_TEXT_REDACTION_TIMEOUT_MS` | `30000` with the local models, `8000` without | Time for one text | settings |
+| `PII_CSV_MAX_CHARS` | `25000` with the local models, `200000` without | Characters of all tables of a request. Whole rows beyond it are left out and counted | settings |
 | `PII_CSV_TIMEOUT_S` | `30` | Time for all tables of a request | settings |
 | `PII_IMAGE_TIMEOUT_S` | `45` | Time for reading one picture | settings |
 | `PII_PDF_MAX_PAGES` | `20` | Pages of one PDF | settings |
@@ -104,12 +105,11 @@ The [text](TEXT_PII_REDACTION_README.md), [picture](IMAGE_PII_REDACTION_README.m
 | `PII_SCORE_THRESHOLD` | `0.35` for pictures and JSON documents, `0.45` for PDFs | Threshold if the request names none. The lower, the stricter | settings |
 | `PII_ENTITIES` | empty: the default types | Types for pictures, PDFs and JSON documents if the request names none, separated by commas | settings |
 | `PII_JSON_MODE` | `0` | `1`: prompts that are JSON documents keep their structure | settings |
-| `PII_TEXT_REDACTION_ENGINE` | `presidio` | `model` uses a local GLiNER model | settings |
-| `PII_NYM_DIRECTORY` | unset | Directory with the files of the local Nym model. Even an empty value switches Nym on, and then every request fails | settings. The image also needs its files and packages |
-| `PII_MODEL_NAME`, `PII_MODEL_SHA256` | empty | Directory of the GLiNER model and its approved digest. Without both, the `model` engine fails | settings. As for Nym |
+| `PII_TEXT_REDACTION_ENGINE` | `presidio` | `presidio`: the rules, with the local models or the English model. `model`: a GLiNER model of your own | settings |
+| `PII_MODEL_NAME`, `PII_MODEL_SHA256` | empty | Directory of the GLiNER model and its approved digest. Without both, the `model` engine fails | settings. The image also needs its files and packages, and `PII_LOCAL_MODEL` must be `off` |
 | `PII_MODEL_SCORE_THRESHOLD`, `PII_MODEL_LABEL_BATCH_SIZE`, `PII_MODEL_LABEL_LIMIT` | `0.5`, `1200`, `0` (all) | Tuning of the GLiNER engine | settings |
 | `PII_DRAFT_TTL_MS` | `600000` (10 minutes) | How long a preview can be approved. For older chats the draft holds the original values that long | settings |
-| `SPACY_MODEL_NAME` | the first of `en_core_web_lg`, `_md` and `_sm` that is installed | spaCy model for names, places and dates | fixed: `en_core_web_md` |
+| `SPACY_MODEL_NAME` | the first of `en_core_web_lg`, `_md` and `_sm` that is installed | English model for names, places and dates in pictures and PDFs, and in text where the local models are off | fixed: `en_core_web_md` |
 | `SPACY_VERIFY_LOAD` | `0` | `1` loads the model at start to check it | settings |
 | `PII_STYLE` | `placeholders` | No effect any more. Private text is always blacked out | settings |
 
@@ -167,7 +167,7 @@ The defaults are right for almost everybody.
 
 | Variable | Default | Effect | Enclave |
 | --- | --- | --- | --- |
-| `PROMPT_JOB_WORKERS`, `PROMPT_FETCH_WORKERS`, `PROMPT_POST_WORKERS` | `8`, `16`, `2` | Threads of a worker process for answers, for redaction and storage reads, and for work after an answer | settings |
+| `PROMPT_JOB_WORKERS`, `PROMPT_FETCH_WORKERS`, `PROMPT_POST_WORKERS` | `8`, `16`, `2` | Threads of a worker process for answers, for redaction and storage reads, and for work after an answer | settings. The image sets `16`, `32`, `4` for its two workers |
 | `PROMPT_JOB_MAX_RUNTIME_MS`, `PROMPT_JOB_PERSIST_SLACK_MS` | `420000`, `15000` | Longest time for an answer, and how much of it is kept for saving | settings |
 | `PROMPT_JOB_QUEUE_MAXSIZE` | `1024` | Lines that wait for a slow reader before its stream ends | settings |
 | `PROMPT_JOB_CANCEL_POLL_MS` | `2000` | How often another worker's cancel request is looked up | settings |

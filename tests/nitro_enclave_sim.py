@@ -1,7 +1,7 @@
 """Start the image that nitro_release_sim.py built, as the enclave would: `nitro_enclave_sim.py <state> <question file>`.
 
 The image's own enclave_bootstrap.main() runs with the ENV and CMD of Dockerfile.nitro: measured settings,
-envelope, bundle, TLS identity, Gunicorn with the measured TLS profile and four workers. Replaced are only
+envelope, bundle, TLS identity, Gunicorn with the measured TLS profile and its workers. Replaced are only
 the parts a test machine lacks: vsock, the NSM device, dropping root, and kmstool. Once the app answers,
 the questions run in a second process with the app's own environment; the answers are printed as JSON."""
 

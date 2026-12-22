@@ -1,4 +1,0 @@
-# Optional, isolated CPU detector. The tokenizer must expose Unicode offsets.
-onnxruntime==1.32.0
-tokenizers==0.22.2
-flatbuffers==26.12.11

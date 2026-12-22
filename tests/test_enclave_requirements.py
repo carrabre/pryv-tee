@@ -12,7 +12,7 @@ from scripts.nitro import lock_requirements
 
 ROOT = Path(__file__).resolve().parents[1]
 # Detectors that an operator has to add to the image on purpose; the code works without them.
-OPTIONAL = {"face_recognition", "gliner", "onnxruntime", "tokenizers", "torch", "transformers", "huggingface_hub"}
+OPTIONAL = {"face_recognition", "gliner", "torch", "transformers", "huggingface_hub"}
 
 
 def _name(value: str) -> str:

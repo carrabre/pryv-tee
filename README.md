@@ -49,6 +49,7 @@ It listens on `http://127.0.0.1:8787` and prints what a client needs to know. Th
 - Tesseract, for pictures and PDFs
 - ExifTool, for pictures. Without it every request with a picture fails with `METADATA_SCRUB_FAILED`, although the health check looks fine
 - FFmpeg, only for video
+- About 1 GB for the [local text models](docs/TEXT_PII_REDACTION_README.md#the-local-text-models). `python pii_model_files.py` downloads and checks them. The server also works without them, but then misses about one private value in four in ordinary chat text. An enclave release always has them
 - Node.js 20 or newer for `mpp-gateway/` and the archive tool
 
 On macOS: `brew install tesseract exiftool ffmpeg`. On Debian and Ubuntu: `sudo apt install tesseract-ocr libimage-exiftool-perl ffmpeg`.

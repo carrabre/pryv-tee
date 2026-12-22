@@ -116,6 +116,8 @@ def docker(args):
             assert (app / "deployment/nitro/release" / binary).read_bytes()[:4] == b"\x7fELF"
     elif args[:2] == ["image", "inspect"]:
         print("sha256:" + "ab" * 32)
+    elif args[0] == "run" and args[-1] == "/app/scripts/nitro/check_detector.py":
+        assert (STATE / "image" / args[-1].lstrip("/")).is_file()  # needs the image's packages; tests/test_pii_local_model.py
     elif args[0] == "run" and "/app/" in args[-1]:
         exec(args[-1].replace("/app/", f"{STATE}/image/app/"))
     elif args[0] == "run" and "-c" in args:

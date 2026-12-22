@@ -60,7 +60,7 @@ class ImageTextRedactor:
 
         def find_spans(text: str) -> list[tuple[int, int]]:
             results = analyze_private_text(
-                self._analyzer, text, language="en", entities=entities, score_threshold=score_threshold, with_nym=False,
+                self._analyzer, text, language="en", entities=entities, score_threshold=score_threshold, with_models=False,
             )
             spans = [(result.start, result.end) for result in results]
             if "EMAIL_ADDRESS" in entities:

@@ -36,11 +36,11 @@ DEFAULT_APP_COMMAND = [
     "--chdir",
     "/app",
     "-w",
-    "4",
+    "2",
     "--worker-class",
     "scripts.nitro.gunicorn_worker.DeadlineThreadWorker",
     "--threads",
-    "16",
+    "32",
     "--timeout",
     "300",
     "--graceful-timeout",
@@ -152,6 +152,10 @@ def require_production_security_invariants() -> None:
     ):
         if not os.environ.get(key, "").strip():
             raise RuntimeError(f"Required immutable enclave build value is missing: {key}")
+    # The image must say how it searches text, so that a missing model can never pass for "rules alone".
+    detector = os.environ.get("PII_LOCAL_MODEL", "").strip()
+    if detector.lower() != "off" and not detector.startswith("/"):
+        raise RuntimeError("PII_LOCAL_MODEL must be the directory of the local text models, or off.")
     # A request's Host or headers must never select sandbox storage in the enclave.
     for key in ("PNT_SANDBOX_STORAGE_ENABLED", "PNT_ALLOW_CLIENT_SANDBOX_HEADER", "PNT_SANDBOX_HOSTS"):
         if os.environ.get(key, "").strip():

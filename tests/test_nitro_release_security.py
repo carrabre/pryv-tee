@@ -486,7 +486,7 @@ def test_secret_bundle_rejects_runtime_override_and_path_escape() -> None:
         "PRYV_RELEASE_SECURITY_EPOCH",
         "PRYV_REQUIRE_VERIFIED_INFERENCE",
         "PRYV_REQUIRE_PREVIEW",
-        "PII_NYM_DIRECTORY",
+        "PII_LOCAL_MODEL",
         "PII_MODEL_NAME",
         "PII_MODEL_SHA256",
         "PYTHONPATH",
