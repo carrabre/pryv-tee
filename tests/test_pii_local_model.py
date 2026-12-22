@@ -130,6 +130,8 @@ class _FakeModel:
 
 def _use(monkeypatch, *all_classes, directory="/models"):
     models = [_FakeModel(classes) for classes in all_classes]
+    for model in models:
+        model.vocabulary = models[0].vocabulary  # one tokenizer serves both
     same = np.eye(len(NUMBER) + 1, dtype=np.float32)
     monkeypatch.setattr(pii_local_model, "_load", lambda _: (models[0], [(model, same) for model in models]))
     monkeypatch.setattr(pii_local_model, "_window_results", AccountResults(8192))
@@ -266,6 +268,8 @@ def test_a_chosen_model_that_cannot_run_stops_the_request(monkeypatch, name, val
 def test_an_enclave_does_not_start_without_its_detector(monkeypatch):
     monkeypatch.setenv("NITRO_ENCLAVE_MODE", "1")
     monkeypatch.setenv("PII_LOCAL_MODEL", "/not-mounted")
+    for name in ("PNT_GATEWAY_HOST", "PNT_JWT", "PII_APPROVAL_HMAC_SECRET", "API_KEY_INDEX_PEPPER", "WALLET_HASH_SALT"):
+        monkeypatch.setenv(name, "synthetic-value-of-at-least-32-characters")
     monkeypatch.setattr(app_module, "setup_pinata", lambda: None)
     monkeypatch.setattr(app_module.sealed_inference, "startup_check", lambda *_: None, raising=False)
     with pytest.raises(RuntimeError, match="text detector"):

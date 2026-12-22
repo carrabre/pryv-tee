@@ -331,7 +331,7 @@ def test_credentials_in_a_sentence_are_hidden(text, value):
     "Translate this sentence into French and explain the grammar.",
     "10 may be enough for the sauce, 12 is too much",
     "applications are accepted only for students from abroad",
-    "open file: report2024.pdf, then jump to case 1000 in the switch",
+    "open file: report_final.pdf, then jump to case 1000 in the switch",
     "count with me: one two three four five six seven eight nine",
     "Bitte erkläre mir die Bedeutung dieser Fehlermeldung und gib ein Beispiel.",
     "¿Cuál es la diferencia entre una lista y una tupla en Python?",

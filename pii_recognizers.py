@@ -230,7 +230,7 @@ def _is_code_or_count(hit, text: str) -> bool:
     if hit.entity_type == "US_DRIVER_LICENSE":
         return hit.score < 0.4 or len(value) < 5  # without "license" nearby: "v1", "Q3", "120400"
     if hit.entity_type == "PHONE_NUMBER":
-        return sum(map(str.isdigit, value)) < 7
+        return max(sum(map(str.isdigit, value)), len(_SPELLED_DIGITS.findall(value))) < 7
     if hit.entity_type == "IP_ADDRESS" and ":" in value:  # "std::cout", and "::1", which is every computer
         return sum(map(str.isalnum, value)) < 5
     if hit.entity_type == "URL":  # "total.toFixed"
@@ -576,6 +576,7 @@ class _PhoneRecognizer(predefined_recognizers.PhoneRecognizer):
 
 
 _DIGIT_WORD = r"\b(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)\b"
+_SPELLED_DIGITS = regex.compile(_DIGIT_WORD, regex.I)
 
 
 def create_phone_recognizer() -> PatternRecognizer:
