@@ -84,6 +84,7 @@ This round follows an internal review of security, accuracy, billing and documen
 - The enclave can fetch its secrets. AWS's `kmstool_enclave_cli` works only as root, and the bootstrap had already given that up, so no enclave of this version could have started on Nitro hardware.
 - The release builder also works for a user other than root. Before, the image could open no picture or PDF then, and the builder's own check stopped the release.
 - `deploy.sh` stops before it uploads anything if the enclave would get less memory than the Nitro CLI demands.
+- An enclave asks only for the servers that it needs ([the list](docs/NITRO_DEPLOYMENT.md#outgoing-connections)). Before, a library could reach every public server, and one of them tried.
 - A strict release refuses TLS 1.2 in both directions. A stopped enclave is started again, and answers may stream for longer than five minutes.
 - Python packages come from a lock file with hashes. Debian packages are still chosen on the day of the build.
 - Slow, huge and oddly shaped requests are cut before they can hold memory or threads.

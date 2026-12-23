@@ -440,19 +440,28 @@ def test_the_check_before_a_release(monkeypatch, tmp_path, capsys, servers, sett
     assert message in printed and "secret-key" not in printed
 
 
-def test_the_check_and_the_guide_name_every_server_the_enclave_uses():
+def test_the_gate_the_check_and_the_guide_name_every_server_the_enclave_uses(monkeypatch):
     import inspect
 
     import pinata
     import secure_openai_client
+    import utils
     from appstoreserverlibrary import api_client
     from models import PROVIDER_BASE_URLS
+    from scripts.nitro import enclave_bootstrap, outgoing
     from scripts.pqtls import check_dependencies
 
+    for name in ("PNT_GATEWAY_HOST", "NEXT_PUBLIC_PINATA_GATEWAY", "PINATA_GATEWAY_HOST", "RPC_URL"):
+        monkeypatch.delenv(name, raising=False)
     addresses = (*PROVIDER_BASE_URLS, pinata.PNT_BASE_URL, pinata.PNT_UPLOADS_BASE_URL, pinata.STRIPE_API_BASE)
-    used = {urlsplit(address).hostname for address in addresses}
+    used = {urlsplit(address).hostname for address in addresses} | utils._image_allowlist_hosts()
     used |= set(re.findall(r'"https://(api\.storekit[a-z.-]*)"', inspect.getsource(api_client)))
-    assert used == set(check_dependencies.HOSTS)
+    assert used == set(outgoing.HOSTS)
+    monkeypatch.setenv("PNT_GATEWAY_HOST", "Gateway.example.com")
+    monkeypatch.setenv("RPC_URL", "https://rpc.example.com/v3/secret-key")
+    [egress] = [spec.command for spec in enclave_bootstrap.build_forwarder_specs() if spec.name.startswith("tcp-egress")]
+    assert {part for part in egress if part.startswith("--only")} == {
+        f"--only={server}" for server in (*(f"{host}:443" for host in used), "gateway.example.com:443", "rpc.example.com:443", "ocsp.apple.com:80")}
     guide = (ROOT / "docs/NITRO_DEPLOYMENT.md").read_text()
     assert all(f"`{host}`" in guide for host in used | set(check_dependencies.OPTIONAL_HOSTS))
     assert check_dependencies.DEFAULT_CLASSICAL_TLS_HOSTS == secure_openai_client.DEFAULT_CLASSICAL_TLS_HOSTS

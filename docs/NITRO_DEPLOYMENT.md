@@ -270,8 +270,10 @@ The last column says what each server answered on 2026-12-22 to a client that of
 | `api.storekit.apple.com`, `api.storekit-sandbox.apple.com` | Apple purchases | Transaction ids | Yes |
 | `ocsp.apple.com`, plain HTTP on port 80 | Whether Apple revoked a certificate of a purchase | Serial numbers of Apple's certificates. The answers are signed | No TLS |
 | The host of `RPC_URL` | Sign-in with contract wallets | Wallet address, message hash, signature | Yes for Alchemy, Ankr, Cloudflare, PublicNode and thirdweb. **No for Infura** |
-| `openaipublic.blob.core.windows.net` | Tokenizer tables of OpenAI models, downloaded on first use | Nothing | **No.** A strict release does not try, because its image already contains the table |
+| `openaipublic.blob.core.windows.net` | Tokenizer tables of OpenAI models, downloaded on first use | Nothing | **No.** An enclave does not ask for it, because its image already contains the table |
 | `api.pinata.cloud`, `gateway.pinata.cloud` and `PNT_GATEWAY_HOST`, the only hosts whose pictures a client may link to | Downloading the picture before redaction | The picture's address | As above. Pictures are not exempt |
+
+**An enclave asks for no other server.** Its own end of the way out (`scripts/nitro/vsock_forwarder.py`) compares each request with the list in `scripts/nitro/outgoing.py`, plus the gateway and the RPC server of the measured settings, and refuses the rest with 403. So a library cannot report to its maker. Whoever adds a server to the code has to add it there, or the tests fail. This stops ordinary programs. One that was written against this enclave could open vsock itself.
 
 All of them go through the parent's proxy (`scripts/nitro/http_connect_proxy.py`). It connects only to public addresses on ports 80 and 443, passes TLS through, and forwards unencrypted requests to `ocsp.apple.com` alone. `tests/enclave_boot.py` fails if an enclave that starts and redacts a text asks for any other server.
 

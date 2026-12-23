@@ -19,24 +19,14 @@ import ssl
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+
+from scripts.nitro.outgoing import needed_servers  # noqa: E402
+
 STRICT_PROFILE = ROOT / "deployment/nitro/tls/strict.cnf"
 DEFAULT_CLASSICAL_TLS_HOSTS = "api.pinata.cloud"  # as in secure_openai_client.py
-
-# The servers of every deployment and what the enclave needs them for.
-HOSTS = {
-    "api.openai.com": "answers",
-    "api.anthropic.com": "answers",
-    "generativelanguage.googleapis.com": "answers",
-    "api.x.ai": "answers",
-    "uploads.pinata.cloud": "saving chats and accounts",
-    "api.pinata.cloud": "finding, opening and deleting them",
-    "api.stripe.com": "plans and payments",
-    "api.storekit.apple.com": "Apple purchases",
-    "api.storekit-sandbox.apple.com": "Apple purchases, test environment",
-}
 # The enclave does without these.
 OPTIONAL_HOSTS = {"openaipublic.blob.core.windows.net": "tokenizer tables, which the enclave image already contains"}
 
@@ -62,11 +52,9 @@ def main(arguments: list[str]) -> int:
     settings_file, gateway = os.environ.get("ENCLAVE_SETTINGS_FILE"), os.environ.get("PNT_GATEWAY_HOST")
     settings = json.loads(Path(settings_file).read_text(encoding="utf-8")) if settings_file else {}
     exempt = {host.strip() for host in settings.get("PRYV_CLASSICAL_TLS_HOSTS", DEFAULT_CLASSICAL_TLS_HOSTS).split(",")}
-    hosts = HOSTS | OPTIONAL_HOSTS | {host: "named on the command line" for host in arguments}
-    if gateway:
-        hosts[gateway] = "loading chats and accounts"
-    if settings.get("RPC_URL"):
-        hosts[urlsplit(settings["RPC_URL"]).hostname] = "sign-in with contract wallets"
+    needed = needed_servers(settings | {"PNT_GATEWAY_HOST": gateway or ""})
+    hosts = {server.rpartition(":")[0]: purpose for server, purpose in needed.items()}
+    hosts |= OPTIONAL_HOSTS | {host: "named on the command line" for host in arguments}
 
     with ThreadPoolExecutor(8) as pool:
         results = dict(zip(hosts, pool.map(key_exchange, hosts)))

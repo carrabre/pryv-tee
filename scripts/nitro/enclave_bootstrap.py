@@ -23,6 +23,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.nitro.gunicorn_tls import policy_path
+from scripts.nitro.outgoing import APPLE_REVOCATIONS, needed_servers
 from scripts.nitro.secret_bundle import SecretBundleError, load_secret_bundle, materialize_secret_bundle
 from scripts.nitro.secret_envelope import (
     SecretEnvelopeError,
@@ -638,6 +639,8 @@ def build_forwarder_specs() -> list[ForwarderSpec]:
                 str(parent_cid),
                 "--vsock-port",
                 str(egress_proxy_port),
+                # The settings are measured, so nobody can add a server to a running release.
+                *(f"--only={server}" for server in (*needed_servers(os.environ), APPLE_REVOCATIONS)),
             ],
             ready_host="127.0.0.1",
             ready_port=egress_proxy_port,

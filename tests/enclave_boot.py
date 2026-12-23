@@ -491,6 +491,14 @@ def look_inside(manifest: dict) -> None:
     check("it listens only where the guide says", (inside["tcp"], inside["elsewhere"], inside["vsock"], inside["interfaces"])
           == ([3128, 5000, 8000], [], [5000], ["lo"]))
     check("only init and this test's agent are root", len(inside["root"]) == 2, inside["root"])
+    answer = ask("""
+import socket
+for server in ("example.com:443", "api.stripe.com:443"):
+    with socket.create_connection(("127.0.0.1", 3128), 30) as gate:
+        gate.sendall(f"CONNECT {server} HTTP/1.1\\r\\n\\r\\n".encode())
+        print(server, gate.recv(100).split(b" ")[1].decode())
+""")  # the parent's proxy says 502 here, because nothing leaves this machine
+    check("it asks the parent only for the servers on its list", answer.split() == ["example.com:443", "403", "api.stripe.com:443", "502"], answer)
     answer = ask("import runpy, sys; sys.argv = ['/media_isolation.py']; runpy.run_path('/media_isolation.py', run_name='__main__')")
     print(answer)
     check("the sandbox of the media parsers holds in the enclave", answer.rstrip().endswith("all checks passed"))
@@ -516,7 +524,8 @@ def main() -> None:
     look_inside(manifest)
     stop_the_app()
     targets = sorted({event["target"] for event in noted("outbound")})
-    check("it asked only for documented servers", set(targets) <= {"api.pinata.cloud:443", "uploads.pinata.cloud:443"}, targets)
+    documented = {"api.pinata.cloud:443", "uploads.pinata.cloud:443", "api.stripe.com:443"}  # the last one by look_inside()
+    check("it asked only for documented servers", set(targets) <= documented, targets)
 
 
 if __name__ == "__main__":
