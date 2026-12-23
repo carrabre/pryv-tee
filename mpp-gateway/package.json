@@ -15,7 +15,7 @@
   "dependencies": {
     "better-sqlite3": "^12.4.1",
     "express": "^5.2.1",
-    "mppx": "^0.4.12",
+    "mppx": "^0.23.4",
     "ox": "^0.14.30",
     "viem": "^2.55.2"
   },
