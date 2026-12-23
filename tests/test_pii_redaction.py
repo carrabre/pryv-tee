@@ -295,6 +295,8 @@ def test_credentials_are_hidden_by_default(secret, entities):
     ("我的保单号61490", "61490"),
     ("số hợp đồng 44821", "44821"),
     ("nomor rekam medis 93312", "93312"),
+    ("আমার পিন ৯৫৩১ বদলাতে চাই", "৯৫৩১"),
+    ("ওটিপি: 816407", "816407"),
     ("portkoden är 8824", "8824"),
     ("le code de l'immeuble est 9245", "9245"),
     ("hasło do wifi: 62814937", "62814937"),

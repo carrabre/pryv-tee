@@ -50,9 +50,16 @@ Weekdays, durations, clock times, bare years, "US", "UK" and well-known product 
 
 ## Measured accuracy
 
-**Plan with the first row.** Its 250 prompts in 23 languages and mixes of them were written after everything was finished, by an AI agent that had seen neither the code nor an earlier test. They were measured once, and nothing was changed afterwards.
+**Follow-up measurements, 23 December 2026 UTC.** Each set was written independently and scored with both local models before the developers saw the results.
 
-The prompts of the first three sets are short and informal: often in lower case, with single first names, towns, code, tables, forms and chat logs. A value counts as hidden only if none of its letters and digits is left.
+| Backend revision | Fully hidden values | Prompts with a visible part | Clean prompts changed |
+| --- | --- | --- | --- |
+| `ac0227a` | 389 of 395 (98.5%) | 5 of 170 | 10 of 80 |
+| `c5057c0` | 146 of 149 (98.0%) | 3 of 70 | 4 of 30 |
+
+The sets contain different prompts, so the percentages do not measure improvement between versions. The second run missed two seat assignments and a Bengali PIN. A subsequent change added Bengali PIN and one-time code labels. That change has regression tests but no new independent score. A clean prompt counts as changed even if only one word was hidden. Always review the preview before sending.
+
+**Original audit measurements.** The first unseen set below was scored at `61d3493` before later rules were developed using its misses. It contains 250 synthetic prompts in 23 languages and mixtures of languages. The prompts of the first three sets are short and informal: often in lower case, with single first names, towns, code, tables, forms and chat logs. A value counts as hidden only if none of its letters and digits is left.
 
 | Test set | Detector | Values hidden | Prompts with a visible part | Clean prompts changed |
 | --- | --- | --- | --- | --- |
