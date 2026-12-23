@@ -276,6 +276,26 @@ def test_credentials_are_hidden_by_default(secret, entities):
     ("the security code on the back is 518, card declined", "518"),
     ("nr rej. KR 5521M stoi na moim miejscu", "KR 5521M"),
     ("call me at five five oh, nine one two, four four seven one", "five five oh, nine one two, four four seven one"),
+    ("ticket from Maja (staff no. 40177), printer is dead", "40177"),
+    ("warning letter for the driver (employee K-20931) please", "K-20931"),
+    ("Personalnummer 60412 fehlt in der Abrechnung", "60412"),
+    ("mon matricule est 7710245, comment poser un congé", "7710245"),
+    ("отпуск, таб. № 05521, с понедельника", "05521"),
+    ("请假条，工号B20931，谢谢", "B20931"),
+    ("社員番号は71440です。申請書を書いて", "71440"),
+    ("사번 2290417 연차 신청서 써줘", "2290417"),
+    ("посилка не прийшла, ттн 59 0007 1123 4408, що робити", "59 0007 1123 4408"),
+    ("mijn afspraak is op 9 maart", "9 maart"),
+    ("termín mám 4. 11. a potřebuju ho přesunout", "4. 11."),
+    ("我4月28日要去医院", "4月28日"),
+    ("موعدي يوم ٩ نيسان", "٩ نيسان"),
+    ("urodziny mam 14 sierpnia", "14 sierpnia"),
+    ("bonifico su IT60 X0542 8111 0100 0000 123456 mai arrivato", "IT60 X0542 8111 0100 0000 123456"),
+    ("transfer to DE89-37040044-0532013000 bounced", "DE89-37040044-0532013000"),
+    ("is the pin 7731 or 9026, i have one try left", "9026"),
+    ("the combination to my bike lock is 31-7-19", "31-7-19"),
+    ("guest list\nTunde Bakare tunde.bakare@example.com M\nCarys Beddoe carysbeddoe@example.org S", "Carys Beddoe"),
+    ("reply to Noor Haddad, nhaddad@example.com", "Noor Haddad"),
 ])
 def test_values_that_hand_written_prompts_left_visible(text, value):
     assert _visible_part(text, value) == ""
@@ -333,6 +353,12 @@ def test_credentials_in_a_sentence_are_hidden(text, value):
     "applications are accepted only for students from abroad",
     "open file: report_final.pdf, then jump to case 1000 in the switch",
     "count with me: one two three four five six seven eight nine",
+    "our tracking number of open bugs went from 120 to 95",
+    "a staff number of 1200 is too high for this office",
+    "write to customer service or the sales team, they answer within 24 hours",
+    "the student with 1200 points wins",
+    "explain ISO DE89 and IT60 as country prefixes",
+    "is it 1200 or 1500 calories a day",
     "Bitte erkläre mir die Bedeutung dieser Fehlermeldung und gib ein Beispiel.",
     "¿Cuál es la diferencia entre una lista y una tupla en Python?",
 ])
@@ -394,3 +420,8 @@ def test_equal_scores_give_the_same_label_in_every_process():
     for order in (hits, hits[::-1]):
         analyzer = SimpleNamespace(analyze=lambda text, order=order, **_: order, registry=SimpleNamespace(recognizers=[]))
         assert [hit.entity_type for hit in analyze_private_text(analyzer, "MRN 00482913", entities=["NATIONAL_ID"])] == ["NATIONAL_ID"]
+
+
+def test_the_address_of_a_department_does_not_make_its_name_a_person():
+    clean = anonymize_prompt("ask customer service customer.service@example.com", get_aggressive_entities())["clean_prompt"]
+    assert clean == "ask customer service <EMAIL_ADDRESS_1>"

@@ -246,6 +246,30 @@ def _mid_sentence(text: str, start: int) -> bool:
 _NAME_PART = regex.compile(r"\p{Lu}[\p{L}\p{M}’'-]{2,}")
 
 
+_NOT_AN_OWNER = frozenset(
+    "info sales support team contact office help helpdesk admin service services customer hello jobs press billing accounts booking bookings orders reply mail post kontakt".split()
+)
+
+
+def _plain_letters(word: str) -> str:
+    return "".join(filter(str.isalpha, unicodedata.normalize("NFKD", word))).casefold()
+
+
+def _names_in_emails(text: str, hits: list) -> list:
+    """"Olu Fadeyi olu.fadeyi@example.com": an address often spells out who owns it."""
+    owners = {_plain_letters(text[hit.start:hit.end].partition("@")[0]) for hit in hits if hit.entity_type == "EMAIL_ADDRESS"}
+    owners = {owner for owner in owners if len(owner) >= 5}
+    if not owners:
+        return []
+    found, words = [], [(match.span(), _plain_letters(match[0])) for match in regex.finditer(r"\p{L}[\p{L}\p{M}'’-]*", text)]
+    for ((start, middle), first), ((after, end), second) in zip(words, words[1:]):
+        if text[middle:after] not in (" ", ", ", "\t") or not first or not second or {first, second} & _NOT_AN_OWNER:
+            continue
+        if owners & {first + second, second + first, first[0] + second, second + first[0], first + second[0]}:
+            found.append(RecognizerResult("PERSON", start, end, 0.8))
+    return found
+
+
 def _name_repeats(text: str, hits: list) -> list:
     """Once a full name is known, its parts are known too: "John Smith ... Smith's ... john smith"."""
     def mentions(words, within, flags=0):
@@ -385,6 +409,7 @@ def analyze_private_text(analyzer, text: str, *, with_models: bool | str = True,
     if models is not None and with_models != "elsewhere":
         results += _model_hits(text, models, options.get("entities"), results)
     if "PERSON" in (options.get("entities") or ["PERSON"]):
+        results += _names_in_emails(text, results)
         results += _name_repeats(text, results)
 
     # Keeping just the highest scoring hit can expose the end of a longer one.
@@ -832,8 +857,15 @@ _MONTH_EN = r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july
 _MONTH_LOCAL = (
     r"(?:enero|febrero|marzo|abril|mayo|junio|julio|agosto|sept?iembre|octubre|noviembre|diciembre|janvier|février|mars|avril|mai|juin|juillet|août|septembre|octobre|novembre|décembre"
     r"|januar|februar|märz|april|juni|juli|august|september|oktober|november|dezember|janeiro|fevereiro|março|maio|junho|julho|setembro|outubro|novembro|dezembro"
-    r"|gennaio|febbraio|aprile|maggio|giugno|luglio|settembre|ottobre|dicembre|января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря"
-    r"|يناير|فبراير|مارس|أبريل|مايو|يونيو|يوليو|أغسطس|سبتمبر|أكتوبر|نوفمبر|ديسمبر|जनवरी|फ़रवरी|फरवरी|मार्च|अप्रैल|मई|जून|जुलाई|अगस्त|सितंबर|सितम्बर|अक्टूबर|नवंबर|नवम्बर|दिसंबर|दिसम्बर)"
+    r"|gennaio|febbraio|aprile|maggio|giugno|luglio|settembre|ottobre|dicembre|januari|februari|maart|maret|mei|augustus|agustus|augusti|december|desember|marts|maj"
+    r"|stycznia|lutego|marca|kwietnia|maja|czerwca|lipca|sierpnia|września|października|listopada|grudnia|ledna|února|března|dubna|května|června|července|srpna|září|října|listopadu|prosince"
+    r"|(?:tammi|helmi|maalis|huhti|touko|kesä|heinä|elo|syys|loka|marras|joulu)kuuta|ocak|şubat|mart|nisan|mayıs|haziran|temmuz|ağustos|eylül|ekim|kasım|aralık"
+    r"|ianuarie|februarie|martie|aprilie|iunie|iulie|septembrie|octombrie|noiembrie|decembrie|január|február|március|április|május|június|július|augusztus|szeptember|október|november"
+    r"|января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря|січня|лютого|березня|квітня|травня|червня|липня|серпня|вересня|жовтня|листопада|грудня"
+    r"|ιανουαρίου|φεβρουαρίου|μαρτίου|απριλίου|μαΐου|ιουνίου|ιουλίου|αυγούστου|σεπτεμβρίου|οκτωβρίου|νοεμβρίου|δεκεμβρίου"
+    r"|يناير|فبراير|مارس|أبريل|مايو|يونيو|يوليو|أغسطس|سبتمبر|أكتوبر|نوفمبر|ديسمبر|كانون\h(?:الثاني|الأول)|شباط|آذار|نيسان|أيار|حزيران|تموز|آب|أيلول|تشرين\h(?:الأول|الثاني)"
+    r"|ב?(?:ינואר|פברואר|מרץ|אפריל|מאי|יוני|יולי|אוגוסט|ספטמבר|אוקטובר|נובמבר|דצמבר)|มกราคม|กุมภาพันธ์|มีนาคม|เมษายน|พฤษภาคม|มิถุนายน|กรกฎาคม|สิงหาคม|กันยายน|ตุลาคม|พฤศจิกายน|ธันวาคม"
+    r"|जनवरी|फ़रवरी|फरवरी|मार्च|अप्रैल|मई|जून|जुलाई|अगस्त|सितंबर|सितम्बर|अक्टूबर|नवंबर|नवम्बर|दिसंबर|दिसम्बर)"
 )
 _DAY, _MONTH, _YEAR = r"(?:0?[1-9]|[12]\d|3[01])", r"(?:0?[1-9]|1[0-2])", r"(?:19|20)\d{2}"
 
@@ -855,7 +887,9 @@ def create_date_recognizer() -> PatternRecognizer:
         Pattern("DATE_KO", r"\d{4}년\h?\d{1,2}월\h?\d{1,2}일", 0.9),
         Pattern("DATE_LOCAL", rf"(?<!\d)(?:\d{{1,2}}|1er)[.º]?\h+(?:de\h+)?{_MONTH_LOCAL}\h+(?:de\h+)?\d{{4}}(?!\d)(?:\h+(?:года|г\.))?", 0.9),
         # Without a year, as birthdays are given: "8th of May", "23 january", "3 de enero", "March 9". Small "may 3" can be a verb.
-        Pattern("DATE_DAY_MONTH", rf"(?<![\d.,/-])(?:{_DAY}(?:(?:st|nd|rd|th)?\h+(?:of\h+)?(?!(?-i:may)\b){_MONTH_EN}|(?:(?:st|nd|rd|th)\h+(?:of\h+)?|\h+of\h+)may)\b|(?:{_DAY}|1er)[.º]?\h+(?:de\h+)?{_MONTH_LOCAL}(?!\p{{L}}))", 0.6),
+        Pattern("DATE_DAY_MONTH", rf"(?<![\d.,/-])(?:{_DAY}(?:(?:st|nd|rd|th)?\h+(?:of\h+)?(?!(?-i:may)\b){_MONTH_EN}|(?:(?:st|nd|rd|th)\h+(?:of\h+)?|\h+of\h+)may)\b|(?:{_DAY}|1er|[٠-٩۰-۹०-९]{{1,2}})[.º]?\h+(?:de\h+)?{_MONTH_LOCAL}(?!\p{{L}}))", 0.6),
+        # 3月12日, 3월 12일, "7. 12.", "ngày 7 tháng 3"
+        Pattern("DATE_DAY_MONTH_SIGNS", rf"(?<![年년\d]\h?)\d{{1,2}}(?:月\h?\d{{1,2}}[日号號]|월\h?\d{{1,2}}일)|(?<![\d.])(?<!\d\.\h){_DAY}\.\h{_MONTH}\.(?!\h?\d)|\bngày\h+{_DAY}(?:\h+tháng\h+|/){_MONTH}\b", 0.6),
         Pattern("DATE_MONTH_DAY", rf"\b(?!(?-i:may|mar|dec)\b){_MONTH_EN}\.?\h+{_DAY}(?:st|nd|rd|th)?\b(?!\h?[%:.,]?\d|\h?%)|\bmay\h+{_DAY}(?:st|nd|rd|th)\b", 0.6),
         # YYYY-MM-DD, YYYY/MM/DD, YYYY.MM.DD
         Pattern("DATE_ISO", rf"(?<![\d./-]){_YEAR}([/.-]){_MONTH}\1{_DAY}(?![\d/-]|\.\d)", 0.7),
@@ -924,6 +958,31 @@ class _LuhnRecognizer(PatternRecognizer):
         return _luhn(pattern_text)
 
 
+# How many characters an IBAN has in each country
+_IBAN_LENGTHS = {
+    country: int(length) for length, countries in (part.split(":") for part in
+    "15:NO 16:BE 18:DK,FI,FO,GL,NL 19:MK,SI 20:AT,BA,EE,KZ,LT,LU,XK 21:CH,HR,LI,LV 22:BG,BH,CR,DE,GB,GE,IE,ME,RS 23:AE,GI,IL 24:AD,CZ,ES,MD,PK,RO,SA,SE,SK,TN,VG 25:LY,PT 26:IS,TR "
+    "27:FR,GR,IT,MC,MR,SM 28:AL,AZ,BY,CY,DO,GT,HU,LB,PL 29:BR,EG,PS,QA,UA 30:JO,KW,MU 31:MT".split()) for country in countries.split(",")
+}
+
+
+class _GroupedIbanRecognizer(PatternRecognizer):
+    """"IT60 X 05428 11101 000000123456": the groups can have any length, so the checksum decides."""
+
+    def analyze(self, text, entities, nlp_artifacts=None, regex_flags=None):
+        found = []
+        for start in regex.finditer(r"(?<![\p{L}\d])\p{Lu}{2}\d{2}(?=[\h.-]?[\p{Lu}\d])", text):
+            wanted, characters = _IBAN_LENGTHS.get(start[0][:2]), []
+            for match in regex.finditer(r"\G[\h.-]?([A-Z\d])", text, pos=start.start()):
+                characters.append(match[1])
+                if len(characters) == wanted:
+                    digits = "".join(str(int(character, 36)) for character in characters[4:] + characters[:4])
+                    if int(digits) % 97 == 1:
+                        found.append(RecognizerResult("IBAN_CODE", start.start(), match.end(), 0.9))
+                    break
+        return found
+
+
 class _IPv6Recognizer(PatternRecognizer):
     """The built-in rule stops at "::" and leaves the rest of the address visible."""
 
@@ -950,6 +1009,22 @@ class _SpelledDigitsRecognizer(PatternRecognizer):
         return len({b - a for a, b in zip(digits, digits[1:])}) < 3
 
 
+# Labels of numbers that belong to one person at work, at school, in a shop or on a parcel
+_NUMBER_LABEL = (
+    r"(?:\b(?:staff|personnel|payroll|badge|worker|crew|library(?:\h+card)?|tracking|parcel|shipment|consignment)\h*(?:(?:id|no|nr|number|num|code)\b\.?|\#)"
+    r"|\b(?:personal|mitarbeiter|matrikel|sendungs|paket|kunden|auftrags|bestell|personeels|klant|student|anställnings|kund|medarbejder|kunde|ansatt|sporings)-?\h?(?:nummer|nr\b\.?)|\btrack\h?(?:&|and|en)\h?trace(?:-?code)?"
+    r"|\bmatricule|\b(?:n[°º.]|num[ée]ro)\h*(?:(?:de\h+|d['’])?(?:salarié|employé|client|commande|suivi|étudiant|colis))"
+    r"|\blegajo|\b(?:n[°º.]|n[úu]mero)\h*(?:de\h+|do\h+)?(?:empleado|seguimiento|cliente|pedido|env[íi]o|socio|funcion[áa]rio|rastreio|aluno)|\bc[óo]digo\h+de\h+rastreio"
+    r"|\bmatricola|\b(?:n[°º.]|numero)\h*(?:di\h+)?(?:ordine|spedizione|dipendente)|\bcodice\h+(?:cliente|spedizione|dipendente)"
+    r"|\b(?:nr|numer)\h+(?:pracownika|klienta|zamówienia|przesyłki|albumu|ewidencyjny)|\bosobní\h+číslo|\bčíslo\h+(?:zaměstnance|objednávky|zásilky|zákazníka)"
+    r"|\b(?:henkilö|asiakas|tilaus)numero|\b(?:sicil|müşteri|sipariş|takip|öğrenci)\h+(?:no\b\.?|numarası)|\bmã\h+(?:nhân\h+viên|khách\h+hàng|đơn\h+hàng|vận\h+đơn|sinh\h+viên)|\b(?:nomor|no\.?)\h+(?:karyawan|pegawai|pelanggan|pesanan|resi)"
+    r"|\bтаб(?:ельный|ельний|\.)?\h*(?:номер|№)|\bномер\h+(?:сотрудника|клиента|заказа|посылки|працівника|клієнта|замовлення)|\bтрек(?:-?номер)?\b|\bттн\b|\bнакладн(?:ая|ой|а)\b|\bαρ(?:ιθμός|\.)\h*(?:μητρώου|παραγγελίας|πελάτη|αποστολής)"
+    r"|الرقم\h+الوظيفي|رقم\h+(?:الموظف|الطلب|العميل|الشحنة|التتبع)|מספר\h+(?:עובד|לקוח|הזמנה|משלוח)|(?:कर्मचारी|ग्राहक|ऑर्डर)\h*(?:संख्या|नंबर|आईडी|कोड)"
+    r"|(?:社員|従業員|職員|会員|顧客|お客様|注文|予約|受付|伝票|追跡|学籍|お問い合わせ)番号|(?:员工|員工|会员|會員|客户|客戶|订单|訂單)(?:编号|編號|号|號)|工号|工號|学号|學號|快递单号|快遞單號|运单号|運單號"
+    r"|사번|(?:사원|직원|고객|회원|주문|예약|운송장|송장|학생)\h?번호|รหัส(?:พนักงาน|นักศึกษา|ลูกค้า)|เลขพัสดุ|หมายเลขคำสั่งซื้อ)"
+)
+
+
 def create_number_recognizers() -> List[PatternRecognizer]:
     """Cards, IPv6 addresses and national, medical, vehicle and account numbers that no built-in rule covers."""
     return [
@@ -969,6 +1044,7 @@ def create_number_recognizers() -> List[PatternRecognizer]:
                 0.6,
             ),
             Pattern("IBAN_LABELLED", r"\bIBAN\b\W{0,4}\K[a-z]{2}[a-z0-9]{2}(?:\h?(?=[a-z]*\d)[a-z0-9]{2,4}){3,8}\b", 0.8)]),
+        _GroupedIbanRecognizer("IBAN_CODE", name="grouped_iban_recognizer", patterns=[Pattern("IBAN", r"[A-Z]{2}\d{2}", 0.1)]),
         _IPv6Recognizer("IP_ADDRESS", name="ipv6_recognizer", patterns=[
             Pattern("IPV6", r"(?<![\w:.])[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7}(?![\w:])", 0.6)]),
         PatternRecognizer("IP_ADDRESS", name="ipv4_recognizer", patterns=[
@@ -1007,6 +1083,13 @@ def create_number_recognizers() -> List[PatternRecognizer]:
             Pattern("US_MBI", r"\b[1-9][ac-hj-km-np-rt-y][ac-hj-km-np-rt-y0-9]\d-?[ac-hj-km-np-rt-y][ac-hj-km-np-rt-y0-9]\d-?[ac-hj-km-np-rt-y]{2}\d{2}\b", 0.8),
             Pattern("LABELLED_ID", r"\b(?:mrn|medical\h+record|chart|member|policy|insurance|patient|customer|claim|employee|student|case|passport|visa|tax\h?payer|tax|id\h+card|identity\h+card)\h*(?:(?:id|no|nr|number|num|file|\#)\b\.?|\#)\W{0,3}(?:is\h+|was\h+)?\K(?=[\w.-]*\d)[a-z0-9][a-z0-9.-]{3,}\d*(?:\h\d{3}){0,3}\b", 0.7),
             Pattern("LABELLED_FILE", r"\b(?:(?:case|docket|matter|file|dossier|expediente|historia(?:\h+clínica)?|pratica|processo|sprawa|sygn)\b\.?\h*(?:(?:no|nr|number|num)\b\.?|n[º°]\.?|\#)|(?:aktenzeichen|az\.|docket|expediente)\h*:)\W{0,3}\K(?=[\w/.-]*\d{3})[a-z0-9][\w/.-]{3,24}\b", 0.7),
+            Pattern(
+                "LABELLED_NUMBER",
+                rf"{_NUMBER_LABEL}[\h:：#№]{{0,4}}(?:(?:is|ist|est|es|è|é|jest|je|to|это|は|是|为|為|는|은)\h*)?\K(?=(?:[^\n\d]{{0,2}}\d){{3}})[a-z\d](?:[a-z\d./-]{{0,24}}[a-z\d])?(?:\h\d{{2,6}}(?!\d)){{0,6}}",
+                0.7,
+            ),
+            # "(employee E-55820)", "Tobias (grade 4, id 20419-B)"
+            Pattern("LABELLED_CODE", r"\b(?:employee|staff|student|member|patient|customer|client|passenger)\h+\K(?-i:[A-Z]{1,3}-?\d{3,9})\b|\bid\h+\K\d{4,10}(?:-[a-z\d]{1,3})?(?=\h*\))", 0.7),
             Pattern("LABELLED_RECORD", r"\b(?:mrn|medical record|policy|insurance|chart)\W{1,3}\K(?-i:(?=[\w-]*\d)[A-Z0-9][A-Z0-9-]{4,}(?:\h\d{3}){0,3})\b", 0.6)]),
         PatternRecognizer("CRYPTO", name="crypto_shapes_recognizer", patterns=[
             Pattern("ETH", r"\b0x[a-f0-9]{40}\b", 0.9),
@@ -1061,7 +1144,7 @@ _PASSWORD_SHAPE = (
 )
 _CODE_WORD = (
     r"(?:pin(?:[ -]?code)?s?|otp|passcode|(?:one[ -]time|door|gate|garage|keypad|building|alarm|entry|access|verification|login|security|sms|2fa|mfa|backup|recovery|unlock|lock|safe|locker|phone|tablet|ipad)[ -](?:pass)?codes?"
-    r"|(?:key|lock)[ -]?box|(?:safe|lock|locker)\h+comb(?:o|ination)"
+    r"|(?:key|lock)[ -]?box|(?:safe|lock|locker)\h+comb(?:o|ination)|comb(?:o|ination)\h+(?:to|for|of|on)\h+(?:the|my|our|his|her|their)\h+(?:[\p{L}-]+\h+){0,2}(?:safe|lock|locker|padlock|gate|door|vault|suitcase)"
     r"|digicode|(?:código|codice|code)(?:\h+(?:de|di|da|d['’]|del|della|do|du))?\h*(?:la\h+|l['’])?(?:acceso|seguridad|verificación|alarma|puerta|portón|sicurezza|verifica|accesso|allarme|cancello|portone|sécurité|vérification|accès|alarme|porte|portail|segurança|verificação|acesso|portão)"
     r"|(?:sicherheits|bestätigungs|zugangs|tür|alarm|einmal|toegangs|beveiligings|verificatie)-?code|geheimzahl|kod\h+do\h+\p{L}+|kapı\h+kodu|пин(?:-?код)?|код\h+(?:домофона|подъезда|двери|сейфа)|暗証番号|验证码|認証コード|인증번호)"
 )
@@ -1096,10 +1179,10 @@ def create_secret_recognizer() -> PatternRecognizer:
         # What a leaked user table holds: bcrypt, SHA-crypt, Argon2, scrypt, yescrypt
         Pattern("PASSWORD_HASH", r"(?-i:\$(?:2[abxy]|[156y]|argon2(?:id?|d)|scrypt)\$[^\s'\"`]{20,400})", 0.9),
         # "la contraseña del wifi es gatonegro88", "hasło do routera to Borsuk_1410", "パスワードはmikan55box"
-        Pattern("PASSWORD_IN_SENTENCE", rf"(?V1){_PASSWORD_WORD}(?:(?:\h+[\p{{L}}\p{{M}}'’.-]{{1,15}}){{0,5}}?(?:\h*[:=：]\h*|\h+(?:is|was|ist|lautet|es|est|é|è|to|är|er|adalah|là|είναι|это)\h+|\h+c['’]est\h+)|\h*(?:は|是|为|는|은|이|가)[\h：:]*|\h+)\K{_PASSWORD_SHAPE}", 0.8),
+        Pattern("PASSWORD_IN_SENTENCE", rf"(?V1){_PASSWORD_WORD}(?:(?:\h+[\p{{L}}\p{{M}}'’.-]{{1,15}}){{0,5}}?(?:\h*[:=：]\h*|\h+(?:is|was|ist|lautet|es|est|é|è|to|är|er|je|jest|adalah|là|είναι|это)\h+|\h+c['’]est\h+)|\h*(?:は|是|为|는|은|이|가)[\h：:]*|\h+)\K{_PASSWORD_SHAPE}", 0.8),
         # "login for the portal is mrs.thackeray / Conker$Fight12"
         Pattern("LOGIN_PAIR", rf"(?V1)\b(?:log-?\h?ins?|credentials?|zugangsdaten|identifiants?|credenziali|credenciales)\b[^\n/]{{0,80}}\h/\h\K{_PASSWORD_SHAPE}", 0.8),
-        Pattern("CODE_IN_SENTENCE", rf"(?<!\p{{L}}){_CODE_WORD}(?!\p{{L}})[^\d\n]{{0,40}}?\K(?<![\d.,])(?:(?<=(?:is|es|est|é|è|ist|:|=)\h?)|(?!(?:19|20)\d\d(?!\d)))\d(?:[\h-]?\d){{3,9}}(?:\h*[,;/]\h*\d(?:[\h-]?\d){{3,9}})*(?![\d%]|[.,]\d)", 0.8),
+        Pattern("CODE_IN_SENTENCE", rf"(?<!\p{{L}}){_CODE_WORD}(?!\p{{L}})[^\d\n]{{0,40}}?\K(?<![\d.,])(?:(?<=(?:is|es|est|é|è|ist|:|=)\h?)|(?!(?:19|20)\d\d(?!\d)))\d(?:[\h-]?\d){{3,9}}(?:(?:\h*[,;/]\h*|\h+(?:and|or|und|oder|et|ou|en|of|och|eller|og|y|o|e|a|i|nebo|lub|и|или|та|або)\h+)\d(?:[\h-]?\d){{3,9}})*(?![\d%]|[.,]\d)", 0.8),
         # "le digicode est 7A42"
         Pattern("CODE_WITH_LETTER", rf"(?<!\p{{L}}){_CODE_WORD}(?!\p{{L}})[^\d\n]{{0,30}}?(?:\h(?:is|es|est|é|è|ist|to)\h+|\h+c['’]est\h+|[:=]\h*)\K(?-i:(?=[A-Z]*\d[A-Z]*\d)(?=\d*[A-Z])[A-Z\d]{{4,8}})\b", 0.8),
         # The words of a wallet: 12 to 24 lower-case words in a row
