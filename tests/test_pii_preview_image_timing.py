@@ -29,7 +29,7 @@ def flask_app(monkeypatch, tmp_path):
     monkeypatch.setenv("API_KEY_INDEX_PEPPER", "pepper")
     monkeypatch.setenv("PII_IMAGE_REDACTION", "1")
 
-    monkeypatch.setattr(app_module, "check_tesseract", lambda: None)
+    monkeypatch.setattr(app_module, "check_picture_models", lambda: None)
     monkeypatch.setattr(app_module, "setup_pinata", lambda: None)
     monkeypatch.setattr(app_module, "detect_spacy_model_name", lambda: "en_core_web_sm")
     monkeypatch.setattr(
@@ -110,7 +110,6 @@ def test_pii_preview_returns_redacted_image_preview(client, monkeypatch):
                 "decode_load_ms": 4,
                 "engine_setup_ms": 6,
                 "ocr_redaction_ms": 18,
-                "face_blur_ms": 5,
                 "encode_ms": 3,
                 "total_ms": 36,
             }
@@ -184,31 +183,16 @@ def test_pii_preview_rejects_image_redaction_bypass(client):
     assert response.get_json()["code"] == "PII_REDACTION_BYPASS_UNSUPPORTED"
 
 
-@pytest.mark.parametrize("failure", ["exception", "missing", "detector", "disabled"])
-def test_face_redaction_failure_blocks_image(monkeypatch, failure):
-    from unittest.mock import Mock
+def test_a_picture_that_cannot_be_searched_is_not_sent(monkeypatch):
+    import image_ocr
     import utils
 
-    redactor = Mock()
-    redactor.redact.side_effect = lambda image, **kwargs: image
-    monkeypatch.setattr(utils, "_get_image_redaction_runtime", lambda: ({"redactor": redactor}, True))
-    data = SAMPLE_IMAGE_DATA_URL.split(",")[1]
-    if failure == "disabled":
-        assert utils.redact_base64_image(data, faces_cfg={"blur": False})
-        return
+    def failed(*_):
+        raise ValueError("no answer")
 
-    def failed_blur(image, **kwargs):
-        if failure == "exception":
-            raise ValueError("private@example.test")
-        return image, {
-            "enabled": True,
-            "method_used": None if failure == "missing" else "opencv",
-            "fallback_reason": "opencv_detect_failed",
-        }
-
-    monkeypatch.setattr(utils, "apply_face_blur", failed_blur)
-    with pytest.raises(RuntimeError, match="^Face redaction failed$"):
-        utils.redact_base64_image(data)
+    monkeypatch.setattr(image_ocr, "read_picture", failed)
+    with pytest.raises(RuntimeError, match="PII redaction failed"):
+        utils.redact_base64_image(SAMPLE_IMAGE_DATA_URL.split(",")[1])
 
 
 def _gif_base64():

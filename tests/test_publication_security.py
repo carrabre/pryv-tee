@@ -54,7 +54,7 @@ def test_redirect_validation_uses_exact_configured_origin(monkeypatch):
 def test_the_billing_portal_returns_to_the_configured_web_app(monkeypatch):
     monkeypatch.setenv("PUBLIC_WEB_APP_URL", "https://www.example.com")
     monkeypatch.setenv("PRYV_ALLOWED_REDIRECT_ORIGINS", "https://www.example.com")
-    monkeypatch.setattr(app_module, "check_tesseract", lambda: None)
+    monkeypatch.setattr(app_module, "check_picture_models", lambda: None)
     monkeypatch.setattr(app_module, "_require_user_auth", lambda user_id, **_kwargs: (user_id, None))
     monkeypatch.setattr(app_module, "get_user_subscription", lambda _user_id: {"subscription_id": "s", "customer_id": "c"})
     monkeypatch.setattr(app_module, "get_subscription_from_stripe", lambda _subscription_id: None)

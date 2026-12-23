@@ -107,7 +107,7 @@ def env(monkeypatch, tmp_path):
         "PRYV_WALLET_AUTH_STATE_DIR": str(tmp_path / "wallet-auth"),
     }.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setattr(app_module, "check_tesseract", lambda: None)
+    monkeypatch.setattr(app_module, "check_picture_models", lambda: None)
     monkeypatch.setattr(app_module, "setup_pinata", lambda: None)
     monkeypatch.setattr(app_module, "detect_spacy_model_name", lambda: "en_core_web_sm")
     monkeypatch.setitem(app_module.plans["basic"], "max_usd_spent", 6)

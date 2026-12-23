@@ -93,7 +93,7 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setenv("PII_IMAGE_REDACTION", "0")
     app_module._pii_draft_reset_store_for_testing()
 
-    monkeypatch.setattr(app_module, "check_tesseract", lambda: None)
+    monkeypatch.setattr(app_module, "check_picture_models", lambda: None)
     monkeypatch.setattr(app_module, "setup_pinata", lambda: None)
     monkeypatch.setattr(app_module, "detect_spacy_model_name", lambda: "en_core_web_sm")
     monkeypatch.setattr(

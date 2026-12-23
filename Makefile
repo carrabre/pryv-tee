@@ -5,7 +5,7 @@ PIP ?= $(PYTHON) -m pip
 .PHONY: help setup test docs gateway-check check audit clean
 
 help:
-	@echo "setup          Create the virtual environment and install dependencies"
+	@echo "setup          Create the virtual environment, install dependencies and the picture models"
 	@echo "test           Run the Python test suite"
 	@echo "docs           Check local Markdown links"
 	@echo "gateway-check  Install, audit, and syntax-check the Node gateway"
@@ -17,6 +17,7 @@ setup:
 	python3.12 -m venv $(VENV)
 	$(PIP) install --upgrade pip
 	$(PIP) install -r requirements.txt -r requirements-dev.txt
+	$(PYTHON) pii_model_files.py --pictures
 
 test:
 	$(PYTHON) -m pytest -q

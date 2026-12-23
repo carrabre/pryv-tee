@@ -11,7 +11,7 @@ from threading import Lock
 
 import regex
 
-from pii_model_files import DEFAULT_DIRECTORY, verify
+from pii_model_files import DEFAULT_DIRECTORY, FILES, verify
 from pii_recognizers import AccountResults, check_deadline
 from utils import text_redaction_timeout_ms
 
@@ -62,7 +62,7 @@ def configured_directory() -> str | None:
         raise ValueError("PII_NYM_DIRECTORY is no longer read: set PII_LOCAL_MODEL (docs/TEXT_PII_REDACTION_README.md)")
     choice = os.environ.get("PII_LOCAL_MODEL")
     if choice is None:
-        return str(DEFAULT_DIRECTORY) if DEFAULT_DIRECTORY.exists() else None
+        return str(DEFAULT_DIRECTORY) if any((DEFAULT_DIRECTORY / name).exists() for name in FILES) else None
     return None if choice.strip().lower() == "off" else choice
 
 

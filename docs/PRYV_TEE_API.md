@@ -60,7 +60,7 @@ Request bodies are JSON, and query parameters are camelCase. The routes for prom
 
 | Route | Answer |
 | --- | --- |
-| `GET /health/presidio` | `spacyModel`, `tesseract`, `textRedaction` (`null` while the worker starts), `textDetector` (`rules-and-local-models` or `rules`), `mediaDisabled`. `503` when text redaction cannot run |
+| `GET /health/presidio` | `spacyModel`, `pictureModels`, `textRedaction` (`null` while the worker starts), `textDetector` (`rules-and-local-models` or `rules`), `mediaDisabled`. `503` when text redaction cannot run |
 | `GET /.well-known/pryv-capabilities` | TLS profile, the hosts a strict release may reach [without hybrid key exchange](NITRO_DEPLOYMENT.md#pinatas-api) (`classicalTlsHosts`), whether the attested channel is available and required, archive formats |
 | `GET /.well-known/pryv-models` | Display catalog of the models, and older names that still work |
 | `POST /.well-known/pryv-sealed-key` | Attested key for the sealed channel. Send 32 random bytes as `application/octet-stream`. `404` outside an enclave. See [Sealed inference](SEALED_INFERENCE.md) |

@@ -114,7 +114,7 @@ def test_pdf_redaction_fails_closed_when_image_redaction_fails(monkeypatch):
     def fail_reading(*args, **kwargs):
         raise RuntimeError("simulated OCR outage")
 
-    monkeypatch.setattr(image_ocr, "image_to_data", fail_reading)
+    monkeypatch.setattr(image_ocr, "read_picture", fail_reading)
 
     with pytest.raises(utils.PDFRedactionError, match="complete artifact"):
         utils.redact_pdf_base64(_pdf_base64(["pii@example.com"]), max_pages=1)

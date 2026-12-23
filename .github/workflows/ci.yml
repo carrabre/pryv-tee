@@ -38,6 +38,8 @@ jobs:
           python -m pip_audit $accepted --disable-pip --require-hashes -r requirements-enclave.lock
       - name: Install spaCy model
         run: python -m spacy download en_core_web_md
+      - name: Get the models that read pictures
+        run: python pii_model_files.py --pictures
       - name: Compile Python sources
         run: python -m compileall -q -x 'venv|\.venv|node_modules' .
       - name: Check documentation links
@@ -81,11 +83,12 @@ jobs:
       - name: Install the image's packages from its lock
         run: |
           apt-get update && apt-get install -y --no-install-recommends \
-            ffmpeg file jq libglib2.0-0t64 libimage-exiftool-perl openssl tesseract-ocr
+            ffmpeg file jq libglib2.0-0t64 libimage-exiftool-perl openssl
           python -m pip install --no-deps --only-binary=:all: --require-hashes -r requirements-enclave.lock
           python -m pip check
       - name: Build, deploy and start an enclave as the guide says, and test its outgoing connections
         run: |
+          python pii_model_files.py --pictures
           git config --global --add safe.directory "$GITHUB_WORKSPACE"  # the container is root, the checkout is not
           python -m pip install -r requirements-dev.txt
           python -m pytest -q -rs tests/test_nitro_guide.py tests/test_enclave_requirements.py tests/test_outbound_tls.py

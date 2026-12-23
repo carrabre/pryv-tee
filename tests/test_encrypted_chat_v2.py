@@ -85,7 +85,7 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setenv("API_KEY_INDEX_PEPPER", "pepper")
     monkeypatch.setenv("SKIP_FFMPEG_CHECK", "1")
 
-    monkeypatch.setattr(app_module, "check_tesseract", lambda: None)
+    monkeypatch.setattr(app_module, "check_picture_models", lambda: None)
     monkeypatch.setattr(app_module, "setup_pinata", lambda: None)
     monkeypatch.setattr(app_module, "detect_spacy_model_name", lambda: "en_core_web_sm")
     monkeypatch.setitem(app_module.plans["basic"], "max_usd_spent", 6)

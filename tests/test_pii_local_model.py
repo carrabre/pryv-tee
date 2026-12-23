@@ -49,6 +49,8 @@ def test_the_download_keeps_only_files_with_the_reviewed_digest(tmp_path, monkey
     monkeypatch.setattr(pii_model_files, "SOURCES", {name: (f"repository/{name}", hashlib.sha256(content).hexdigest()) for name, content in answers.items()})
     monkeypatch.setattr(pii_model_files, "FILES", {"model": hashlib.sha256(b"weights in 8 bits").hexdigest(), "vocabulary": hashlib.sha256(b"words").hexdigest()})
     monkeypatch.setattr(pii_model_files, "to_8_bits", lambda content: content + b" in 8 bits")
+    monkeypatch.setattr(pii_model_files, "PICTURE_SOURCES", {})
+    monkeypatch.setattr(pii_model_files, "PICTURE_FILES", {})
     asked = []
 
     def urlopen(address, timeout):
@@ -67,9 +69,19 @@ def test_the_download_keeps_only_files_with_the_reviewed_digest(tmp_path, monkey
     assert not list((tmp_path / "again").iterdir())
 
 
+def test_a_server_with_only_the_picture_models_has_no_text_models(tmp_path, monkeypatch):
+    monkeypatch.delenv("PII_LOCAL_MODEL", raising=False)
+    monkeypatch.setattr(pii_local_model, "DEFAULT_DIRECTORY", tmp_path)
+    monkeypatch.setattr(pii_model_files, "PICTURE_SOURCES", {"finder.onnx": ("repository/finder", hashlib.sha256(b"finder").hexdigest())})
+    monkeypatch.setattr(pii_model_files, "PICTURE_FILES", {"finder.onnx": hashlib.sha256(b"finder").hexdigest()})
+    monkeypatch.setattr(pii_model_files.urllib.request, "urlopen", lambda *_, **__: io.BytesIO(b"finder"))
+    pii_model_files.fetch(tmp_path, only_pictures=True)
+    assert [path.name for path in tmp_path.iterdir()] == ["finder.onnx"] and pii_local_model.configured_directory() is None
+
+
 def test_each_source_names_a_fixed_revision():
     assert pii_model_files.SOURCES.keys() == pii_model_files.FILES.keys()
-    for address, digest in pii_model_files.SOURCES.values():
+    for address, digest in (pii_model_files.SOURCES | pii_model_files.PICTURE_SOURCES).values():
         assert re.search(r"/resolve/[0-9a-f]{40}/", address) and re.fullmatch("[0-9a-f]{64}", digest)
 
 
@@ -249,6 +261,7 @@ def test_without_a_setting_the_models_are_used_when_their_files_are_there(monkey
     assert pii_local_model.text_detector() == "rules"
 
     (tmp_path / "pii-models").mkdir()
+    (tmp_path / "pii-models/horizon.onnx").write_bytes(b"half of it")
     assert pii_local_model.text_detector() == "rules-and-local-models"
     with pytest.raises(ValueError):  # an incomplete download must not look like a working detector
         _hidden("test")
@@ -315,7 +328,7 @@ def test_the_models_get_more_time_and_smaller_tables_unless_the_operator_decides
     assert (text_redaction_timeout_ms(), max_csv_chars()) == (12_000, 500)
 
 
-@pytest.mark.skipif(not pii_model_files.DEFAULT_DIRECTORY.is_dir(), reason="needs the files of python3 pii_model_files.py")
+@pytest.mark.skipif(not (pii_model_files.DEFAULT_DIRECTORY / "horizon.onnx").is_file(), reason="needs the files of python3 pii_model_files.py")
 def test_the_real_models_hide_what_the_rules_miss():
     result = subprocess.run([sys.executable, "scripts/nitro/check_detector.py"], cwd=ROOT, capture_output=True, text=True, timeout=300,
                             env={"PATH": "/usr/bin:/bin", "PII_LOCAL_MODEL": str(pii_model_files.DEFAULT_DIRECTORY)})

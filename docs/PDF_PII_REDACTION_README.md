@@ -16,18 +16,18 @@ If any page fails, the whole request fails. No setting returns the original or a
 
 ## Accuracy
 
-Everything that [picture redaction misses](IMAGE_PII_REDACTION_README.md#what-is-missed) applies to every page, above all text that is not in the Latin script. In December 2026, 17 test documents with the same six private values, among them sideways and upside-down scans, filled forms, annotations, hidden layers and 6-point print, came out with no readable value. The 29 new pages of the [picture guide](IMAGE_PII_REDACTION_README.md#measured-accuracy), sent as two PDFs, came out with 218 of 219 private values hidden (155 without the local text models).
+Everything that [picture redaction misses](IMAGE_PII_REDACTION_README.md#what-is-missed) applies to every page, above all small or slanted writing on photographed pages. In December 2026, 17 test documents with the same six private values, among them sideways and upside-down scans, filled forms, annotations, hidden layers and 6-point print, came out with no readable value. The 194 made-up pages of the [picture guide](IMAGE_PII_REDACTION_README.md#pages), each sent as a page of a PDF, came out with 1,324 of 1,326 private values hidden.
 
-**Time**, on four processors of a GitHub runner (Intel Xeon 6973P-C). Slower processors can need twice as long.
+**Time**, with the local text models, on four processors of two GitHub runners. The slower one is a processor of 2021.
 
-| | With the local text models | With the rules and the English model |
+| | Intel Xeon 6975P-C | AMD EPYC 7763 |
 | --- | --- | --- |
-| A page of a letter, form or invoice | 1.1 s | 0.8 s |
-| A page full of text (3,800 characters) | 3.6 s, or 5.1 s of processor time | 2.4 s, or 2.9 s |
-| 20 full pages, one document alone | 72 s | 48 s |
-| 20 full pages, four documents at once | 150 s each | 65 to 114 s |
+| A page full of text (3,800 characters) | 3.6 to 4.0 s, or 5.8 s of processor time | 6.0 to 6.6 s, or 9.8 s |
+| Four documents of 5 full pages at once | 37 s each | 73 s each |
+| 20 full pages, one document alone | | 115 s |
+| Four documents of 20 full pages at once | about 150 s each, calculated from the second row | **300 s each, too long** |
 
-The limit is 240 seconds. An enclave works on four documents at a time, and the waiting time of the others counts, so many long documents at once can run into it.
+The limit is 240 seconds. An enclave works on four documents at a time, and the waiting time of the others counts. So on a slow processor many long documents at once run into it, with this reader as with the one before. Choose a parent server with recent processors.
 
 ## Limits
 

@@ -243,7 +243,7 @@ def env(monkeypatch, tmp_path):
     }.items():
         monkeypatch.setenv(name, value)
     monkeypatch.delenv("PRYV_REQUIRE_VERIFIED_INFERENCE", raising=False)
-    monkeypatch.setattr(app_module, "check_tesseract", lambda: None)
+    monkeypatch.setattr(app_module, "check_picture_models", lambda: None)
     monkeypatch.setattr(app_module, "setup_pinata", lambda: None)
     monkeypatch.setattr(app_module, "detect_spacy_model_name", lambda: "en_core_web_sm")
     monkeypatch.setattr(app_module, "anonymize_prompt", _fake_anonymize_prompt)
@@ -1835,7 +1835,7 @@ def test_local_dev_server_serves_v2_storage_and_sealed_prompts_with_throwaway_wa
         "SKIP_FFMPEG_CHECK": "1",
     }.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setattr(app_module, "check_tesseract", lambda: None)
+    monkeypatch.setattr(app_module, "check_picture_models", lambda: None)
     monkeypatch.setattr(app_module, "detect_spacy_model_name", lambda: "en_core_web_sm")
     monkeypatch.setattr(app_module, "anonymize_prompt", _fake_anonymize_prompt)
     monkeypatch.setitem(app_module.plans["pro"], "max_usd_spent", 100)

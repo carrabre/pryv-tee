@@ -43,7 +43,7 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setenv("API_KEY_INDEX_PEPPER", "pepper")
     monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_test_123")
 
-    monkeypatch.setattr(app_module, "check_tesseract", lambda: None)
+    monkeypatch.setattr(app_module, "check_picture_models", lambda: None)
     monkeypatch.setattr(app_module, "setup_pinata", lambda: None)
     monkeypatch.setattr(app_module, "detect_spacy_model_name", lambda: "en_core_web_sm")
     monkeypatch.setattr(app_module, "build_rate_limiter", lambda: _AllowRateLimiter())
@@ -479,7 +479,7 @@ def test_libraries_print_no_addresses_prompts_or_detected_values(configured, pri
     whole prompts and Presidio the values it found."""
     script = (
         "import logging, app\n"
-        "app.check_tesseract = lambda: None\n"
+        "app.check_picture_models = lambda: None\n"
         "app.anonymize_prompt = lambda *args, **kwargs: {}\n"
         "app.create_app()\n"
         "names = ('httpx', 'httpcore', 'openai', 'anthropic', 'presidio-analyzer', 'werkzeug', 'any-other-library')\n"

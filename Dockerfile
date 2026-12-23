@@ -11,8 +11,7 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         ffmpeg \
         libglib2.0-0t64 \
-        libimage-exiftool-perl \
-        tesseract-ocr && \
+        libimage-exiftool-perl && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 
@@ -27,8 +26,9 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
-# With the local text models, which python3 pii_model_files.py puts into pii-models/ before the build. Without
-# them the server finds names, places and dates with the rules and an English model, much less well.
+# With the local models, which python3 pii_model_files.py puts into pii-models/ before the build. Without those
+# for text the server finds names, places and dates with the rules and an English model, much less well. Without
+# those for pictures it does not start.
 COPY . .
 RUN useradd --create-home --uid 1000 appuser && \
     chown -R appuser:appuser /app

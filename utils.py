@@ -196,7 +196,7 @@ dbg_stripe = _noop_logger
 _IMAGE_REDACTION_RUNTIME_LOCK = threading.Lock()
 _IMAGE_REDACTION_RUNTIME: dict[str, Any] | None = None
 # Pictures and PDFs in progress in this process. Every request thread could otherwise work on one, and
-# a large photo needs up to 450 MB, Tesseract included.
+# reading one needs up to 600 MB in a process of its own.
 _PICTURE_SLOTS = threading.BoundedSemaphore(2)
 _PDF_SLOTS = threading.BoundedSemaphore(2)
 
@@ -646,7 +646,7 @@ def fetch_image_to_base64(url: str, timeout_s: float = 10.0) -> tuple[str, str]:
         return data_b64, media_type
 
 
-# Media parsers read files that anybody can send: media_decoder.py (Pillow, PDFium, pypdf), Tesseract,
+# Media parsers read files that anybody can send: media_decoder.py (Pillow, PDFium, pypdf), picture_reader.py,
 # exiftool, ffprobe and ffmpeg. None of them runs in the app's own process, which holds the keys and
 # everyone's requests. In the enclave they run as a media user (a member of NITRO_MEDIA_GROUP)
 # through a root-owned sudo rule (Dockerfile.nitro) that the media users cannot change: the app user
@@ -726,13 +726,12 @@ def media_output(argv: list[str], data: bytes, *, timeout: float, max_bytes: int
     """What a media parser writes to its standard output for `data` on its standard input. It gets
     nothing else: no other open file, and of the environment only where to find programs. Raises
     subprocess.TimeoutExpired or CalledProcessError. The output is as untrusted as `data`."""
-    environment = {name: os.environ[name] for name in ("PATH", "LD_LIBRARY_PATH", "TESSDATA_PREFIX") if name in os.environ}
+    environment = {name: os.environ[name] for name in ("PATH", "LD_LIBRARY_PATH") if name in os.environ}
     in_enclave = os.environ.get("NITRO_ENCLAVE_MODE") == "1"
     seconds = max(1, math.ceil(timeout)) if in_enclave else timeout
     with media_job(), tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as output:
         source.write(data)
         source.seek(0)
-        os.fchmod(source.fileno(), 0o444)  # Tesseract opens it again; nobody else can, as it has no name
         started = time.monotonic()
         process = subprocess.Popen(
             media_command(argv, timeout=math.ceil(seconds) + 1),
@@ -1245,260 +1244,16 @@ def parts_to_data_url(media_type: str, data_b64: str) -> str:
         return f"data:application/octet-stream;base64,{data_b64}"
 
 
-def _expand_xyxy(x1: int, y1: int, x2: int, y2: int, *, w: int, h: int, padding: int) -> tuple[int, int, int, int]:
-    try:
-        p = int(padding)
-    except Exception:
-        p = 0
-    if p <= 0:
-        return (max(0, x1), max(0, y1), min(w, x2), min(h, y2))
-    return (max(0, x1 - p), max(0, y1 - p), min(w, x2 + p), min(h, y2 + p))
-
-
-def _find_faces(gray, *, scale_factor: float, min_neighbors: int, working_size: int) -> list[tuple[int, int, int, int]]:
-    """Boxes (x1, y1, x2, y2) of faces, tilted, sideways and upside-down ones included."""
-    import cv2
-    import numpy as np
-
-    # A classifier of its own: two threads that share one get each other's results.
-    cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_alt2.xml")
-    height, width = gray.shape
-    scale = min(1.0, working_size / max(height, width))
-    small = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-    # A page of text is mostly one flat colour. Looking for tilted faces there only costs time.
-    is_page = (np.abs(small.astype(np.int16) - int(np.median(small))) < 12).mean() > 0.6
-    small = cv2.equalizeHist(small)
-    height, width = small.shape
-
-    faces = []
-    for angle in (0,) if is_page else (0, -30, 30, 90, 180, 270):
-        matrix = cv2.getRotationMatrix2D((width / 2, height / 2), angle, 1)
-        cos, sin = abs(matrix[0, 0]), abs(matrix[0, 1])
-        size = (int(width * cos + height * sin), int(width * sin + height * cos))
-        matrix[:, 2] += (size[0] - width) / 2, (size[1] - height) / 2
-        turned = cv2.warpAffine(small, matrix, size, borderValue=255)
-        back = cv2.invertAffineTransform(matrix)
-        for x, y, w, h in cascade.detectMultiScale(turned, scale_factor, min_neighbors, minSize=(24, 24)):
-            # The detector marks brows to chin. Hair, ears and jaw identify people too.
-            left, right, top, bottom = x - 0.2 * w, x + 1.2 * w, y - 0.4 * h, y + 1.25 * h
-            corners = np.array([[left, top, 1], [right, top, 1], [left, bottom, 1], [right, bottom, 1]]) @ back.T / scale
-            faces.append((*corners.min(axis=0).astype(int).tolist(), *corners.max(axis=0).astype(int).tolist()))
-    return faces
-
-
-def apply_face_blur(pil_image, faces_cfg: dict | None = None, debug_meta: dict | None = None):
-    """
-    Find faces in a PIL image and cover each with its average colour. A blurred face can still be
-    recognized, so no setting weakens this: settings only make the search more thorough.
-
-    Supported methods:
-      - face_recognition (if installed)
-      - opencv Haar cascade (if installed)
-      - auto: prefer face_recognition, else opencv
-    """
-    meta = {
-        "enabled": True,
-        "method_requested": None,
-        "method_used": None,
-        "faces_detected": 0,
-        "faces_blurred": 0,
-        "fallback_reason": None,
-        "params_used": {},
-    }
-
-    cfg = faces_cfg if isinstance(faces_cfg, dict) else {}
-
-    # ---- Strength knobs (0..1) ----
-    # If either is present, we derive detection/blur parameters and ignore low-level params.
-    def _clamp_01(v):
-        try:
-            fv = float(v)
-        except Exception:
-            return None
-        if fv < 0.0:
-            return 0.0
-        if fv > 1.0:
-            return 1.0
-        return fv
-
-    detection_strength = _clamp_01(cfg.get("detection_strength"))
-    blur_strength = _clamp_01(cfg.get("blur_strength"))
-    strength_mode = detection_strength is not None or blur_strength is not None
-    blur_enabled = bool(cfg.get("blur", True))
-    if not blur_enabled:
-        meta["enabled"] = False
-        if isinstance(debug_meta, dict):
-            debug_meta["faces"] = meta
-        return pil_image, meta
-
-    method = str(cfg.get("method", "auto") or "auto").strip().lower()
-    if method not in ("auto", "opencv", "face_recognition"):
-        method = "auto"
-    meta["method_requested"] = method
-
-    face_padding_px = int(cfg.get("face_padding_px") or 0)
-
-    # Derived params from strength knobs (override/ignore low-level params when provided)
-    derived = {}
-    if strength_mode:
-        derived["detection_strength"] = detection_strength if detection_strength is not None else 0.6
-        face_padding_px = 0
-
-    # Common params
-    meta["params_used"].update(
-        {
-            "method": method,
-            "face_padding_px": face_padding_px,
-            **({"detection_strength": detection_strength} if detection_strength is not None else {}),
-            **({"blur_strength": blur_strength} if blur_strength is not None else {}),
-        }
-    )
-
-    # Imports are optional; choose method based on availability.
-    face_recognition = None
-    cv2 = None
-    np = None
-    try:
-        import numpy as _np
-
-        np = _np
-    except Exception:
-        np = None
-
-    try:
-        import cv2 as _cv2
-
-        cv2 = _cv2
-    except Exception:
-        cv2 = None
-
-    try:
-        import face_recognition as _fr
-
-        face_recognition = _fr
-    except Exception:
-        face_recognition = None
-
-    chosen = method
-    if chosen == "auto":
-        chosen = "face_recognition" if face_recognition is not None else "opencv"
-
-    if chosen == "face_recognition" and face_recognition is None:
-        if method == "face_recognition":
-            meta["fallback_reason"] = "face_recognition_not_installed"
-            meta["method_used"] = None
-            if isinstance(debug_meta, dict):
-                debug_meta["faces"] = meta
-            return pil_image, meta
-        chosen = "opencv"
-        meta["fallback_reason"] = "face_recognition_not_installed_fallback_to_opencv"
-
-    if chosen == "opencv" and cv2 is None:
-        meta["fallback_reason"] = "opencv_not_installed"
-        meta["method_used"] = None
-        if isinstance(debug_meta, dict):
-            debug_meta["faces"] = meta
-        return pil_image, meta
-
-    # If we need arrays but numpy isn't available, skip safely.
-    if np is None:
-        meta["fallback_reason"] = "numpy_not_installed"
-        meta["method_used"] = None
-        if isinstance(debug_meta, dict):
-            debug_meta["faces"] = meta
-        return pil_image, meta
-
-    # Convert image to array once.
-    try:
-        arr = np.array(pil_image)
-        height = int(arr.shape[0])
-        width = int(arr.shape[1])
-    except Exception:
-        meta["fallback_reason"] = "array_convert_failed"
-        meta["method_used"] = None
-        if isinstance(debug_meta, dict):
-            debug_meta["faces"] = meta
-        return pil_image, meta
-
-    def _blur_box_xyxy(x1: int, y1: int, x2: int, y2: int):
-        nonlocal arr
-        x1c, y1c, x2c, y2c = _expand_xyxy(x1, y1, x2, y2, w=width, h=height, padding=face_padding_px)
-        if x2c <= x1c or y2c <= y1c:
-            return
-        roi = arr[y1c:y2c, x1c:x2c]
-        roi[:] = roi.reshape(-1, roi.shape[-1]).mean(axis=0)
-        meta["faces_blurred"] += 1
-
-    try:
-        if chosen == "face_recognition":
-            if strength_mode:
-                ds = derived.get("detection_strength", 0.6)
-                fr_model = "cnn" if ds >= 0.75 else "hog"
-                upsample = int(round(ds * 2))
-            else:
-                fr_model = str(cfg.get("model", "hog") or "hog").strip().lower()
-                upsample = int(cfg.get("upsample", 0) or 0)
-            if fr_model not in ("hog", "cnn"):
-                fr_model = "hog"
-            if upsample < 0:
-                upsample = 0
-            if upsample > 10:
-                upsample = 10
-
-            meta["method_used"] = "face_recognition"
-            meta["params_used"].update({"model": fr_model, "upsample": upsample})
-
-            face_locs = face_recognition.face_locations(
-                arr,
-                number_of_times_to_upsample=upsample,
-                model=fr_model,
-            )
-            meta["faces_detected"] = int(len(face_locs))
-            for (top, right, bottom, left) in face_locs:
-                w, h = right - left, bottom - top
-                _blur_box_xyxy(int(left - 0.2 * w), int(top - 0.4 * h), int(right + 0.2 * w), int(bottom + 0.25 * h))
-
-        elif chosen == "opencv":
-            meta["method_used"] = "opencv"
-            thorough = derived.get("detection_strength", 0) > 0.9
-            scale_factor = min(max(float(cfg.get("scale_factor") or 1.1), 1.05), 1.1)
-            min_neighbors = 3 if thorough else min(max(int(cfg.get("min_neighbors") or 4), 3), 4)
-            working_size = 1400 if thorough else 1000
-            meta["params_used"].update(
-                {
-                    "scale_factor": scale_factor,
-                    "min_neighbors": min_neighbors,
-                    "working_size": working_size,
-                }
-            )
-            faces = _find_faces(
-                cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY),
-                scale_factor=scale_factor,
-                min_neighbors=min_neighbors,
-                working_size=working_size,
-            )
-            meta["faces_detected"] = len(faces)
-            for face in faces:
-                _blur_box_xyxy(*face)
-
-        else:
-            meta["fallback_reason"] = f"unknown_method:{chosen}"
-            meta["method_used"] = None
-    except Exception:
-        meta["fallback_reason"] = "face_blur_error"
-
-    # Convert back to PIL Image.
-    try:
-        from PIL import Image
-
-        out = Image.fromarray(arr)
-    except Exception:
-        meta["fallback_reason"] = "face_image_conversion_failed"
-        out = pil_image
-
-    if isinstance(debug_meta, dict):
-        debug_meta["faces"] = meta
-    return out, meta
+def _face_search(cfg: dict | None) -> tuple[float, int, int] | None:
+    """How picture_reader.py looks for faces: scale factor, neighbours and working size. None if faces may stay
+    visible. No other setting weakens the search, they only make it more thorough."""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    if not cfg.get("blur", True):
+        return None
+    thorough = float(cfg.get("detection_strength") or 0) > 0.9
+    scale_factor = min(max(float(cfg.get("scale_factor") or 1.1), 1.05), 1.1)
+    min_neighbors = 3 if thorough else min(max(int(cfg.get("min_neighbors") or 4), 3), 4)
+    return scale_factor, min_neighbors, 1400 if thorough else 1000
 
 
 class ImageLimitError(RuntimeError):
@@ -1602,7 +1357,6 @@ def _redact_base64_image(
         "decode_load_ms": None,
         "engine_setup_ms": None,
         "ocr_redaction_ms": None,
-        "face_blur_ms": None,
         "encode_ms": None,
         "total_ms": None,
     }
@@ -1709,28 +1463,12 @@ def _redact_image(
     redactor = runtime["redactor"]
     from image_ocr import ReadingTimeout
 
-    # Faces are filled with one colour unless faces_cfg leaves them visible
-    face_blur_started_at = time.monotonic()
-    try:
-        if debug and isinstance(debug_meta, dict):
-            debug_meta.setdefault("faces_cfg", faces_cfg if isinstance(faces_cfg, dict) else None)
-        redacted, _face_meta = apply_face_blur(image, faces_cfg=faces_cfg, debug_meta=debug_meta if debug else None)
-    except Exception as exc:
-        raise RuntimeError("Face redaction failed") from exc
-    if _face_meta["enabled"] and (
-        not _face_meta["method_used"]
-        or _face_meta["fallback_reason"] not in (None, "face_recognition_not_installed_fallback_to_opencv")
-    ):
-        raise RuntimeError("Face redaction failed")
-    timings_ms["face_blur_ms"] = int((time.monotonic() - face_blur_started_at) * 1000)
-
-    # Black out private text and machine-readable codes. They are searched in the original picture:
-    # a covered face or a black box could hide part of a name from the search.
     ocr_redaction_started_at = time.monotonic()
     try:
         redacted = redactor.redact(
-            redacted,
-            source=image,
+            image,
+            face_search=_face_search(faces_cfg),
+            face_padding=int((faces_cfg or {}).get("face_padding_px") or 0),
             entities=entities,
             score_threshold=score_threshold,
             timeout_s=float(os.environ.get("PII_IMAGE_TIMEOUT_S", "45")),

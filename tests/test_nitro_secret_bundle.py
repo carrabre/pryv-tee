@@ -140,7 +140,7 @@ def test_the_documented_bundle_starts_the_app(monkeypatch, tmp_path):
         monkeypatch.delenv(name)
     for name, value in environment.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setattr(app_module, "check_tesseract", lambda: None)
+    monkeypatch.setattr(app_module, "check_picture_models", lambda: None)
     monkeypatch.setattr(app_module, "anonymize_prompt", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(app_module, "setup_pinata", lambda: None)
 
@@ -162,7 +162,7 @@ def test_the_app_still_refuses_to_start_without_a_critical_secret(monkeypatch, t
 
     for key, value in {**_enclave_environment(tmp_path), name: ""}.items():
         monkeypatch.setenv(key, value)
-    monkeypatch.setattr(app_module, "check_tesseract", lambda: None)
+    monkeypatch.setattr(app_module, "check_picture_models", lambda: None)
     with pytest.raises(EnvironmentError, match=name):
         app_module.create_app()
 

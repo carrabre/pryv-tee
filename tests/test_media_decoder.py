@@ -16,7 +16,6 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import numpy as np
 import pypdfium2
 import pytest
 from PIL import Image, ImageDraw, ImageFont
@@ -84,7 +83,7 @@ def test_a_media_parser_gets_the_file_and_nothing_else(monkeypatch, tmp_path):
         output = utils.media_output([sys.executable, "-I", "-c", report], b"the file", timeout=30)
     environment, descriptors, content = json.loads(output)
     assert content == "the file"
-    assert set(environment) <= {"PATH", "LD_LIBRARY_PATH", "TESSDATA_PREFIX", "LC_CTYPE", "__CF_USER_TEXT_ENCODING"}
+    assert set(environment) <= {"PATH", "LD_LIBRARY_PATH", "LC_CTYPE", "__CF_USER_TEXT_ENCODING"}
     assert {"0", "1", "2"} <= set(descriptors) and len(descriptors) <= 4  # and the listing itself
 
 
@@ -110,7 +109,7 @@ def _take_over(monkeypatch, tmp_path, code: str) -> None:
     "for _ in range(65): say(bytes(2**20))",
 ])
 def test_an_answer_that_is_not_exactly_a_picture_stops_the_request(service, monkeypatch, tmp_path, answer):  # noqa: F811
-    monkeypatch.setattr(image_ocr, "image_to_data", lambda *_: pytest.fail("went on with a picture that is none"))
+    monkeypatch.setattr(image_ocr, "read_picture", lambda *_: pytest.fail("went on with a picture that is none"))
     _take_over(monkeypatch, tmp_path, answer)
 
     with pytest.raises(RuntimeError):
@@ -175,45 +174,42 @@ def test_a_gif_with_too_many_pixels_gets_the_same_answer_as_other_pictures(servi
     assert (response.status_code, response.get_json()["error"]["code"]) == (413, "IMAGE_TOO_LARGE")
 
 
-# So can Tesseract
+# So can the libraries of picture_reader.py
 
-HEAD = "level page_num block_num par_num line_num word_num left top width height conf text".split()
-
-
-def _row(**changes) -> list[str]:
-    word = dict(zip(HEAD, "5 1 1 1 1 1 10 30 180 20 96.5 Ann".split())) | changes
-    return [str(word[name]) for name in HEAD]
+CORNERS = [[10, 30], [190, 30], [190, 50], [10, 50]]
 
 
-@pytest.mark.parametrize("rows", [
-    [],
-    [HEAD],
-    [HEAD, _row(width=231)],  # the picture is 240 wide
-    [HEAD, _row(top=-1)],
-    [HEAD, _row(height=-20)],
-    [HEAD, _row(left="1e300")],
-    [HEAD, _row(left="nan")],
-    [HEAD, _row(conf="inf")],
-    [HEAD, _row(left="here")],
-    [HEAD, _row()[:-2]],
-    [HEAD, [*_row(), "more"]],
-    [HEAD, *[_row(text="Ann" * 1000)] * 3000],
+def _answer(**changes) -> str:
+    return json.dumps({"faces": [[10, 10, 60, 60]], "codes": [CORNERS], "words": [["", "Ann", CORNERS]], "unread": [CORNERS]} | changes)
+
+
+@pytest.mark.parametrize("answer", [
+    "", "[]", "{}", "no JSON",
+    _answer()[:-1],
+    _answer(faces=[[10, 10, 60]]),
+    _answer(faces=[[10, 10, 60, "here"]]),
+    _answer(codes=[CORNERS[:3]]),
+    _answer(unread=[[[10, 30], [190, 30], [190, 50], [10]]]),
+    _answer(unread=[[[10, 30], [190, 30], [190, 50], [10, float("nan")]]]),
+    _answer(codes=[[[10, 30], [190, 30], [190, 50], [10, 1e300]]]),
+    _answer(words=[["; ", "Ann", CORNERS]]),
+    _answer(words=[["", 536228841, CORNERS]]),
+    _answer(words=[["", "Ann"]]),
+    _answer(words=[["", "Ann" * 1000, CORNERS]] * 3000),
 ])
-def test_a_table_of_words_that_does_not_fit_the_picture_stops_the_request(monkeypatch, tmp_path, rows):
-    table = tmp_path / "table"
-    table.write_text("\n".join("\t".join(row) for row in rows) + "\n")
-    program = tmp_path / "tesseract"
-    program.write_text(f"#!/bin/sh\nexec cat '{table}'\n")
-    program.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+def test_an_answer_of_the_picture_reader_that_does_not_fit_stops_the_request(monkeypatch, tmp_path, answer):
+    (tmp_path / "answer").write_text(answer)
+    reader = tmp_path / "reader.py"
+    reader.write_text(f"print(open({str(tmp_path / 'answer')!r}).read())")
+    monkeypatch.setattr(image_ocr, "_READER", str(reader))
     with pytest.raises(RuntimeError, match="PII redaction failed"):
-        utils.redact_base64_image(_b64(PNG), faces_cfg={"blur": False})
+        utils.redact_base64_image(_b64(PNG))
 
-    table.write_text("\n".join("\t".join(row) for row in (HEAD, _row())) + "\n")
-    assert image_ocr.image_to_data(np.asarray(_picture()), "--psm 6", 30)["text"] == ["Ann"]
-    program.write_text(f"#!/bin/sh\ncat '{table}'\nexit 1\n")
+    (tmp_path / "answer").write_text(_answer())
+    assert image_ocr.read_picture(_picture(), None, 30)["words"] == [["", "Ann", CORNERS]]
+    reader.write_text(reader.read_text() + "; import sys; sys.exit(1)")
     with pytest.raises(subprocess.CalledProcessError):
-        image_ocr.image_to_data(np.asarray(_picture()), "--psm 6", 30)
+        image_ocr.read_picture(_picture(), None, 30)
 
 
 # Damaged files

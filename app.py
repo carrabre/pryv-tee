@@ -57,6 +57,7 @@ from ai_functions import (
     requires_verified_inference,
 )
 import sealed_inference
+from image_ocr import models_directory as picture_models_directory
 from pii_local_model import configured_directory, text_detector
 from pii_recognizers import REDACTION_ACCOUNT, REDACTION_DEADLINE
 from pii_model_redaction import (
@@ -206,26 +207,21 @@ if DEBUG:
     load_dotenv()
 
 
-def check_tesseract():
-    """Check if Tesseract OCR binary is available for image PII redaction."""
-    if os.environ.get("SKIP_TESSERACT_CHECK", "0") == "1":
+def check_picture_models():
+    """The app does not start without the reviewed models that find and read writing in pictures."""
+    if os.environ.get("SKIP_PICTURE_CHECK", "0") == "1":
         if (
             str(os.environ.get("PRYV_ENV") or "").strip().lower() == "production"
             or os.environ.get("NITRO_ENCLAVE_MODE", "0") == "1"
         ):
             raise EnvironmentError(
-                "SKIP_TESSERACT_CHECK is not permitted in production."
+                "SKIP_PICTURE_CHECK is not permitted in production."
             )
         return
     try:
-        subprocess.run(
-            ["tesseract", "--version"],
-            capture_output=True,
-            check=True,
-            timeout=5
-        )
-    except Exception:
-        sys.exit(1)
+        picture_models_directory()
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"{exc}. Get the models with: python pii_model_files.py") from exc
 
 
 class _VideoProcessingError(Exception):
@@ -2731,8 +2727,7 @@ _BODY_REFUSED = {
 
 
 def create_app():
-    # Verify Tesseract is available before starting app
-    check_tesseract()
+    check_picture_models()
     app = Flask(__name__)
     app.json = _BoundedJSONProvider(app)
     # Ensure background executors are created inside this process.
@@ -2872,11 +2867,11 @@ def create_app():
         threading.Thread(target=_warm_pii_text_redactor, name="pii-redaction-warmup", daemon=True).start()
 
     public_rate_limiter = build_rate_limiter()
-    # Presidio dependency checks (spaCy model and Tesseract OCR)
+    # Presidio dependency checks (spaCy model and the picture models)
     try:
         pres_deps = {
             "spacy_model": False,
-            "tesseract": False,
+            "picture_models": False,
         }
         # spaCy model
         try:
@@ -2887,12 +2882,12 @@ def create_app():
                 pres_deps["spacy_model"] = False
         except Exception:
             pres_deps["spacy_model"] = False
-        # Tesseract available on PATH
-        pres_deps["tesseract"] = bool(shutil.which("tesseract"))
+        with contextlib.suppress(OSError, ValueError):
+            pres_deps["picture_models"] = bool(picture_models_directory())
         dbg("presidio_deps", pres_deps)
         app.config["PRESIDIO_DEPS"] = pres_deps
     except Exception:
-        app.config["PRESIDIO_DEPS"] = {"spacy_model": False, "tesseract": False}
+        app.config["PRESIDIO_DEPS"] = {"spacy_model": False, "picture_models": False}
     verified_only_endpoints = set()  # filled at the end of create_app, once every route exists
 
     app.before_request(begin_storage_request)
@@ -3177,16 +3172,16 @@ def create_app():
 
     @app.get("/health/presidio")
     def health_presidio():
-        """Report availability of spaCy model and Tesseract for PII redaction, whether media parsing is
+        """Report availability of the spaCy model and the picture models for PII redaction, whether media parsing is
         off after a parser outlived its job (utils.media_disabled), and whether the programs that open
         pictures and PDFs are kept away from everything else (utils.media_isolated). 503 when this
         worker cannot redact text, because every request with text then fails."""
         if text_redactor["ready"] is False and time.monotonic() - text_redactor["checked_at"] > 30:
             _warm_pii_text_redactor()  # the cause may be repaired
-        deps = app.config.get("PRESIDIO_DEPS") or {"spacy_model": False, "tesseract": False}
+        deps = app.config.get("PRESIDIO_DEPS") or {"spacy_model": False, "picture_models": False}
         return {
             "spacyModel": bool(deps.get("spacy_model")),
-            "tesseract": bool(deps.get("tesseract")),
+            "pictureModels": bool(deps.get("picture_models")),
             "textRedaction": text_redactor["ready"],
             "textDetector": text_detector(),
             "mediaDisabled": media_disabled(),
@@ -4232,7 +4227,7 @@ def create_app():
                                     status=500,
                                     extra={
                                         "error": type(e).__name__,
-                                        "hint": "Ensure OCR and image dependencies are installed (tesseract, opencv, libgl).",
+                                        "hint": "Ensure the picture models and OpenCV are installed (python pii_model_files.py).",
                                         "image": describe_image_item(img),
                                     },
                                 )
@@ -4332,7 +4327,7 @@ def create_app():
                                     status=500,
                                     extra={
                                         "error": type(e).__name__,
-                                        "hint": "Ensure OCR and image dependencies are installed (tesseract, opencv, libgl).",
+                                        "hint": "Ensure the picture models and OpenCV are installed (python pii_model_files.py).",
                                         "image": describe_image_item(img),
                                     },
                                 )
@@ -4363,9 +4358,6 @@ def create_app():
                     if isinstance(timings_ms, dict)
                     else None,
                     "ocr_redaction_ms": timings_ms.get("ocr_redaction_ms")
-                    if isinstance(timings_ms, dict)
-                    else None,
-                    "face_blur_ms": timings_ms.get("face_blur_ms")
                     if isinstance(timings_ms, dict)
                     else None,
                     "encode_ms": timings_ms.get("encode_ms") if isinstance(timings_ms, dict) else None,

@@ -77,7 +77,7 @@ def service(monkeypatch, tmp_path):
 
     service = _Service()
     monkeypatch.setattr(app_module, "require_api_key", signed_in)
-    monkeypatch.setattr(app_module, "check_tesseract", lambda: None)
+    monkeypatch.setattr(app_module, "check_picture_models", lambda: None)
     monkeypatch.setattr(app_module, "setup_pinata", lambda: None)
     monkeypatch.setattr(app_module, "build_rate_limiter", _RateLimiter)
     monkeypatch.setattr(app_module, "apply_api_balance_delta", lambda **debit: ({"balance_microusd": 1_000_000}, {"id": "l", "amount_microusd": debit["delta_microusd"]}))

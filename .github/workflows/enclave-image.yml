@@ -13,6 +13,7 @@ on:
       - Dockerfile.nitro
       - image_ocr.py
       - media_decoder.py
+      - picture_reader.py
       - pii_local_model.py
       - pii_model_files.py
       - pii_recognizers.py

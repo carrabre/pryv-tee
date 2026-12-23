@@ -26,6 +26,8 @@ Pryv TEE uses packages from the Python and npm registries and programs from the 
 
 Both were made from [mmBERT-base](https://huggingface.co/jhu-clsp/mmBERT-base) (MIT). Whoever passes on an image with these models has to keep this notice.
 
+**Picture models.** The same script downloads eleven models that find and read writing in pictures, unchanged: [PP-OCRv6](https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx) (the finder `small`, and the readers `small` and `tiny` for Latin, Chinese and Japanese) and [PP-OCRv5](https://huggingface.co/PaddlePaddle/cyrillic_PP-OCRv5_mobile_rec_onnx) (`mobile`: the readers for eight other scripts). By the PaddlePaddle authors, Apache-2.0.
+
 **Optional.** `requirements-pii-model.txt` (GLiNER, PyTorch, Transformers, sentence-transformers) is not installed by default. The checkpoint has a license of its own: check it when you choose one.
 
 ## Node packages of `mpp-gateway/`
@@ -34,11 +36,11 @@ better-sqlite3, express, mppx, ox, viem, `@noble/ciphers` and `@panva/hkdf`: MIT
 
 ## Programs in the container images
 
-The images install FFmpeg, ExifTool (`libimage-exiftool-perl`), Tesseract with its English data, OpenSSL and further Debian packages. Their licenses are in `/usr/share/doc/<package>/copyright` of the image. FFmpeg is LGPL or GPL, depending on how Debian builds it.
+The images install FFmpeg, ExifTool (`libimage-exiftool-perl`), OpenSSL and further Debian packages. Tests also use Tesseract. Their licenses are in `/usr/share/doc/<package>/copyright` of the image. FFmpeg is LGPL or GPL, depending on how Debian builds it.
 
 ## Changed in December 2026
 
-- ONNX Runtime, tokenizers and two text models were added.
+- ONNX Runtime, tokenizers, two text models and eleven picture models were added. Tesseract is no longer part of the images.
 - `presidio_image_redactor` and the packages that only it needed are gone.
 - The enclave's packages come from a lock file with hashes.
 - `mcp`, `PyJWT` and `cryptography` of the MCP sidecar were updated.

@@ -41,6 +41,7 @@ environment = {name: os.environ[name] for name in ("PATH", "HOME", "TMPDIR", "LA
 for block in re.findall(r"^ENV (.*?[^\\])$", dockerfile, re.M | re.S):
     environment.update(pair.split("=", 1) for pair in block.replace("\\\n", " ").split())
 environment["RATE_LIMIT_DB_PATH"] = environment["RATE_LIMIT_DB_PATH"].replace("/tmp/nitro", f"{state}/tmp-nitro")
+environment["PICTURE_MODELS"] = str(Path(__file__).resolve().parents[1] / "pii-models")  # of this machine
 environment["PATH"] = f"{Path(sys.executable).parent}:{environment['PATH']}"
 os.environ.clear()
 os.environ.update(environment, NITRO_RUNTIME_CONFIG_PATH=str(runtime), OBJC_DISABLE_INITIALIZE_FORK_SAFETY="YES")

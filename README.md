@@ -46,18 +46,19 @@ It listens on `http://127.0.0.1:8787` and prints what a client needs to know. Th
 ## Requirements
 
 - Python 3.12. `requirements.txt` also installs the spaCy English model
-- Tesseract, for pictures and PDFs
+- The models that read pictures and PDFs, 105 MB. `python pii_model_files.py --pictures` downloads and checks them. The server does not start without them
 - ExifTool, for pictures. Without it every request with a picture fails with `METADATA_SCRUB_FAILED`, although the health check looks fine
 - FFmpeg, only for video
-- About 1 GB for the [local text models](docs/TEXT_PII_REDACTION_README.md#the-local-text-models). `python pii_model_files.py` downloads and checks them. The server also works without them, but then misses about one private value in four in ordinary chat text. An enclave release always has them
+- About 1 GB for the [local text models](docs/TEXT_PII_REDACTION_README.md#the-local-text-models). `python pii_model_files.py` downloads and checks these and the ones for pictures. The server also works without them, but then misses about one private value in four in ordinary chat text. An enclave release always has them
 - Node.js 20 or newer for `mpp-gateway/` and the archive tool
 
-On macOS: `brew install tesseract exiftool ffmpeg`. On Debian and Ubuntu: `sudo apt install tesseract-ocr libimage-exiftool-perl ffmpeg`.
+On macOS: `brew install exiftool ffmpeg`. On Debian and Ubuntu: `sudo apt install libimage-exiftool-perl ffmpeg`.
 
 ## Run the server itself
 
 ```bash
 cp .env.example .env
+python pii_model_files.py                    # once, about 1 GB. With --pictures only the 105 MB that it needs to start
 python -m flask --app wsgi run --host 127.0.0.1 --port 5001
 ```
 
@@ -73,7 +74,7 @@ Fill in `.env` for the parts you need:
 
 [Configuration](docs/CONFIGURATION.md) lists every setting, its default and how the enclave gets it. Production and enclave mode do not start without the five settings named there. Never commit `.env` or private keys.
 
-In a container, with the same `.env`:
+In a container, with the same `.env` and the models that the step above put into `pii-models/`:
 
 ```bash
 docker compose up --build

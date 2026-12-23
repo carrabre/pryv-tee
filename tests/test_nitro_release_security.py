@@ -487,6 +487,7 @@ def test_secret_bundle_rejects_runtime_override_and_path_escape() -> None:
         "PRYV_REQUIRE_VERIFIED_INFERENCE",
         "PRYV_REQUIRE_PREVIEW",
         "PII_LOCAL_MODEL",
+        "PICTURE_MODELS",
         "PII_MODEL_NAME",
         "PII_MODEL_SHA256",
         "PYTHONPATH",

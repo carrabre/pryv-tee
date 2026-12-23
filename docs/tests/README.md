@@ -9,7 +9,7 @@ python -m pip install -r requirements.txt -r requirements-dev.txt
 python -m pytest -q
 ```
 
-This takes three to five minutes. Two tests need Linux and are skipped elsewhere. The tests of pictures and PDFs need Tesseract and ExifTool, those of the deployment guide OpenSSL 3.5, `jq` and `git`. One file is enough while you work:
+This takes three to five minutes. Two tests need Linux and are skipped elsewhere. The tests of pictures and PDFs need the picture models (`python pii_model_files.py --pictures`), Tesseract as a second reader, and ExifTool, those of the deployment guide OpenSSL 3.5, `jq` and `git`. One file is enough while you work:
 
 ```bash
 python -m pytest tests/test_pii_preview.py -q

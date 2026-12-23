@@ -164,7 +164,7 @@ def _serve(args, run_dir: Path) -> None:
     for name, value in {
         "NITRO_ENCLAVE_MODE": "0",
         "PRYV_ENV": "development",
-        "SKIP_TESSERACT_CHECK": "1",
+        "SKIP_PICTURE_CHECK": "1",
         "SKIP_FFMPEG_CHECK": "1",
         "HF_HUB_OFFLINE": "1",
         "WALLET_HASH_SALT": "local-sealed-dev-salt",

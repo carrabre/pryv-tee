@@ -2,24 +2,23 @@
 from __future__ import annotations
 
 import base64
-import concurrent.futures
 import io
 import pathlib
 import re
-import time
 
 import cv2
 import matplotlib
 import numpy as np
 import pytesseract
 import pytest
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 from presidio_analyzer import RecognizerResult
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import ArrayObject, DictionaryObject, FloatObject, NameObject, TextStringObject
 
 import image_ocr
 import media_decoder
+import picture_reader
 import pii_local_model
 import pii_recognizers
 import utils
@@ -101,24 +100,150 @@ def test_values_glued_to_a_label_or_a_quote_are_covered_whole(line):
     assert not re.search(r"thomas|whitaker|4111|536|8841", text)
 
 
-@pytest.mark.parametrize("words", [
-    [("nadia.seidl@", 90), ("proton.me", 90)],
-    [("nadia_seidl", 90), ("@", 40), ("proton.me", 90)],
-    [("https://www.example.com/u/nadiaseidl", 0)],  # Tesseract can be right without being sure
-])
-def test_an_address_that_was_read_in_pieces_or_without_confidence_is_covered_whole(monkeypatch, words):
-    read = {key: [] for key in ("text", "conf", "left", "top", "width", "height", "block_num", "par_num", "line_num")}
-    for index, (text, confidence) in enumerate(words):
-        row = (text, confidence, 10 + 150 * index, 20, 140, 30, 1, 1, 1)
-        for key, value in zip(read, row):
-            read[key].append(value)
-    monkeypatch.setattr(image_ocr, "image_to_data", lambda *_: read)
-    page = Image.new("RGB", (500, 200), "white")
-    ImageDraw.Draw(page).rectangle((10, 120, 490, 130), fill="grey")  # shows which way is up
-    result = np.asarray(_redact(_encode(page)).convert("L"))
+def _box(left, top, right, bottom):
+    return [[left, top], [right, top], [right, bottom], [left, bottom]]
+
+
+@pytest.mark.parametrize("words", [["nadia.seidl@", "proton.me"], ["nadia_seidl", "@", "proton.me"]])
+def test_an_address_that_was_read_in_pieces_is_covered_whole(monkeypatch, words):
+    boxes = [_box(10 + 150 * index, 20, 150 + 150 * index, 50) for index in range(len(words))]
+    monkeypatch.setattr(image_ocr, "read_picture", lambda *_: {
+        "faces": [], "codes": [], "unread": [], "words": [[" ", word, box] for word, box in zip(words, boxes)]})
+    result = np.asarray(_redact(_encode(Image.new("RGB", (500, 200), "white"))).convert("L"))
 
     for index in range(len(words)):
         assert result[25:45, 15 + 150 * index:145 + 150 * index].max() < 10
+
+
+# Other scripts, and writing that cannot be read
+
+
+def _covered(before: Image.Image, after: Image.Image, area) -> float:
+    """The share of the ink in an area that black covers."""
+    before, after = (np.asarray(image.convert("L").crop(area)) for image in (before, after))
+    return float((after[before < 200] < 10).mean())
+
+
+def _page(*lines: str) -> Image.Image:
+    """In DejaVu Sans, which comes with matplotlib and has more letters than Pillow's own font."""
+    font = ImageFont.truetype(str(pathlib.Path(matplotlib.__file__).parent / "mpl-data/fonts/ttf/DejaVuSans.ttf"), 30)
+    page = Image.new("RGB", (900, 40 + 70 * len(lines)), "white")
+    ImageDraw.Draw(page).multiline_text((30, 30), "\n".join(lines), font=font, fill="black", spacing=30)
+    return page
+
+
+@pytest.mark.parametrize("lines", [
+    ["Имя: Людмила Астахова", "Адрес: Тверь, Садовый бульвар, 11", "Она любит читать книги"],
+    ["Όνομα: Ουρανία Βλάχου", "Διεύθυνση: Δάφνης 7, Ιωάννινα", "Το μάθημα αρχίζει αύριο"],
+    ["Población: Málaga", "Teléfono: 612 345 678", "Größe, œuvre, żółć, çiçek"],
+])
+def test_other_alphabets_are_read_letter_by_letter(monkeypatch, lines):
+    texts = []
+    monkeypatch.setattr(image_ocr, "analyze_private_text", lambda _, text, **__: texts.append(text) or [])
+    page = _page(*lines)
+    assert _redact(_encode(page)).getcolors() == page.getcolors()  # nothing was called private, and nothing stayed unread
+    assert texts[0].split() == " ".join(lines).split()
+
+
+def test_a_script_without_a_reader_is_covered():
+    page = _page("שם: תהילה גולן", "כתובת: רחוב הרימון", "Topic: garden furniture")
+    result = _redact(_encode(page))
+    assert _covered(page, result, (0, 0, 900, 140)) > 0.9
+    assert "topicgardenfurniture" in _read(result)
+
+
+def test_writing_that_cannot_be_read_is_covered():
+    page = _draw(["Topic: garden furniture", "Friederike Lee", "sends her regards"], size=40)
+    name = (30, 85, 350, 145)
+    page.paste(ImageOps.mirror(page.crop(name)), name[:2])  # a model may read mirror writing, the reader does not
+
+    result = _redact(_encode(page))
+
+    assert _covered(page, result, name) > 0.95
+    assert "topicgardenfurniture" in _read(result)
+
+
+def _reading(*letters, ink=slice(None), columns=480, right_to_left=False):
+    """as_words() of letters with their confidence and column, on a line whose ink is where `ink` says."""
+    drawn = np.zeros(columns, bool)
+    drawn[ink] = True
+    for _, _, column in letters:
+        drawn[column - 10:column + 10] = True
+    line = picture_reader.Line(np.array([240.0, 24]), np.array([1.0, 0]), 480.0, 48.0)
+    return picture_reader.as_words(line, [letter for letter in letters], drawn, right_to_left)
+
+
+def test_a_whole_scene_is_not_taken_for_unreadable_writing(monkeypatch):
+    def line(length, height):
+        return picture_reader.Line(np.array([400.0, 250]), np.array([1.0, 0]), length, height)
+
+    def readings(quality):
+        monkeypatch.setattr(picture_reader, "best_readings", lambda _, lines: ([
+            picture_reader.Reading(line, [], quality, [(0.0, 1.0)]) for line in lines], "LATIN"))
+        found, _ = picture_reader.read_all(np.zeros((500, 800, 3), np.uint8), [line(600.0, 400.0), line(300.0, 100.0)])
+        return [reading.line.height for reading in found]
+
+    assert readings(20) == [100.0]  # so that a photo does not come out black
+    assert readings(99) == [400.0, 100.0]
+
+
+def test_a_line_is_cut_into_words_where_its_ink_has_gaps():
+    row = [("n", 99, 20), ("r", 99, 45), ("7", 99, 100), ("B", 99, 300), ("東", 99, 420), ("京", 99, 445)]
+    words = _reading(*row, ink=slice(0, 0)).words
+    # A gap in the row is a column. The reader left out the space before the 7. Chinese has none.
+    assert [(word.separator, word.text) for word in words] == [("", "nr"), (" ", "7"), ("\t", "B"), ("\t", "東"), ("", "京")]
+    assert words[0].start == 0 and words[-1].stop == 1
+    assert all(before.stop == after.start for before, after in zip(words, words[1:]))
+
+
+def test_what_a_reader_skips_or_doubts_is_unread():
+    sure = [("A", 99, 20), ("n", 99, 45), ("n", 99, 70)]
+    assert _reading(*sure, ink=slice(0, 0)).unread == []
+    # Ink without letters makes the line doubtful, so all of it is covered
+    skipped = _reading(*sure, ink=slice(200, 480))
+    assert skipped.quality < picture_reader.LINE_SURE and skipped.unread == [(10 / 480, 80 / 480), (200 / 480, 1)]
+    # One doubtful word in a good line
+    row = [*sure, *((letter, 99, 150 + 25 * index) for index, letter in enumerate("lives here")), ("x", 60, 440), ("y", 60, 462)]
+    (first, last), = _reading(*row, ink=slice(0, 0)).unread
+    assert 395 / 480 < first < 435 / 480 and last > 470 / 480
+
+
+def test_arabic_words_come_in_the_order_in_which_they_are_read():
+    # "14 شارع" as a reader gives it, from left to right
+    row = [("ع", 99, 20), ("ر", 99, 45), ("ا", 99, 70), ("ش", 99, 95), (" ", 99, 120), ("1", 99, 150), ("4", 99, 175)]
+    assert [(word.separator, word.text) for word in _reading(*row, ink=slice(0, 0), right_to_left=True).words] == [("", "14"), (" ", "شارع")]
+
+
+@pytest.mark.parametrize("word, expected", [
+    ("Наrriеt", "Harriet"), ("Cтeпaн", "Степан"), ("Αnn", "Ann"), ("Oυρανία", "Ουρανία"), ("Анна", "Анна"), ("Ann", "Ann"), ("№5a", "№5a"),
+])
+def test_a_word_has_letters_of_one_alphabet(word, expected):
+    assert picture_reader.in_one_alphabet(word) == expected
+
+
+def test_one_foreign_letter_among_digits_is_a_misreading():
+    def reading(text):
+        return picture_reader.Reading(None, [picture_reader.Word("", text, 99, 0, 1)], 99, [])
+
+    assert picture_reader.is_plausible(reading("tel 555 0149")) and picture_reader.is_plausible(reading("г. Тверь, 11"))
+    assert not picture_reader.is_plausible(reading("555 の/グ6"))
+
+
+@pytest.mark.parametrize("rise", [-60, -30, 0, 30, 60])  # up to 6 degrees
+def test_lines_are_first_read_from_left_to_right(monkeypatch, rise):
+    corners = [np.float32([[20, 100 * row + rise + 30], [20, 100 * row + rise], [620, 100 * row], [620, 100 * row + 30]]) for row in (1, 2)]
+    monkeypatch.setattr(picture_reader, "find_writing", lambda _: corners)
+    assert all(line.along[0] > 0.9 for line in picture_reader.find_lines(np.zeros((400, 640, 3), np.uint8)))
+
+
+def test_neighbours_in_a_row_become_one_line_and_duplicates_go():
+    def line(left, right, y, height=30.0):
+        return picture_reader.Line(np.array([(left + right) / 2, y]), np.array([1.0, 0.0]), float(right - left), height)
+
+    # Two words, the same again as an enlarged look sees them, a column far to the right, and the next row
+    lines = picture_reader.joined([line(10, 100, 50), line(115, 400, 50), line(20, 90, 51, 22), line(200, 395, 49, 34), line(700, 800, 50), line(10, 300, 95)])
+
+    assert sorted((round(found.centre[0] - found.length / 2), round(found.centre[0] + found.length / 2)) for found in lines) == [(10, 300), (10, 400), (700, 800)]
 
 
 @pytest.fixture
@@ -142,8 +267,7 @@ def test_pictures_and_pages_are_searched_with_the_local_models_too(local_models)
     # The loosest threshold a request can choose: it is for the rules.
     picture = _read(_redact(_encode(_draw(NOTE)), score_threshold=0.5))
     assert "zorblat" not in picture and "please" in picture and "topicgardenfurniture" in picture
-    # Every look is read once, with its lines kept apart
-    assert local_models and len(local_models) == len(set(local_models)) and all("\n" in text for text in local_models)
+    assert len(local_models) == 1 and "\n" in local_models[0]  # they read a picture once, with its lines kept apart
 
     page = _read(_pages(utils.redact_pdf_base64(_pdf(_draw(NOTE))))[0])
     assert "zorblat" not in page and "topicgardenfurniture" in page
@@ -159,15 +283,11 @@ def test_without_the_local_models_the_english_model_searches_both_forms(monkeypa
 
 def test_local_models_that_take_too_long_stop_the_picture(local_models, monkeypatch):
     monkeypatch.setattr(pii_local_model, "detect", lambda *_: pii_recognizers.check_deadline())
-    monkeypatch.setattr(image_ocr, "find_codes", lambda _: [])
-    find = image_ocr.find_private_text
-    monkeypatch.setattr(image_ocr, "find_private_text", lambda *args, **options: time.sleep(0.1) or find(*args, **options))
-    picture = np.asarray(_draw(NOTE))
+    words = [["", "zorblat", _box(10, 10, 100, 30)]]
+    monkeypatch.setattr(image_ocr, "read_picture", lambda *_: {"faces": [], "codes": [], "unread": [], "words": words})
     redactor = image_ocr.ImageTextRedactor(utils._get_presidio_analyzer())
-    monkeypatch.setattr(image_ocr, "image_to_data", lambda *_: {
-        "text": ["zorblat"], "conf": [90], "left": [10], "top": [10], "width": [90], "height": [20], "block_num": [1], "par_num": [1], "line_num": [1]})
     with pytest.raises(image_ocr.ReadingTimeout):
-        redactor.redact(_draw(NOTE), source=picture, entities=["PERSON"], score_threshold=0.35, timeout_s=0.05)
+        redactor.redact(_draw(NOTE), face_search=None, face_padding=0, entities=["PERSON"], score_threshold=0.35, timeout_s=0)
     assert pii_recognizers.REDACTION_DEADLINE.get() is None
 
 
@@ -228,21 +348,16 @@ def portrait() -> Image.Image:
 @pytest.mark.parametrize("turn", [0, 30, 180])
 def test_a_face_is_covered_completely_whatever_the_settings(portrait, settings, turn):
     portrait = portrait.rotate(turn, fillcolor="white")
-
-    covered, meta = utils.apply_face_blur(portrait, {"blur": True, **settings})
-
-    assert meta["faces_blurred"] >= 1
+    covered = _redact(_encode(portrait), faces_cfg={"blur": True, **settings})
     face = {0: (155, 105, 377, 327), 30: (150, 130, 330, 310), 180: (135, 273, 357, 495)}[turn]
     before, after = (np.asarray(picture.convert("L").crop(face), np.float32) for picture in (portrait, covered))
-    assert before.std() > 30 and after.std() < 6
+    # The stars on the flag beside her count as writing that cannot be read, so a corner can be black.
+    assert before.std() > 30 and after[after > 0].std() < 6
 
 
-def test_two_pictures_at_once_do_not_mix_up_their_faces(portrait):
-    pictures = [portrait.resize((size, size)) for size in (200, 340, 520, 760)] * 4
-    alone = [utils.apply_face_blur(picture)[1]["faces_detected"] for picture in pictures]
-    with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        together = [meta["faces_detected"] for _, meta in pool.map(utils.apply_face_blur, pictures)]
-    assert min(alone) >= 1 and together == alone
+def test_a_face_stays_visible_only_if_that_is_asked_for(portrait):
+    face = (200, 105, 377, 327)
+    assert _redact(_encode(portrait), faces_cfg={"blur": False}).crop(face).tobytes() == portrait.crop(face).tobytes()
 
 
 @pytest.mark.parametrize("size", [(7000, 7000), (15_000, 15_000)])  # Pillow itself refuses the second

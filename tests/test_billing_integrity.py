@@ -77,7 +77,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(pinata, "STRIPE_WEBHOOK_SECRET", "whsec_test")
     monkeypatch.setattr(pinata, "get_plan_by_id", lambda plan_id: {"tier": plan_id} if plan_id in ("basic", "pro") else None)
     monkeypatch.setitem(app_module.plans["basic"], "max_usd_spent", 6)
-    monkeypatch.setattr(app_module, "check_tesseract", lambda: None)
+    monkeypatch.setattr(app_module, "check_picture_models", lambda: None)
     monkeypatch.setattr(app_module, "detect_spacy_model_name", lambda: "en_core_web_sm")
     monkeypatch.setattr(app_module, "build_rate_limiter", lambda: _Limiter())
     monkeypatch.setattr(app_module, "anonymize_prompt", lambda text, *a, **k: {"clean_prompt": text, "pii_parameters": {}})

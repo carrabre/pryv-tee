@@ -8,7 +8,7 @@ What the parts are, how a prompt travels through them, and who is trusted with w
 | --- | --- | --- |
 | Flask app (`app.py` and its modules) | Sign-in, redaction, prompts, storage, billing | Two Gunicorn workers inside the enclave |
 | Sealed channel (`sealed_channel.py`, `sealed_inference.py`) | Decrypts requests that only an attested enclave can open | In every worker |
-| Media parsers (`media_decoder.py`, Tesseract, ExifTool, FFmpeg) | Open pictures, PDFs and videos, one process for each file. The app gets only pixels and words | Inside the enclave, as users of their own, in a sandbox without network |
+| Media parsers (`media_decoder.py`, `picture_reader.py`, ExifTool, FFmpeg) | Open and read pictures, PDFs and videos, one process for each file. The app gets only pixels and words | Inside the enclave, as users of their own, in a sandbox without network |
 | Enclave start-up (`scripts/nitro/`) | Gets the secret bundle, checks TLS, supervises the app | Inside the enclave |
 | Parent host | Passes encrypted bytes between the network and the enclave, and forwards outgoing connections | An EC2 instance that must not see plaintext |
 | MCP sidecar (`pryv_mcp/`), payment gateway (`mpp-gateway/`) | Other ways to use the backend | Nowhere: the enclave deployment disables both |
@@ -42,7 +42,6 @@ If redaction, a signature check or storage cannot do its job, the request stops 
 
 **Limits to know**
 
-- OpenCV looks at the raw pixels of pictures in the app's own process. The programs that open files do not run there. See [Media parsers](SEALED_INFERENCE.md#media-parsers).
 - Clients that do not use the sealed channel rely on TLS, not on attestation. A server can also check the pin of the enclave's key. Browsers and phones cannot, so without the sealed channel they trust the parent host not to pose as the enclave.
 - Wallet, WebPKI and AWS attestation signatures are classical, not post-quantum.
 - This version of the enclave deployment has been tested with stand-ins only, not on real Nitro hardware.

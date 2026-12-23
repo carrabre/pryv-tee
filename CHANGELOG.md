@@ -19,7 +19,8 @@ This round follows an internal review of security, accuracy, billing and documen
 
 **Operators**
 
-- Run `python pii_model_files.py` once on a server of your own: it downloads the two [text models](docs/TEXT_PII_REDACTION_README.md#the-local-text-models), about 1 GB. An enclave image already contains them.
+- Run `python pii_model_files.py` once on a server of your own: it downloads the two [text models](docs/TEXT_PII_REDACTION_README.md#the-local-text-models), about 1 GB, and the models that read pictures, 105 MB. The server does not start without the latter. An enclave image already contains all of them.
+- `SKIP_TESSERACT_CHECK` is now `SKIP_PICTURE_CHECK`, and `GET /health/presidio` reports `pictureModels` instead of `tesseract`.
 - An enclave needs 8 GB of memory and starts two workers with 32 threads each. Each worker takes about 1.4 GB.
 - The release builder needs the web app's address and origins, and Apple's root certificates if Apple purchases are on. `deploy.sh` refuses key policies that others may replace.
 - Outgoing connections use TLS 1.3. `PRYV_OUTBOUND_MIN_TLS_VERSION=TLSv1.2` allows an old server, but never in a strict release.
@@ -34,8 +35,9 @@ This round follows an internal review of security, accuracy, billing and documen
 - Two small multilingual models read every text next to the rules, on this server and without network. In 250 prompts that nobody had seen before, 97 of 100 private values are hidden, and 70 without the models. Earlier versions hid about 66 in a comparable test. [Figures and their limits](docs/TEXT_PII_REDACTION_README.md#measured-accuracy), [what is still missed](docs/TEXT_PII_REDACTION_README.md#often-missed).
 - New default types: `SECRET`, `USERNAME`, `NATIONAL_ID`, `VEHICLE_PLATE` and `MAC_ADDRESS`. Every advertised type has a detector.
 - Tables reach every provider in full, up to `PII_CSV_MAX_CHARS`, and are read column by column.
-- Pictures and PDF pages are searched with the two local text models as well. On 29 new pages in 15 languages 99% of the private values are hidden (with the small English model: 74%), and fewer harmless words are covered. [Figures and cost](docs/IMAGE_PII_REDACTION_README.md#measured-accuracy).
-- Pictures: sideways, skewed, small and faint text is read, faces are filled with one colour, and QR codes and barcodes are covered. PDF form answers are kept and redacted. New limits for pixels and time.
+- Pictures and PDF pages have a new reader, PP-OCR instead of Tesseract. It reads the Latin alphabets with their accents, Chinese, Japanese, Cyrillic, Greek, Arabic, Devanagari, Thai, Korean, Tamil and Telugu, and handwriting better. **What it cannot read for certain is covered.** On 202 real photographs 13% of the printed words pass without being read or covered, before 51%. On 37 new pages in 12 languages with other scripts all 234 private values are hidden, before 59%. [Figures and cost](docs/IMAGE_PII_REDACTION_README.md#measured-accuracy).
+- Pictures and PDF pages are searched with the two local text models as well.
+- Pictures: sideways, skewed, small and faint text is read or covered, faces are filled with one colour, and QR codes and barcodes are covered. PDF form answers are kept and redacted. New limits for pixels and time.
 - Links that redaction hides are no longer given to Gemini, and private values are not put back into link or picture addresses of an answer.
 - If redaction cannot run, the request fails, now also for JSON documents.
 - Titles and summaries ask no model any more, and video frames go only to the provider that the user chose.
@@ -81,9 +83,9 @@ This round follows an internal review of security, accuracy, billing and documen
 - A strict release refuses TLS 1.2 in both directions. A stopped enclave is started again, and answers may stream for longer than five minutes.
 - Python packages come from a lock file with hashes. Debian packages are still chosen on the day of the build.
 - Slow, huge and oddly shaped requests are cut before they can hold memory or threads.
-- Pictures and PDFs are opened by processes of their own (`media_decoder.py`, Tesseract), each as a separate user in the sandbox that ExifTool and FFmpeg already had. A crafted file that takes one of them over no longer reaches keys, memory, network or other requests. CI builds the image and tries. An image of your own needs the users and `NITRO_MEDIA_GROUP` of `Dockerfile.nitro` instead of `NITRO_MEDIA_USER`.
+- Pictures and PDFs are opened and read by processes of their own (`media_decoder.py` and `picture_reader.py`), each as a separate user in the sandbox that ExifTool and FFmpeg already had. A crafted file that takes one of them over no longer reaches keys, memory, network or other requests. CI builds the image and tries. An image of your own needs the users and `NITRO_MEDIA_GROUP` of `Dockerfile.nitro` instead of `NITRO_MEDIA_USER`.
 - `GET /health/presidio` says as `mediaIsolated` whether that sandbox is in place.
-- Several pictures or PDFs at once no longer block each other. Tesseract keeps to one processor for each. Before, four at the same moment were mostly refused after 45 seconds, on four processors.
+- Several pictures or PDFs at once no longer block each other. Before, four at the same moment were mostly refused after 45 seconds, on four processors.
 - `GET /health/presidio` answers `503` when text redaction cannot run.
 
 ### Documentation
@@ -93,8 +95,7 @@ This round follows an internal review of security, accuracy, billing and documen
 
 ### Known limits
 
-- Redaction still misses values, reads pictures in English only, and does not cover PDF417, Aztec and Data Matrix codes.
-- OpenCV works on the raw pixels of pictures with the rights of the app.
+- Redaction still misses values, above all small or slanted writing on photographs, and does not cover PDF417, Aztec and Data Matrix codes.
 - A customer who pays for two plans at once is shown one of them.
 - Charges and monthly use are estimates made from the text, not the provider's own numbers.
 

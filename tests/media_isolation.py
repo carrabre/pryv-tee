@@ -223,6 +223,9 @@ def app() -> None:
     outside = utils.redact_base64_image(as_text(png)), utils.redact_pdf_base64(as_text(pdf))
     os.environ["NITRO_ENCLAVE_MODE"] = "1"
     check("the same redacted picture and PDF as without the sandbox", inside == outside and inside[0] != as_text(png))
+    readers = "import sys; sys.path.insert(0, '/app'); import picture_reader as r; r.models = '/opt/pii-models'; "
+    readers += "print(all(len(r.reader(name)[1]) > 300 for name in (r.MAIN, *r.OTHERS.values())))"
+    check("the readers of all scripts work in the sandbox", run(readers) == b"True\n")
     exif = Image.Exif()
     exif[0x010E] = SECRET
     check("exiftool", SECRET.encode() not in utils.scrub_file_metadata_with_exiftool(file(picture, "JPEG", exif=exif), media_type="image/jpeg"))

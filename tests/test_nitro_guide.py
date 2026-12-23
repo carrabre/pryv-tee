@@ -178,7 +178,7 @@ def test_the_enclave_built_from_the_guide_serves_the_web_app_and_apple_purchases
     assert (release.state / "tmp-nitro").stat().st_mode & 0o777 == 0o700  # /tmp/nitro
     assert answers["health"]["status"] == 200 and answers["health"]["tls"] == "TLSv1.3"
     assert json.loads(answers["health"]["body"]) == {
-        "mediaDisabled": False, "spacyModel": True, "tesseract": True, "textRedaction": True, "textDetector": "rules",
+        "mediaDisabled": False, "spacyModel": True, "pictureModels": True, "textRedaction": True, "textDetector": "rules",
         "mediaIsolated": False,  # this machine lacks the image's media users; see media_isolation.py
     }
     # The web app's address, not the visitor's own computer.

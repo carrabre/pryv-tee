@@ -18,7 +18,7 @@ python -m pip install --upgrade pip
 python -m pip install -r requirements.txt -r requirements-dev.txt
 ```
 
-Install Tesseract, ExifTool and FFmpeg separately. On macOS use `brew install tesseract exiftool ffmpeg`; on Debian or Ubuntu use `sudo apt-get install tesseract-ocr libimage-exiftool-perl ffmpeg`.
+Install ExifTool, FFmpeg and Tesseract separately. On macOS use `brew install exiftool ffmpeg tesseract`; on Debian or Ubuntu use `sudo apt-get install libimage-exiftool-perl ffmpeg tesseract-ocr`. Only tests use Tesseract: it checks as a second reader what is still legible. Then `python pii_model_files.py --pictures` gets the models that read pictures.
 
 To try a change, start `python scripts/dev/sealed_local_server.py --stub-providers`: it needs no accounts or keys. Copy `.env.example` to `.env` only when you need the real integrations. Use test or sandbox credentials and keep the file local.
 

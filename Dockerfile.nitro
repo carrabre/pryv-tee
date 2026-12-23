@@ -7,6 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     RATE_LIMIT_DB_PATH=/tmp/nitro/rate-limits.sqlite3 \
     SPACY_MODEL_NAME=en_core_web_md \
     PII_LOCAL_MODEL=/opt/pii-models \
+    PICTURE_MODELS=/opt/pii-models \
     TIKTOKEN_CACHE_DIR=/opt/tiktoken \
     PROMPT_JOB_WORKERS=16 \
     PROMPT_FETCH_WORKERS=32 \
@@ -20,7 +21,6 @@ RUN apt-get update && \
         openssl \
         procps \
         sudo \
-        tesseract-ocr \
         libglib2.0-0t64 && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
@@ -38,7 +38,7 @@ COPY requirements-enclave.lock ./
 RUN pip install --no-cache-dir --no-deps --only-binary=:all: --require-hashes -r requirements-enclave.lock && \
     pip check
 
-# The local text models, from pinned revisions and checked by SHA-256. They are part of the measured image, root
+# The local models for text and pictures, from pinned revisions and checked by SHA-256. They are part of the measured image, root
 # owns them, and the app does not start without them. "PII_LOCAL_MODEL": "off" in ENCLAVE_SETTINGS_FILE builds an
 # enclave that works with the rules alone.
 COPY pii_model_files.py ./
@@ -54,7 +54,7 @@ RUN test "$(od -An -t x1 -N4 /app/deployment/nitro/release/kmstool_enclave_cli |
     ldconfig && \
     install -m 0755 /app/deployment/nitro/release/kmstool_enclave_cli /usr/local/bin/kmstool_enclave_cli && \
     chmod +x /app/scripts/nitro/entrypoint.sh /app/scripts/nitro/run_enclave.sh /app/scripts/nitro/run_parent_bridge.sh /app/scripts/nitro/terminate_enclave.sh
-# Media parsers (media_decoder.py, tesseract, exiftool, ffprobe, ffmpeg) run as a member of the group
+# Media parsers (media_decoder.py, picture_reader.py, exiftool, ffprobe, ffmpeg) run as a member of the group
 # pryvmedia through a root-owned sudo rule that these users cannot change (utils.media_command and
 # media_job): the app user may run only the root-owned media sandbox as one of them, with a reset
 # environment, and they may run nothing. Every file has one of them to itself while it is worked on.

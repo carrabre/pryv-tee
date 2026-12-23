@@ -310,8 +310,8 @@ def test_a_picture_that_was_previewed_is_not_read_again_for_the_send(service, mo
     data = io.BytesIO()
     picture.save(data, format="PNG")
     url = "data:image/png;base64," + base64.b64encode(data.getvalue()).decode()
-    reads, read = [], image_ocr.image_to_data
-    monkeypatch.setattr(image_ocr, "image_to_data", lambda *args: (reads.append(1), read(*args))[1])
+    reads, read = [], image_ocr.read_picture
+    monkeypatch.setattr(image_ocr, "read_picture", lambda *args: (reads.append(1), read(*args))[1])
 
     def ask():
         response = service.post("/v1/pii/redact", images=[{"url": url}])
@@ -319,12 +319,11 @@ def test_a_picture_that_was_previewed_is_not_read_again_for_the_send(service, mo
         return json.dumps(response.get_json()["redacted"]["images"])
 
     first = ask()
-    once = len(reads)
     assert ask() == first
-    assert once and len(reads) == once
+    assert len(reads) == 1
 
     _as("someone else", lambda: utils.redact_image_with_style(url.split(",")[1]))
-    assert len(reads) > once
+    assert len(reads) == 2
 
 
 # The health check

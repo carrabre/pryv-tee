@@ -61,7 +61,7 @@ The enclave also needs `OPENAI_API_KEY`, `XAI_API_KEY`, `CLAUDE_API_KEY`, `GOOGL
 | `PUBLIC_API_BASE_URL` (older: `PRYV_API_BASE_URL`) | `https://` and `DOMAIN_NAME` | Address of this server in links after a purchase | settings |
 | `LOG_LEVEL` | `WARNING` | Least severe message of a library that is printed. Never below `WARNING`: those lines hold request addresses with signed download links, and at `DEBUG` prompts and detected values. The app itself logs nothing | settings |
 | `FLASK_DEBUG` | `0` | `1` shows errors with source code in the browser. Only on your own computer | settings. Leave it out |
-| `SKIP_TESSERACT_CHECK`, `SKIP_FFMPEG_CHECK` | `0` | `1` starts without Tesseract, or tries video without FFmpeg. In production the app does not start with the first, and refuses video with the second | settings. Leave them out |
+| `SKIP_PICTURE_CHECK`, `SKIP_FFMPEG_CHECK` | `0` | `1` starts without the picture models, or tries video without FFmpeg. In production the app does not start with the first, and refuses video with the second | settings. Leave them out |
 | `PORT`, `BIND_ADDRESS` | `5000`, `127.0.0.1` | Host port and address that Docker Compose publishes. Flask and Gunicorn ignore them: use `--host` and `--port` | no |
 
 ## Sign-in

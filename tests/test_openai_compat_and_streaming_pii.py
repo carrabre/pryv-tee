@@ -86,7 +86,7 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setenv("MPP_DEFAULT_RPM", "60")
     monkeypatch.setenv("MPP_DEFAULT_TPM", "100000")
 
-    monkeypatch.setattr(app_module, "check_tesseract", lambda: None)
+    monkeypatch.setattr(app_module, "check_picture_models", lambda: None)
     monkeypatch.setattr(app_module, "setup_pinata", lambda: None)
     monkeypatch.setattr(app_module, "detect_spacy_model_name", lambda: "en_core_web_sm")
     monkeypatch.setattr(app_module, "build_rate_limiter", lambda: _FakeRateLimiter())
