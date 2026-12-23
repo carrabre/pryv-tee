@@ -2726,8 +2726,8 @@ def _run_cbpf(program, nr: int, arch: int, *args: int) -> int:
         code, jt, jf, k = program[pc]
         if code == 0x20:
             acc, pc = struct.unpack_from("<I", data, k)[0], pc + 1
-        elif code in (0x15, 0x35):
-            taken = acc == k if code == 0x15 else acc >= k
+        elif code in (0x15, 0x45):
+            taken = acc == k if code == 0x15 else acc & k
             pc += 1 + (jt if taken else jf)
         elif code == 0x06:
             return k
@@ -2735,25 +2735,46 @@ def _run_cbpf(program, nr: int, arch: int, *args: int) -> int:
             raise AssertionError(code)
 
 
-def test_media_sandbox_filter_refuses_sockets_other_processes_the_nsm_and_other_abis():
+def test_media_sandbox_filter_allows_only_the_calls_of_the_parsers():
     from scripts.nitro import media_sandbox
 
-    allow, eacces, kill = 0x7FFF0000, 0x00050000 | 13, 0x80000000
-    for machine, (arch, ioctl_nr, denied) in media_sandbox._MACHINES.items():
+    allow, enosys, kill = 0x7FFF0000, 0x00050000 | 38, 0x80000000
+    refused = {
+        "x86_64": {"socket": 41, "socketpair": 53, "ptrace": 101, "mount": 165, "add_key": 248, "keyctl": 250, "unshare": 272,
+                   "perf_event_open": 298, "setns": 308, "process_vm_readv": 310, "process_vm_writev": 311, "bpf": 321,
+                   "userfaultfd": 323, "io_uring_setup": 425, "clone3": 435, "pidfd_getfd": 438},
+        "aarch64": {"socket": 198, "socketpair": 199, "ptrace": 117, "mount": 40, "add_key": 217, "keyctl": 219, "unshare": 97,
+                    "perf_event_open": 241, "setns": 268, "process_vm_readv": 270, "process_vm_writev": 271, "bpf": 280,
+                    "userfaultfd": 282, "io_uring_setup": 425, "clone3": 435, "pidfd_getfd": 438},
+    }
+    for machine, (arch, column) in media_sandbox._MACHINES.items():
         program = media_sandbox.seccomp_program(machine)
-        assert set(denied) == {"socket", "socketpair", "ptrace", "process_vm_readv", "process_vm_writev",
-                               "io_uring_setup", "pidfd_getfd"}
-        for nr in denied.values():
-            assert _run_cbpf(program, nr, arch) == eacces
-        assert _run_cbpf(program, 0x40000000 | 41, arch) == eacces  # x32 socket
-        assert _run_cbpf(program, denied["socket"], 0x40000003) == kill  # i386 through int 0x80
-        assert _run_cbpf(program, denied["socket"], 0x40000028) == kill  # 32-bit Arm
-        # The NSM request, also with high bits set (the kernel reads the command as 32 bits).
-        assert _run_cbpf(program, ioctl_nr, arch, 3, 0xC0200A00) == eacces
-        assert _run_cbpf(program, ioctl_nr, arch, 3, 0x1_C0200A00) == eacces
-        assert _run_cbpf(program, ioctl_nr, arch, 1, 0x5401) == allow  # TCGETS, as isatty() does
-        for other in {0, 1, 59, 221, 424, 426, 437, 439} - set(denied.values()) - {ioctl_nr}:
-            assert _run_cbpf(program, other, arch) == allow
+        numbers = {name: pair[column] for name, pair in media_sandbox._CALLS.items() if pair[column] is not None}
+        assert not set(numbers) & set(refused[machine]) and len(set(numbers.values())) == len(numbers)
+        looked_at = {numbers.pop(name): name for name in ("clone", "ioctl", "prctl", "timer_create")}
+        for number in set(range(1100)) - set(looked_at):
+            assert _run_cbpf(program, number, arch) == (allow if number in numbers.values() else enosys), number
+        for name, number in refused[machine].items():
+            assert _run_cbpf(program, number, arch) == enosys, name
+        for number in (refused[machine]["socket"], numbers["read"]):
+            assert _run_cbpf(program, 0x40000000 | number, arch) == enosys  # x32
+            assert _run_cbpf(program, number, 0x40000003) == kill  # i386 through int 0x80
+            assert _run_cbpf(program, number, 0x40000028) == kill  # 32-bit Arm
+        clone, ioctl, prctl, timer = looked_at
+        assert _run_cbpf(program, clone, arch, 0x3D0F00) == allow  # a thread
+        assert _run_cbpf(program, clone, arch, 0x01200011) == allow  # fork()
+        for namespace in (0x20000, 0x02000000, 0x04000000, 0x08000000, 0x10000000, 0x20000000, 0x40000000):
+            assert _run_cbpf(program, clone, arch, 0x11 | namespace) == enosys
+        assert _run_cbpf(program, ioctl, arch, 1, 0x5401) == allow  # TCGETS, as isatty() does
+        # The request for an attestation document, also with high bits set: the kernel reads the command as 32 bits.
+        for command in (0xC0200A00, 0x1_C0200A00, 0x5412, 0x5423):  # and TIOCSTI, TIOCSETD
+            assert _run_cbpf(program, ioctl, arch, 3, command) == enosys
+        assert _run_cbpf(program, prctl, arch, 15) == allow  # the name of a thread
+        for option in (22, 35, 0x59616D61):  # PR_SET_SECCOMP, PR_SET_MM, PR_SET_PTRACER
+            assert _run_cbpf(program, prctl, arch, option) == enosys
+        assert _run_cbpf(program, timer, arch, 0) == allow  # CLOCK_REALTIME, as timeout(1) does
+        for clock in (1, 2, 3, 0xFFFFFFFA):  # and clocks of processor time, also of other processes
+            assert _run_cbpf(program, timer, arch, clock) == enosys
     dockerfile = (REPO / "Dockerfile.nitro").read_text(encoding="utf-8")
     assert "install -m 0755 /app/scripts/nitro/media_sandbox.py /usr/local/lib/pryv-media-sandbox" in dockerfile
     assert "'appuser ALL=(MEDIA : MEDIA) NOPASSWD: /usr/local/lib/pryv-media-sandbox'" in dockerfile
@@ -2770,7 +2791,7 @@ def test_media_sandbox_runs_a_program_without_sockets():
     sandbox = [sys.executable, "-I", "-S", str(REPO / "scripts/nitro/media_sandbox.py"), sys.executable, "-c"]
     for call in ("import socket; socket.socket()", "import socket; socket.socketpair()"):
         result = subprocess.run(sandbox + [call], capture_output=True, text=True, timeout=30)
-        assert result.returncode != 0 and "PermissionError" in result.stderr, call
+        assert result.returncode != 0 and "Function not implemented" in result.stderr, call
     check = ("import json, resource; print(json.dumps([open('/proc/self/status').read().count('NoNewPrivs:\\t1'),"
              " open('/proc/self/oom_score_adj').read().strip(), *(resource.getrlimit(getattr(resource, 'RLIMIT_' + name))[1]"
              " for name in ('NPROC', 'FSIZE', 'AS', 'CORE'))]))")

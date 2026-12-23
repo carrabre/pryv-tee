@@ -229,7 +229,7 @@ Pictures, PDFs and videos are opened by programs of their own, never by the app:
 `GET /health/presidio` must show `mediaIsolated: true` and `mediaDisabled: false`. If a job leaves a process behind, media processing stays off (`503 MEDIA_UNAVAILABLE`, `mediaDisabled: true`) until the enclave restarts. When you change `Dockerfile.nitro`, keep the users and the sudo rule in `/etc/sudoers.d/pryv-media`, `/usr/bin/sudo` at mode 4750 `root:appuser` as the only setuid file, `NITRO_MEDIA_GROUP`, and the packages `sudo` and `procps`: in enclave mode the app opens no file rather than open it outside the sandbox. The builder lets a hostile program try to get out of every image before it is signed. The same by hand:
 
 ```sh
-docker run --rm --volume "$PWD/tests:/tests:ro" <image> python3 /tests/media_isolation.py
+docker run --rm --security-opt seccomp=unconfined --volume "$PWD/tests:/tests:ro" <image> python3 /tests/media_isolation.py
 ```
 
 The bootstrap closes `/dev/nsm` to everyone but root and the app group, and the app refuses to start if it is open. This has been checked only in containers, with a stand-in device node. Confirm it once on a real enclave before release: `ls -l /dev/nsm` must show `crw-rw---- 1 root appuser`, for example in a debug build of the image.

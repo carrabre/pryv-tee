@@ -46,7 +46,7 @@ jobs:
       - name: The same with the rules alone
         run: docker run --rm --network none --user appuser -e PII_LOCAL_MODEL=off --entrypoint python3 enclave-image /app/scripts/nitro/check_detector.py
       - name: Try to get out of the process that opens a file
-        run: docker run --rm --network none --volume "$PWD/tests:/tests:ro" enclave-image python3 /tests/media_isolation.py
+        run: docker run --rm --network none --security-opt seccomp=unconfined --volume "$PWD/tests:/tests:ro" enclave-image python3 /tests/media_isolation.py
       - name: Size
         run: |
           docker image inspect --format 'Unpacked: {{.Size}} bytes' enclave-image

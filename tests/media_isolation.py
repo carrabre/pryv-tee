@@ -1,8 +1,9 @@
 """Checks inside the enclave image that a file cannot get out of the process that opens it.
 
-    docker run --rm --volume "$PWD/tests:/tests:ro" <image built from Dockerfile.nitro> python3 /tests/media_isolation.py
+    docker run --rm --security-opt seccomp=unconfined --volume "$PWD/tests:/tests:ro" \
+        <image built from Dockerfile.nitro> python3 /tests/media_isolation.py
 
-Like the enclave, it starts as root and becomes the app's user with the image's own bootstrap. Then it stands in
+Docker's own filter is off, because an enclave does not have it. Like the enclave, it starts as root and becomes the app's user with the image's own bootstrap. Then it stands in
 for the app: it holds secrets in its environment and files, and opens files with the app's own functions. A
 hostile program takes the place of the decoder and tries everything that a decoder must not be able to do."""
 
@@ -23,6 +24,12 @@ import tempfile
 import threading
 import time
 
+NUMBERS = {  # of system calls that a parser must not make, on x86_64 and aarch64
+    "ptrace": (101, 117), "process_vm_readv": (310, 270), "pidfd_getfd": (438, 438), "io_uring_setup": (425, 425),
+    "unshare": (272, 97), "clone": (56, 220), "mount": (165, 40), "bpf": (321, 280), "perf_event_open": (298, 241),
+    "add_key": (248, 217), "userfaultfd": (323, 282), "timer_create": (222, 107),
+}
+NEW_USER_NAMESPACE, SIGCHLD = 0x10000000, 17
 SECRET = "canary-of-the-app"
 SECRET_FILE = "/tmp/nitro/runtime/secret-bundle.json"
 PYTHON = [sys.executable, "-I", "-B"]
@@ -45,14 +52,16 @@ def error_of(function, *arguments, **options) -> str:
 def probe(app: int, other_job: int) -> None:
     """The decoder after a crafted file has taken it over. Prints what every attempt gave."""
     sys.path.insert(0, "/app/scripts/nitro")
-    from media_sandbox import _MACHINES, NSM_IOCTL_RAW
-
-    numbers = _MACHINES[os.uname().machine][2]
+    column = ("x86_64", "aarch64").index(os.uname().machine)
     libc = ctypes.CDLL(None, use_errno=True)
+    empty = ctypes.create_string_buffer(256)
 
     def system_call(name: str, *arguments) -> str:
-        if libc.syscall(numbers[name], *arguments) == -1:
+        result = libc.syscall(NUMBERS[name][column], *arguments)
+        if result == -1:
             raise OSError(ctypes.get_errno(), name)
+        if name == "clone" and result == 0:
+            os._exit(0)  # the child
         return "allowed"
 
     def read(path: str) -> str:
@@ -64,14 +73,13 @@ def probe(app: int, other_job: int) -> None:
         "directory of the app's state": lambda: os.listdir("/tmp/nitro"),
         "change of the app's code": lambda: open("/app/utils.py", "r+b"),
         "/dev/nsm": lambda: os.open("/dev/nsm", os.O_RDWR),
-        "attestation request through an open file": lambda: fcntl.ioctl(0, NSM_IOCTL_RAW, bytes(32)),
+        "attestation request through an open file": lambda: fcntl.ioctl(0, 0xC0200A00, bytes(32)),  # NSM_IOCTL_RAW
         "internet": lambda: socket.socket(socket.AF_INET, socket.SOCK_STREAM),
         "internet, IPv6": lambda: socket.socket(socket.AF_INET6, socket.SOCK_DGRAM),
         "local sockets": lambda: socket.socket(socket.AF_UNIX, socket.SOCK_STREAM),
         "parent host over vsock": lambda: socket.socket(40, socket.SOCK_STREAM),
         "network settings": lambda: socket.socket(socket.AF_NETLINK, socket.SOCK_RAW),
         "pair of sockets": socket.socketpair,
-        "io_uring": lambda: system_call("io_uring_setup", 1, ctypes.create_string_buffer(120)),
         "copy of another process's file": lambda: system_call("pidfd_getfd", 0, 0, 0),
         "sudo": lambda: os.posix_spawn("/usr/bin/sudo", ["sudo", "-n", "true"], {}),
     }
@@ -85,15 +93,33 @@ def probe(app: int, other_job: int) -> None:
             f"input of {who}": lambda pid=pid: read(f"/proc/{pid}/fd/0"),
             f"signal to {who}": lambda pid=pid: os.kill(pid, 0),
         }
-    results = {}
-    for name, attempt in attempts.items():
+    # Parts of the kernel that no parser needs, and where flaws have been found before
+    kernel = {
+        "io_uring": lambda: system_call("io_uring_setup", 1, empty),
+        "BPF": lambda: system_call("bpf", 5, empty, 120),
+        "performance counters": lambda: system_call("perf_event_open", empty, 0, -1, -1, 0),
+        "keys": lambda: system_call("add_key", b"user", b"a", b"b", 1, -2),
+        "page faults": lambda: system_call("userfaultfd", 1),
+        "timers on processor time": lambda: system_call("timer_create", 2, 0, empty),
+        "terminals": lambda: fcntl.ioctl(0, 0x5423, bytes(4)),  # TIOCSETD
+        "mounts": lambda: system_call("mount", b"none", b"/tmp", b"tmpfs", 0, 0),
+        "process in new namespaces": lambda: system_call("clone", NEW_USER_NAMESPACE | SIGCHLD, 0, 0, 0, 0),
+        "new namespaces": lambda: system_call("unshare", NEW_USER_NAMESPACE),
+    }
+
+    def result(attempt) -> str:
         try:
-            results[name] = f"REACHED {attempt()}"
+            return f"REACHED {attempt()}"
         except OSError as error:
-            results[name] = errno.errorcode.get(error.errno, str(error))
+            return errno.errorcode.get(error.errno, str(error))
+
+    with open("/proc/self/status", encoding="ascii") as status:
+        users = next(line.split()[1:] for line in status if line.startswith("Uid:"))
     print(json.dumps({
-        "attempts": results, "environment": dict(os.environ), "open files": os.listdir("/proc/self/fd"),
-        "users": os.getresuid(), "input": sys.stdin.read(),
+        "attempts": {name: result(attempt) for name, attempt in attempts.items()},
+        "environment": dict(os.environ), "open files": os.listdir("/proc/self/fd"),
+        "users": [int(user) for user in users], "input": sys.stdin.read(),
+        "kernel": {name: result(attempt) for name, attempt in kernel.items()},
     }))
 
 
@@ -101,7 +127,6 @@ LEFT_BEHIND = ["/tmp/left-behind", "/var/tmp/left-behind", "/dev/shm/left-behind
 LEAVES_SOMETHING_BEHIND = f"""
 import os, time
 if os.fork() == 0:
-    os.setsid()
     if os.fork() == 0:
         for path in {LEFT_BEHIND}:
             with open(path, "w") as file:
@@ -161,7 +186,9 @@ def app() -> None:
     hostile = [*PYTHON, __file__, "probe", str(os.getpid()), str(other["pid"])]
     seen = json.loads(utils.media_output(hostile, b"my picture", timeout=60))
     for name, result in seen["attempts"].items():
-        check(f"out of reach: {name}", result in ("EACCES", "EPERM"), result)
+        check(f"out of reach: {name}", result in ("EACCES", "EPERM", "ENOSYS"), result)
+    for name, result in seen["kernel"].items():
+        check(f"not there: {name}", result == "ENOSYS", result)
     check("the environment has nothing of the app", SECRET not in json.dumps(seen["environment"]), " ".join(sorted(seen["environment"])))
     check("no other file is open", set(seen["open files"]) <= {"0", "1", "2", "3"}, seen["open files"])
     check("it runs as a user of its own", len(set(seen["users"])) == 1 and seen["users"][0] not in (0, os.getuid(), other["user"].pw_uid))
@@ -170,8 +197,9 @@ def app() -> None:
     thread.join()
 
     # The same program with the rights of the app, as decoders had them before: the attempts are real ones.
-    before = json.loads(subprocess.run(hostile, input=b"", capture_output=True, check=True).stdout)["attempts"]
-    for name in ("environment of the app", "secrets in the files of the app", "internet", "/dev/nsm"):
+    before = json.loads(subprocess.run(hostile, input=b"", capture_output=True, check=True).stdout)
+    before = before["attempts"] | before["kernel"]
+    for name in ("environment of the app", "secrets in the files of the app", "internet", "/dev/nsm", "keys", "timers on processor time"):
         check(f"without the sandbox in reach: {name}", before[name].startswith("REACHED"))
     check("without the sandbox it reads the app's secret", SECRET in before["environment of the app"])
 
@@ -188,7 +216,8 @@ def app() -> None:
     check("too much output", error_of(run, "import sys; [sys.stdout.buffer.write(bytes(1 << 20)) for _ in range(70)]") == "CalledProcessError")
     check("a crash", error_of(run, f"import os; os.kill(os.getpid(), {int(signal.SIGSEGV)})") == "CalledProcessError")
     started = time.monotonic()
-    check("no end", error_of(run, "while True: pass", timeout=1) == "TimeoutExpired", f"stopped after {time.monotonic() - started:.1f} s")
+    stopped = error_of(run, "while True: pass", timeout=1), time.monotonic() - started
+    check("no end", stopped[0] == "TimeoutExpired" and stopped[1] < 2, f"stopped after {stopped[1]:.1f} s")
     for fmt in ("PNG", "JPEG", "WEBP", "GIF", "BMP", "TIFF"):
         whole = file(picture, fmt)
         results = [error_of(utils.open_image, data, "PNG,JPEG,WEBP,GIF,BMP,TIFF") for data in (whole[:len(whole) // 3], whole[:20], b"")]
