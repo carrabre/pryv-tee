@@ -50,6 +50,8 @@ KEY_GRACE_MS = 15 * 60 * 1000
 CLOCK_JUMP_BACK_MS = 5 * 60 * 1000  # a smaller lag behind notBefore is a stale caller, not a jump
 WORKER_KEY_CHECK_S = 60.0
 REPLAY_TTL_MS = 660 * 1000  # strictly longer than the 600 s span of accepted timestamps
+CLOCK_STEP_MS = 10 * 1000  # in which the replay cache remembers the newest clock reading
+CLOCK_MAX_LAG_STEPS = 3  # 30 to 40 s: less than the 60 s that REPLAY_TTL_MS is longer
 # Admission: at most this many new request ids per second, across all workers. The table then
 # never holds more than 1000 x 660 s = 660k ids (about 63 bytes each).
 REPLAY_MAX_INSERTS_PER_SECOND = 1000
@@ -402,11 +404,22 @@ class SealedReplayCache:
             raise
         return connection
 
+    @staticmethod
+    def _advance_clock(connection: sqlite3.Connection, now_ms: int) -> None:
+        """Rows are deleted by clock readings. After a much older reading, a request whose row is gone
+        could still count as fresh and run again, so such a reading is refused."""
+        now = now_ms // CLOCK_STEP_MS
+        newest = connection.execute("PRAGMA user_version").fetchone()[0]  # a number in the file's header
+        if now < newest - CLOCK_MAX_LAG_STEPS:
+            raise RuntimeError("the clock went back")
+        connection.execute(f"PRAGMA user_version = {max(now, newest)}")
+
     def accept(self, rid: str, now_ms: int) -> bool:
         key = bytes.fromhex(rid)
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
+            self._advance_clock(connection, now_ms)
             connection.execute("DELETE FROM seen WHERE expires_ms <= ?", (now_ms,))
             if connection.execute("SELECT 1 FROM seen WHERE rid = ?", (key,)).fetchone():
                 connection.execute("ROLLBACK")
@@ -433,6 +446,7 @@ class SealedReplayCache:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
+            self._advance_clock(connection, now_ms)
             connection.execute("DELETE FROM requests WHERE expires_ms <= ?", (now_ms,))
             row = connection.execute("SELECT received FROM requests WHERE id = ?", (key,))
             row = row.fetchone()

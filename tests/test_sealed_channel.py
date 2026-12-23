@@ -1148,6 +1148,32 @@ def test_replay_cache_is_shared_between_processes_survives_restarts_and_expires_
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
+def test_a_clock_that_goes_back_cannot_run_a_request_twice(client, monkeypatch, tmp_path):
+    clock = [int(time.time() * 1000)]
+    monkeypatch.setattr(sealed_inference, "_now_ms", lambda: clock[0])
+    start = clock[0]
+    kc = attest(client)[0]
+
+    def ask(seconds, inner):
+        clock[0] = start + 1000 * seconds
+        head, body, _ = sealed_call(client, kc, inner)
+        code = json.loads(body).get("code", "")
+        return (head["status"], code) if code.startswith("SEALED_") else "reached the app"
+
+    first = inner_request("GET", "/prompt/requests/req-clock", query="userId=user-1234567890", ts=start + 300_000)
+    assert ask(0, first) == "reached the app"
+    other = {**first, "rid": os.urandom(16).hex(), "ts": start + 660_000}
+    assert ask(660, other) == "reached the app"  # the row of the first request has expired
+    assert ask(600, first) == (503, "SEALED_UNAVAILABLE")  # its copy is still fresh by this reading
+    # A worker that read the clock a little earlier is no such case.
+    assert ask(630, {**other, "rid": os.urandom(16).hex()}) == "reached the app"
+
+    cache = sealed_inference.SealedReplayCache(tmp_path / "ledger" / "replay.sqlite3")
+    assert cache.tombstone("user", "request", start) and cache.tombstone("user", "other", start + 660_000)
+    with pytest.raises(RuntimeError, match="clock"):
+        cache.reserve("user", "request", start + 600_000)
+
+
 def test_replay_is_refused_at_the_timestamp_window_boundary(client, monkeypatch):
     clock = [int(time.time() * 1000)]
     monkeypatch.setattr(sealed_inference, "_now_ms", lambda: clock[0])
