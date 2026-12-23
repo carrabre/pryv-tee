@@ -10,8 +10,10 @@ import json
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -252,3 +254,32 @@ def test_a_damaged_pdf_is_an_error_or_drawn_in_full(monkeypatch):
             continue
         assert base64.b64decode(result).startswith(b"%PDF-")
     assert time.monotonic() - started < 120
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
+def test_a_video_is_a_video_and_no_list_of_other_files():
+    import app as app_module
+
+    def frame(path: Path) -> str:
+        return app_module._extract_frame_data_url(
+            video_path=str(path), timestamp=0, output_path=str(path.with_suffix(".jpg")), width=320, quality=5, max_bytes=utils.MAX_IMAGE_BYTES)
+
+    codecs = {  # of picture and sound. MXF and raw pictures stand for the formats and decoders that nobody needs here
+        "a.mp4": ("mpeg4", "aac"), "a.ts": ("mpeg2video", "mp2"), "a.avi": ("mjpeg", "adpcm_ms"), "a.mkv": ("mpeg4", "flac"),
+        "a.mxf": ("mpeg2video", "pcm_s16le"), "raw.avi": ("rawvideo", "pcm_s16le"),
+    }
+    with tempfile.TemporaryDirectory() as directory:
+        folder = Path(directory)
+        for name, (picture, sound) in codecs.items():
+            source = ["-f", "lavfi", "-i", "testsrc2=duration=1:size=320x240:rate=25", "-f", "lavfi", "-i", "sine=duration=1:sample_rate=48000"]
+            codec = ["-pix_fmt", "yuvj420p" if picture == "mjpeg" else "yuv420p", "-c:v", picture, "-c:a", sound]
+            subprocess.run(["ffmpeg", "-loglevel", "error", *source, *codec, str(folder / name)], check=True)
+        for name in ("a.mp4", "a.ts", "a.avi", "a.mkv"):
+            assert {stream["codec_type"] for stream in app_module._run_ffprobe_json(str(folder / name))["streams"]} == {"video", "audio"}
+            assert frame(folder / name).startswith("data:image/jpeg;base64,")
+        (folder / "hls.mp4").write_text("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\na.ts\n#EXT-X-ENDLIST\n")
+        (folder / "concat.mp4").write_text("ffconcat version 1.0\nfile a.mp4\n")
+        for name in ("hls.mp4", "concat.mp4", "a.mxf", "raw.avi"):
+            for read in (frame, lambda path: app_module._run_ffprobe_json(str(path))):
+                with pytest.raises(app_module._VideoProcessingError):
+                    read(folder / name)

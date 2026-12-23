@@ -85,6 +85,7 @@ This round follows an internal review of security, accuracy, billing and documen
 - Slow, huge and oddly shaped requests are cut before they can hold memory or threads.
 - Pictures and PDFs are opened and read by processes of their own (`media_decoder.py` and `picture_reader.py`), each as a separate user in the sandbox that ExifTool and FFmpeg already had. A crafted file that takes one of them over no longer reaches keys, memory, network or other requests. CI builds the image and tries. An image of your own needs the users and `NITRO_MEDIA_GROUP` of `Dockerfile.nitro` instead of `NITRO_MEDIA_USER`.
 - That sandbox allows only the system calls that the parsers need, about 80. Before, it refused seven and allowed all others.
+- Videos are read only in the usual formats. Before, a "video" could be a playlist that made ffmpeg open other files in the sandbox, or use one of its rare decoders.
 - `GET /health/presidio` says as `mediaIsolated` whether that sandbox is in place.
 - Several pictures or PDFs at once no longer block each other. Before, four at the same moment were mostly refused after 45 seconds, on four processors.
 - `GET /health/presidio` answers `503` when text redaction cannot run.

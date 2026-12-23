@@ -109,6 +109,8 @@ Other failures: `500 IMAGE_REDACTION_FAILED` (also when the decoder crashes or n
 
 A video can be sent only to `/prompt`, for older plaintext chats, and cannot be previewed. The server takes up to 24 frames (6 for xAI models), redacts each at up to 1,920 pixels wide, makes them smaller only afterwards, and lets the chosen model describe them. The description then goes along with the prompt as text. Sound is not used. The plan is checked before any frame is processed.
 
+MP4, MOV, WebM, Matroska, AVI, MPEG, FLV, Ogg, WMV and GIF files with the usual codecs are read (`_VIDEO_INPUT` in `app.py`). ffmpeg knows hundreds more, among them playlists that open other files. Those are refused.
+
 ## What it needs
 
 The eleven picture models (105 MB, `python pii_model_files.py --pictures`), checked by SHA-256 when the server starts, OpenCV and ONNX Runtime (both in `requirements.txt`), `exiftool` (Debian: `libimage-exiftool-perl`) and, for video, `ffmpeg`. The server does not start without the models. Without `exiftool` every request with a picture fails, although the health check looks fine. The models are [PP-OCR](../THIRD_PARTY_NOTICES.md#python-packages-named-in-the-requirements-files) by PaddlePaddle and run on the server's processor. No picture leaves it before it is redacted.

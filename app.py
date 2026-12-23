@@ -303,12 +303,23 @@ def _sanitize_temp_path(path: str) -> str:
     return abs_path
 
 
+# Whoever sends a video must not choose among the hundreds of formats and picture decoders of ffmpeg. Some formats
+# are lists that open other files, and the rare decoders have had the most flaws. Sound may have any format.
+_VIDEO_INPUT = [
+    "-protocol_whitelist", "file",
+    "-format_whitelist", "mov,matroska,avi,mpegts,mpeg,flv,ogg,asf,gif",
+    "-codec_whitelist:v",
+    "h264,hevc,av1,libdav1d,vp8,vp9,mpeg4,mpeg2video,mpeg1video,mjpeg,prores,theora,h263,flv,wmv1,wmv2,wmv3,vc1,gif,png",
+]
+
+
 def _run_ffprobe_json(video_path: str) -> dict:
     video_path = _sanitize_temp_path(video_path)
     cmd = [
         "ffprobe",
         "-v",
         "error",
+        *_VIDEO_INPUT,
         "-print_format",
         "json",
         "-show_streams",
@@ -423,6 +434,7 @@ def _extract_frame_data_url(
             "error",
             "-ss",
             f"{timestamp:.3f}",
+            *_VIDEO_INPUT,
             "-i",
             video_path,
             "-frames:v",
