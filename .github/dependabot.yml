@@ -31,4 +31,9 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
+    # One proposal for all of them: each one that touches enclave-boot.yml builds and starts an enclave.
+    groups:
+      actions:
+        patterns:
+          - "*"
     open-pull-requests-limit: 5
