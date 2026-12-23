@@ -3,7 +3,9 @@ from __future__ import annotations
 import ipaddress
 import os
 import socket
+import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
@@ -110,6 +112,12 @@ def use_synthetic_provider_backends(monkeypatch):
     monkeypatch.setattr(pinata, "stripe_httpx", _OfflineProviderClient())
     monkeypatch.setattr(pinata, "stripe_sandbox_httpx", _OfflineProviderClient())
     yield
+    # What the app still does after its answer has to end before the real storage client is back.
     for thread in threading.enumerate():
         if thread.name == "api-key-last-used":
-            thread.join(10)  # before the real storage client is back
+            thread.join(10)
+    app = sys.modules.get("app")
+    for name in ("PROMPT_POST_EXECUTOR", "PROMPT_JOB_EXECUTOR"):
+        if isinstance(executor := getattr(app, name, None), ThreadPoolExecutor):
+            executor.shutdown()
+            setattr(app, name, None)  # the app makes a new one when it needs it
