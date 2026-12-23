@@ -4,6 +4,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # A malicious release is mostly found within days. Security updates do not wait.
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     # A major version needs a decision and work by hand. Fixes for advisories are not affected.
     ignore:
@@ -14,6 +17,8 @@ updates:
     directory: /mpp-gateway
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     # A major version needs a decision and work by hand. Fixes for advisories are not affected.
     ignore:
@@ -24,4 +29,6 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
