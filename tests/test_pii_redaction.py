@@ -285,6 +285,24 @@ def test_credentials_are_hidden_by_default(secret, entities):
     ("社員番号は71440です。申請書を書いて", "71440"),
     ("사번 2290417 연차 신청서 써줘", "2290417"),
     ("посилка не прийшла, ттн 59 0007 1123 4408, що робити", "59 0007 1123 4408"),
+    ("contract number: AB90514 expires soon", "AB90514"),
+    ("Versicherungsnummer 31 020187 K 612", "31 020187 K 612"),
+    ("enviar una copia del número de póliza 65428", "65428"),
+    ("cerere de concediu, marca 71863", "71863"),
+    ("номер договору 80312", "80312"),
+    ("ポリシーの契約番号は58149です", "58149"),
+    ("मेरा पॉलिसी नंबर 37925 है", "37925"),
+    ("我的保单号61490", "61490"),
+    ("số hợp đồng 44821", "44821"),
+    ("nomor rekam medis 93312", "93312"),
+    ("portkoden är 8824", "8824"),
+    ("le code de l'immeuble est 9245", "9245"),
+    ("hasło do wifi: 62814937", "62814937"),
+    ("الرقم السري هو ٦٧١٤", "٦٧١٤"),
+    ("קוד הכניסה לבניין 8624", "8624"),
+    ("현관 비밀번호는 6193입니다", "6193"),
+    ("门禁密码是9346", "9346"),
+    ("รหัสประตู 6147", "6147"),
     ("mijn afspraak is op 9 maart", "9 maart"),
     ("termín mám 4. 11. a potřebuju ho přesunout", "4. 11."),
     ("我4月28日要去医院", "4月28日"),
@@ -425,3 +443,25 @@ def test_equal_scores_give_the_same_label_in_every_process():
 def test_the_address_of_a_department_does_not_make_its_name_a_person():
     clean = anonymize_prompt("ask customer service customer.service@example.com", get_aggressive_entities())["clean_prompt"]
     assert clean == "ask customer service <EMAIL_ADDRESS_1>"
+
+
+@pytest.mark.parametrize("separator", [" | ", ",", ";", "\t"])
+def test_local_phone_numbers_in_table_rows(separator):
+    text = (f"555-0112{separator}a\r\nb{separator}555-0147{separator}yes\r\n"
+            f"c{separator}555-0186\r\n")
+    result = anonymize_prompt(text, ["PHONE_NUMBER"])
+    assert set(result["pii_parameters"].values()) == {"555-0112", "555-0147", "555-0186"}
+
+
+@pytest.mark.parametrize("text", [
+    "password hashing with 600000 iterations",
+    "le code de la route compte 2500 articles",
+    "the contract is worth 45000 euros",
+    "marca 12 productos en la lista",
+    "密码长度至少12位",
+    "kód programu má 1200 řádků",
+    "calculate 325-1024 and 417-1536",
+    "product | ABC-564-0190 | v1",
+])
+def test_numeric_context_without_identifiers(text):
+    assert anonymize_prompt(text, ["SECRET", "NATIONAL_ID", "PHONE_NUMBER"])["clean_prompt"] == text

@@ -621,6 +621,8 @@ def create_phone_recognizer() -> PatternRecognizer:
         Pattern("PHONE_DOTS", r"(?<![\d.])\d{3}\.\d{3}\.\d{4}(?![\d.])", 0.9),
         # Simple dash: 123-456-7890
         Pattern("PHONE_DASH", r"(?<!\d)\d{3}\-\d{3}\-\d{4}(?!\d)", 0.9),
+        # A local phone number in its own table field, even if only the first row has a label.
+        Pattern("PHONE_LOCAL_FIELD", r"(?:^ *(?=\d{3}-\d{4} *[,;|\t])|[,;|\t] *)\K\d{3}-\d{4}(?= *(?:[,;|\t]|\r?$))", 0.6),
         # Space separated: 123 456 7890
         Pattern("PHONE_SPACE", r"(?<!\d)(?<!\d )\d{3}\s\d{3}\s\d{4}(?! ?\d)", 0.85),
         # Continuous: 1234567890 (10 digits)
@@ -1009,19 +1011,45 @@ class _SpelledDigitsRecognizer(PatternRecognizer):
         return len({b - a for a, b in zip(digits, digits[1:])}) < 3
 
 
-# Labels of numbers that belong to one person at work, at school, in a shop or on a parcel
+# Labels of numbers that belong to one person: at work, at school, in a shop, with an insurer, a court, a doctor or a carrier
 _NUMBER_LABEL = (
-    r"(?:\b(?:staff|personnel|payroll|badge|worker|crew|library(?:\h+card)?|tracking|parcel|shipment|consignment)\h*(?:(?:id|no|nr|number|num|code)\b\.?|\#)"
-    r"|\b(?:personal|mitarbeiter|matrikel|sendungs|paket|kunden|auftrags|bestell|personeels|klant|student|anställnings|kund|medarbejder|kunde|ansatt|sporings)-?\h?(?:nummer|nr\b\.?)|\btrack\h?(?:&|and|en)\h?trace(?:-?code)?"
-    r"|\bmatricule|\b(?:n[°º.]|num[ée]ro)\h*(?:(?:de\h+|d['’])?(?:salarié|employé|client|commande|suivi|étudiant|colis))"
-    r"|\blegajo|\b(?:n[°º.]|n[úu]mero)\h*(?:de\h+|do\h+)?(?:empleado|seguimiento|cliente|pedido|env[íi]o|socio|funcion[áa]rio|rastreio|aluno)|\bc[óo]digo\h+de\h+rastreio"
-    r"|\bmatricola|\b(?:n[°º.]|numero)\h*(?:di\h+)?(?:ordine|spedizione|dipendente)|\bcodice\h+(?:cliente|spedizione|dipendente)"
-    r"|\b(?:nr|numer)\h+(?:pracownika|klienta|zamówienia|przesyłki|albumu|ewidencyjny)|\bosobní\h+číslo|\bčíslo\h+(?:zaměstnance|objednávky|zásilky|zákazníka)"
-    r"|\b(?:henkilö|asiakas|tilaus)numero|\b(?:sicil|müşteri|sipariş|takip|öğrenci)\h+(?:no\b\.?|numarası)|\bmã\h+(?:nhân\h+viên|khách\h+hàng|đơn\h+hàng|vận\h+đơn|sinh\h+viên)|\b(?:nomor|no\.?)\h+(?:karyawan|pegawai|pelanggan|pesanan|resi)"
-    r"|\bтаб(?:ельный|ельний|\.)?\h*(?:номер|№)|\bномер\h+(?:сотрудника|клиента|заказа|посылки|працівника|клієнта|замовлення)|\bтрек(?:-?номер)?\b|\bттн\b|\bнакладн(?:ая|ой|а)\b|\bαρ(?:ιθμός|\.)\h*(?:μητρώου|παραγγελίας|πελάτη|αποστολής)"
-    r"|الرقم\h+الوظيفي|رقم\h+(?:الموظف|الطلب|العميل|الشحنة|التتبع)|מספר\h+(?:עובד|לקוח|הזמנה|משלוח)|(?:कर्मचारी|ग्राहक|ऑर्डर)\h*(?:संख्या|नंबर|आईडी|कोड)"
-    r"|(?:社員|従業員|職員|会員|顧客|お客様|注文|予約|受付|伝票|追跡|学籍|お問い合わせ)番号|(?:员工|員工|会员|會員|客户|客戶|订单|訂單)(?:编号|編號|号|號)|工号|工號|学号|學號|快递单号|快遞單號|运单号|運單號"
-    r"|사번|(?:사원|직원|고객|회원|주문|예약|운송장|송장|학생)\h?번호|รหัส(?:พนักงาน|นักศึกษา|ลูกค้า)|เลขพัสดุ|หมายเลขคำสั่งซื้อ)"
+    # English
+    r"(?:\b(?:staff|personnel|payroll|badge|worker|crew|library(?:\h+card)?|tracking|parcel|shipment|consignment|booking|reservation|confirmation|order|contract|loan|mortgage|meter"
+    r"|application|registration|enrol?lment|candidate|applicant|membership|account|roll|record|permit|reference|ref)\h*(?:(?:id|no|nr|number|num|code)\b\.?|\#)|\b(?:booking|reservation|confirmation)\h+(?:reference|ref|locator)\b\.?"
+    # German, Dutch, Swedish, Danish, Norwegian: one word
+    r"|\b(?:personal|mitarbeiter|matrikel|sendungs|paket|kunden|auftrags|bestell|versicherungs|versicherten|mitglieds|buchungs|reservierungs|vertrags|vorgangs|fall|schadens|akten|patienten|rechnungs|zähler|policen|konto|ausweis|schüler|dienst|steuer"
+    r"|personeels|klant|student|order|zending|pakket|polis|verzekerings|lidmaatschaps|lid|boekings|reserverings|dossier|zaak|contract|patiënt|factuur|meter|rekening|relatie|leerling"
+    r"|anställnings|kund|beställnings|försäkrings|medlems|boknings|ärende|avtals|patient|faktura|kolli|spårnings|försändelse|mätar|diarie"
+    r"|medarbejder|kunde|ordre|police|forsikrings|booking|bestillings|reservations|sags|kontrakt|pakke|forsendelses|sporings|måler|journal|ansatt|polise|saks|avtale|pasient|sendings)-?\h?(?:nummer|nr\b\.?)|\btrack\h?(?:&|and|en)\h?trace(?:-?code)?"
+    # French, Spanish, Portuguese, Italian, Romanian
+    r"|\bmatricule|\b(?:n[°º.]|no\.|num[ée]ro|réf(?:érence|\.)?)\h*(?:(?:de\h+|du\h+|d['’])?(?:salarié|employé|client|commande|suivi|étudiant|colis|contrat|police|dossier|adhérent|membre|réservation|sinistre|allocataire|patient|facture|compteur|abonné|compte|sécu(?:rité\h+sociale)?))"
+    r"|\b(?:legajo|localizador|matr[íi]cula(?=\W{1,3}\d{5}))|\b(?:n[°º.]|n[úu]m(?:ero|\.)?)\h*(?:de\h+|del\h+|do\h+|da\h+)?(?:empleado|seguimiento|cliente|pedido|env[íi]o|socio|sócio|funcion[áa]rio|rastreio|aluno|alumno|p[óo]liza|apólice|expediente|processo|reserva|contrato|siniestro|sinistro|paciente"
+    r"|utente|factura|fatura|afiliado|beneficiário|cuenta|conta|matr[íi]cula|gu[íi]a|historia(?:\h+clínica)?|encomenda|protocolo|colegiado|caso)|\bc[óo]digo\h+de\h+(?:rastreio|rastreamento|seguimiento|reserva|cliente)"
+    r"|\bmatricola|\b(?:n[°º.]|num(?:ero|\.))\h*(?:di\h+|del(?:la)?\h+|dell['’]|d['’])?(?:ordine|spedizione|dipendente|cliente|polizza|pratica|prenotazione|contratto|sinistro|paziente|fattura|tessera|conto|socio|iscrizione)|\bcodice\h+(?:cliente|spedizione|dipendente|prenotazione|paziente|ordine)"
+    r"|\b(?:nr\.?|num[ăa]r(?:ul)?)\h*(?:de\h+)?(?:angajat|client|comandă|matricol|dosar|poliță|rezervare|contract|factură|membru|pacient|urmărire|cont|card|awb)|\bmarc[ăa](?=\W{1,3}(?!(?:19|20)\d\d\b)\d{4,6}\b)|\bawb\b"
+    # Polish, Czech, Slovak, Croatian, Serbian
+    r"|\b(?:nr\.?|numer(?:em|u)?)\h+(?:pracownika|pracowniczy|klienta|zamówienia|przesyłki|albumu|ewidencyjny|polisy|umowy|rezerwacji|sprawy|pacjenta|faktury|członkowski|legitymacji|konta|szkody|zgłoszenia|karty|licznika|paczki|listu\h+przewozowego)"
+    r"|\bosobní(?:ho)?\h+čísl[oa]|\bosobné\h+číslo|\b(?:čísl[oa]|č\.)\h*(?:zaměstnance|objednávky|zásilky|zákazníka|smlouvy|pojist(?:ky|né\h+smlouvy)|rezervace|pacienta|faktury|člena|průkazu|účtu|balíku|případu|studenta|zamestnanca|zásielky|zmluvy|poistky|rezervácie|faktúry|preukazu|prípadu|študenta)"
+    r"|\bbroj\h+(?:zaposlen(?:ika|og)|kupca|klijenta|narudžb[ei]|porudžbine|pošiljke|police|polise|ugovora|rezervacije|predmeta|pacijenta|računa)"
+    # Finnish, Hungarian, Turkish, Greek
+    r"|\b(?:henkilö|asiakas|tilaus|vakuutus|jäsen|varaus|asia|sopimus|potilas|lasku|opiskelija|paketti|lähetys|seuranta|työntekijä|tili)n?(?:numero|tunnus)"
+    r"|\b(?:törzs|ügyfél|rendelési?|kötvény|tagsági|foglalási|ügy(?:irat)?|szerződés|beteg|számla|hallgatói|csomag|nyomkövetési|dolgozói|bankszámla)\h?-?(?:szám|azonosító)\p{Ll}{0,4}"
+    r"|\b(?:sicil|müşteri|sipariş|takip|öğrenci|poliçe|rezervasyon|sözleşme|dosya|hasta|fatura|üye(?:lik)?|kargo(?:\h+takip)?|hesap|personel|abone)\h+(?:no(?:su|m)?\b\.?|numara(?:sı|m|mız)|kodu)"
+    r"|\b(?:αρ(?:ιθμός|\.)|κωδικός)\h*(?:μητρώου|παραγγελίας|πελάτη|αποστολής|συμβολαίου|ασφαλιστηρίου|κράτησης|φακέλου|υπόθεσης|ασθενούς|τιμολογίου|λογαριασμού|μέλους|δέματος)"
+    # Russian, Ukrainian, Bulgarian
+    r"|\bтаб(?:ельный|ельний|\.)?\h*(?:номер|№)|\b(?:номер(?:ом|а)?|№)\h+(?:на\h+)?(?:сотрудника|клиента|заказа|посылки|полиса|договора|брони(?:рования)?|дела|пациента|сч[её]та|карты|зач[её]тки|отправления|заявки|обращения"
+    r"|працівника|клієнта|замовлення|договору|бронювання|справи|пацієнта|рахунку|посилки|накладної|заявки|служител|клиент|поръчка|полица|договор|резервация|дело|пациент|фактура|пратка)|\b(?:лицевой\h+сч[её]т|особовий\h+рахунок)|\bтрек(?:-?номер)?\b|\bттн\b|\bнакладн(?:ая|ой|а)\b"
+    # Vietnamese, Indonesian, Malay
+    r"|\b(?:mã|số)\h+(?:nhân\h+viên|khách\h+hàng|đơn\h+hàng|vận\h+đơn|sinh\h+viên|hợp\h+đồng|hồ\h+sơ|đặt\h+(?:chỗ|phòng|vé)|bệnh\h+nhân|hóa\h+đơn|thành\h+viên|tài\h+khoản|bảo\h+hiểm|theo\h+dõi)"
+    r"|\b(?:nomor|no\b\.?|kode)\h+(?:karyawan|pegawai|pelanggan|pesanan|resi|polis|kontrak|pemesanan|booking|reservasi|pasien|faktur|anggota|rekening|mahasiswa|rekam\h+medis|peserta|induk(?:\h+(?:siswa|mahasiswa|pegawai|karyawan))?)|\bni[mp]\b(?=\W{1,3}\d)"
+    # Arabic, Hebrew, Hindi
+    r"|الرقم\h+(?:الوظيفي|الجامعي|القومي|الوطني)|رقم\h+(?:الموظف|الطلب|العميل|الشحنة|التتبع|الحجز|الملف|البوليصة|الوثيقة|العقد|المريض|الفاتورة|العضوية|الهوية|الحساب|القضية|الطالب|المعاملة|البلاغ)"
+    r"|מספר\h+ה?(?:עובד|לקוח|הזמנה|משלוח|תיק|פוליסה|חוזה|מטופל|חשבונית|חבר|חשבון|סטודנט|פנייה|מעקב|אישי)|(?:कर्मचारी|ग्राहक|ऑर्डर|पॉलिसी|बुकिंग|केस|मरीज़?|सदस्यता?|छात्र|खाता|रोल|शिकायत|अनुबंध|ट्रैकिंग)\h*(?:संख्या|नंबर|आईडी|कोड|क्रमांक)"
+    # Japanese, Chinese, Korean, Thai
+    r"|(?:社員|従業員|職員|会員|顧客|お客様|注文|予約|受付|伝票|追跡|学籍|お問い合わせ|証券|契約|患者|診察券|請求書?|口座|整理|事件|管理|申込|送り状|確認|被保険者|受験)番号"
+    r"|(?:员工|員工|会员|會員|客户|客戶|订单|訂單|保单|保單|合同|合約|预订|預訂|预约|預約|病历|病歷|患者|就诊|就診|发票|發票|账户|帳戶|案件|档案|檔案|学生|學生|快递|快遞|运单|運單|物流|流水|工单|工單|社保|医保|醫保|准考证)(?:编号|編號|号码|號碼|单号|單號|号|號)|工号|工號|学号|學號"
+    r"|사번|학번|(?:사원|직원|고객|회원|주문|예약|운송장|송장|학생|증권|계약|환자|접수|청구|계좌|사건|문의|수험)\h?번호"
+    r"|(?:รหัส|เลขที่|หมายเลข|เลข)(?:พนักงาน|นักศึกษา|นักเรียน|ลูกค้า|สมาชิก|พัสดุ|คำสั่งซื้อ|การจอง|จอง|กรมธรรม์|สัญญา|ผู้ป่วย|ใบแจ้งหนี้|บัญชี|คดี|ติดตาม(?:พัสดุ)?))"
 )
 
 
@@ -1085,7 +1113,7 @@ def create_number_recognizers() -> List[PatternRecognizer]:
             Pattern("LABELLED_FILE", r"\b(?:(?:case|docket|matter|file|dossier|expediente|historia(?:\h+clínica)?|pratica|processo|sprawa|sygn)\b\.?\h*(?:(?:no|nr|number|num)\b\.?|n[º°]\.?|\#)|(?:aktenzeichen|az\.|docket|expediente)\h*:)\W{0,3}\K(?=[\w/.-]*\d{3})[a-z0-9][\w/.-]{3,24}\b", 0.7),
             Pattern(
                 "LABELLED_NUMBER",
-                rf"{_NUMBER_LABEL}[\h:：#№]{{0,4}}(?:(?:is|ist|est|es|è|é|jest|je|to|это|は|是|为|為|는|은)\h*)?\K(?=(?:[^\n\d]{{0,2}}\d){{3}})[a-z\d](?:[a-z\d./-]{{0,24}}[a-z\d])?(?:\h\d{{2,6}}(?!\d)){{0,6}}",
+                rf"{_NUMBER_LABEL}[\h:：#№]{{0,4}}(?:(?:is|ist|est|es|è|é|jest|je|to|это|は|是|为|為|는|은)\h*)?\K(?=(?:[^\n\d]{{0,2}}\d){{3}})[a-z\d](?:[a-z\d./-]{{0,24}}[a-z\d])?(?:\h(?:\d{{2,6}}(?!\d)|(?-i:[A-Z])(?=\h\d))){{0,6}}",
                 0.7,
             ),
             # "(employee E-55820)", "Tobias (grade 4, id 20419-B)"
@@ -1145,8 +1173,27 @@ _PASSWORD_SHAPE = (
 _CODE_WORD = (
     r"(?:pin(?:[ -]?code)?s?|otp|passcode|(?:one[ -]time|door|gate|garage|keypad|building|alarm|entry|access|verification|login|security|sms|2fa|mfa|backup|recovery|unlock|lock|safe|locker|phone|tablet|ipad)[ -](?:pass)?codes?"
     r"|(?:key|lock)[ -]?box|(?:safe|lock|locker)\h+comb(?:o|ination)|comb(?:o|ination)\h+(?:to|for|of|on)\h+(?:the|my|our|his|her|their)\h+(?:[\p{L}-]+\h+){0,2}(?:safe|lock|locker|padlock|gate|door|vault|suitcase)"
-    r"|digicode|(?:código|codice|code)(?:\h+(?:de|di|da|d['’]|del|della|do|du))?\h*(?:la\h+|l['’])?(?:acceso|seguridad|verificación|alarma|puerta|portón|sicurezza|verifica|accesso|allarme|cancello|portone|sécurité|vérification|accès|alarme|porte|portail|segurança|verificação|acesso|portão)"
-    r"|(?:sicherheits|bestätigungs|zugangs|tür|alarm|einmal|toegangs|beveiligings|verificatie)-?code|geheimzahl|kod\h+do\h+\p{L}+|kapı\h+kodu|пин(?:-?код)?|код\h+(?:домофона|подъезда|двери|сейфа)|暗証番号|验证码|認証コード|인증번호)"
+    # Spanish, Italian, French, Portuguese, Romanian
+    r"|digicode|(?:código|codice|code)(?:\h+(?:de|di|da|d['’]|del|della|do|du))?\h*(?:la\h+|l['’])?(?:acceso|entrada|seguridad|verificación|alarma|puerta|port[óo]n|portal|edificio|garaje|caja\h+fuerte|candado|sicurezza|verifica|accesso|ingresso|allarme|cancello|portone|citofono|cassaforte|lucchetto"
+    r"|sécurité|vérification|accès|entrée|alarme|porte|portail|immeuble|résidence|coffre|cadenas|segurança|verificação|acesso|portão|portaria|prédio|garagem|cofre|cadeado)"
+    r"|cod(?:ul)?\h+(?:(?:de|la|pentru)\h+){0,2}(?:interfon|poart[ăa]|u[șş][ăa]|intrare|alarm[ăa]|seif|acces|verificare|securitate|siguranță)"
+    # German, Dutch, Swedish, Danish, Norwegian
+    r"|(?:sicherheits|bestätigungs|zugangs|(?:haus)?tür|eingangs|tor|tresor|alarm|einmal|entsperr|toegangs|beveiligings|verificatie|(?:voor)?deur|poort|kluis)-?code|geheimzahl|(?:port|dörr|entré|larm|engångs|säkerhets|verifierings|lås|grind)kod(?:en)?"
+    r"|(?:dør|port|alarm|engangs|sikkerheds|sikkerhets|bekræftelses|bekreftelses|låse?)koden?|(?:der\h+)?code\h+(?:für|vom|zum|zur|van|voor)\h+(?:de[nrmt]?\h+|die\h+|das\h+|het\h+)?(?:haustür|tür|tor|garage|haus|safe|tresor|alarmanlage|schloss|deur|voordeur|poort|kluis|alarm|gebouw)|kod(?:en)?\h+till\h+(?:porten|dörren|larmet|grinden|kassaskåpet)|koden?\h+til\h+(?:døren|døra|porten|alarmen|låsen|boksen)"
+    # Polish, Czech, Slovak, Croatian, Finnish, Hungarian, Turkish, Greek
+    r"|kod(?:em)?\h+do\h+\p{L}+|kód\h+(?:ke?|od|do|na)\h+\p{L}+|(?:kod|šifra)\h+za\h+(?:ulaz|vrata|kapiju|alarm|sef)|(?:ovi|portti|hälytys|varmennus|vahvistus|turva|kerta)koodi|tunnusluku"
+    r"|(?:kapu|belépő|riasztó|ajtó|biztonsági|megerősítő|ellenőrző)\h?kód\p{Ll}{0,3}|(?:kapı|giriş|apartman|alarm|kasa|doğrulama|onay|güvenlik)\h+(?:kodu|şifresi)|κωδικός\h+(?:της?\h+|του\h+)?(?:πόρτας|εισόδου|συναγερμού|πολυκατοικίας|ασφαλείας|επαλήθευσης)"
+    # Russian, Ukrainian, Arabic, Hebrew, Hindi, Vietnamese, Indonesian
+    r"|пин(?:-?код)?|пін(?:-?код)?|код\h+(?:(?:от|від|на|для|из|з)\h+)?(?:домофон[ау]|подъезда|двери|дверей|сейфа|калитки|ворот|воріт|хвіртки|сигнализации|сигналізації|замка|під['’ʼ]їзду|подтверждения|підтвердження|смс)"
+    r"|[وفبلك]?(?:ال)?(?:رقم|رمز|كود)\h+(?:السري|الدخول|الباب|التحقق|التأكيد|البوابة|القفل|الخزنة|الأمان|المرور)|ה?קוד\h+(?:ה?(?:כניסה|דלת|שער|אזעקה|אימות|בניין|כספת|סודי|גישה)|ל(?:דלת|שער|בניין|כניסה|כספת|אזעקה))"
+    r"|(?:पिन|ओटीपी|(?:गेट|दरवाज़े|दरवाजे|ताले|तिजोरी|अलार्म|सत्यापन)(?:\h+का)?\h+(?:कोड|नंबर|पिन))|mã\h+(?:pin|otp|cửa|cổng|khóa|khoá|két|xác\h+(?:minh|thực)|bảo\h+mật|mở\h+(?:cửa|khóa|khoá)|truy\h+cập)"
+    r"|kode\h+(?:pintu|pagar|gerbang|akses|verifikasi|otp|pin|keamanan|alarm|brankas))"
+)
+# The same in scripts that put no space between words
+_CODE_SIGN = (
+    r"(?:暗証番号|(?:認証|確認|セキュリティ)コード|認証番号|(?:オートロック|玄関|ドア|金庫|キーボックス|宅配ボックス|解錠|ワンタイム)の?(?:番号|コード|パスワード)|パスワード"
+    r"|(?:门禁|門禁|开门|開門|门锁|門鎖|大门|大門|保险箱|保險箱|取件|验证|驗證|校验|動態|动态|解锁|解鎖|支付|取款|提款)(?:密码|密碼|码|碼)|密码|密碼|인증\h?(?:번호|코드)|핀\h?번호|비밀번호|비번|(?:현관|도어락|금고|대문|출입문)\h?(?:번호|코드)"
+    r"|รหัส(?:ผ่าน|ลับ|ประตู|ยืนยัน|เข้า(?:บ้าน|อาคาร|ห้อง|ตึก)|ล็อกเกอร์|ตู้เซฟ|เซฟ|ปลดล็อ[กค]|เอทีเอ็ม)?)"
 )
 
 
@@ -1183,6 +1230,10 @@ def create_secret_recognizer() -> PatternRecognizer:
         # "login for the portal is mrs.thackeray / Conker$Fight12"
         Pattern("LOGIN_PAIR", rf"(?V1)\b(?:log-?\h?ins?|credentials?|zugangsdaten|identifiants?|credenziali|credenciales)\b[^\n/]{{0,80}}\h/\h\K{_PASSWORD_SHAPE}", 0.8),
         Pattern("CODE_IN_SENTENCE", rf"(?<!\p{{L}}){_CODE_WORD}(?!\p{{L}})[^\d\n]{{0,40}}?\K(?<![\d.,])(?:(?<=(?:is|es|est|é|è|ist|:|=)\h?)|(?!(?:19|20)\d\d(?!\d)))\d(?:[\h-]?\d){{3,9}}(?:(?:\h*[,;/]\h*|\h+(?:and|or|und|oder|et|ou|en|of|och|eller|og|y|o|e|a|i|nebo|lub|и|или|та|або)\h+)\d(?:[\h-]?\d){{3,9}})*(?![\d%]|[.,]\d)", 0.8),
+        # "暗証番号は4821", "门禁密码 4821", "현관 비밀번호는 4821", "รหัสประตู 4821"
+        Pattern("CODE_AFTER_SIGN", rf"{_CODE_SIGN}[^\d\n]{{0,12}}?\K(?!(?:19|20)\d\d(?!\d))\d(?:[\h-]?\d){{3,9}}(?![\d%]|[.,]\d)", 0.8),
+        # "wifi şifresi 48213907", "hasło: 4821"
+        Pattern("PASSWORD_OF_DIGITS", rf"(?<!\p{{L}}){_PASSWORD_WORD}(?:(?:\h+[\p{{L}}\p{{M}}'’.-]{{1,15}}){{0,3}}?(?:\h*[:=：]\h*|\h+(?:is|was|ist|lautet|es|est|é|è|to|är|er|je|jest|adalah|là|είναι|это)\h+)|\h+)\K(?!(?:19|20)\d\d(?!\d))\d(?:[\h-]?\d){{3,11}}(?![\d%]|[.,]\d)", 0.7),
         # "le digicode est 7A42"
         Pattern("CODE_WITH_LETTER", rf"(?<!\p{{L}}){_CODE_WORD}(?!\p{{L}})[^\d\n]{{0,30}}?(?:\h(?:is|es|est|é|è|ist|to)\h+|\h+c['’]est\h+|[:=]\h*)\K(?-i:(?=[A-Z]*\d[A-Z]*\d)(?=\d*[A-Z])[A-Z\d]{{4,8}})\b", 0.8),
         # The words of a wallet: 12 to 24 lower-case words in a row
