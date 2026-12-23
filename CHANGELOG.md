@@ -21,7 +21,8 @@ This round follows an internal review of security, accuracy, billing and documen
 
 - Run `python pii_model_files.py` once on a server of your own: it downloads the two [text models](docs/TEXT_PII_REDACTION_README.md#the-local-text-models), about 1 GB, and the models that read pictures, 105 MB. The server does not start without the latter. An enclave image already contains all of them.
 - `SKIP_TESSERACT_CHECK` is now `SKIP_PICTURE_CHECK`, and `GET /health/presidio` reports `pictureModels` instead of `tesseract`.
-- An enclave needs 8 GB of memory and starts two workers with 32 threads each. Each worker takes about 1.4 GB.
+- An enclave needs 10 GB of memory (`ENCLAVE_MEMORY_MIB`, before 8 GB) and starts two workers with 32 threads each. Each worker takes about 1.4 GB, and the Nitro CLI starts no enclave with less than four times the size of its image, which has about 2.3 GB.
+- The release builder needs AWS's newer kernel for enclaves, Linux 6.6.79 ([where to get it](docs/NITRO_DEPLOYMENT.md#the-enclaves-kernel)), and takes no other. Before, an enclave ran the Linux 4.14.256 of January 2022 that comes with the Nitro CLI.
 - The release builder needs the web app's address and origins, and Apple's root certificates if Apple purchases are on. `deploy.sh` refuses key policies that others may replace.
 - Outgoing connections use TLS 1.3. `PRYV_OUTBOUND_MIN_TLS_VERSION=TLSv1.2` allows an old server, but never in a strict release.
 - A strict release needs hybrid key exchange from every server except Pinata's API, which does not have it yet and never carries contents ([details](docs/NITRO_DEPLOYMENT.md#pinatas-api)). Replace the storage token regularly. Run `scripts/pqtls/check_dependencies.py` before each release: it finds servers that a strict release could not reach.
@@ -32,7 +33,7 @@ This round follows an internal review of security, accuracy, billing and documen
 
 ### Redaction
 
-- Two small multilingual models read every text next to the rules, on this server and without network. In 250 prompts that nobody had seen before, 97 of 100 private values are hidden, and 70 without the models. Earlier versions hid about 66 in a comparable test. [Figures and their limits](docs/TEXT_PII_REDACTION_README.md#measured-accuracy), [what is still missed](docs/TEXT_PII_REDACTION_README.md#often-missed).
+- Two small multilingual models read every text next to the rules, on this server and without network. The reports that their library, ONNX Runtime, sends to Microsoft are switched off. In 250 prompts that nobody had seen before, 97 of 100 private values are hidden, and 70 without the models. Earlier versions hid about 66 in a comparable test. [Figures and their limits](docs/TEXT_PII_REDACTION_README.md#measured-accuracy), [what is still missed](docs/TEXT_PII_REDACTION_README.md#often-missed).
 - New default types: `SECRET`, `USERNAME`, `NATIONAL_ID`, `VEHICLE_PLATE` and `MAC_ADDRESS`. Every advertised type has a detector.
 - Tables reach every provider in full, up to `PII_CSV_MAX_CHARS`, and are read column by column.
 - Pictures and PDF pages have a new reader, PP-OCR instead of Tesseract. It reads the Latin alphabets with their accents, Chinese, Japanese, Cyrillic, Greek, Arabic, Devanagari, Thai, Korean, Tamil and Telugu, and handwriting better. **What it cannot read for certain is covered.** On 202 real photographs 13% of the printed words pass without being read or covered, before 51%. On 37 new pages in 12 languages with other scripts all 234 private values are hidden, before 59%. [Figures and cost](docs/IMAGE_PII_REDACTION_README.md#measured-accuracy).
@@ -79,7 +80,10 @@ This round follows an internal review of security, accuracy, billing and documen
 
 ### Enclave
 
-- An enclave that is built by the guide starts, serves the web app and verifies Apple purchases. A test follows the guide with stand-ins. It has not been run on real Nitro hardware.
+- An enclave that is built by the guide starts, serves the web app and verifies Apple purchases. One test follows the guide with stand-ins. Another one builds the real image, deploys it and starts it with AWS's kernel in an emulator. It has not been run on real Nitro hardware.
+- The enclave can fetch its secrets. AWS's `kmstool_enclave_cli` works only as root, and the bootstrap had already given that up, so no enclave of this version could have started on Nitro hardware.
+- The release builder also works for a user other than root. Before, the image could open no picture or PDF then, and the builder's own check stopped the release.
+- `deploy.sh` stops before it uploads anything if the enclave would get less memory than the Nitro CLI demands.
 - A strict release refuses TLS 1.2 in both directions. A stopped enclave is started again, and answers may stream for longer than five minutes.
 - Python packages come from a lock file with hashes. Debian packages are still chosen on the day of the build.
 - Slow, huge and oddly shaped requests are cut before they can hold memory or threads.

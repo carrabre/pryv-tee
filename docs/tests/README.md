@@ -41,11 +41,11 @@ node --test scripts/test_archive_v3.mjs
 | Sealed channel and release policy | `test_sealed_channel.py`, `test_sealed_policy.py` |
 | Limits before sign-in | `test_request_limits.py` |
 | Outgoing connections | `test_outbound_tls.py`, `test_secure_openai_client.py`, `test_nitro_proxy_config.py`, `test_http_connect_proxy_security.py`, `test_vsock_forwarder.py` |
-| Build and deployment | `test_nitro_guide.py` (runs the commands of the [deployment guide](../NITRO_DEPLOYMENT.md) with stand-ins), `test_nitro_release_security.py`, `test_nitro_secret_bundle.py`, `test_deploy_env_propagation.py`, `test_enclave_requirements.py` |
+| Build and deployment | `test_nitro_guide.py` (runs the commands of the [deployment guide](../NITRO_DEPLOYMENT.md) with stand-ins), and in a workflow of its own `enclave_boot.py` (runs them for real and starts the enclave in QEMU), `test_nitro_release_security.py`, `test_nitro_secret_bundle.py`, `test_deploy_env_propagation.py`, `test_enclave_requirements.py` |
 | MCP and payment gateway | `test_pryv_mcp_server.py`, `test_pryv_mcp_access.py`, `test_mcp_internal_routes.py`, `test_mpp_internal_routes.py` |
 | Logs and redirects | `test_runtime_logging.py`, `test_publication_security.py` |
 
-**What no test covers:** real Nitro hardware, a real HAProxy, and the real Pinata, Stripe, Apple, Clerk, RPC and model services. Before a release, follow [section 8 of the deployment guide](../NITRO_DEPLOYMENT.md#8-mandatory-post-cutover-work).
+**What no test covers:** real Nitro hardware, AWS's own services, and the real Pinata, Stripe, Apple, Clerk, RPC and model services. Before a release, follow [section 8 of the deployment guide](../NITRO_DEPLOYMENT.md#8-mandatory-post-cutover-work).
 
 ## Writing tests
 

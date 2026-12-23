@@ -97,6 +97,7 @@ class Reading(NamedTuple):
 
 
 def model(name: str):
+    os.environ["ORT_DISABLE_TELEMETRY"] = "1"  # as in pii_local_model.py: this process gets none of the app's settings
     import onnxruntime
 
     options = onnxruntime.SessionOptions()

@@ -26,8 +26,8 @@ MAX_MEMORY_BYTES = 2 * 1024 * 1024 * 1024  # address space of one process
 # seccomp_data.arch, and the column below
 _MACHINES = {"x86_64": (0xC000003E, 0), "aarch64": (0xC00000B7, 1)}
 # The numbers of the calls on both machines. strace saw the parsers make these on many kinds of files. The clock
-# and waiting calls were added: the C library makes them where it cannot read the clock without the kernel. Linux
-# 4.14, the enclave's kernel, has all of them. For newer ones, such as clone3, the C library has a way without.
+# and waiting calls were added: the C library makes them where it cannot read the clock without the kernel. All of
+# them are in Linux 4.14 already. For newer ones, such as clone3, the C library has a way without.
 _CALLS = {
     # files
     "read": (0, 63), "write": (1, 64), "writev": (20, 66), "pread64": (17, 67), "lseek": (8, 62), "openat": (257, 56),

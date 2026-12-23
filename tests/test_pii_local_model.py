@@ -110,6 +110,20 @@ def test_a_layer_in_8_bits_gives_practically_the_same_answers(rows):
     assert pii_model_files.to_8_bits(model) == small
 
 
+@pytest.mark.parametrize("program", [
+    "import app",
+    "import contextlib, picture_reader\nwith contextlib.suppress(Exception): picture_reader.model('none')",
+])
+def test_onnx_runtime_reports_nothing_to_its_maker(tmp_path, program):
+    """It would keep a number for this computer and tell Microsoft how often and how long it works, but never in CI,
+    hence the new environment. Presidio loads it where GLiNER is installed, before any model is needed."""
+    pytest.importorskip("onnxruntime")
+    (tmp_path / "gliner.py").write_text("import onnxruntime\nGLiNER = GLiNERConfig = None\n")
+    subprocess.run([sys.executable, "-c", f"{program}\nimport onnxruntime"], cwd=ROOT, check=True,
+                   env={"HOME": str(tmp_path), "PYTHONPATH": str(tmp_path)})
+    assert not list(tmp_path.rglob("deviceid"))
+
+
 # Reading a text
 
 

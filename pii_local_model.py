@@ -11,9 +11,13 @@ from threading import Lock
 
 import regex
 
-from pii_model_files import DEFAULT_DIRECTORY, FILES, verify
-from pii_recognizers import AccountResults, check_deadline
-from utils import text_redaction_timeout_ms
+# ONNX Runtime, which runs the models, tells Microsoft how often and how long it works, unless this is set before
+# it is loaded. Presidio loads it where GLiNER is installed, so app.py imports this file first.
+os.environ["ORT_DISABLE_TELEMETRY"] = "1"
+
+from pii_model_files import DEFAULT_DIRECTORY, FILES, verify  # noqa: E402
+from pii_recognizers import AccountResults, check_deadline  # noqa: E402
+from utils import text_redaction_timeout_ms  # noqa: E402
 
 _lock = Lock()
 # One inference at a time in a process: memory stays bounded, and short texts get their turn between

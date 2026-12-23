@@ -286,12 +286,12 @@ if __name__ == "__main__":
         sys.path.insert(0, "/app")
         from scripts.nitro import enclave_bootstrap
 
-        # Open to everybody, as the enclave's driver leaves it. This one stands for the null device.
-        os.mknod("/dev/nsm", stat.S_IFCHR, os.makedev(1, 3))
-        os.chmod("/dev/nsm", 0o666)
+        if not os.path.exists("/dev/nsm"):  # a container: the null device stands for it
+            os.mknod("/dev/nsm", stat.S_IFCHR, os.makedev(1, 3))
+        os.chmod("/dev/nsm", 0o666)  # open to everybody, as the enclave's driver leaves it
         enclave_bootstrap.maybe_drop_privileges()
-        os.mkdir("/tmp/nitro", 0o700)
-        os.mkdir(os.path.dirname(SECRET_FILE), 0o700)
+        for folder in ("/tmp/nitro", os.path.dirname(SECRET_FILE)):
+            os.makedirs(folder, 0o700, exist_ok=True)
         with open(SECRET_FILE, "x", opener=lambda path, flags: os.open(path, flags, 0o600)) as file:
             file.write(SECRET)
         os.execve(sys.executable, [sys.executable, __file__, "app"], os.environ | {"OPENAI_API_KEY": SECRET})

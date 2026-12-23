@@ -549,6 +549,7 @@ def test_enclave_decrypt_uses_only_attested_kmstool(tmp_path: Path, monkeypatch)
 
     def fake_run(command, **kwargs):
         calls.append(command)
+        assert kwargs["preexec_fn"] is enclave_bootstrap.become_root  # the real one does nothing for other users
         return SimpleNamespace(
             returncode=0,
             stdout=b"PLAINTEXT: " + base64.b64encode(data_key) + b"\n",

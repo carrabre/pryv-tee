@@ -62,7 +62,7 @@ def fetch_ciphertext(path):
 
 bootstrap.fetch_parent_ciphertext = fetch_ciphertext
 bootstrap.fetch_parent_credentials = lambda: {"AccessKeyId": "a", "SecretAccessKey": "b", "Token": "c"}
-for name in ("ensure_loopback_ready", "maybe_drop_privileges"):
+for name in ("ensure_loopback_ready", "maybe_drop_privileges", "give_up_root"):
     setattr(bootstrap, name, lambda: None)
 bootstrap.build_forwarder_specs = lambda: []
 bootstrap.wait_for_local_tcp_listener = lambda **_kwargs: None

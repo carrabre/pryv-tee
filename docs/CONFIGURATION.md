@@ -254,6 +254,7 @@ The [deployment guide](NITRO_DEPLOYMENT.md) shows them in use. They are read on 
 | `APPLE_ROOT_CERTS_PATH` | none, needed with `APPLE_IAP_ENABLED` | Directory with Apple's root certificates. Measured |
 | `TLS_SPKI_PIN_SHA256`, `RELEASE_SECURITY_EPOCH` | none | Pin of the TLS key, and the release's own id. Measured |
 | `KMSTOOL_ENCLAVE_CLI_PATH`, `LIBNSM_SO_PATH` | none | Two binaries from AWS. Measured |
+| `NITRO_CLI_BLOBS` | none | Directory with AWS's [kernel for enclaves](NITRO_DEPLOYMENT.md#the-enclaves-kernel). Measured |
 | `EIF_SIGNING_CERT_PATH`, `EIF_SIGNING_KMS_KEY_ARN`, `PQ_MANIFEST_SIGNING_KMS_KEY_ARN`, `ENCLAVE_CONFIG_KMS_KEY_ARN`, `EIF_BUILD_ROLE_ARN` | none | Signing certificate, KMS keys and build role |
 | `BUILD_IDENTITY`, `BUILD_WORKFLOW_URI`, `SOURCE_REPOSITORY` | from GitHub Actions and Git (`GITHUB_WORKFLOW_REF`, `GITHUB_SERVER_URL`, `GITHUB_REPOSITORY`, `GITHUB_RUN_ID`) | Origin named in the manifest |
 | `ARTIFACT_OUTPUT_DIR`, `DOCKER_IMAGE_NAME` | `artifacts/nitro`, `pryv-tee-nitro-builder` | Where the results go, and the name of the image |
@@ -269,7 +270,7 @@ The [deployment guide](NITRO_DEPLOYMENT.md) shows them in use. They are read on 
 | `EXPECTED_RELEASE_SECURITY_EPOCH`, `EXPECTED_NITRO_TLS_PROFILE` | none, `strict` | What the approved release must say |
 | `EIF_ARTIFACT_PATH`, `EIF_MANIFEST_PATH`, `EIF_MANIFEST_SIGNATURE_PATH`, `EIF_DESCRIBE_PATH`, `EIF_SBOM_PATH` | none | Files of the release |
 | `PRYV_DEDICATED_HOST` | must be `1` | Confirms that the parent may be cleaned of older installations |
-| `ENCLAVE_MEMORY_MIB`, `ENCLAVE_CPU_COUNT` (on the parent also `ALLOCATOR_MEMORY_MIB`, `ALLOCATOR_CPU_COUNT`) | `8192`, `4` | Size of the enclave. Its memory holds the unpacked image, about 2.3 GB, and two workers of up to 1.4 GB each |
+| `ENCLAVE_MEMORY_MIB`, `ENCLAVE_CPU_COUNT` (on the parent also `ALLOCATOR_MEMORY_MIB`, `ALLOCATOR_CPU_COUNT`) | `10240`, `4` | Size of the enclave. Its memory holds the unpacked image, about 2.3 GB, and two workers of up to 1.4 GB each. The Nitro CLI wants at least four times the size of the EIF, and `deploy.sh` checks that |
 | `ENCLAVE_NAME`, `ENCLAVE_CID` | `pryv-tee`, `16` | Name and vsock address |
 | `LIVE_HEALTHCHECK_URL` | `https://<DOMAIN_NAME>/health/presidio` | Address that is tested after the cutover |
 | `REMOTE_BASE_DIR`, `REMOTE_RELEASE_NAME`, `DEPLOY_PYTHON` | `/opt/pryv-tee`, time and commit, `.venv/bin/python` | Paths on the parent and the operator's Python |

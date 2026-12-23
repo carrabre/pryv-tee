@@ -167,7 +167,7 @@ These are starting points. No enclave was measured: repeat the figures above on 
 | --- | --- |
 | Detector | Rules and local models. An enclave release has them, and does not start without them. On a server of your own, run `python pii_model_files.py` once |
 | Gunicorn | 2 workers with 32 threads, as `Dockerfile.nitro` starts them. Each worker loads its own models and keeps its own results, so more workers need more memory and reuse less |
-| Enclave memory | 1.4 GB for each worker, up to 0.6 GB for each picture or PDF page that is being read at the moment (at most eight with two workers), plus the unpacked image. The default of `ENCLAVE_MEMORY_MIB`, 8,192 MiB, has room for all of this |
+| Enclave memory | 1.4 GB for each worker, up to 0.6 GB for each picture or PDF page that is being read at the moment (at most eight with two workers), plus the unpacked image. The default of `ENCLAVE_MEMORY_MIB`, 10,240 MiB, has room for all of this |
 | `PII_TEXT_REDACTION_TIMEOUT_MS`, `PII_CSV_TIMEOUT_S` | Leave unset. Raise them if `503 PII_REDACTION_TIMEOUT` appears for ordinary chats. The web app waits 45 seconds |
 | `PROMPT_FETCH_WORKERS` | As many as the threads of a worker. The image sets 32 |
 | Health check | `GET /health/presidio` must answer 200 and say `"textDetector": "rules-and-local-models"`. It answers 503 with `"textRedaction": false` when the detector cannot run |
@@ -179,7 +179,7 @@ These are starting points. No enclave was measured: repeat the figures above on 
 | [Horizon-Labs/pii-redactor-base](https://huggingface.co/Horizon-Labs/pii-redactor-base), converted to 8 bits | 313 MB | Apache-2.0 |
 | [bardsai/eu-pii-anonimization-multilang-v3](https://huggingface.co/bardsai/eu-pii-anonimization-multilang-v3), in 8 bits as published | 309 MB | Apache-2.0 |
 
-Both came out of mmBERT, know more than 20 languages well and run on the processor. `pii_model_files.py` names the exact revision and SHA-256 of every file. What they were trained on is in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
+Both came out of mmBERT, know more than 20 languages well and run on the processor. `pii_model_files.py` names the exact revision and SHA-256 of every file. What they were trained on is in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md). ONNX Runtime, the library that runs them, would tell Microsoft how often and how long they work. `pii_local_model.py` switches that off.
 
 ```bash
 python pii_model_files.py    # about 1 GB of downloads and 2 GB of memory, once

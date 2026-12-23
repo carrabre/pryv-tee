@@ -36,7 +36,7 @@ PARENT_CREDENTIALS_VSOCK_PORT="${PARENT_CREDENTIALS_VSOCK_PORT:-7000}"
 PARENT_SECRET_BUNDLE_VSOCK_PORT="${PARENT_SECRET_BUNDLE_VSOCK_PORT:-7001}"
 KMS_PROXY_PORT="${KMS_PROXY_PORT:-8000}"
 ENCLAVE_CPU_COUNT="${ENCLAVE_CPU_COUNT:-4}"
-ENCLAVE_MEMORY_MIB="${ENCLAVE_MEMORY_MIB:-8192}"
+ENCLAVE_MEMORY_MIB="${ENCLAVE_MEMORY_MIB:-10240}"
 LIVE_HEALTHCHECK_URL="${LIVE_HEALTHCHECK_URL:-}"
 EXPECTED_NITRO_TLS_PROFILE="${EXPECTED_NITRO_TLS_PROFILE:-strict}"
 PRYV_DEDICATED_HOST="${PRYV_DEDICATED_HOST:-0}"
@@ -174,7 +174,7 @@ resolve_ec2_host() {
 }
 
 verify_release_artifacts() {
-  local sbom_expected sbom_actual
+  local sbom_expected sbom_actual minimum_memory_mib
   source "$REPO_ROOT/scripts/nitro/manifest_signatures.sh"
   verify_manifest_signatures "$EIF_MANIFEST_PATH" "$EIF_MANIFEST_SIGNATURE_PATH"
 
@@ -194,6 +194,11 @@ verify_release_artifacts() {
     die "The signed release security epoch is invalid."
   [[ "$RELEASE_SECURITY_EPOCH" == "$EXPECTED_RELEASE_SECURITY_EPOCH" ]] || \
     die "Signed release security epoch differs from the operator-approved release."
+  # The Nitro CLI starts no enclave with less than four times the size of its image. The parent would only notice
+  # after the cutover.
+  minimum_memory_mib="$(jq -er '.artifact.sizeBytes / 1048576 | ceil * 4' "$EIF_MANIFEST_PATH")"
+  (( ENCLAVE_MEMORY_MIB >= minimum_memory_mib )) || \
+    die "ENCLAVE_MEMORY_MIB must be at least ${minimum_memory_mib} for this image."
 
   sbom_expected="$(jq -er '.builder.sbomSha384' "$EIF_MANIFEST_PATH" | tr '[:upper:]' '[:lower:]')"
   sbom_actual="$(openssl dgst -sha384 "$EIF_SBOM_PATH" | awk '{print $NF}')"

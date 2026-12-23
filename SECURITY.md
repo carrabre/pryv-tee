@@ -24,7 +24,7 @@ The project has had internal reviews but no independent security audit.
 | It is built so that | It does not promise |
 | --- | --- |
 | a request stops if redaction, a signature check or storage fails | that redaction finds everything. [Measured rates and known misses](docs/TEXT_PII_REDACTION_README.md#measured-accuracy) |
-| in an enclave, the parent host passes on only encrypted traffic, and the secrets open only for the approved image | that this version of the deployment was tested on real Nitro hardware. It was rehearsed with stand-ins |
+| in an enclave, the parent host passes on only encrypted traffic, and the secrets open only for the approved image | that this version of the deployment was tested on real Nitro hardware. It has run only in an emulator |
 | a client of the [sealed channel](docs/SEALED_INFERENCE.md) checks which code answers | the same for clients that use plain TLS. They trust the parent host not to pose as the enclave, unless they check [the pin of its key](docs/NITRO_DEPLOYMENT.md#2-store-the-enclave-secret-bundle) |
 | recorded traffic of a strict release needs more than a future quantum computer to read, with [named exceptions](docs/NITRO_DEPLOYMENT.md#outgoing-connections) | post-quantum signatures everywhere: wallet, certificate and AWS attestation signatures are classical |
 | saved chats of accounts on [account keys](docs/ENCRYPTED_CHAT_V2.md#account-keys) are unreadable to the server and to storage | the same for older plaintext chats, and for a prompt while it is processed |

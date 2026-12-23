@@ -1,0 +1,15 @@
+# AWS's kernel, init and NSM driver for enclaves: Linux 6.6.79, in enclaves-blobs.txz of 24 February 2025 at
+# https://github.com/aws/aws-nitro-enclaves-sdk-bootstrap/releases/tag/v6.6.79
+# scripts/nitro/build_release_artifacts.sh takes no other files.
+7b33369dda8028f523f76563f50afe7344fb483b079d7abde997537c807321bd  x86_64/bzImage
+a19dedf133598aa3b15a97cefa19c79360052ab46a25c9217623efec24a7fe9e  x86_64/bzImage.config
+10e182738c73d88854c480aa22032474cfc9e82443d39ce92bf5fa1684fee68d  x86_64/cmdline
+dc8d7211e7eb3db527b094cd9c7b21994ed697ea58cb4fdeb2bcdcad9e0d1bcd  x86_64/init
+da84277a22242653e0f63fa307d7f2bc20a53b4db55d77d0218ea72ecb4a0b38  x86_64/linuxkit
+2bf0635cfb0ec8a2ef80a7e355db5174a04e86eb86eee7fb916fe182c8aeb041  x86_64/nsm.ko
+fc794ac7e149be198538a06dddd3873592e3496b42dbc9a2eb5d7aef341dae46  aarch64/Image
+d24f77862f457aa83904551b899490df552fb606b4c7eec9ec0fe8075b789070  aarch64/Image.config
+b2863fac918fe57e9083ef434e8ac09a01ab97673f3d14c0afc1c017758ceb44  aarch64/cmdline
+95a121381b409fd5d55bbc9b63dcb69006a4d1a59e4ea804146c44bcb112433f  aarch64/init
+55788f344d5405e0b8db1e15bf3100141acb8434e25a5584fd2b86986d5d12aa  aarch64/linuxkit
+6a6c61627758d9aeed1e7f30b1e6b0c984cb9c70d3cda8a60a432441aa3ce393  aarch64/nsm.ko

@@ -2180,8 +2180,8 @@ def test_bootstrap_keeps_only_the_media_groups_when_dropping_privileges(monkeypa
         "pryvmedia": grp.struct_group(("pryvmedia", "x", 999, ["pryvmedia1", "pryvmedia2"]))}.__getitem__)
     monkeypatch.setattr(enclave_bootstrap.os, "geteuid", lambda: 0)
     monkeypatch.setattr(enclave_bootstrap.pwd, "getpwnam", lambda name: users[name])
-    for name in ("setgroups", "initgroups", "setgid", "setuid", "chown", "chmod"):
-        monkeypatch.setattr(enclave_bootstrap.os, name, lambda *args, name=name: calls.append((name, *args)))
+    for name in ("setgroups", "initgroups", "setgid", "setresuid", "chown", "chmod"):  # macOS has no setresuid
+        monkeypatch.setattr(enclave_bootstrap.os, name, lambda *args, name=name: calls.append((name, *args)), raising=False)
     monkeypatch.setenv("NITRO_APP_USER", "appuser")
     monkeypatch.setenv("NITRO_MEDIA_GROUP", "pryvmedia")
     for name in ("HOME", "USER", "LOGNAME"):
@@ -2189,11 +2189,11 @@ def test_bootstrap_keeps_only_the_media_groups_when_dropping_privileges(monkeypa
     enclave_bootstrap.maybe_drop_privileges()
     # Still root: only root and the app group may open the NSM (the driver makes it 0666).
     nsm = [("chown", "/dev/nsm", 0, 1000), ("chmod", "/dev/nsm", 0o660)]
-    assert calls == nsm + [("setgroups", [999, 998, 997]), ("setgid", 1000), ("setuid", 1000)]
+    assert calls == nsm + [("setgroups", [999, 998, 997]), ("setgid", 1000), ("setresuid", 1000, 1000, 0)]
     calls.clear()
     monkeypatch.delenv("NITRO_MEDIA_GROUP")
     enclave_bootstrap.maybe_drop_privileges()
-    assert calls == nsm + [("initgroups", "appuser", 1000), ("setgid", 1000), ("setuid", 1000)]
+    assert calls == nsm + [("initgroups", "appuser", 1000), ("setgid", 1000), ("setresuid", 1000, 1000, 0)]
 
 
 # Round 5: measured configuration, wallet checks, uploads and streams.

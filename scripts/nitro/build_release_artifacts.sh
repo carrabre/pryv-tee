@@ -13,6 +13,7 @@ DOCKER_IMAGE_NAME="${DOCKER_IMAGE_NAME:-pryv-tee-nitro-builder}"
 PYTHON_BASE_IMAGE="${PYTHON_BASE_IMAGE:-}"
 KMSTOOL_ENCLAVE_CLI_PATH="${KMSTOOL_ENCLAVE_CLI_PATH:-}"
 LIBNSM_SO_PATH="${LIBNSM_SO_PATH:-}"
+NITRO_CLI_BLOBS="${NITRO_CLI_BLOBS:-}"
 EIF_SIGNING_CERT_PATH="${EIF_SIGNING_CERT_PATH:-}"
 EIF_SIGNING_KMS_KEY_ARN="${EIF_SIGNING_KMS_KEY_ARN:-}"
 EIF_BUILD_ROLE_ARN="${EIF_BUILD_ROLE_ARN:-}"
@@ -70,13 +71,14 @@ trap cleanup EXIT
 [[ "${PRYV_TRUSTED_BUILDER:-0}" == "1" ]] || die "Set PRYV_TRUSTED_BUILDER=1 only in the isolated release builder."
 [[ "${PRYV_DEPLOY_PARENT:-0}" != "1" ]] || die "Release builds are forbidden on the deploy parent."
 
-for tool_name in aws docker file git go jq nitro-cli openssl python3 sha384sum syft; do
+for tool_name in aws docker file git go jq nitro-cli openssl python3 sha256sum sha384sum syft; do
   require_tool "$tool_name"
 done
 for variable_name in \
   PYTHON_BASE_IMAGE \
   KMSTOOL_ENCLAVE_CLI_PATH \
   LIBNSM_SO_PATH \
+  NITRO_CLI_BLOBS \
   EIF_SIGNING_CERT_PATH \
   PQ_MANIFEST_SIGNING_KMS_KEY_ARN \
   EIF_SIGNING_KMS_KEY_ARN \
@@ -128,6 +130,10 @@ fi
 file "$KMSTOOL_ENCLAVE_CLI_PATH" | grep -Eq 'ELF 64-bit.*(x86-64|aarch64|ARM aarch64)' || die "Unsupported kmstool_enclave_cli architecture."
 [[ "$(od -An -t x1 -N4 "$LIBNSM_SO_PATH" | tr -d ' \n')" == "7f454c46" ]] || die "libnsm.so must be a real ELF library."
 file "$LIBNSM_SO_PATH" | grep -Eq 'ELF 64-bit.*(x86-64|aarch64|ARM aarch64)' || die "Unsupported libnsm.so architecture."
+# nitro-cli reads these files. Without the variable it would take its own: Linux 4.14.256 of January 2022.
+(cd "$NITRO_CLI_BLOBS" && sed -n "s|$(uname -m)/||p" "$REPO_ROOT/deployment/nitro/enclave-kernel.sha256" | sha256sum --check --quiet) || \
+  die "NITRO_CLI_BLOBS must hold the files of deployment/nitro/enclave-kernel.sha256."
+chmod u+x "$NITRO_CLI_BLOBS/linuxkit"  # in AWS's archive this program has lost the right to run
 openssl x509 -in "$EIF_SIGNING_CERT_PATH" -noout -checkend 2592000 >/dev/null || die "EIF signing certificate expires within 30 days."
 
 if [[ -n "$(git -C "$REPO_ROOT" status --porcelain=v1 --untracked-files=all)" ]]; then
@@ -168,7 +174,8 @@ CONTEXT_DIR="${BUILD_TMP_DIR}/context"
 mkdir -p "$CONTEXT_DIR" "$ARTIFACT_OUTPUT_DIR"
 
 log "Exporting clean commit ${SOURCE_COMMIT} into an isolated build context"
-git -C "$REPO_ROOT" archive --format=tar "$SOURCE_COMMIT" | tar -xf - -C "$CONTEXT_DIR"
+# Readable for every user of the image, whatever this script's umask: the media users start /app/media_decoder.py.
+git -C "$REPO_ROOT" -c tar.umask=0022 archive --format=tar "$SOURCE_COMMIT" | tar -xpf - -C "$CONTEXT_DIR"
 find "$CONTEXT_DIR" -type f \( -name '.env' -o -name '.env.*' -o -name '*.pem' -o -name '*.key' -o -name '*.p8' -o -name '*.p12' -o -name '*.secret' \) -delete
 install -m 0755 "$KMSTOOL_ENCLAVE_CLI_PATH" "$CONTEXT_DIR/deployment/nitro/release/kmstool_enclave_cli"
 install -m 0644 "$LIBNSM_SO_PATH" "$CONTEXT_DIR/deployment/nitro/release/libnsm.so"

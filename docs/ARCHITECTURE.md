@@ -44,7 +44,7 @@ If redaction, a signature check or storage cannot do its job, the request stops 
 
 - Clients that do not use the sealed channel rely on TLS, not on attestation. A server can also check the pin of the enclave's key. Browsers and phones cannot, so without the sealed channel they trust the parent host not to pose as the enclave.
 - Wallet, WebPKI and AWS attestation signatures are classical, not post-quantum.
-- This version of the enclave deployment has been tested with stand-ins only, not on real Nitro hardware.
+- This version of the enclave deployment has run only in an emulator, not on real Nitro hardware ([what is tested](NITRO_DEPLOYMENT.md)).
 
 ## Processes and state
 

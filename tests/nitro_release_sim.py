@@ -7,6 +7,7 @@ are real, `docker build` applies .dockerignore, and the parent is a new Amazon L
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -39,6 +40,8 @@ def guide(repo: Path, section: str, language: str) -> list[str]:
 
 
 class Release:
+    environment: dict[str, str] = {}  # further variables for the guide's commands
+
     def __init__(self, state: Path, *, apple_root: bytes) -> None:
         self.state, self.repo = state, state / "repo"
         for directory in ("input/apple-root-certs", "bin", "parent/bin", "parent/etc/systemd/system", "parent/dev", "parent/tmp",
@@ -56,9 +59,20 @@ class Release:
             if (ROOT / name).is_file():
                 (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(ROOT / name, self.repo / name)
+        self._kernel()
         git = ["git", "-C", str(self.repo), "-c", "user.name=test", "-c", "user.email=test@localhost"]
         for command in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "release"]):
             subprocess.run([*git, *command], check=True)
+
+    def _kernel(self) -> None:
+        """Made-up files in the place of AWS's kernel, and their hashes in the release's list."""
+        blobs, listed = self.state / "input/enclaves-blobs/build-X64/x86_64", self.repo / "deployment/nitro/enclave-kernel.sha256"
+        blobs.mkdir(parents=True)
+        lines = []
+        for name in re.findall(r"  x86_64/(.+)", listed.read_text()):
+            (blobs / name).write_text(f"made-up {name}")
+            lines.append(f"{hashlib.sha256((blobs / name).read_bytes()).hexdigest()}  {os.uname().machine}/{name}\n")
+        listed.write_text("".join(lines))
 
     def _stand_ins(self) -> None:
         def install(directory: str, tool: str, command: str) -> None:
@@ -72,6 +86,7 @@ class Release:
         for tool in ("aws", "docker", "go", "nitro-cli", "ssh", "scp", "syft"):
             install("bin", tool, stand_in(tool))
         if sys.platform == "darwin":  # the scripts use the GNU versions
+            install("bin", "sha256sum", 'exec shasum -a 256 "$@"')
             install("bin", "sha384sum", 'exec shasum -a 384 "$@"')
             install("bin", "stat", 'exec /usr/bin/stat -f %z "$3"')
         # docker is here so that the installer's `docker system prune` cannot reach the real one.
@@ -105,7 +120,7 @@ class Release:
             KEYS["manifest"]: {"spec": "ML_DSA_65", "file": str(self.state / "manifest.pem"), "policy": "policy-signing.json"},
         }))
 
-    def _run(self, section: str, role: str, **values: str) -> None:
+    def _run(self, section: str, role: str, **values: str) -> str:
         """The section's first shell block as written, with the example inputs in place of the examples."""
         script = guide(self.repo, section, "bash")[0]
         script = script.replace("/secure/", f"{self.state}/")
@@ -115,20 +130,22 @@ class Release:
         environment = {
             "PATH": f"{self.state}/bin:{os.environ['PATH']}", "HOME": os.environ["HOME"], "TMPDIR": str(self.state),
             "SIM_STATE": str(self.state), "SIM_ROLE": ROLES[role], "DEPLOY_PYTHON": sys.executable,
-            "LANG": "en_US.UTF-8",
+            "LANG": "en_US.UTF-8", "TAR_OPTIONS": "--no-same-permissions",  # as for a builder that is not root
+            **self.environment,
         }
         result = subprocess.run(["bash", "-Eeuo", "pipefail", "-c", script], cwd=self.repo, env=environment,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300)
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=1800)
         assert result.returncode == 0, f"step {section} of the guide stopped:\n{result.stdout[-3000:]}"
+        return result.stdout
 
-    def build(self) -> None:
-        # A test machine does not hold the local text models, so this image works with the rules alone.
-        settings = json.loads(guide(self.repo, "3", "json")[0]) | {"PII_LOCAL_MODEL": "off"}
+    def build(self, *, base_image: str = "python:3.12-slim-trixie@sha256:" + "a" * 64,
+              settings: dict[str, str] = {"PII_LOCAL_MODEL": "off"}) -> None:
+        # A test machine does not hold the local text models, so by default the image works with the rules alone.
+        settings = json.loads(guide(self.repo, "3", "json")[0]) | settings
         (self.state / "input/enclave-settings.json").write_text(json.dumps(settings))
-        self._run("3", "build", PYTHON_BASE_IMAGE="python:3.12-slim-trixie@sha256:" + "a" * 64,
-                  TLS_SPKI_PIN_SHA256=self.pin())
+        self._run("3", "build", PYTHON_BASE_IMAGE=base_image, TLS_SPKI_PIN_SHA256=self.pin())
 
-    def approve_and_deploy(self) -> None:
+    def approve_and_deploy(self, *, secrets: dict[str, str] = {}) -> str:
         manifest = json.loads((self.state / "output/pryv-nitro/release-manifest.json").read_text())
         values = {f"__{name}__": value for name, value in manifest["measurements"].items()}
         values |= {"__KMS_ADMIN_ROLE_ARN__": ROLES["admin"], "__DEPLOY_ROLE_ARN__": ROLES["deploy"],
@@ -143,12 +160,13 @@ class Release:
             (self.state / f"{target}.json").write_text(text)
         bundle, apple = map(json.loads, guide(self.repo, "2", "json"))
         bundle["files"] |= apple
+        bundle["env"] |= secrets
         for spec in bundle["files"].values():
             content = (self.state / "input" / Path(spec["path"]).name).read_bytes()
             spec["content"] = base64.b64encode(content).decode()
         (self.state / "input/bundle.json").write_text(json.dumps(bundle))
-        self._run("5", "deploy", EXPECTED_RELEASE_SECURITY_EPOCH=manifest["release"]["securityEpoch"],
-                  SSH_IDENTITY_FILE=str(self.state / "input/private-key.pem"))
+        return self._run("5", "deploy", EXPECTED_RELEASE_SECURITY_EPOCH=manifest["release"]["securityEpoch"],
+                         SSH_IDENTITY_FILE=str(self.state / "input/private-key.pem"))
 
     def pin(self) -> str:
         """The guide's own command for the pin that clients check."""

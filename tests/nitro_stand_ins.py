@@ -114,6 +114,7 @@ def docker(args):
                 shutil.copy2(source, app / path)
         for binary in ("kmstool_enclave_cli", "libnsm.so"):
             assert (app / "deployment/nitro/release" / binary).read_bytes()[:4] == b"\x7fELF"
+        assert (app / "media_decoder.py").stat().st_mode & 0o004, "the media users could not start the decoder"
     elif args[:2] == ["image", "inspect"]:
         print("sha256:" + "ab" * 32)
     elif args[0] == "run" and args[-1] == "/app/scripts/nitro/check_detector.py":
@@ -130,6 +131,7 @@ def docker(args):
 
 def nitro_cli(args):
     if args[0] == "build-enclave":
+        assert (Path(os.environ["NITRO_CLI_BLOBS"]) / "bzImage").is_file()
         Path(option(args, "--output-file")).write_bytes(b"EIF" + os.urandom(64))
     elif args[0] == "describe-eif":
         eif = Path(option(args, "--eif-path")).read_bytes()

@@ -1,0 +1,59 @@
+name: Enclave start
+
+# Builds a release as docs/NITRO_DEPLOYMENT.md says, deploys it to this machine and starts it as an enclave, with
+# AWS's kernel, init, Nitro CLI and kmstool. QEMU takes the place of the Nitro hypervisor and its security module,
+# and tests/enclave_boot.py that of KMS, Secrets Manager and the instance metadata. By hand, or when a file that
+# decides about the start changes.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/enclave-boot.yml
+      - Dockerfile.nitro
+      - deploy.sh
+      - deployment/nitro/**
+      - docs/NITRO_DEPLOYMENT.md
+      - nitro_attestation.py
+      - requirements-enclave.lock
+      - scripts/nitro/**
+      - sealed_inference.py
+      - tests/enclave_boot.py
+      - tests/media_isolation.py
+      - tests/nitro_qemu.Dockerfile
+      - tests/nitro_release_sim.py
+      - tests/nitro_stand_ins.py
+
+permissions:
+  contents: read
+
+jobs:
+  start:
+    name: Build, deploy and start an enclave
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Nitro CLI, as Amazon Linux 2023 has it
+        run: |
+          sha256=ba4fef588515331410fe46680b671cf9b89680ccb377ed595a7d28e22a33baaf
+          curl -sSfLo ../nitro-cli.rpm https://cdn.amazonlinux.com/al2023/blobstore/$sha256/aws-nitro-enclaves-cli-1.5.4-0.amzn2023.x86_64.rpm
+          echo "$sha256  ../nitro-cli.rpm" | sha256sum -c && sudo rpm --install --nodeps --nosignature ../nitro-cli.rpm
+          sudo chown -R "$USER" /var/log/nitro_enclaves
+      - name: AWS's newer kernel for enclaves
+        run: |
+          curl -sSfLo ../blobs.txz https://github.com/aws/aws-nitro-enclaves-sdk-bootstrap/releases/download/v6.6.79/enclaves-blobs.txz
+          echo '179af075ea9fa33cd6dcbe08e32f716e082ec392cdda599b8904bc0f0ff8bf25  ../blobs.txz' | sha256sum -c
+          mkdir ../binaries && tar -xJf ../blobs.txz -C ../binaries
+      - name: From source, AWS's kmstool and libnsm.so (v0.4.7), and meanwhile QEMU with its Nitro enclave machine
+        run: |
+          sudo podman build -t nitro-qemu -f tests/nitro_qemu.Dockerfile tests > ../qemu.log 2>&1 &
+          git clone -q https://github.com/aws/aws-nitro-enclaves-sdk-c ../sdk && git -C ../sdk checkout -q dc2d234deecf86e50a9ce3e1cb07b6ac8fd0427b
+          docker build -q --target kmstool-enclave-cli -t kmstool -f ../sdk/containers/Dockerfile.al2 --build-arg \
+            BASE_IMAGE=public.ecr.aws/amazonlinux/amazonlinux:2@sha256:954c23e571f6205962fc52170401a86227cfb36f0e0959f285ea29e3b45dd245 ../sdk
+          docker create --name kmstool kmstool
+          docker cp kmstool:/kmstool_enclave_cli ../binaries && docker cp kmstool:/usr/lib64/libnsm.so ../binaries
+          wait $! || { tail -50 ../qemu.log; exit 1; }
+      - name: Build, deploy and start
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q haproxy python3-cryptography socat
+          /usr/bin/python3 tests/enclave_boot.py ../binaries

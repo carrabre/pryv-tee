@@ -46,6 +46,7 @@ from flask import (
 from flask_cors import CORS
 from datetime import datetime
 
+from pii_local_model import configured_directory, text_detector  # before anything loads ONNX Runtime
 from ai_functions import (
     _replace_hidden,
     anonymize_prompt,
@@ -58,7 +59,6 @@ from ai_functions import (
 )
 import sealed_inference
 from image_ocr import models_directory as picture_models_directory
-from pii_local_model import configured_directory, text_detector
 from pii_recognizers import REDACTION_ACCOUNT, REDACTION_DEADLINE
 from pii_model_redaction import (
     anonymize_prompt_with_model,

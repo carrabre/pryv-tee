@@ -110,6 +110,7 @@ def main() -> int:
             plaintext_path=plaintext_path,
             credentials=credentials,
         )
+        give_up_root()
         try:
             bundle = load_secret_bundle(plaintext_path)
             env = materialize_secret_bundle(
@@ -236,10 +237,23 @@ def maybe_drop_privileges() -> None:
     else:
         os.initgroups(target_user, passwd_entry.pw_gid)
     os.setgid(passwd_entry.pw_gid)
-    os.setuid(passwd_entry.pw_uid)
+    # Root stays the saved user id, for kmstool alone (become_root). No other program inherits it, and main() gives
+    # it up before it uses the secrets.
+    os.setresuid(passwd_entry.pw_uid, passwd_entry.pw_uid, 0)
     os.environ["HOME"] = passwd_entry.pw_dir
     os.environ["USER"] = target_user
     os.environ["LOGNAME"] = target_user
+
+
+def become_root() -> None:
+    """In the child that turns into kmstool. It first adds random numbers of the NSM to the kernel's, which only
+    root may do, and stops if it cannot."""
+    os.setresuid(0, 0, 0)
+
+
+def give_up_root() -> None:
+    user = os.getuid()
+    os.setresuid(user, user, user)
 
 
 def load_bootstrap_credentials_with_retries() -> dict[str, str]:
@@ -425,7 +439,7 @@ def decrypt_secret_bundle(
         "--ciphertext",
         ciphertext_b64,
     ]
-    completed = subprocess.run(command, capture_output=True, check=False)
+    completed = subprocess.run(command, capture_output=True, check=False, preexec_fn=become_root)
     if completed.returncode != 0:
         raise RuntimeError(
             f"Attested kmstool decryption failed with exit status {completed.returncode}."

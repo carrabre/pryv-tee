@@ -2,7 +2,7 @@
 
 This is the only supported production deployment model. It keeps HTTP plaintext, TLS private keys, and application credentials out of the parent EC2 instance.
 
-The steps of this guide are rehearsed by `tests/test_nitro_guide.py` with stand-ins for AWS, Docker and the Nitro tools. They have not been run on real Nitro hardware: plan a staging run before the first release.
+**How far this is tested.** Every push rehearses the steps of this guide with stand-ins (`tests/test_nitro_guide.py`). When a file that decides about the start changes, `.github/workflows/enclave-boot.yml` also carries them out on one Linux machine: it builds the image and the EIF with AWS's Nitro CLI, kernel and `kmstool_enclave_cli`, deploys them with `deploy.sh`, and starts the enclave in QEMU, which emulates the Nitro hypervisor and its security module. There the enclave gets its secrets, serves over TLS within a minute of its start, and is replaced after a crash. This does not cover AWS's signature on attestation documents (the emulator signs nothing), the real KMS, Secrets Manager, IAM and `vsock-proxy`, or Nitro hardware. Plan a staging run before the first release.
 
 - [1. Prepare separate KMS keys and roles](#1-prepare-separate-kms-keys-and-roles)
 - [2. Store the enclave secret bundle](#2-store-the-enclave-secret-bundle)
@@ -112,7 +112,7 @@ Distribute that pin independently to every trusted client or gateway before send
 
 ## 3. Build in isolated CI
 
-The builder is a Linux machine with Go 1.25 or newer, Docker, Nitro CLI 1.4 or newer, `syft`, AWS CLI, `jq`, `file`, Python 3, OpenSSL 3.5 or newer, a real Linux `kmstool_enclave_cli` ELF, and access to the non-exportable signing KMS key. It must use a clean commit and a digest-pinned base image.
+The builder is a Linux machine with Go 1.25 or newer, Docker, Nitro CLI 1.4 or newer, `syft`, AWS CLI, `jq`, `file`, Python 3, OpenSSL 3.5 or newer, AWS's `kmstool_enclave_cli` and `libnsm.so`, built from [its source](https://github.com/aws/aws-nitro-enclaves-sdk-c) as in `.github/workflows/enclave-boot.yml`, AWS's [kernel for enclaves](#the-enclaves-kernel), and access to the non-exportable signing KMS key. It must use a clean commit and a digest-pinned base image.
 
 First write the settings file, a JSON object of strings. It is measured into the image and public, because anyone with the image can read it:
 
@@ -157,6 +157,7 @@ export PYTHON_BASE_IMAGE='python:3.12-slim-trixie@sha256:<digest>'
 export NITRO_TLS_PROFILE=strict
 export KMSTOOL_ENCLAVE_CLI_PATH=/secure/input/kmstool_enclave_cli
 export LIBNSM_SO_PATH=/secure/input/libnsm.so
+export NITRO_CLI_BLOBS=/secure/input/enclaves-blobs/build-X64/x86_64  # on Graviton: build-ARM64/aarch64
 export EIF_SIGNING_CERT_PATH=/secure/input/eif-signing-cert.pem
 export ENCLAVE_CONFIG_KMS_KEY_ARN='arn:aws:kms:us-east-1:123456789012:key/11111111-1111-1111-1111-111111111111'
 export EIF_SIGNING_KMS_KEY_ARN='arn:aws:kms:us-east-1:123456789012:key/22222222-2222-2222-2222-222222222222'
@@ -192,6 +193,12 @@ The builder emits:
 - `release-manifest.mldsa.sig`
 
 The build refuses credentials that are not an STS session for `EIF_BUILD_ROLE_ARN`. The manifest binds that role, the clean source commit, unique release security epoch, EIF SHA-384/size, base-image digest, SBOM digest, `kmstool_enclave_cli`/`libnsm.so` digests, PCR0/PCR1/PCR2/PCR8, KMS key ARNs, build identity, and TLS SPKI pin. The EIF and manifest are signed with the KMS-held P-384 key; no private signing key is exported. Generate a new epoch for every release or secret/TLS rotation. Reuse an epoch only for the exact same release inputs. A rebuild does not give the same measurements today, because `apt` picks the Debian packages on the day of the build. Because the epoch is baked into the EIF, changing it creates new measurements and prevents a new envelope from being replayed to an older same-commit enclave.
+
+### The enclave's kernel
+
+An enclave runs AWS's Linux 6.6.79 of February 2025, with AWS's `init` and NSM driver. Download [`enclaves-blobs.txz`](https://github.com/aws/aws-nitro-enclaves-sdk-bootstrap/releases/tag/v6.6.79) and unpack it into `/secure/input`. The builder compares each file that the Nitro CLI takes from there with `deployment/nitro/enclave-kernel.sha256`, and accepts no other. AWS does not sign the set, but anyone can rebuild it: on 23 December 2026 the build of AWS's own workflow, run again on that tag, gave the same files, byte for byte. The Nitro CLI's own set, up to version 1.5.5 at least, is Linux 4.14.256 of January 2022.
+
+**Nothing updates this kernel by itself.** Look for a newer release of AWS's set before each release of yours. To use one, replace the list of SHA-256 values, let `.github/workflows/enclave-boot.yml` start an enclave with it, and approve the new measurements: PCR0 and PCR1 change. How an enclave with this kernel ends after a crash has been seen only in the emulator, so [check it once](#8-mandatory-post-cutover-work) on a real parent.
 
 ### Required ML-DSA-65 manifest signature
 
@@ -232,9 +239,9 @@ Pictures, PDFs and videos are opened by programs of their own, never by the app:
 docker run --rm --security-opt seccomp=unconfined --volume "$PWD/tests:/tests:ro" <image> python3 /tests/media_isolation.py
 ```
 
-The bootstrap closes `/dev/nsm` to everyone but root and the app group, and the app refuses to start if it is open. This has been checked only in containers, with a stand-in device node. Confirm it once on a real enclave before release: `ls -l /dev/nsm` must show `crw-rw---- 1 root appuser`, for example in a debug build of the image.
+The bootstrap closes `/dev/nsm` to everyone but root and the app group, and the app refuses to start if it is open. In the emulated enclave, with AWS's own driver, `ls -l /dev/nsm` shows `crw-rw---- 1 root appuser`, and the sandbox holds there too (`tests/enclave_boot.py`).
 
-**What remains:** the sandbox relies on the enclave's kernel. [Media parsers](SEALED_INFERENCE.md#media-parsers) has the details.
+**What remains:** the sandbox relies on [the enclave's kernel](#the-enclaves-kernel). [Media parsers](SEALED_INFERENCE.md#media-parsers) has the details.
 
 ### TLS profiles
 
@@ -266,7 +273,7 @@ The last column says what each server answered on 2026-12-22 to a client that of
 | `openaipublic.blob.core.windows.net` | Tokenizer tables of OpenAI models, downloaded on first use | Nothing | **No.** A strict release does not try, because its image already contains the table |
 | `api.pinata.cloud`, `gateway.pinata.cloud` and `PNT_GATEWAY_HOST`, the only hosts whose pictures a client may link to | Downloading the picture before redaction | The picture's address | As above. Pictures are not exempt |
 
-All of them go through the parent's proxy (`scripts/nitro/http_connect_proxy.py`). It connects only to public addresses on ports 80 and 443, passes TLS through, and forwards unencrypted requests to `ocsp.apple.com` alone.
+All of them go through the parent's proxy (`scripts/nitro/http_connect_proxy.py`). It connects only to public addresses on ports 80 and 443, passes TLS through, and forwards unencrypted requests to `ocsp.apple.com` alone. `tests/enclave_boot.py` fails if an enclave that starts and redacts a text asks for any other server.
 
 **Check every server before each strict build,** in the shell with the settings of the build. Any machine will do whose Python links to OpenSSL 3.5 or newer:
 
@@ -330,7 +337,7 @@ Do not deploy until the live policy contains exactly one `kms:Decrypt` allowance
 
 ## 5. Deploy the immutable release
 
-The parent is a dedicated Amazon Linux 2023 instance that was launched with Nitro Enclaves enabled. It needs at least 6 vCPUs, 4 of them for the enclave, and the enclave's `ENCLAVE_MEMORY_MIB` (8192 by default) besides its own memory. The enclave's memory holds the unpacked image, about 2.3 GB, and two workers of up to 1.4 GB each with the text models. Photos and uploads come on top. The installer adds the Nitro CLI, HAProxy and socat. Ubuntu 22.04 and 24.04 work only after you build and install `nitro-cli` and `vsock-proxy` from source, because Ubuntu does not package them.
+The parent is a dedicated Amazon Linux 2023 instance that was launched with Nitro Enclaves enabled. It needs at least 6 vCPUs, 4 of them for the enclave, and the enclave's `ENCLAVE_MEMORY_MIB` (10240 by default) besides its own memory. The Nitro CLI starts no enclave with less than four times the size of its EIF, which is not compressed. This one has about 2,190 MiB, so the least is about 8,800, and `deploy.sh` checks it before it uploads anything. The enclave's memory holds the unpacked image, about 2.3 GB, and two workers of up to 1.4 GB each with the text models. Right after the start 5 GB are in use. Photos and uploads come on top. The installer adds the Nitro CLI, HAProxy and socat. Ubuntu 22.04 and 24.04 work only after you build and install `nitro-cli` and `vsock-proxy` from source, because Ubuntu does not package them.
 
 The trusted operator needs AWS CLI, Go 1.25 or newer, `jq`, OpenSSL, `curl`, `ssh`, `scp`, and a Python with the `cryptography` package, either as `.venv/bin/python` in this checkout or named in `DEPLOY_PYTHON`. Run from the same clean, reviewed commit represented in the manifest:
 
@@ -384,7 +391,7 @@ The remote installer:
 9. Fails closed by stopping public ingress if cutover fails; it does not restore parent TLS.
 10. Scrubs legacy host material only after the pinned health check succeeds.
 
-**If the enclave stops later:** the app's end is the enclave's end. `pryv-enclave.service` notices within about 30 seconds, and systemd starts a new enclave after another 10. Requests that were running are lost, and sealed-inference clients fetch a new key. `systemctl status pryv-enclave` shows the state and `journalctl -u pryv-enclave` every stop, also of an enclave that cannot start and is tried again and again. The app's own error is not there, because the enclave discards all output. Watch the health address from outside as well (`scripts/pqtls`, section 3): nothing here sends an alert.
+**If the enclave stops later:** the app's end is the enclave's end. `pryv-enclave.service` notices within about 30 seconds, and systemd starts a new enclave after another 10. In the emulator the next one served about 90 seconds after a crash. Requests that were running are lost, and sealed-inference clients fetch a new key. `systemctl status pryv-enclave` shows the state and `journalctl -u pryv-enclave` every stop, also of an enclave that cannot start and is tried again and again. The app's own error is not there, because the enclave discards all output. Watch the health address from outside as well (`scripts/pqtls`, section 3): nothing here sends an alert.
 
 The pinned health response is also proof that the enclave obtained the TLS private key. Since that key is inside the authenticated envelope, success requires KMS to have accepted the measured recipient attestation.
 
@@ -399,6 +406,7 @@ The host script cannot reach external backups or safely rotate account identifie
 - if `DOMAIN_NAME` is new, point Stripe's webhook to `https://<DOMAIN_NAME>/stripe/webhook` and Apple's server notifications (version 2) to `https://<DOMAIN_NAME>/apple-iap/notifications`. `STRIPE_WEBHOOK_SECRET` in the bundle must be the secret of that webhook;
 - make one real purchase of each kind, and check that the web app can open the billing portal and comes back;
 - stop the enclave once with `nitro-cli terminate-enclave --all` on the parent, and confirm that the health check succeeds again within a few minutes;
+- after a change of the [enclave's kernel](#the-enclaves-kernel), check on a real parent that an enclave ends together with its program. Only then does systemd replace one whose app has crashed. Build an EIF from any small image whose command ends after a few seconds, with the same `NITRO_CLI_BLOBS`, start it, and see it disappear from `nitro-cli describe-enclaves` within a minute;
 - delete old EC2 snapshots, AMIs, host backups, CI artifacts, and copied staging bundles that may contain dotenv data;
 - rotate model-provider, Pinata, Stripe, Apple, OAuth, internal-service, and TLS credentials exposed by the old path;
 - coordinate `WALLET_HASH_SALT` migration so account identifiers remain resolvable;

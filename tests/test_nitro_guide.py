@@ -8,6 +8,7 @@ import datetime
 import http.server
 import json
 import os
+import pwd
 import signal
 import socket
 import subprocess
@@ -121,10 +122,29 @@ def release(tmp_path_factory, apple) -> sim.Release:
 def test_the_guide_leads_from_a_clean_commit_to_a_running_parent(release):
     installed = release.state / "parent/opt/pryv-tee/current"
     assert (installed / "artifacts/release-manifest.mldsa.sig").is_file()
-    assert "memory_mib: 8192" in (release.state / "parent/etc/nitro_enclaves/allocator.yaml").read_text()
+    assert "memory_mib: 10240" in (release.state / "parent/etc/nitro_enclaves/allocator.yaml").read_text()
     calls = release.calls().splitlines()
     assert "systemctl start pryv-enclave.service" in calls
     assert calls.index("systemctl start pryv-enclave.service") < calls.index("systemctl enable --now haproxy.service")
+
+
+@needs_tools
+def test_the_builder_takes_no_other_kernel(release):
+    kernel = release.state / "input/enclaves-blobs/build-X64/x86_64/bzImage"
+    reviewed = kernel.read_bytes()
+    kernel.write_bytes(b"the one that comes with the Nitro CLI")
+    try:
+        with pytest.raises(AssertionError, match="NITRO_CLI_BLOBS must hold the files of deployment/nitro/enclave-kernel.sha256"):
+            release.build()
+    finally:
+        kernel.write_bytes(reviewed)
+
+
+@needs_tools
+def test_the_operator_stops_before_the_nitro_cli_would_refuse_the_enclave(release, monkeypatch):
+    monkeypatch.setattr(release, "environment", {"ENCLAVE_MEMORY_MIB": "3"})
+    with pytest.raises(AssertionError, match="ENCLAVE_MEMORY_MIB must be at least 4 for this image"):
+        release.approve_and_deploy()
 
 
 @needs_tools
@@ -189,6 +209,34 @@ def test_the_enclave_built_from_the_guide_serves_the_web_app_and_apple_purchases
     assert answers["purchase"] == {"status": "active", "online": True}, log
     assert answers["roots"].endswith("/deployment/nitro/release/apple-root-certs")
     assert targets.count(("ocsp.apple.com", 80)) == 2
+
+
+@pytest.mark.skipif(sys.platform != "linux" or os.geteuid() != 0, reason="needs root on Linux")
+def test_kmstool_alone_runs_as_root_and_only_until_the_secrets_are_there(tmp_path):
+    (tmp_path / "nsm").touch()
+    program = """
+import os, subprocess, sys
+from scripts.nitro import enclave_bootstrap as bootstrap
+
+def child(**options):  # its real, effective and saved user id
+    command = [sys.executable, "-c", "import os; print(*os.getresuid())"]
+    return subprocess.run(command, capture_output=True, text=True, check=True, **options).stdout.strip()
+
+bootstrap.NSM_DEVICE = sys.argv[1]
+bootstrap.maybe_drop_privileges()
+print(child())
+print(child(preexec_fn=bootstrap.become_root))
+bootstrap.give_up_root()
+print(*os.getresuid())
+try:
+    child(preexec_fn=bootstrap.become_root)
+except subprocess.SubprocessError:
+    print("refused")
+"""
+    environment = {"PATH": os.environ["PATH"], "PYTHONPATH": str(sim.ROOT), "NITRO_APP_USER": "nobody"}
+    answer = subprocess.check_output([sys.executable, "-c", program, tmp_path / "nsm"], env=environment, text=True)
+    nobody = " ".join([str(pwd.getpwnam("nobody").pw_uid)] * 3)
+    assert answer.splitlines() == [nobody, "0 0 0", nobody, "refused"]
 
 
 SETTINGS = {

@@ -5,7 +5,7 @@ Pryv TEE is a self-hosted Flask backend for privacy-aware AI applications. It hi
 Production runs in an [AWS Nitro Enclave](docs/NITRO_DEPLOYMENT.md). For development it runs on your computer.
 
 > [!IMPORTANT]
-> This project handles sign-in, payments and sensitive data. It has not received an independent security audit, and this version of the enclave deployment has been tested with stand-ins only, not on real Nitro hardware. Redaction misses some values ([measured rates](docs/TEXT_PII_REDACTION_README.md#measured-accuracy)). Read the [security policy](SECURITY.md) and the [architecture](docs/ARCHITECTURE.md) before you expose it to untrusted traffic.
+> This project handles sign-in, payments and sensitive data. It has not received an independent security audit, and this version of the enclave deployment has run only in an emulator, not on real Nitro hardware. Redaction misses some values ([measured rates](docs/TEXT_PII_REDACTION_README.md#measured-accuracy)). Read the [security policy](SECURITY.md) and the [architecture](docs/ARCHITECTURE.md) before you expose it to untrusted traffic.
 
 ## What is included
 
