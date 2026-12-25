@@ -2,6 +2,9 @@
 
 Pryv TEE is a self-hosted Flask backend for privacy-aware AI applications. It hides personal data in prompts, pictures, PDFs and tables before a model provider sees them, puts it back into the answers, and handles sign-in, encrypted chat storage, subscriptions and a paid developer API.
 
+> [!TIP]
+> **Don’t want to self-host or manage enclaves?** Reserve [Hosted Pryv — Founding Access ($20 one-time)](https://www.pryv.ai/hosted) or [Enterprise Hosted ($500 one-time, dedicated instance & guided onboarding)](https://www.pryv.ai/enterprise). Both are one-time refundable Stripe pre-orders (no subscription; 100% refundable anytime before launch).
+
 Production runs in an [AWS Nitro Enclave](docs/NITRO_DEPLOYMENT.md). For development it runs on your computer.
 
 > [!IMPORTANT]
