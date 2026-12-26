@@ -465,3 +465,52 @@ def test_grok_gets_every_page_or_an_error(monkeypatch):
     monkeypatch.setenv("PII_PDF_MAX_PAGES", "11")
     with pytest.raises(ValueError, match="12 pages"):
         ai_functions._pdf_pages_for_xai(_pdf(*[Image.new("RGB", (60, 60), "white")] * 12))
+
+
+@pytest.mark.parametrize("fmt_name", ["PDF417", "Aztec", "DataMatrix"])
+def test_2d_barcodes_beyond_qr_are_found_by_picture_reader(fmt_name):
+    import picture_reader
+
+    zxingcpp = pytest.importorskip("zxingcpp")
+    fmt = getattr(zxingcpp.BarcodeFormat, fmt_name)
+    barcode = zxingcpp.create_barcode("DL:D8968528 NAME:ANN LEE", fmt)
+    rendered = zxingcpp.write_barcode_to_image(barcode, scale=3)
+    bc_img = Image.fromarray(np.asarray(rendered)).convert("RGB")
+    canvas = Image.new("RGB", (max(400, bc_img.width + 120), max(300, bc_img.height + 120)), "white")
+    canvas.paste(bc_img, (60, 60))
+    pixels = np.asarray(canvas)
+    quads = picture_reader.find_codes(pixels)
+    assert quads, f"find_codes missed {fmt_name}"
+    # Covering the returned quads must make the barcode unscannable.
+    masked = pixels.copy()
+    for quad in quads:
+        cv2.fillConvexPoly(masked, np.array(quad, dtype=np.int32), (0, 0, 0))
+    assert zxingcpp.read_barcodes(masked) == []
+
+
+def test_yunet_detects_dark_occluded_and_small_crowd_faces(portrait):
+    import picture_reader
+
+    assert picture_reader._verified_yunet_path() is not None
+    arr = np.asarray(portrait)
+    cx, cy = (155 + 377) / 2, (105 + 327) / 2
+
+    def hits(boxes, tx, ty):
+        return any(x0 <= tx <= x1 and y0 <= ty <= y1 for x0, y0, x1, y1 in boxes)
+
+    dark = np.clip(arr.astype(np.float32) * 0.2, 0, 255).astype(np.uint8)
+    assert hits(picture_reader.find_faces(dark, 1.05, 3, 1400), cx, cy)
+
+    masked = arr.copy()
+    cv2.rectangle(masked, (175, 225), (355, 335), (160, 200, 235), -1)
+    assert hits(picture_reader.find_faces(masked, 1.05, 3, 1400), cx, cy)
+
+    # Large foreground face + tiny 15 px background face in one frame
+    canvas = np.full((900, 1200, 3), 210, dtype=np.uint8)
+    canvas[100:700, 50:562] = arr
+    sc = 15 / 222.0
+    small = cv2.resize(arr, (int(512 * sc), int(600 * sc)), interpolation=cv2.INTER_AREA)
+    canvas[250:250 + small.shape[0], 900:900 + small.shape[1]] = small
+    boxes = picture_reader.find_faces(canvas, 1.05, 3, 1400)
+    assert hits(boxes, 50 + cx, 100 + cy)
+    assert hits(boxes, 900 + cx * sc, 250 + cy * sc)

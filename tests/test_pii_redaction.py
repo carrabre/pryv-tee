@@ -467,3 +467,17 @@ def test_local_phone_numbers_in_table_rows(separator):
 ])
 def test_numeric_context_without_identifiers(text):
     assert anonymize_prompt(text, ["SECRET", "NATIONAL_ID", "PHONE_NUMBER"])["clean_prompt"] == text
+
+
+def test_gps_degrees_filepaths_device_serials_and_technical_code_exclusions():
+    private = (
+        "GPS 37.7749° N, 122.4194° W and lat: 51.5074, lon: -0.1278; "
+        'File "/Users/bogdan.ilic/src/app.py" and /home/elena.morozova/notes.txt; '
+        "Serial: C02ZN123MD6R"
+    )
+    redacted = anonymize_prompt(private, get_aggressive_entities())["clean_prompt"]
+    for secret in ("37.7749", "51.5074", "bogdan.ilic", "elena.morozova", "C02ZN123MD6R"):
+        assert secret not in redacted, redacted
+
+    harmless = "Error ORA-12541 hex 0x80070057 patch KB5034441 order 114-7720931-4402618 env process.env.KUNDE_NAME user your_user"
+    assert anonymize_prompt(harmless, get_aggressive_entities())["clean_prompt"] == harmless

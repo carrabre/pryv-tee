@@ -6,14 +6,14 @@ Pryv TEE uses packages from the Python and npm registries and programs from the 
 
 | License | Packages |
 | --- | --- |
-| Apache-2.0 | tokenizers, anthropic, bcrypt, boto3, openai, OpenCV (`opencv-python`, `opencv-python-headless`), PyNaCl, requests, pip-audit and pytesseract (development) |
+| Apache-2.0 | tokenizers, anthropic, bcrypt, boto3, openai, OpenCV (`opencv-python`, `opencv-python-headless`), PyNaCl, requests, `zxing-cpp`, pip-audit and pytesseract (development) |
 | Apache-2.0 or BSD-3-Clause | cryptography |
 | BSD-3-Clause | Flask, httpx, pypdf, python-dotenv, uvicorn (MCP sidecar) |
 | BSD-3-Clause and Apache-2.0, plus the licenses of PDFium's own dependencies | pypdfium2 |
 | MIT | app-store-server-library, flask-cors, Gunicorn, mcp (MCP sidecar), ONNX Runtime, presidio-analyzer, presidio-anonymizer, pydash, PyJWT, spaCy, stripe, tiktoken, web3, the spaCy model `en_core_web_md`, pytest (development) |
 | MIT-CMU (HPND) | Pillow |
 
-`requirements-enclave.lock` lists all 124 packages of the enclave image. The ones they bring along have permissive licenses too, except certifi and tqdm (MPL-2.0).
+`requirements-enclave.lock` lists all 125 packages of the enclave image. The ones they bring along have permissive licenses too, except certifi and tqdm (MPL-2.0).
 
 **Bundled libraries.** The wheels of pypdfium2 contain PDFium. The wheels of OpenCV contain FFmpeg (LGPL-2.1) and more, and those of `opencv-python`, which `requirements.txt` installs, also Qt (LGPL-3.0); the enclave uses the `headless` variant without Qt. The full list is in `LICENSE-3RD-PARTY.txt` of the wheel. Whoever passes on an image has to keep these files.
 
@@ -26,7 +26,7 @@ Pryv TEE uses packages from the Python and npm registries and programs from the 
 
 Both were made from [mmBERT-base](https://huggingface.co/jhu-clsp/mmBERT-base) (MIT). Whoever passes on an image with these models has to keep this notice.
 
-**Picture models.** The same script downloads eleven models that find and read writing in pictures, unchanged: [PP-OCRv6](https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx) (the finder `small`, and the readers `small` and `tiny` for Latin, Chinese and Japanese) and [PP-OCRv5](https://huggingface.co/PaddlePaddle/cyrillic_PP-OCRv5_mobile_rec_onnx) (`mobile`: the readers for eight other scripts). By the PaddlePaddle authors, Apache-2.0.
+**Picture models.** The same script downloads eleven models that find and read writing in pictures, unchanged: [PP-OCRv6](https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx) (the finder `small`, and the readers `small` and `tiny` for Latin, Chinese and Japanese) and [PP-OCRv5](https://huggingface.co/PaddlePaddle/cyrillic_PP-OCRv5_mobile_rec_onnx) (`mobile`: the readers for eight other scripts). By the PaddlePaddle authors, Apache-2.0. Face detection bundles OpenCV Zoo's [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) (`static/models/face_detection_yunet_2023mar.onnx`, MIT, 227 KiB).
 
 **Optional.** `requirements-pii-model.txt` (GLiNER, PyTorch, Transformers, sentence-transformers) is not installed by default. The checkpoint has a license of its own: check it when you choose one.
 

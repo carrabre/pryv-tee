@@ -224,9 +224,22 @@ def _trusted_parts(hit, text: str, language: str) -> list:
     return kept
 
 
+_TECHNICAL_CODE = regex.compile(
+    r"^(?:(?:ORA|ERR|HTTP|SQL|CVE|CWE|RFC|ISO|IEEE|KB|GHSA)[-_ ]?\d{3,}(?:-\d+)?|"
+    r"0x[0-9a-fA-F]{6,16}|"
+    r"\d{3}-\d{7}-\d{7}|"
+    r"(?:process\.env|os\.environ|env)\.[A-Z][A-Z0-9_]{2,}|"
+    r"(?:YOUR|MY|USER|FIRST|LAST|FULL|CUSTOMER|CLIENT|SAMPLE|DUMMY|TEST|PLACEHOLDER)_[A-Z0-9_]{2,}|"
+    r"(?i:your_(?:user|username|name|email|token|key|password|secret)))$"
+)
+
+
 def _is_code_or_count(hit, text: str) -> bool:
     """Known false alarms of the built-in pattern rules."""
     value = text[hit.start:hit.end]
+    stripped = value.strip().strip("'\"`")
+    if hit.entity_type != "SECRET" and stripped and _TECHNICAL_CODE.fullmatch(stripped):
+        return True
     if hit.entity_type == "US_DRIVER_LICENSE":
         return hit.score < 0.4 or len(value) < 5  # without "license" nearby: "v1", "Q3", "120400"
     if hit.entity_type == "PHONE_NUMBER":
@@ -1118,13 +1131,16 @@ def create_number_recognizers() -> List[PatternRecognizer]:
             ),
             # "(employee E-55820)", "Tobias (grade 4, id 20419-B)"
             Pattern("LABELLED_CODE", r"\b(?:employee|staff|student|member|patient|customer|client|passenger)\h+\K(?-i:[A-Z]{1,3}-?\d{3,9})\b|\bid\h+\K\d{4,10}(?:-[a-z\d]{1,3})?(?=\h*\))", 0.7),
-            Pattern("LABELLED_RECORD", r"\b(?:mrn|medical record|policy|insurance|chart)\W{1,3}\K(?-i:(?=[\w-]*\d)[A-Z0-9][A-Z0-9-]{4,}(?:\h\d{3}){0,3})\b", 0.6)]),
+            Pattern("LABELLED_RECORD", r"\b(?:mrn|medical record|policy|insurance|chart)\W{1,3}\K(?-i:(?=[\w-]*\d)[A-Z0-9][A-Z0-9-]{4,}(?:\h\d{3}){0,3})\b", 0.6),
+            Pattern("DEVICE_SERIAL", r"\b(?:s/n|serial(?:\h+(?:no\.?|nr\.?|number))?|imei)\h*[:=#]?\h*\K(?-i:(?=[A-Z0-9-]*\d)[A-Z0-9][A-Z0-9-]{7,19})\b", 0.75)]),
         PatternRecognizer("CRYPTO", name="crypto_shapes_recognizer", patterns=[
             Pattern("ETH", r"\b0x[a-f0-9]{40}\b", 0.9),
             Pattern("BASE58_KEY", r"(?-i:\b(?=[1-9A-HJ-NP-Za-km-z]*\d)(?=[1-9A-HJ-NP-Za-km-z]*[A-Z])(?=[1-9A-HJ-NP-Za-km-z]*[a-z])[1-9A-HJ-NP-Za-km-z]{43,44}\b)", 0.7)]),
         PatternRecognizer("LOCATION", name="coordinates_recognizer", patterns=[
             Pattern("CITY_LABELLED", r"(?<!\p{L})(?:(?:city|town|birthplace|stadt|ort|ciudad|ville|città|cidade|город)\h*[:=]|wohnort|geburtsort|hometown)\h*:?\h*\K(?-i:\p{Lu}[\p{L}\p{M}'’-]+(?:\h+\p{Lu}[\p{L}\p{M}'’-]+){0,2})", 0.7),
             Pattern("LAT_LONG", r"(?<![\d.])-?\d{1,2}\.\d{4,}\h*,\h*-?\d{1,3}\.\d{4,}\b", 0.8),
+            Pattern("LAT_LONG_DEG", r"(?<![\d.])\d{1,2}\.\d{3,}\h*°\h*[NS]\h*,?\h*\d{1,3}\.\d{3,}\h*°\h*[EW]\b", 0.8),
+            Pattern("LAT_LONG_LABELLED", r"\blat(?:itude)?\h*[:=]\h*-?\d{1,2}\.\d{2,}\h*,?\h*lon(?:g|gitude)?\h*[:=]\h*-?\d{1,3}\.\d{2,}\b", 0.8),
             Pattern("DMS", r"\b\d{1,2}°\h?\d{1,2}['′]\h?\d{1,2}(?:\.\d+)?[\"″]?\h?[NS],?\h+\d{1,3}°\h?\d{1,2}['′]\h?\d{1,2}(?:\.\d+)?[\"″]?\h?[EW]", 0.8)]),
         PatternRecognizer("VEHICLE_PLATE", name="plate_recognizer", patterns=[
             Pattern("PLATE_UK", r"(?-i:\b[A-Z]{2}\d{2}\h?[A-Z]{3}\b)", 0.7),
@@ -1157,6 +1173,7 @@ def create_username_recognizer() -> PatternRecognizer:
         Pattern("USERNAME_ASSIGNED", r"\b(?:user(?:name)?|login)=[\"']?\K[a-z][\w.-]{2,31}\b(?![(@])|\bssh\h+(?:-\w+\h+\S+\h+)?\K[a-z][\w.-]{1,31}(?=@)|\b(?:linkedin\.com/in|github\.com|x\.com|twitter\.com|instagram\.com|t\.me)/\K[\w.-]{3,39}\b(?!/)", 0.7),
         Pattern("USERNAME_IN_LOG", r"(?<=\d\h-\h)[a-z][\w.-]{2,31}(?=\h\[)|\b(?:accepted|failed)\h+(?:publickey|password|none|hostbased|keyboard-interactive\S*|gssapi\S*)\h+for\h+(?:invalid\h+user\h+)?\K[\w.-]{2,32}(?=\h+from\h)", 0.7),
         Pattern("USERNAME_IN_URL", r"\b[a-z][a-z\d+.-]{1,20}://\K[^\s:/@]{2,64}(?=:[^\s@/]{3,}@)", 0.8),
+        Pattern("FILEPATH_USER", r"(?:(?:/(?:Users|home)/)|(?:[A-Za-z]:\\Users\\))\K(?!(?:Shared|Public|Default|All Users|root|ubuntu|runner|appuser|admin|guest|user)\b)[a-zA-Z][a-zA-Z0-9._-]{2,31}(?=[/\\])", 0.75),
     ])
 
 

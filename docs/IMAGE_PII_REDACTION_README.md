@@ -10,7 +10,7 @@ What the server hides in pictures before a model sees them. All image-capable mo
 4. Search the pixels in a second process of its own, `picture_reader.py`:
    - A small model finds writing, in any script and direction, first in the whole picture and then enlarged wherever strokes are left that this look does not explain.
    - Each line is cut out level and read by a second, very small model. A larger one reads the lines again of which that one is not sure, turned by 180 degrees too. Both know the Latin alphabets, Chinese and Japanese. Others know Cyrillic, Greek, Arabic, Devanagari, Thai, Korean, Tamil and Telugu.
-   - Faces, QR codes and one-dimensional barcodes are found.
+   - Faces (OpenCV YuNet, with Haar fallback), QR codes, 1D barcodes and 2D barcodes (PDF417, Aztec, Data Matrix via `zxing-cpp`) are found.
 5. Find private values, and black out every word a value touches. The text is searched twice: as running text with the rules, and with lines and columns kept apart with the rules and the two [local text models](TEXT_PII_REDACTION_README.md#the-local-text-models). A server without the text models uses the rules and the small English model for both.
 6. **Black out what could not be read**: lines and words of which the readers are not sure, and writing in a script that none of them knows, such as Hebrew or Bengali. Nobody can say what stands there, so no model gets it.
 7. Cover faces with their average colour, and codes with black.
@@ -70,8 +70,8 @@ A process that reads a picture needs 350 to 600 MB of memory, and keeps to one p
 
 - **Small, slanted and decorative writing on photos.** See the first table. What the finder does not find, nothing covers.
 - **Letters read wrongly but with certainty.** A name with a wrong letter can look like an ordinary word.
-- **Faces.** The detector is made for frontal faces. It also finds tilted, sideways and upside-down ones, but can miss profiles, masks, very small faces (below about 2.4% of the longer side of the picture) and faces in the dark. It was tested on variants of one public-domain portrait, not on a set of different people. Bodies, tattoos, clothes and places are not covered.
-- **Codes:** PDF417 (boarding passes, driver licences), Aztec and Data Matrix codes stay scannable.
+- **Faces.** YuNet (`static/models/face_detection_yunet_2023mar.onnx`, MIT) detects frontal, tilted, sideways, upside-down, dark, masked/sunglasses and small background faces (down to ~15 px via a 1.5× pass). It was tested on variants of one public-domain portrait, not on a diverse photo benchmark. Bodies, tattoos, clothes and places are not covered.
+- **Codes:** QR codes, 1D barcodes, PDF417 (boarding passes, driver licences), Aztec and Data Matrix codes are detected via `zxing-cpp` and OpenCV, though damaged or heavily skewed codes can still be missed.
 - **Meaning:** a house front, a uniform or a screen without names can still identify someone.
 
 **What is covered without need:** handwriting and small print that the readers are not sure of. Whoever wants an answer about a handwritten page can type the text instead.

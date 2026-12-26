@@ -15,6 +15,7 @@ image_ocr.py starts this script and does not trust its answer: a crafted picture
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -424,8 +425,68 @@ def in_order(readings: list[Reading], script: str) -> list[list]:
     return words
 
 
+_YUNET_MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "models", "face_detection_yunet_2023mar.onnx")
+_YUNET_MODEL_SHA256 = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
+
+
+@lru_cache(maxsize=1)
+def _verified_yunet_path() -> str | None:
+    """Return the pinned OpenCV Zoo YuNet ONNX path after one-time SHA-256 verification."""
+    try:
+        with open(_YUNET_MODEL_PATH, "rb") as source:
+            if hashlib.file_digest(source, "sha256").hexdigest() == _YUNET_MODEL_SHA256:
+                return _YUNET_MODEL_PATH
+    except OSError:
+        return None
+    return None
+
+
+def _find_faces_yunet(pixels: np.ndarray, *, score_threshold: float, working_size: int) -> list[list[int]]:
+    """Left, top, right and bottom of faces via OpenCV YuNet (0/90/180/270 + 1.5x small-face pass)."""
+    model_path = _verified_yunet_path()
+    if not model_path or not hasattr(cv2, "FaceDetectorYN"):
+        return []
+    bgr = cv2.cvtColor(pixels, cv2.COLOR_RGB2BGR)
+    height, width = bgr.shape[:2]
+    scale = min(1.0, working_size / max(height, width))
+    small = cv2.resize(bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1.0 else bgr
+    sh, sw = small.shape[:2]
+    faces: list[list[int]] = []
+
+    def _detect_view(img: np.ndarray, inv) -> None:
+        rh, rw = img.shape[:2]
+        detector = cv2.FaceDetectorYN.create(model_path, "", (rw, rh), score_threshold, 0.3, 5000)
+        _, raw = detector.detect(img)
+        if raw is None:
+            return
+        for row in raw:
+            x, y, fw, fh = (float(row[0]), float(row[1]), float(row[2]), float(row[3]))
+            # Expand beyond tight face box so hair, ears, chin and jaw are covered too.
+            x1, y1, x2, y2 = x - 0.25 * fw, y - 0.35 * fh, x + 1.25 * fw, y + 1.25 * fh
+            pts = (inv(x1, y1), inv(x2, y1), inv(x1, y2), inv(x2, y2))
+            xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+            faces.append([max(0, int(min(xs))), max(0, int(min(ys))), min(width, int(max(xs))), min(height, int(max(ys)))])
+
+    _detect_view(small, lambda x, y: (x / scale, y / scale))
+    _detect_view(cv2.rotate(small, cv2.ROTATE_90_CLOCKWISE), lambda x, y: (y / scale, (sh - x) / scale))
+    _detect_view(cv2.rotate(small, cv2.ROTATE_180), lambda x, y: ((sw - x) / scale, (sh - y) / scale))
+    _detect_view(cv2.rotate(small, cv2.ROTATE_90_COUNTERCLOCKWISE), lambda x, y: ((sw - y) / scale, x / scale))
+
+    # Catch small faces (e.g., ~15 px background/crowd portraits) even when larger faces are present.
+    if max(height, width) <= 1600:
+        up_scale = min(1.5, 1920 / max(height, width))
+        if up_scale > 1.1:
+            up = cv2.resize(bgr, None, fx=up_scale, fy=up_scale, interpolation=cv2.INTER_CUBIC)
+            _detect_view(up, lambda x, y: (x / up_scale, y / up_scale))
+    return faces
+
+
 def find_faces(pixels: np.ndarray, scale_factor: float, min_neighbors: int, working_size: int) -> list[list[int]]:
-    """Left, top, right and bottom of faces, tilted, sideways and upside-down ones included."""
+    """Left, top, right and bottom of faces, tilted, sideways, dark, occluded and upside-down ones included."""
+    if _verified_yunet_path() and hasattr(cv2, "FaceDetectorYN"):
+        score_threshold = 0.5 if (min_neighbors <= 3 or working_size >= 1400) else 0.6
+        return _find_faces_yunet(pixels, score_threshold=score_threshold, working_size=max(working_size, 1280))
+
     gray = cv2.cvtColor(pixels, cv2.COLOR_RGB2GRAY)
     cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_alt2.xml")
     height, width = gray.shape
@@ -453,9 +514,24 @@ def find_faces(pixels: np.ndarray, scale_factor: float, min_neighbors: int, work
 
 
 def find_codes(pixels: np.ndarray) -> list[list[list[float]]]:
-    """QR codes and one-dimensional barcodes. OpenCV finds no PDF417, Aztec or Data Matrix codes."""
+    """QR codes, 1D barcodes and 2D barcodes (PDF417, Aztec, Data Matrix) via zxing-cpp + OpenCV."""
+    quads: list[list[list[float]]] = []
+    try:
+        import zxingcpp
+    except ImportError:
+        zxingcpp = None
+    if zxingcpp is not None:
+        for code in zxingcpp.read_barcodes(pixels):
+            pos = code.position
+            corners = np.array(
+                [[pos.top_left.x, pos.top_left.y], [pos.top_right.x, pos.top_right.y],
+                 [pos.bottom_right.x, pos.bottom_right.y], [pos.bottom_left.x, pos.bottom_left.y]],
+                dtype=np.float32,
+            )
+            centre = corners.mean(axis=0)
+            quads.append((centre + (corners - centre) * 1.1).tolist())
+
     gray = cv2.cvtColor(pixels, cv2.COLOR_RGB2GRAY)
-    quads = []
     found, codes = cv2.QRCodeDetectorAruco().detectMulti(gray)
     for corners in codes if found else ():
         centre = corners.mean(axis=0)
