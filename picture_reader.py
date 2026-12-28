@@ -28,6 +28,8 @@ from typing import NamedTuple
 import cv2
 import numpy as np
 
+cv2.setNumThreads(1)
+
 FINDER = "finder"
 FINDER_SIDE = 1280  # it sees the picture, and then enlarged parts of it, at most this wide and high
 FINDER_ZOOM = 2.0  # it sees no part larger than this,
@@ -452,10 +454,11 @@ def _find_faces_yunet(pixels: np.ndarray, *, score_threshold: float, working_siz
     small = cv2.resize(bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1.0 else bgr
     sh, sw = small.shape[:2]
     faces: list[list[int]] = []
+    detector = cv2.FaceDetectorYN.create(model_path, "", (sw, sh), score_threshold, 0.3, 5000)
 
     def _detect_view(img: np.ndarray, inv) -> None:
         rh, rw = img.shape[:2]
-        detector = cv2.FaceDetectorYN.create(model_path, "", (rw, rh), score_threshold, 0.3, 5000)
+        detector.setInputSize((rw, rh))
         _, raw = detector.detect(img)
         if raw is None:
             return
@@ -580,6 +583,7 @@ def main(directory: str, width: str, height: str, *face_search: str) -> None:
     models = directory
     pixels = np.frombuffer(sys.stdin.buffer.read(), np.uint8).reshape(int(height), int(width), 3)
     readings, script = read_all(pixels, find_lines(pixels))
+    reader.cache_clear()
     scale_factor, *whole_numbers = face_search or (0,)
     json.dump({
         "faces": find_faces(pixels, float(scale_factor), *map(int, whole_numbers)) if face_search else [],
