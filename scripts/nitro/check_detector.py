@@ -21,7 +21,7 @@ if not os.environ.get("PII_LOCAL_MODEL"):
     raise SystemExit("PII_LOCAL_MODEL is not set in this image")
 
 from ai_functions import _get_tiktoken_encoding, anonymize_prompt  # noqa: E402  (after the measured settings)
-from pii_local_model import text_detector  # noqa: E402
+from pii_local_model import is_nym, text_detector  # noqa: E402
 from pii_recognizers import get_aggressive_entities  # noqa: E402
 
 # The rules know the address and the card. A first name and a town in small letters need the local models.
@@ -32,6 +32,8 @@ HIDDEN = {
 }
 if text_detector() == "rules":
     HIDDEN = dict(list(HIDDEN.items())[:1])
+elif is_nym(os.environ["PII_LOCAL_MODEL"]):
+    HIDDEN["I am 37 years old and I have asthma."] = ["37", "asthma"]
 
 for text, values in HIDDEN.items():
     answer = anonymize_prompt(text, get_aggressive_entities())["clean_prompt"]

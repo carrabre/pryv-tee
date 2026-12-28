@@ -183,6 +183,8 @@ The image installs Python packages only from `requirements-enclave.lock`: 124 wh
 
 **The models are part of the image.** The build downloads the two [local text models](TEXT_PII_REDACTION_README.md#the-local-text-models) and the eleven [picture models](IMAGE_PII_REDACTION_README.md#what-it-needs), about 1.1 GB, from `huggingface.co` at the revisions named in `pii_model_files.py`, checks their SHA-256, and converts one of them to 8 bits, which needs about 2 GB of memory. The result has a fixed SHA-256 too, so a changed file stops the build. Then `scripts/nitro/check_detector.py` runs in the finished image without network, and the build stops unless names that only the models find are hidden. The enclave does not start without the models. `"PII_LOCAL_MODEL": "off"` in the settings file builds a release that works with the rules alone. It misses far more.
 
+To use [Nym FT4 Q4](TEXT_PII_REDACTION_README.md#nym-ft4-q4), set `NYM_MODEL_PATH` on the build machine to the checkpoint directory and omit `PII_LOCAL_MODEL` from the settings file. The release builder copies only the three required files into the measured image and selects them in the runtime settings. The offline detector check verifies their digests before signing. The standard model downloads still run. Anyone who receives this image can extract the weights, so keep the image and build cache private.
+
 The builder emits:
 
 - `pryv-tee.eif`

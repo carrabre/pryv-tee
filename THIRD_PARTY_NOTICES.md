@@ -26,6 +26,8 @@ Pryv TEE uses packages from the Python and npm registries and programs from the 
 
 Both were made from [mmBERT-base](https://huggingface.co/jhu-clsp/mmBERT-base) (MIT). Whoever passes on an image with these models has to keep this notice.
 
+**Optional Nym checkpoint.** Pryv's FT4 Q4 fine-tune is based on [Wismut/nym-pii-multilingual](https://huggingface.co/Wismut/nym-pii-multilingual) (revision `0ed0242`, MIT). Its weights are supplied separately. Retain the original copyright and license notices when distributing them.
+
 **Picture models.** The same script downloads eleven models that find and read writing in pictures, unchanged: [PP-OCRv6](https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx) (the finder `small`, and the readers `small` and `tiny` for Latin, Chinese and Japanese) and [PP-OCRv5](https://huggingface.co/PaddlePaddle/cyrillic_PP-OCRv5_mobile_rec_onnx) (`mobile`: the readers for eight other scripts). By the PaddlePaddle authors, Apache-2.0. Face detection bundles OpenCV Zoo's [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) (`static/models/face_detection_yunet_2023mar.onnx`, MIT, 227 KiB).
 
 **Optional.** `requirements-pii-model.txt` (GLiNER, PyTorch, Transformers, sentence-transformers) is not installed by default. The checkpoint has a license of its own: check it when you choose one.

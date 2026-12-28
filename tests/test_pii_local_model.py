@@ -348,3 +348,37 @@ def test_the_real_models_hide_what_the_rules_miss():
                             env={"PATH": "/usr/bin:/bin", "PII_LOCAL_MODEL": str(pii_model_files.DEFAULT_DIRECTORY)})
     assert result.returncode == 0, result.stdout + result.stderr
     assert "rules-and-local-models" in result.stdout
+
+
+def test_nym_rejects_missing_or_changed_weights(tmp_path):
+    root = tmp_path / "nym-ft4-q4"
+    root.mkdir()
+    with pytest.raises(ValueError, match="Missing.*model_q4.onnx"):
+        pii_local_model.detect("test", root)
+    (root / "model_q4.onnx").write_bytes(b"unreviewed")
+    with pytest.raises(ValueError, match="not the reviewed one"):
+        pii_local_model.detect("test", root)
+
+
+def test_nym_calibration_and_entity_selection(monkeypatch):
+    model = _use(monkeypatch, {}, directory="/models/nym-ft4-q4")
+
+    def run(_, inputs):
+        ids = inputs["input_ids"][0]
+        logits = np.full((1, len(ids), 81), -20.0)
+        logits[:, :, 0] = 3.5
+        for index, token in enumerate(ids):
+            word = model.vocabulary[token]
+            if word == "asthma":
+                logits[0, index, 45] = 0  # medical condition needs the class boost
+            elif word == "Marta":
+                logits[0, index, 35] = 5
+        return [logits]
+
+    monkeypatch.setattr(model, "run", run)
+    monkeypatch.setattr(pii_local_model, "_load", lambda _: (model, [(model, None)]))
+    assert _hidden("Marta has asthma") == "<PERSON_1> has <PII_1>"
+    assert _hidden("Marta has asthma", ["PERSON"]) == "<PERSON_1> has asthma"
+    monkeypatch.setattr(model, "run", lambda *_: [np.full((1, 3, 81), np.nan)])
+    with pytest.raises(ValueError, match="Invalid Nym"):
+        pii_local_model.detect("word", "/models/nym-ft4-q4")

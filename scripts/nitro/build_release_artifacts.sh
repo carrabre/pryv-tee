@@ -177,6 +177,16 @@ log "Exporting clean commit ${SOURCE_COMMIT} into an isolated build context"
 # Readable for every user of the image, whatever this script's umask: the media users start /app/media_decoder.py.
 git -C "$REPO_ROOT" -c tar.umask=0022 archive --format=tar "$SOURCE_COMMIT" | tar -xpf - -C "$CONTEXT_DIR"
 find "$CONTEXT_DIR" -type f \( -name '.env' -o -name '.env.*' -o -name '*.pem' -o -name '*.key' -o -name '*.p8' -o -name '*.p12' -o -name '*.secret' \) -delete
+if [[ -n "${NYM_MODEL_PATH:-}" ]]; then
+  nym_dir="deployment/nitro/release/nym-ft4-q4"
+  jq -e 'has("PII_LOCAL_MODEL") | not' <<<"$ENCLAVE_SETTINGS_JSON" >/dev/null || die "Choose NYM_MODEL_PATH or PII_LOCAL_MODEL, not both."
+  install -d -m 0755 "$CONTEXT_DIR/$nym_dir"
+  for file in model_q4.onnx model_q4.onnx_data tokenizer.json; do
+    [[ -f "$NYM_MODEL_PATH/$file" && ! -L "$NYM_MODEL_PATH/$file" ]] || die "Missing or unsafe Nym file: $file"
+    install -m 0644 "$NYM_MODEL_PATH/$file" "$CONTEXT_DIR/$nym_dir/$file"
+  done
+  ENCLAVE_SETTINGS_JSON="$(jq -c --arg dir "/app/$nym_dir" '. + {PII_LOCAL_MODEL: $dir}' <<<"$ENCLAVE_SETTINGS_JSON")"
+fi
 install -m 0755 "$KMSTOOL_ENCLAVE_CLI_PATH" "$CONTEXT_DIR/deployment/nitro/release/kmstool_enclave_cli"
 install -m 0644 "$LIBNSM_SO_PATH" "$CONTEXT_DIR/deployment/nitro/release/libnsm.so"
 if [[ -n "$APPLE_ROOT_CERTS_PATH" ]]; then

@@ -266,3 +266,19 @@ def test_the_builder_accepts_a_web_app_without_apple():
 def test_the_builder_refuses_settings_that_would_only_fail_after_the_cutover(change):
     with pytest.raises(SecretBundleError):
         validate_release_settings(SETTINGS | change)
+
+
+@needs_tools
+def test_nym_release_stages_only_checkpoint_files(tmp_path, apple):
+    release = sim.Release(tmp_path, apple_root=apple.der("root"))
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    names = {"model_q4.onnx", "model_q4.onnx_data", "tokenizer.json"}
+    for name in names | {"training.txt"}:
+        (checkpoint / name).write_text(name)
+    release.environment = {"NYM_MODEL_PATH": str(checkpoint)}
+    release.build(settings={})
+    directory = release.state / "image/app/deployment/nitro/release"
+    settings = json.loads((directory / "enclave-runtime.json").read_text())["env"]
+    assert settings["PII_LOCAL_MODEL"] == "/app/deployment/nitro/release/nym-ft4-q4"
+    assert {p.name for p in (directory / "nym-ft4-q4").iterdir()} == names

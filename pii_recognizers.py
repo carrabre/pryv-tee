@@ -441,10 +441,13 @@ def analyze_private_text(analyzer, text: str, *, with_models: bool | str = True,
 
 def _model_hits(text: str, directory: str, entities: list | None, rule_hits: list) -> list:
     """What the local models find of the wanted types, in original string coordinates."""
-    from pii_local_model import detect
+    from pii_local_model import detect, is_nym
 
     readable, starts, ends = _readable_form(text)
     wanted = {*entities, *(["DATE"] if "DATE_TIME" in entities else [])} if entities else None
+    nym = is_nym(directory)
+    if nym and wanted and set(get_aggressive_entities()) <= wanted:
+        wanted.add("PII")
     hits, numbers = [], []
     for hit in detect(readable, directory):
         hit.start, hit.end = starts[hit.start], ends[hit.end - 1]
@@ -455,7 +458,7 @@ def _model_hits(text: str, directory: str, entities: list | None, rule_hits: lis
             continue
         if hit.entity_type in ("PERSON", "USERNAME", "NRP") and (initials := _INITIALS.search(text, max(0, hit.start - 12), hit.start)):
             hit.start = initials.start()  # "a. petrossian"
-        (numbers if _is_bare_number(hit.entity_type, value) else hits).append(hit)
+        (numbers if not nym and _is_bare_number(hit.entity_type, value) else hits).append(hit)
     # The models take many a bare number for a postcode, a flat or a card code: "15% of 86400", "bake at 350 F".
     # A real one stands beside another hidden value, or after a word such as "pin" that the rules know.
     hidden = bytearray(len(text))

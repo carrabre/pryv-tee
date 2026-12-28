@@ -194,6 +194,12 @@ The files land in `pii-models/`, and the server uses them from its next start. `
 - **Long text** is read in windows of 254 pieces that end at a line break or overlap. A text that cannot be read within the time limit is refused; the next attempt continues where it stopped.
 - **Newer releases:** change the revision and the digests in `pii_model_files.py`, then measure again on prompts that nobody used for the choice.
 
+### Nym FT4 Q4
+
+Set `PII_LOCAL_MODEL` to the absolute path of a directory named `nym-ft4-q4` to use the fine-tuned Nym checkpoint in place of Horizon and Bards. Supply `model_q4.onnx`, `model_q4.onnx_data` and `tokenizer.json` together, outside the repository. The weights are distributed separately. The loader checks all three SHA-256 digests in `pii_local_model.py` before inference and refuses missing or modified files. Mount the directory read-only in containers.
+
+Nym runs on CPU alongside the structured rules. The full default entity set includes its additional predictions, such as ages and medical conditions, under `<PII_1>` and similar labels. Narrower entity selections only get matching product types. Nym uses calibrated class scores and can hide short numbers on their own. Run `python scripts/nitro/check_detector.py` with the same environment to test the checkpoint locally.
+
 ## GLiNER, an optional engine
 
 A second engine reads text with a GLiNER model of the operator's choice and a list of more than 1,000 labels (`pii_model_redaction.py`). It is off by default and needs `requirements-pii-model.txt` (`gliner`, `torch`). It was not part of the measurements above, so evaluate your checkpoint before you use it.

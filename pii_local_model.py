@@ -1,6 +1,6 @@
-"""Names, places, dates and other personal details, found by two small multilingual models on the CPU.
+"""Local CPU detection with Nym FT4 Q4 or the Horizon and Bards pair.
 
-Local inference only. Both models were made from mmBERT and share its vocabulary, but by different teams and
+Horizon and Bards were made from mmBERT and share its vocabulary, but by different teams and
 from different texts, so they miss different things. A piece of a word stays visible only if both together
 are sure enough that it is nothing personal (SURE)."""
 import os
@@ -58,6 +58,59 @@ SURE = 0.85
 # Tokens per window. On long mixed text short windows hide more than one long one, and cost less per token.
 WINDOW, OVERLAP = 254, 32
 
+NYM_FILES = {
+    "model_q4.onnx": "f70f6af8cd6f26a60ca6f238fa7a221ddf48130acb631998c9f977f035d87145",
+    "model_q4.onnx_data": "5cb08d372c46f3d9769b316771ef4ed871a071c6bb67e18556c70673f4a88376",
+    "tokenizer.json": "609d8f4c067cd3950f88594c5a802616cea245823836ef5848ee4fc40aab5b6f",
+}
+
+# Subtracted from class 0 ("nothing personal") before argmax so borderline private spans are hidden.
+NONE_LOGIT_BIAS = 2.5
+
+# Per-class logit adjustments on top of NONE_LOGIT_BIAS (pairs 1..40, B/I = 2*p-1, 2*p):
+# boost high-sensitivity prose classes (medical conditions, addresses, names) and dampen noisy
+# lookalike classes (order numbers, org names, dates/times, generic URLs) already covered by rules.
+_PAIR_BIAS = {
+    1: -2.0,   # ACCOUNT_NUMBER
+    6: -2.0,   # COMPANY_NAME
+    9: -2.0,   # CUSTOMER_ID
+    11: -2.0,  # DATE
+    15: -2.0,  # EMPLOYEE_ID
+    18: +0.5,  # GIVEN_NAME
+    23: +1.5,  # MEDICAL_RECORD_NUMBER (also carries fine-tuned medical conditions)
+    29: +1.5,  # SECONDARY_ADDRESS
+    32: +1.5,  # STREET_ADDRESS
+    33: +1.5,  # STREET_NAME
+    34: +0.5,  # SURNAME
+    37: -2.0,  # TIME
+    38: -2.0,  # URL
+}
+
+
+@lru_cache(maxsize=1)
+def _logit_bias():
+    import numpy as np
+
+    bias = np.zeros(81, dtype=np.float32)
+    bias[0] = -NONE_LOGIT_BIAS
+    for pair, delta in _PAIR_BIAS.items():
+        bias[2 * pair - 1:2 * pair + 1] = delta
+    return bias
+
+
+_TYPE_PAIRS = {
+    "PERSON": (18, 34), "EMAIL_ADDRESS": (14,), "PHONE_NUMBER": (26,), "ADDRESS": (4, 29, 32, 33, 40), "LOCATION": (5, 7, 31),
+    "DATE": (11, 12), "CREDIT_CARD": (8,), "IBAN_CODE": (20,), "VEHICLE_PLATE": (21,), "USERNAME": (39,), "SECRET": (3, 25),
+}
+_NYM_TYPES = {label: name for name, pairs in _TYPE_PAIRS.items() for pair in pairs for label in (2 * pair - 1, 2 * pair)}
+
+TYPES.extend(sorted({"PII", *_TYPE_PAIRS} - set(TYPES)))
+_NYM_IDS = [0] + [TYPES.index(_NYM_TYPES.get(label, "PII")) + 1 for label in range(1, 81)]
+
+
+def is_nym(directory: str | Path) -> bool:
+    return Path(directory).name == "nym-ft4-q4"
+
 
 def configured_directory() -> str | None:
     """Where the models are, or None if this server works with the rules alone. An explicit directory must hold
@@ -77,7 +130,8 @@ def text_detector() -> str:
 
 @lru_cache(maxsize=1)
 def _load(root):
-    verify(root)
+    nym = is_nym(root)
+    verify(root, NYM_FILES if nym else FILES)
     import numpy as np
     import onnxruntime as ort
     from tokenizers import Tokenizer
@@ -90,6 +144,10 @@ def _load(root):
     opts.intra_op_num_threads = 2
     opts.add_session_config_entry("session.intra_op.allow_spinning", "0")  # idle threads must not burn CPU
     models = []
+    if nym:
+        session = ort.InferenceSession(str(root / "model_q4.onnx"), opts, providers=["CPUExecutionProvider"])
+        session.disable_fallback()
+        return tokenizer, [(session, None)]
     for file, types in _TYPE_OF_CLASS.items():
         session = ort.InferenceSession(str(root / file), opts, providers=["CPUExecutionProvider"])
         session.disable_fallback()
@@ -128,6 +186,11 @@ def _types(models, ids):
         with _run_lock:
             check_deadline()
             logits = session.run(None, {"input_ids": window, "attention_mask": np.ones_like(window)})[0]
+        if type_of_class is None:
+            if logits.shape != (1, len(ids), 81) or not np.isfinite(logits).all():
+                raise ValueError("Invalid Nym detector output")
+            classes = (logits[0] + _logit_bias()).argmax(axis=-1)
+            return bytes(_NYM_IDS[label] for label in classes)
         if logits.shape != (1, len(ids), len(type_of_class)) or not np.isfinite(logits).all():
             raise ValueError("Invalid detector output")
         odds = np.exp(logits[0] - logits[0].max(axis=-1, keepdims=True))
@@ -152,7 +215,7 @@ def detect(text, directory):
             # The windows read so far are kept: a retry continues from here.
             raise TimeoutError("Text too long for the time limit of the local models")
         window = [start, *tokens.ids[first:last], end]
-        types = _window_results.get(lambda: _types(models, window), window)[1:-1]
+        types = _window_results.get(lambda: _types(models, window), directory, window)[1:-1]
         for index, label in enumerate(types, first):
             labels[index] = labels[index] or label
 
