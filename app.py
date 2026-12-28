@@ -10097,7 +10097,7 @@ def create_app():
                 return exc.payload(), exc.status  # Apple sends it again only after an error
             return {"error": "The notification could not be processed."}, 500
 
-    def _create_checkout_session_from_payload(json_data: dict):
+    def _create_checkout_session_from_payload(json_data: dict, *, mobile: bool = False):
         """Create a Stripe checkout session securely for a wallet-verified user."""
         from pinata import STRIPE_API_BASE, get_active_stripe_httpx
 
@@ -10150,7 +10150,14 @@ def create_app():
 
             # Validate custom URLs if provided
             if custom_success_url and not validate_redirect_url(custom_success_url):
-                return {"error": "Invalid successRedirect URL"}, 400
+                # The API and web app can have different origins. Only trust the
+                # exact app callback on our configured API, never the Host header.
+                mobile_callback = (
+                    f"{get_public_api_base_url()}/mobile/success-close"
+                    "?session_id={CHECKOUT_SESSION_ID}&redirect=pryvapp%3A%2F%2Fclose"
+                )
+                if not mobile or custom_success_url != mobile_callback:
+                    return {"error": "Invalid successRedirect URL"}, 400
 
             if custom_cancel_url and not validate_redirect_url(custom_cancel_url):
                 return {"error": "Invalid cancelRedirect URL"}, 400
@@ -10264,7 +10271,7 @@ def create_app():
         server_request["userId"] = user_id
         server_request["walletAddress"] = wallet_address_normalized
         server_request["tier"] = tier
-        return _create_checkout_session_from_payload(server_request)
+        return _create_checkout_session_from_payload(server_request, mobile=True)
 
     @app.post("/api/mobile/create-portal-session")
     def mobile_create_portal_session():
