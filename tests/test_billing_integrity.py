@@ -993,3 +993,60 @@ def test_usage_waits_for_its_turn_longer_than_a_request_may(env, monkeypatch):
         threading.Timer(0.5, os.close, [fd]).start()
         app_module._finalize_user_spend_best_effort(USER, "gpt-6.2-sol", 0.25)
     assert _used(env) == 0.25
+
+
+def test_mobile_checkout_returns_only_to_its_own_success_handler(env, monkeypatch, tmp_path):
+    from datetime import datetime, timezone
+
+    from eth_account import Account
+    from eth_account.messages import encode_defunct
+
+    monkeypatch.setenv("PRYV_WALLET_AUTH_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("PUBLIC_API_BASE_URL", "https://api.example.com")
+    monkeypatch.setenv("PRYV_ALLOWED_REDIRECT_ORIGINS", "https://www.example.com")
+    monkeypatch.setattr(app_module, "get_available_price_ids", lambda: {"pro": "price_pro"})
+    wallet = Account.create()
+    sent = []
+
+    def checkout(_url, data):
+        sent.append(data)
+        return SimpleNamespace(status_code=200, json=lambda: {"id": "cs_test_1", "url": "https://checkout.example.com"})
+
+    monkeypatch.setattr(env.stripe, "post", checkout)
+
+    def buy(url):
+        ts = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        message = f"Pryv TEE | action=stripe_create_checkout_session | nonce={uuid.uuid4()} | ts={ts}"
+        signature = wallet.sign_message(encode_defunct(text=message)).signature.hex()
+        return env.client.post("/api/mobile/subscribe-simple", json={
+            "walletAddress": wallet.address.lower(), "authMessage": message, "message": message,
+            "signature": "0x" + signature.removeprefix("0x"), "tier": "pro", "priceId": "price_pro",
+            "successRedirect": url, "cancelRedirect": "pryvapp://chat?cancelled=true",
+        })
+
+    success = "https://api.example.com/mobile/success-close?session_id={CHECKOUT_SESSION_ID}&redirect=pryvapp%3A%2F%2Fclose"
+    for invalid in (success.replace("api.", "other."), success + "&extra=1", success.replace("success-close", "other")):
+        assert buy(invalid).get_json()["error"] == "Invalid successRedirect URL"
+    response = buy(success)
+    assert response.status_code == 200, response.get_json()
+    assert len(sent) == 1
+    assert sent[0]["success_url"] == success
+    assert sent[0]["mode"] == "subscription"
+    assert sent[0]["line_items[0][price]"] == "price_pro"
+
+    user_id = sent[0]["metadata[user_id]"]
+    monkeypatch.setattr(pinata, "get_plan_by_id", lambda price: {"tier": "pro"} if price == "price_pro" else None)
+    session = {"id": "cs_test_1", "mode": "subscription", "metadata": {"user_id": user_id}, "subscription": "sub_1"}
+    env.stripe.sessions["cs_test_1"] = session
+    now = int(time.time())
+    env.stripe.subscriptions["sub_1"] = {
+        "id": "sub_1", "status": "active", "customer": "cus_1", "cancel_at_period_end": False,
+        "current_period_start": now, "current_period_end": now + 86400, "items": {"data": [{"price": {"id": "price_pro"}}]},
+    }
+    assert env.client.get("/mobile/success-close?session_id=cs_test_1&redirect=pryvapp%3A%2F%2Fclose").status_code == 200
+    assert _send(env, "checkout.session.completed", session).status_code == 200
+    pinata._forget_cached_profile(user_id)
+    with env.app.app_context():
+        plan = pinata.check_user_has_active_subscription(user_id, allow_live_refresh=False)
+    assert (plan["has_subscription"], plan["provider"], plan["tier"]) == (True, "stripe", "pro")
+    assert buy(success).status_code == 409
