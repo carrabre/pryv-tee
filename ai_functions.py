@@ -1128,9 +1128,10 @@ def anonymize_prompt(prompt: str, entities: list[str] | None = None):
 _ANSWER_COSTS: OrderedDict[str, float] = OrderedDict()
 _ANSWER_COSTS_LOCK = threading.Lock()
 _ANSWER_COSTS_MAX_ENTRIES = 1024
-# A search costs this beside its tokens ($10 per 1,000 calls at OpenAI on 2026-12-29). Every search
-# counts the same, although xAI's may cost less.
+# A search costs this beside its tokens ($10 per 1,000 calls at OpenAI on 2026-12-29).
 SEARCH_USD = 0.01
+# xAI reports the exact cost. It charges for every post that a search on X returns, which nothing else shows.
+_USD_TICKS = 10_000_000_000
 
 
 def _note_answer_cost(request_id: str | None, model_id: ModelId, event: object) -> None:
@@ -1141,6 +1142,7 @@ def _note_answer_cost(request_id: str | None, model_id: ModelId, event: object) 
     read, written = usage.get("input_tokens"), usage.get("output_tokens")
     if not request_id or not isinstance(read, int) or not isinstance(written, int):
         return
+    exact = _usage_value(_usage_value(response, "usage"), "cost_in_usd_ticks")
     output = _usage_value(response, "output")
     searches = sum(
         str(_usage_value(item, "type")).endswith("search_call") for item in (output if isinstance(output, list) else [])
@@ -1151,7 +1153,7 @@ def _note_answer_cost(request_id: str | None, model_id: ModelId, event: object) 
         + searches * SEARCH_USD
     )
     with _ANSWER_COSTS_LOCK:
-        _ANSWER_COSTS[request_id] = cost
+        _ANSWER_COSTS[request_id] = exact / _USD_TICKS if isinstance(exact, int) else cost
         while len(_ANSWER_COSTS) > _ANSWER_COSTS_MAX_ENTRIES:
             _ANSWER_COSTS.popitem(last=False)
 

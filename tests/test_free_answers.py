@@ -158,6 +158,10 @@ def test_an_answer_costs_what_the_provider_counted():
     ai_functions._note_answer_cost("r1", "gpt-6.2-sol", _finished(1_000_000 // 10, 1_000_000 // 100, searches))
     assert ai_functions.take_answer_cost("r1") == pytest.approx(0.2 + 0.1 + ai_functions.SEARCH_USD)
     assert ai_functions.take_answer_cost("r1") == 0  # once
+    xai = _finished(7227, 977)  # with 11 posts from X, as the API answered on 2026-12-29
+    xai.response.usage.cost_in_usd_ticks = 624_442_500
+    ai_functions._note_answer_cost("r3", "grok-4.3", xai)
+    assert ai_functions.take_answer_cost("r3") == pytest.approx(0.06244425)
     ai_functions._note_answer_cost("r2", "gpt-6.2-sol", SimpleNamespace(type="response.completed", response=None))
     assert ai_functions.take_answer_cost("r2") == 0 and ai_functions.take_answer_cost(None) == 0
 
