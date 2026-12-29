@@ -52,6 +52,7 @@ from utils import (
     sanitize_for_logging,
 )
 from typing import Any, Optional
+from urllib.parse import urlsplit
 import threading
 from collections import OrderedDict, defaultdict, deque
 import hmac
@@ -616,9 +617,11 @@ def _apply_apple_subscription_flags(record: dict) -> None:
         record["cancel_at"] = record.get("expires_at") or record.get("current_period_end")
 
 
-PNT_API_HOST = "api.pinata.cloud"  # names, ids and links; file contents use the other two hosts
-PNT_BASE_URL = f"https://{PNT_API_HOST}/v3"
-PNT_UPLOADS_BASE_URL = "https://uploads.pinata.cloud/v3"
+# A server that speaks the same API instead of Pinata: storage/cloudflare. PNT_JWT is then its token.
+STORAGE_BASE_URL = os.environ.get("STORAGE_BASE_URL", "").rstrip("/")
+PNT_BASE_URL = f"{STORAGE_BASE_URL or 'https://api.pinata.cloud'}/v3"
+PNT_UPLOADS_BASE_URL = f"{STORAGE_BASE_URL or 'https://uploads.pinata.cloud'}/v3"
+PNT_API_HOST = urlsplit(PNT_BASE_URL).hostname  # at Pinata: names, ids and links. Contents use the other two hosts
 PNT_GATEWAY_HOST = os.environ.get("PNT_GATEWAY_HOST")
 PNT_JWT = os.environ.get("PNT_JWT")
 PNT_NETWORK = "private"  # "private" or "public"
@@ -4436,6 +4439,7 @@ def save_user_subscription(
                         "last_notification_uuid",
                         "last_notification_type",
                         "last_reconciled_at",
+                        "stripe_event_created",
                         "wallet_address",  # For minting on renewals
                     ]
                 }

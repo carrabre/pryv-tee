@@ -289,6 +289,8 @@ It opens one or a few TLS connections to each server as the strict profile does,
 
 ##### Pinata's API
 
+**You can do without Pinata:** [storage/cloudflare](../storage/cloudflare/README.md) offers the same API with post-quantum key exchange, so put `"PRYV_CLASSICAL_TLS_HOSTS": ""` into the settings file with it. The rest of this section is about Pinata itself.
+
 On 2026-12-22 `api.pinata.cloud` refused a client that offers only `X25519MLKEM768`, and chose X25519 on TLS 1.3 when it had the choice. A strict release that insisted could neither save nor load a chat, so this host is exempt by default, as narrowly as possible:
 
 - Only the storage client's connections to this one host are exempt. Uploads, downloads, linked pictures, model providers and sign-in still refuse classical key exchange.

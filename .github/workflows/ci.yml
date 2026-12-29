@@ -138,4 +138,5 @@ jobs:
           node --test ../scripts/test_archive_v3.mjs
       - run: node --check src/server.mjs
       - run: node --test test/start.test.mjs
+      - run: node --test ../storage/cloudflare/worker.test.mjs
       - run: node --check scripts/session-smoke.mjs

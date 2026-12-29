@@ -227,3 +227,22 @@ def test_save_user_subscription_does_not_overwrite_active_production_apple_with_
     assert result == existing_data
     assert "record" not in saved
     assert "users" not in saved
+
+
+def test_one_setting_moves_the_whole_storage():
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    code = "import json, pinata; print(json.dumps([pinata.PNT_BASE_URL, pinata.PNT_UPLOADS_BASE_URL, pinata.PNT_API_HOST]))"
+
+    def addresses(**settings):
+        done = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).parents[1], env={**os.environ, **settings},
+                              capture_output=True, text=True, check=True)
+        return json.loads(done.stdout.splitlines()[-1])
+
+    assert addresses(STORAGE_BASE_URL="") == ["https://api.pinata.cloud/v3", "https://uploads.pinata.cloud/v3", "api.pinata.cloud"]
+    own = "https://store.example.com"
+    assert addresses(STORAGE_BASE_URL=own + "/") == [own + "/v3", own + "/v3", "store.example.com"]

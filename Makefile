@@ -26,7 +26,7 @@ docs:
 	$(PYTHON) scripts/check_docs.py
 
 gateway-check:
-	cd mpp-gateway && npm ci && npm audit --omit=dev && node --check src/server.mjs && node --check scripts/session-smoke.mjs && node --test test/start.test.mjs
+	cd mpp-gateway && npm ci && npm audit --omit=dev && node --check src/server.mjs && node --check scripts/session-smoke.mjs && node --test test/start.test.mjs ../storage/cloudflare/worker.test.mjs
 
 check: docs
 	$(PYTHON) -m compileall -q -x 'venv|\.venv|node_modules' .
