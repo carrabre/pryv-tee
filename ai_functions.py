@@ -43,7 +43,7 @@ from utils import (
     pdf_bytes_to_page_images_jpeg_b64,
 )
 from utils import (
-    SYSTEM_PROMPT,
+    system_prompt,
     dbg,
     multireplace,
     runtime_log,
@@ -765,7 +765,7 @@ def _build_openai_responses_request_kwargs(
             openai_content = clean_prompt
 
         msgs: list[ChatCompletionMessageParam] = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt(tools)},
         ]
         if context:
             msgs.insert(1, {"role": "assistant", "content": context})
@@ -817,7 +817,7 @@ def _build_openai_responses_request_kwargs(
     else:
         final_input = f"{context}\n\n{clean_prompt}" if context else clean_prompt  # type: ignore[str-bytes-safe]
         request_kwargs["input"] = final_input
-        request_kwargs["instructions"] = SYSTEM_PROMPT
+        request_kwargs["instructions"] = system_prompt(tools)
 
     try:
         if tools and models[model_id].get("supports_web_search"):
@@ -1872,7 +1872,7 @@ def stream_ai_response(
         stream_kwargs: dict[str, object] = {
             "model": model["id"],
             "max_tokens": _anthropic_max_tokens(reasoning),
-            "system": SYSTEM_PROMPT,
+            "system": system_prompt(tools),
             "messages": [{"role": "user", "content": content_blocks}],
         }
         if thinking_kwargs:
@@ -2066,7 +2066,7 @@ def stream_ai_response(
             # 55 days and is on by default in projects created since 26 October 2026.
             "store": False,
             "systemInstruction": {
-                "parts": [{"text": SYSTEM_PROMPT}],
+                "parts": [{"text": system_prompt(tools)}],
             },
             "contents": [
                 {
@@ -2306,7 +2306,7 @@ def stream_ai_response(
         )
         # Build the input messages
         msgs: list[ChatCompletionMessageParam] = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt(tools)},
         ]
         if context:
             msgs.append({"role": "assistant", "content": context})
@@ -2722,7 +2722,7 @@ def get_ai_response(
             raise  # an answer without the document would look complete
 
         # Ensure system prompt + context are present (match streaming path)
-        msgs = [{"role": "system", "content": SYSTEM_PROMPT}]
+        msgs = [{"role": "system", "content": system_prompt(tools)}]
         for m in converted_msgs:
             if not isinstance(m, dict):
                 continue
@@ -2797,7 +2797,7 @@ def get_ai_response(
         body: dict[str, object] = {
             "store": False,  # as in stream_ai_response
             "systemInstruction": {
-                "parts": [{"text": system_text or SYSTEM_PROMPT}],
+                "parts": [{"text": system_text or system_prompt(tools)}],
             },
             "contents": [
                 {
@@ -2928,7 +2928,7 @@ def get_ai_response(
         create_kwargs_anthropic: dict[str, object] = {
             "model": model["id"],
             "max_tokens": 16_384,  # the SDK refuses more than 21,333 without streaming
-            "system": system_text or SYSTEM_PROMPT,
+            "system": system_text or system_prompt(tools),
             "messages": [{"role": "user", "content": content_blocks}],
         }
         if thinking_kwargs:
