@@ -54,9 +54,11 @@ from ai_functions import (
     count_tokens,
     get_ai_response,
     stream_ai_response,
+    take_answer_cost,
     get_gemini_metadata,
     requires_verified_inference,
 )
+import free_answers
 import sealed_inference
 import stripe_links
 from image_ocr import models_directory as picture_models_directory
@@ -3321,6 +3323,8 @@ def create_app():
         time_until_reset = max(MONTH_MILLISECONDS - current_time_in_period, 0)
         days_until_reset = round(time_until_reset / 1000 / 60 / 60 / 24, 1)
 
+        if user["tier"] == "free":
+            public_user["freeAnswersLeft"] = free_answers.left(user_hash, user)
         public_user["usdSpentInPeriod"] = usd_spent
         public_user["maxUsdSpent"] = plan_limit
         public_user["usdLeftInPeriod"] = usd_left
@@ -6134,13 +6138,21 @@ def create_app():
                 status=503,
             )
 
-        if not bool(subscription_status.get("has_subscription")):
-            return {
-                "error": "Active subscription required.",
-                "code": "SUBSCRIPTION_REQUIRED",
-                "subscription_required": True,
-                "ui_state": subscription_status.get("ui_state") or "free",
-            }, 402
+        free_answer = not bool(subscription_status.get("has_subscription"))
+        if free_answer:
+            # Without a plan there are at most a few answers, to try the chat.
+            free_answers_left = 0 if wants_async or video_upload is not None else free_answers.left(user_id, user)
+            refused = "Active subscription required."
+            if free_answers_left:
+                refused = free_answers.refusal(json_data, model_id, reasoning)
+            if refused:
+                return {
+                    "error": refused,
+                    "code": "SUBSCRIPTION_REQUIRED",
+                    "subscription_required": True,
+                    "ui_state": subscription_status.get("ui_state") or "free",
+                    "freeAnswersLeft": free_answers_left,
+                }, 402
 
         effective_tier = subscription_status.get("tier") or user.get("tier") or "free"
         if effective_tier not in plans:
@@ -6289,6 +6301,18 @@ def create_app():
         # Preflight guard: block if adding input cost would exceed or meet limit
         current_time_in_period = now() - user["period_begin_time"]
         is_new_period = current_time_in_period > MONTH_MILLISECONDS
+        if free_answer:
+            # It has a limit of its own, in place of the plan's.
+            is_new_period, limit = False, user["usd_spent_in_period"] + free_answers.MAX_USD
+            too_long = input_price >= free_answers.MAX_USD
+            if too_long or not free_answers.claim(user_id, user):
+                return {
+                    "error": "This text is too long for a free answer." if too_long else "Active subscription required.",
+                    "code": "SUBSCRIPTION_REQUIRED",
+                    "subscription_required": True,
+                    "ui_state": subscription_status.get("ui_state") or "free",
+                    "freeAnswersLeft": free_answers_left if too_long else 0,
+                }, 402
         if not is_new_period and (user["usd_spent_in_period"] + input_price) >= limit:
             time_until_reset = MONTH_MILLISECONDS - current_time_in_period
             days_until_reset = round(time_until_reset / 1000 / 60 / 60 / 24, 1)
@@ -6626,7 +6650,8 @@ def create_app():
 
             # Compute spend totals for best-effort persistence after terminal events.
             try:
-                total_price = float(input_price) + float(output_price_so_far)
+                # The provider's own count, or ours of the visible text for an answer that was cut short.
+                total_price = max(float(input_price) + float(output_price_so_far), take_answer_cost(request_id))
             except Exception:
                 total_price = 0.0
 
@@ -6710,6 +6735,8 @@ def create_app():
 
             # If upstream failed, emit an error frame (for streaming callers) and stop.
             if stream_error is not None:
+                if free_answer:
+                    free_answers.give_back(user_id)
                 error_payload = _prompt_error_payload(stream_error)
                 # Privacy: do NOT persist synthetic failure messages. Only persist partial
                 # output when explicitly enabled, so clients can rely on job status rather
@@ -6805,7 +6832,9 @@ def create_app():
                     pass
                 # Persist spend after the error line is emitted.
                 try:
-                    _finalize_user_spend_best_effort(user_id, model_id, total_price, request_id)
+                    _finalize_user_spend_best_effort(
+                        user_id, model_id, total_price, request_id, requests=0 if free_answer else 1
+                    )
                 except Exception as e:
                     try:
                         dbg("prompt_job_spend_persist_failed", {"request_id": request_id, "job_id": job_id, "error": str(e)})
@@ -6864,6 +6893,8 @@ def create_app():
                     encrypted_result = None
 
             if stream_error is not None:
+                if free_answer:
+                    free_answers.give_back(user_id)
                 error_payload = _prompt_error_payload(stream_error)
                 try:
                     _prompt_job_broadcast(job_id, json.dumps({"error": error_payload}) + "\n")
@@ -6916,6 +6947,8 @@ def create_app():
                 complete_payload["assistantMessage"] = assistant_message
             if limit_reached_midstream:
                 complete_payload["limitReached"] = True
+            if free_answer:
+                complete_payload["freeAnswersLeft"] = free_answers.left(user_id, user)
             # Attach Gemini metadata on final line when present.
             try:
                 model_info = models.get(model_id, {})

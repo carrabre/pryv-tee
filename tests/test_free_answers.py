@@ -1,0 +1,164 @@
+"""Free answers without a plan (free_answers.py), and what an answer costs (ai_functions.take_answer_cost)."""
+
+import json
+import threading
+import time
+import uuid
+from types import SimpleNamespace
+
+import pytest
+
+import ai_functions
+import app as app_module
+import free_answers
+import pinata
+from test_billing_integrity import USER, _subscribe, _wait_for, env  # noqa: F401
+
+
+@pytest.fixture(autouse=True)
+def settings(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRYV_WALLET_AUTH_STATE_DIR", str(tmp_path / "auth"))
+    monkeypatch.setenv("PRYV_FREE_ANSWERS", "2")
+    monkeypatch.setenv("PRYV_FREE_ANSWERS_A_DAY", "5")
+
+
+def _user(**changes) -> dict:
+    return {"period_begin_time": int(time.time() * 1000), "requests_by_model": {}, "usd_spent_in_period": 0, **changes}
+
+
+def test_an_account_gets_a_few_and_everybody_together_a_limited_number(monkeypatch):
+    assert [free_answers.claim("a", _user()) for _ in range(3)] == [True, True, False]
+    assert free_answers.left("a", _user()) == 0 and free_answers.left("b", _user()) == 2
+    assert [free_answers.claim(name, _user()) for name in "bbcc"] == [True, True, True, False]  # five a day
+    assert free_answers.left("d", _user()) == 0
+    tomorrow = free_answers._today() + 1
+    monkeypatch.setattr(free_answers, "_today", lambda: tomorrow)
+    assert free_answers.claim("d", _user()) and not free_answers.claim("a", _user())
+
+
+def test_they_are_off_by_default(monkeypatch):
+    for name in ("PRYV_FREE_ANSWERS", "PRYV_FREE_ANSWERS_A_DAY"):
+        monkeypatch.setenv(name, "")
+        assert free_answers.left("a", _user()) == 0 and not free_answers.claim("a", _user())
+
+
+def test_booked_answers_count_after_a_restart_and_for_a_month():
+    assert free_answers.left("a", _user(requests_by_model={"gpt-6-luna": 1})) == 1
+    assert free_answers.left("a", _user(requests_by_model={"gpt-6-luna": 9})) == 0
+    long_ago = int(time.time() * 1000) - 31 * 24 * 60 * 60 * 1000
+    assert free_answers.left("a", _user(requests_by_model={"gpt-6-luna": 9}, period_begin_time=long_ago)) == 2
+
+
+def test_requests_at_the_same_time_cannot_take_the_same_one():
+    taken = []
+    threads = [threading.Thread(target=lambda: taken.append(free_answers.claim("a", _user()))) for _ in range(12)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(taken) == [False] * 10 + [True] * 2
+
+
+def test_a_failed_answer_is_given_back_but_counts_for_the_day():
+    assert free_answers.claim("a", _user())
+    free_answers.give_back("a")
+    assert free_answers.left("a", _user()) == 2
+    assert [free_answers.claim(name, _user()) for name in "bbcca"] == [True, True, True, True, False]
+
+
+@pytest.mark.parametrize("request_, model, effort, word", [
+    ({}, "gpt-6.2-sol", "low", None), ({}, "gpt-6-luna", None, None), ({}, "grok-4.3", "low", None),
+    ({}, "gpt-6.3-astra", "low", "model"), ({"tools": [{"type": "web_search"}]}, "gpt-6.2-sol", "low", "Web search"),
+    ({"images": [{}]}, "gpt-6.2-sol", "low", "Files"), ({"pdfs": [{}]}, "gpt-6.2-sol", "low", "Files"),
+    ({}, "gpt-6.2-sol", "high", "thinking"),
+])
+def test_only_short_text_is_free(request_, model, effort, word):
+    said = free_answers.refusal(request_, model, {"effort": effort} if effort else None)
+    assert said is None if word is None else word in said
+
+
+def _ask(env, answer=("Hello", "there"), **changes):  # noqa: F811
+    env.monkeypatch.setattr(app_module, "_require_user_auth", lambda user_id, **_kwargs: (user_id, None))
+    env.monkeypatch.setattr(app_module, "_strict_preview", lambda: False)
+
+    def stream(*_args, **_kwargs):
+        if isinstance(answer, Exception):
+            raise answer
+        yield list(answer)
+
+    env.monkeypatch.setattr(app_module, "stream_ai_response", stream)
+    message = {"id": str(uuid.uuid4()), "content": "What is new?", "role": "user", "createdAt": int(time.time() * 1000)}
+    response = env.client.post("/prompt", json={
+        "message": message, "modelId": "gpt-6.2-sol", "userId": USER, "chatId": str(uuid.uuid4()), "noSave": True, **changes})
+    lines = [json.loads(line) for line in response.get_data(as_text=True).splitlines() if line.strip()]
+    return response.status_code, lines
+
+
+def _requests(env) -> int:  # noqa: F811
+    pinata._forget_cached_profile(USER)
+    with env.app.app_context():
+        return sum(pinata.get_user(USER)[0]["requests_by_model"].values())
+
+
+def test_somebody_without_a_plan_can_ask_twice(env):  # noqa: F811
+    status, lines = _ask(env)
+    assert status == 200 and lines[-1]["complete"] and lines[-1]["freeAnswersLeft"] == 1
+    status, lines = _ask(env, modelId="gpt-6.3-astra")
+    assert status == 402 and lines[0]["freeAnswersLeft"] == 1 and "model needs a plan" in lines[0]["error"]
+    status, lines = _ask(env)
+    assert status == 200 and lines[-1]["freeAnswersLeft"] == 0
+    status, lines = _ask(env)
+    assert status == 402 and lines[0]["code"] == "SUBSCRIPTION_REQUIRED" and lines[0]["freeAnswersLeft"] == 0
+    _wait_for(lambda: _requests(env) == 2)
+
+
+def test_a_free_answer_ends_at_its_own_limit(env):  # noqa: F811
+    env.monkeypatch.setattr(app_module, "calculate_price_for_text", lambda text, *_a, **_k: 0.004 * len(text.split()[:1]))
+    status, lines = _ask(env, answer=("one",))
+    assert status == 200 and "limitReached" not in lines[-1]
+    env.monkeypatch.setattr(app_module, "calculate_price_for_text", lambda *_a, **_k: 0.006)
+    status, lines = _ask(env, answer=("one",))
+    assert status == 200 and lines[-1]["limitReached"] is True
+    env.monkeypatch.setattr(app_module, "calculate_price_for_text", lambda *_a, **_k: 1.0)
+    pinata._forget_cached_profile(USER)
+
+
+def test_a_provider_error_costs_no_free_answer(env):  # noqa: F811
+    _status, lines = _ask(env, answer=RuntimeError("down"))
+    assert "error" in lines[-1]
+    status, lines = _ask(env)
+    assert status == 200 and lines[-1]["freeAnswersLeft"] == 1
+
+
+def test_a_plan_does_not_use_them(env):  # noqa: F811
+    _subscribe(env, "sub_1", tier="basic")
+    status, lines = _ask(env)
+    assert status == 200 and "freeAnswersLeft" not in lines[-1]
+    assert free_answers.left(USER, _user()) == 2
+
+
+def _finished(read: int, written: int, output=()):
+    usage = SimpleNamespace(input_tokens=read, output_tokens=written, total_tokens=read + written)
+    return SimpleNamespace(type="response.completed", response=SimpleNamespace(usage=usage, output=list(output)))
+
+
+def test_an_answer_costs_what_the_provider_counted():
+    searches = [SimpleNamespace(type="web_search_call"), SimpleNamespace(type="reasoning"), SimpleNamespace(type="message")]
+    ai_functions._note_answer_cost("r1", "gpt-6.2-sol", _finished(1_000_000 // 10, 1_000_000 // 100, searches))
+    assert ai_functions.take_answer_cost("r1") == pytest.approx(0.2 + 0.1 + ai_functions.SEARCH_USD)
+    assert ai_functions.take_answer_cost("r1") == 0  # once
+    ai_functions._note_answer_cost("r2", "gpt-6.2-sol", SimpleNamespace(type="response.completed", response=None))
+    assert ai_functions.take_answer_cost("r2") == 0 and ai_functions.take_answer_cost(None) == 0
+
+
+def test_the_plan_pays_for_what_no_text_shows(env):  # noqa: F811
+    _subscribe(env, "sub_1", tier="basic")
+    env.monkeypatch.setattr(app_module, "take_answer_cost", lambda _request_id: 0.5)
+    assert _ask(env)[0] == 200
+
+    def spent() -> float:
+        pinata._forget_cached_profile(USER)
+        with env.app.app_context():
+            return pinata.get_user(USER)[0]["usd_spent_in_period"]
+
+    _wait_for(lambda: spent() == pytest.approx(0.5))
