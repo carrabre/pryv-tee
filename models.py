@@ -411,6 +411,10 @@ models: dict[ModelId, Model] = {
     },
 }
 
+# Providers whose account cannot serve customers: without credit, or on terms that let it keep prompts.
+for _model_id in [m for m, spec in models.items() if spec["provider"] in os.environ.get("PRYV_CLOSED_PROVIDERS", "").split(",")]:
+    del models[_model_id]
+
 DEFAULT_MODEL_ID: ModelId = "gpt-6.2-sol"
 
 GPT_6_3_ASTRA_MODEL_ID: ModelId = "gpt-6.3-astra"
@@ -492,7 +496,7 @@ def public_model_catalog() -> dict:
             }
             for spec in models.values()
         ],
-        "aliases": dict(LEGACY_MODEL_ALIASES),
+        "aliases": {old: new for old, new in LEGACY_MODEL_ALIASES.items() if new in models},
     }
 
 

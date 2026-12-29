@@ -28,6 +28,7 @@ import ai_functions
 import app as app_module
 import apple_iap
 import pinata
+import stripe_links
 from pinata_fake import FakePinata, FakeResponse
 
 USER, OTHER = "a" * 64, "b" * 64
@@ -1050,3 +1051,119 @@ def test_mobile_checkout_returns_only_to_its_own_success_handler(env, monkeypatc
         plan = pinata.check_user_has_active_subscription(user_id, allow_live_refresh=False)
     assert (plan["has_subscription"], plan["provider"], plan["tier"]) == (True, "stripe", "pro")
     assert buy(success).status_code == 409
+
+
+# --- Plans sold through Payment Links, without a Stripe key
+
+LINKS = {"basic": {"id": "plink_basic", "url": "https://pay.example.com/b/basic", "unit_amount": 1000},
+         "pro": {"id": "plink_pro", "url": "https://pay.example.com/b/pro", "unit_amount": 2500}}
+PORTAL = "https://pay.example.com/p/login/1"
+
+
+@pytest.fixture
+def keyless(env, monkeypatch):
+    monkeypatch.setenv("STRIPE_PAYMENT_LINKS", json.dumps(LINKS))
+    monkeypatch.setenv("STRIPE_PORTAL_LOGIN_URL", PORTAL)
+    monkeypatch.setattr(pinata, "STRIPE_SECRET_KEY", None)
+    monkeypatch.setattr(app_module, "_require_user_auth", lambda user_id, **_kwargs: (user_id, None))
+    monkeypatch.setattr(app_module, "get_available_price_ids", lambda: {"basic": "basic", "pro": "pro"})
+    for tier in ("basic", "pro"):
+        monkeypatch.setitem(app_module.plans[tier], "plan_id", tier)
+    env.stripe.down = True
+    monkeypatch.setattr(env.stripe, "post", lambda *_args, **_kwargs: pytest.fail("Stripe was asked"))
+    return env
+
+
+def _bought(env, tier="pro", account=USER, subscription="sub_1", at=1_000, **session):
+    session = {"id": "cs_1", "mode": "subscription", "payment_status": "paid", "payment_link": f"plink_{tier}", "customer": "cus_1",
+               "client_reference_id": account, "subscription": subscription, "created": int(time.time()), "metadata": {}, **session}
+    return _send(env, "checkout.session.completed", session, livemode=True, created=at)
+
+
+def _changed(env, kind="updated", tier="pro", status="active", at=2_000, ends=None, **subscription):
+    ends = ends or int(time.time()) + 30 * 86_400
+    period = {"current_period_start": ends - 30 * 86_400, "current_period_end": ends}
+    subscription = {"id": "sub_1", "status": status, "customer": "cus_1", "metadata": {},
+                    "items": {"data": [{"price": {"id": tier}, **period}]}, **subscription}
+    return _send(env, f"customer.subscription.{kind}", subscription, livemode=True, created=at)
+
+
+def test_a_payment_link_names_the_account_and_no_key_is_needed(keyless):
+    prices = keyless.client.get("/stripe/price-details").get_json()["prices"]
+    assert {tier: (plan["unit_amount"], plan["currency"], plan["recurring"]["interval"]) for tier, plan in prices.items()} == {
+        "basic": (1000, "usd", "month"), "pro": (2500, "usd", "month")}
+    buy = lambda: keyless.client.post("/stripe/create-checkout-session", json={"userId": USER, "tier": "pro"})  # noqa: E731
+    assert buy().get_json() == {"sessionId": None, "url": f"{LINKS['pro']['url']}?client_reference_id={USER}"}
+    assert _bought(keyless).status_code == 200
+    assert _plan(keyless) == ("stripe", "active", "pro")
+    assert buy().get_json()["code"] == "ALREADY_SUBSCRIBED"
+    portal = keyless.client.post("/stripe/create-portal-session", json={"userId": USER})
+    assert (portal.status_code, portal.get_json()) == (200, {"url": PORTAL})
+
+
+@pytest.mark.parametrize("session", [
+    {"payment_link": "plink_of_another_product"}, {"payment_status": "unpaid"}, {"mode": "payment"},
+    {"client_reference_id": None}, {"client_reference_id": "019b2f6c-visitor"},
+])
+def test_other_purchases_unlock_nothing(keyless, session):
+    assert _bought(keyless, **session).status_code == 200
+    assert _plan(keyless) == (None, None)
+
+
+def test_only_live_events_count_without_a_key(keyless):
+    session = {"mode": "subscription", "payment_status": "paid", "payment_link": "plink_pro", "client_reference_id": USER,
+               "subscription": "sub_1", "created": 1_000}
+    for mode in ({"livemode": False}, {}):
+        assert _send(keyless, "checkout.session.completed", session, **mode).status_code == 400
+    assert _plan(keyless) == (None, None)
+
+
+def test_the_newest_event_counts_whatever_the_order_of_arrival(keyless):
+    assert _changed(keyless, "created", status="incomplete", at=999).status_code == 200  # nobody knows this subscription yet
+    _bought(keyless, "basic", at=1_000)
+    _changed(keyless, tier="basic", status="incomplete", at=1_000)  # sent in the same second as the purchase
+    assert _plan(keyless) == ("stripe", "active", "basic")
+    _changed(keyless, tier="pro", at=3_000)  # switched in the portal
+    _changed(keyless, tier="basic", at=2_000)
+    assert _plan(keyless) == ("stripe", "active", "pro")
+    _changed(keyless, status="past_due", at=5_000)
+    _changed(keyless, status="active", at=4_000)
+    assert _plan(keyless) == (None, "past_due")
+    _changed(keyless, status="active", at=6_000)
+    assert _plan(keyless) == ("stripe", "active", "pro")
+    _changed(keyless, "deleted", status="canceled", at=7_000)
+    assert _plan(keyless) == (None, None)
+    _changed(keyless, status="active", at=6_500)
+    assert _plan(keyless) == (None, None)
+
+
+def test_a_purchase_that_could_not_be_stored_is_delivered_again_without_a_key(keyless):
+    _fail_once(keyless, _is_upload(pinata.PNT_STRIPE_SUB_FILE_NAME))
+    assert _bought(keyless).status_code == 500
+    assert _bought(keyless).status_code == 200
+    assert _plan(keyless) == ("stripe", "active", "pro")
+
+
+def test_a_plan_that_nobody_renewed_ends(keyless):
+    _bought(keyless)
+    _changed(keyless, ends=int(time.time()) - 3 * 86_400)  # Stripe may still be repeating the renewal
+    assert _plan(keyless) == ("stripe", "active", "pro")
+    _changed(keyless, ends=int(time.time()) - 5 * 86_400, at=2_001)
+    assert _plan(keyless) == (None, "past_due")
+
+
+def test_a_month_ends_on_the_last_day_when_the_next_one_is_shorter():
+    from datetime import datetime, timezone
+
+    seconds = lambda *day: int(datetime(*day, 12, tzinfo=timezone.utc).timestamp())  # noqa: E731
+    assert stripe_links._a_month_later(seconds(2027, 1, 31)) == seconds(2027, 2, 28)
+    assert stripe_links._a_month_later(seconds(2026, 12, 29)) == seconds(2027, 1, 29)
+
+
+@pytest.mark.parametrize("raw", [
+    "", "[]", "{}", "not json", json.dumps({"team": LINKS["pro"]}), json.dumps({"pro": {**LINKS["pro"], "url": "http://pay.example.com/b/pro"}}),
+    json.dumps({"pro": {**LINKS["pro"], "unit_amount": "2500"}}), json.dumps({"basic": LINKS["pro"], "pro": LINKS["pro"]}),
+])
+def test_unclear_payment_links_are_refused(raw):
+    with pytest.raises(ValueError):
+        stripe_links.parse_payment_links(raw)

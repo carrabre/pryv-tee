@@ -58,6 +58,7 @@ from ai_functions import (
     requires_verified_inference,
 )
 import sealed_inference
+import stripe_links
 from image_ocr import models_directory as picture_models_directory
 from pii_recognizers import REDACTION_ACCOUNT, REDACTION_DEADLINE
 from pii_model_redaction import (
@@ -9041,19 +9042,24 @@ def create_app():
             if cached is not None:
                 return {"prices": cached}, 200
             details: dict[str, dict] = {}
-            stripe_client = get_active_stripe_httpx()
+            links = stripe_links.payment_links()
+            if links:
+                prices = {tier: price_id for tier, price_id in prices.items() if tier in links}
 
             for tier, price_id in prices.items():
-                resp = stripe_client.get(f"{STRIPE_API_BASE}/prices/{price_id}")
-                if resp.status_code != 200:
-                    dbg_stripe(f"❌ Price details error: {resp.text}")
-                    return {
-                        "error": "Failed to fetch price details",
-                        "tier": tier,
-                        "price_id": price_id,
-                    }, 400
-
-                data = resp.json()
+                if links:
+                    data = {"id": price_id, "unit_amount": links[tier]["unit_amount"], "currency": "usd",
+                            "recurring": {"interval": "month", "interval_count": 1}}
+                else:
+                    resp = get_active_stripe_httpx().get(f"{STRIPE_API_BASE}/prices/{price_id}")
+                    if resp.status_code != 200:
+                        dbg_stripe(f"❌ Price details error: {resp.text}")
+                        return {
+                            "error": "Failed to fetch price details",
+                            "tier": tier,
+                            "price_id": price_id,
+                        }, 400
+                    data = resp.json()
                 recurring = data.get("recurring") or {}
                 unit_amount_major, unit_amount_decimal, display_amount = (
                     _stripe_amount_fields(
@@ -10162,6 +10168,13 @@ def create_app():
             if custom_cancel_url and not validate_redirect_url(custom_cancel_url):
                 return {"error": "Invalid cancelRedirect URL"}, 400
 
+            links = stripe_links.payment_links()
+            if links:  # the link itself says where Stripe sends the customer afterwards
+                tier = next(tier for tier, price_id in prices.items() if price_id == requested_price)
+                if tier not in links:
+                    return {"error": "This plan is not on sale."}, 400
+                return {"sessionId": None, "url": stripe_links.checkout_url(links[tier], user_id)}, 200
+
             # Use configured public host rather than untrusted request.host_url
             success_url = custom_success_url or f"{get_public_api_base_url()}/success?session_id={{CHECKOUT_SESSION_ID}}"
             cancel_url = custom_cancel_url or f"{get_public_web_app_url()}/account?payment=cancelled"
@@ -10313,6 +10326,9 @@ def create_app():
             return outcome
         if not re.fullmatch(r"cs_(?:test|live)_[A-Za-z0-9]+", session_id):  # it becomes part of a Stripe URL
             outcome["error"] = "invalid session_id"
+            return outcome
+        if stripe_links.payment_links():
+            outcome["error"] = "the webhook stores it"
             return outcome
 
         try:
@@ -10532,6 +10548,15 @@ def create_app():
             if key_mode and isinstance(event.get("livemode"), bool) and event["livemode"] != (key_mode[1] == "live"):
                 runtime_log("stripe.webhook.reject", {"reason": "WRONG_MODE", "event_type": event_type}, level="ERROR")
                 return {"error": "The event's mode does not match the Stripe key."}, 400
+
+            if stripe_links.payment_links():
+                if event.get("livemode") is not True:
+                    runtime_log("stripe.webhook.reject", {"reason": "WRONG_MODE", "event_type": event_type}, level="ERROR")
+                    return {"error": "Only live events count."}, 400
+                outcome = stripe_links.apply_event(event)
+                level = "ERROR" if outcome == "paid without an account" else "INFO"
+                runtime_log("stripe.webhook.applied", {"event_type": event_type, "outcome": outcome}, level=level)
+                return {"status": "success", "event_type": event_type}, 200
 
             def subscription_now(snapshot: dict) -> dict:
                 """What Stripe says now: events arrive late, twice and out of order. When Stripe cannot be
@@ -11018,6 +11043,9 @@ def create_app():
                     return {"error": "Unauthorized subscription access."}, 403
             else:
                 subscription_id = user_subscription.get("subscription_id")
+
+            if stripe_links.payment_links():  # Stripe's own page, where customers sign in by email
+                return {"url": os.environ["STRIPE_PORTAL_LOGIN_URL"]}, 200
 
             # Fetch subscription details to get the customer id
             stripe_subscription = None

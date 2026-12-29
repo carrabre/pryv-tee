@@ -7,6 +7,8 @@ import re
 from pathlib import Path
 from typing import Any, Mapping
 
+from stripe_links import parse_payment_links
+
 
 # A bundle carries secrets only: credentials and keys. Everything that decides where content goes
 # or how it is handled (endpoints, prompts, redaction, plans, prices, feature flags) is measured
@@ -18,7 +20,6 @@ REQUIRED_ENV_VARS = (
     "XAI_API_KEY",
     "CLAUDE_API_KEY",
     "GOOGLE_API_KEY",
-    "STRIPE_SECRET_KEY",
     "STRIPE_WEBHOOK_SECRET",
     "WALLET_HASH_SALT",
     "PII_APPROVAL_HMAC_SECRET",
@@ -26,6 +27,7 @@ REQUIRED_ENV_VARS = (
 )
 
 OPTIONAL_SECRET_ENV_VARS = (
+    "STRIPE_SECRET_KEY",  # not needed when STRIPE_PAYMENT_LINKS sells the plans (stripe_links.py)
     "APPLE_IAP_PRIVATE_KEY",
     "MPP_INTERNAL_SHARED_SECRET",
     "MCP_INTERNAL_SHARED_SECRET",
@@ -97,6 +99,13 @@ def validate_release_settings(settings: Any) -> dict[str, str]:
     exempt = {host.strip() for host in settings.get("PRYV_CLASSICAL_TLS_HOSTS", "").split(",") if host.strip()}
     if not exempt <= CLASSICAL_TLS_CANDIDATES:
         raise SecretBundleError("PRYV_CLASSICAL_TLS_HOSTS may name only " + ", ".join(sorted(CLASSICAL_TLS_CANDIDATES)) + ".")
+    if settings.get("STRIPE_PAYMENT_LINKS"):
+        try:
+            parse_payment_links(settings["STRIPE_PAYMENT_LINKS"])
+        except ValueError as exc:
+            raise SecretBundleError(str(exc)) from exc
+        if not settings.get("STRIPE_PORTAL_LOGIN_URL"):
+            raise SecretBundleError("STRIPE_PAYMENT_LINKS needs STRIPE_PORTAL_LOGIN_URL, where customers cancel.")
     if _is_truthy(settings.get("APPLE_IAP_ENABLED")):
         missing = [key for key in (*APPLE_REQUIRED_ENV_VARS, "APPLE_APP_ID") if not settings.get(key)]
         if missing:
@@ -288,6 +297,8 @@ def validate_secret_bundle(
         raise SecretBundleError(
             "The measured runtime config is missing: " + ", ".join(sorted(missing_settings))
         )
+    if not normalized_env.get("STRIPE_SECRET_KEY") and not runtime_env.get("STRIPE_PAYMENT_LINKS"):
+        raise SecretBundleError("Nothing can be sold: STRIPE_SECRET_KEY and STRIPE_PAYMENT_LINKS are both missing.")
     settings = {**runtime_env, **normalized_env}
     apple_enabled = _is_truthy(settings.get("APPLE_IAP_ENABLED"))
     if apple_enabled:

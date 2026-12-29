@@ -12,6 +12,7 @@ from scripts.nitro.secret_bundle import (
     SecretBundleError,
     materialize_secret_bundle,
     validate_enclave_settings,
+    validate_release_settings,
     validate_secret_bundle,
 )
 
@@ -175,3 +176,20 @@ def test_a_secret_cannot_be_a_measured_setting(name):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_payment_links_make_the_stripe_key_optional():
+    keyless = {"env": {name: value for name, value in SECRETS.items() if name != "STRIPE_SECRET_KEY"}, "files": {}}
+    links = json.dumps({"pro": {"id": "plink_1", "url": "https://pay.example.com/b/1", "unit_amount": 2500}})
+    with pytest.raises(SecretBundleError, match="Nothing can be sold"):
+        validate_secret_bundle(keyless, runtime_env=MEASURED)
+    validate_secret_bundle(keyless, runtime_env={**MEASURED, "STRIPE_PAYMENT_LINKS": links})
+
+    web = "https://www.example.com"
+    settings = {"PUBLIC_WEB_APP_URL": web, "PRYV_ALLOWED_REDIRECT_ORIGINS": web, "PRYV_ALLOWED_CORS_ORIGINS": web, "STRIPE_PAYMENT_LINKS": links}
+    with pytest.raises(SecretBundleError, match="STRIPE_PORTAL_LOGIN_URL"):
+        validate_release_settings(settings)
+    settings["STRIPE_PORTAL_LOGIN_URL"] = "https://pay.example.com/p/login/1"
+    assert validate_release_settings(settings) == settings
+    with pytest.raises(SecretBundleError, match="not valid JSON"):
+        validate_release_settings({**settings, "STRIPE_PAYMENT_LINKS": "{"})
