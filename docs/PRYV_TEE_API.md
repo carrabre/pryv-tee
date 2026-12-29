@@ -299,7 +299,7 @@ If the connection breaks, the prompt goes on. Send every prompt with an `X-Reque
 
 **Asynchronous.** With the header `Prefer: respond-async` the answer is `202` with `jobId`, `requestId` and `assistantMessageId`. Then read the state until `status` is `completed`, `failed` or `canceled`. With encrypted chats the finished answer is in `encryptedResult`, encrypted with the key from `resultEncryption`. With older chats it is in the stored chat.
 
-**The plan.** Without a plan the answer is `402 SUBSCRIPTION_REQUIRED`. If the month's cap is used up, it is `200` with `{"limit_reached": true, "timeUntilReset": ..., "daysUntilReset": ...}` and no stream.
+**The plan.** Without a plan the answer is `402 SUBSCRIPTION_REQUIRED`, unless the server gives away some answers (`PRYV_FREE_ANSWERS`). Then `freeAnswersLeft` in that refusal, in the last line of a free answer and in `GET /user` says how many are left, and `error` says why a request cannot be free. If the month's cap is used up, it is `200` with `{"limit_reached": true, "timeUntilReset": ..., "daysUntilReset": ...}` and no stream.
 
 ## Limits
 
@@ -331,7 +331,7 @@ An error is a JSON object with `error` (a text that can be shown) and, except fo
 | `401` | none: "Missing wallet auth fields" (`400` from `/user-hash`) | Sign the request |
 | `403` | `ACTION_MISMATCH`, `BODY_MISMATCH`, `INVALID_MESSAGE`, `INVALID_NONCE`, `NONCE_REPLAY`, `TS_EXPIRED`, `SIGNATURE_INVALID` | Sign again, with the right action, a new nonce and the current time |
 | `403` | `WALLET_AUTH_REQUIRED` | An API key was sent to a route outside `/v1/*` |
-| `402` | `SUBSCRIPTION_REQUIRED` | The account has no plan |
+| `402` | `SUBSCRIPTION_REQUIRED` | The account has no plan, and this request is no free answer |
 | `404`, `410` | `DRAFT_NOT_FOUND`, `DRAFT_EXPIRED` | Preview again |
 | `409` | `PREVIEW_REQUIRED`, `PREVIEW_DIGEST_MISMATCH`, `PREVIEW_RECEIPT_INVALID`, `DRAFT_MESSAGE_MISMATCH` | Preview again, and send what was previewed |
 | `409` | `ALREADY_SUBSCRIBED`, `APPLE_TRANSACTION_OWNED_BY_OTHER_USER` | Read the state of the plan |

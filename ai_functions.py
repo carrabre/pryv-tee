@@ -1124,6 +1124,44 @@ def anonymize_prompt(prompt: str, entities: list[str] | None = None):
     }
 
 
+# What the provider counted for an answer, by request id, until the plan is charged.
+_ANSWER_COSTS: OrderedDict[str, float] = OrderedDict()
+_ANSWER_COSTS_LOCK = threading.Lock()
+_ANSWER_COSTS_MAX_ENTRIES = 1024
+# A search costs this beside its tokens ($10 per 1,000 calls at OpenAI on 2026-12-29). Every search
+# counts the same, although xAI's may cost less.
+SEARCH_USD = 0.01
+
+
+def _note_answer_cost(request_id: str | None, model_id: ModelId, event: object) -> None:
+    """Keep the cost of a finished answer. The provider's own count also has what no text here shows:
+    hidden reasoning, files, earlier messages and what a search read."""
+    response = _usage_value(event, "response")
+    usage = _summarize_response_usage(_usage_value(response, "usage")) or {}
+    read, written = usage.get("input_tokens"), usage.get("output_tokens")
+    if not request_id or not isinstance(read, int) or not isinstance(written, int):
+        return
+    output = _usage_value(response, "output")
+    searches = sum(
+        str(_usage_value(item, "type")).endswith("search_call") for item in (output if isinstance(output, list) else [])
+    )
+    cost = (
+        calculate_price_for_text("", "input", model_id, token_count=read)
+        + calculate_price_for_text("", "output", model_id, token_count=written, prompt_tokens=read)
+        + searches * SEARCH_USD
+    )
+    with _ANSWER_COSTS_LOCK:
+        _ANSWER_COSTS[request_id] = cost
+        while len(_ANSWER_COSTS) > _ANSWER_COSTS_MAX_ENTRIES:
+            _ANSWER_COSTS.popitem(last=False)
+
+
+def take_answer_cost(request_id: str | None) -> float:
+    """The noted cost in USD, once. 0 for an answer that was stopped, or whose provider reports nothing."""
+    with _ANSWER_COSTS_LOCK:
+        return _ANSWER_COSTS.pop(request_id, 0.0) if request_id else 0.0
+
+
 _GEMINI_METADATA_LOCK = threading.Lock()
 _GEMINI_METADATA_MAX_ENTRIES = 1024
 _GEMINI_METADATA_TTL_MS = 10 * 60 * 1000
@@ -1525,6 +1563,8 @@ def stream_ai_response(
                         evt_type = getattr(event, "type", None)
                         if isinstance(evt_type, str) and evt_type:
                             event_counts[evt_type] = int(event_counts.get(evt_type, 0)) + 1
+                        if evt_type in ("response.completed", "response.incomplete"):
+                            _note_answer_cost(request_id, model_id, event)
                         if evt_type in ("response.error", "error"):
                             # Bubble up errors gracefully by raising after loop ends
                             event_error = getattr(event, "error", "stream error")
@@ -1704,6 +1744,7 @@ def stream_ai_response(
                         create_started_at = time.time()
                         try:
                             response = fallback_ai.responses.create(**create_kwargs)
+                            _note_answer_cost(request_id, model_id, {"response": response})
                             response_text = _extract_openai_response_text(response)
                             if not response_text.strip():
                                 raise RuntimeError("OpenAI create fallback returned empty output")
@@ -2407,6 +2448,8 @@ def stream_ai_response(
                 evt_type = getattr(event, "type", None)
                 if evt_type in ("response.error", "error"):
                     raise RuntimeError(getattr(event, "error", "xAI Responses stream error"))
+                if evt_type in ("response.completed", "response.incomplete"):
+                    _note_answer_cost(request_id, model_id, event)
 
                 delta_text = ""
                 if evt_type in _ALLOWED_TEXT_DELTA_EVENT_TYPES:
