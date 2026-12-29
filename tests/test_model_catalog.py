@@ -306,3 +306,19 @@ def test_claude_without_an_answer_is_an_error_not_an_empty_answer(sent, stop_rea
 def test_gemini_may_think_longer_than_a_minute_before_it_answers(sent):
     _ask("gemini-4-carbon", reasoning={"effort": "high"})
     assert sent.timeouts[-1].read >= 600
+
+
+def test_a_closed_provider_leaves_the_catalogue():
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    code = "import json, models; print(json.dumps([sorted({m['provider'] for m in models.models.values()}), models.public_model_catalog()]))"
+    env = {**os.environ, "PRYV_CLOSED_PROVIDERS": "anthropic,google"}
+    done = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).parents[1], env=env, capture_output=True, text=True, check=True)
+    providers, catalogue = json.loads(done.stdout)
+    assert providers == ["openai", "xai"]
+    offered = {model["id"] for model in catalogue["models"]}
+    assert "gpt-6.2-sol" in offered and set(catalogue["aliases"].values()) <= offered

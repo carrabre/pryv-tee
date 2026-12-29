@@ -47,7 +47,7 @@ With `PRYV_ENV=production` or in an enclave the app does not start without these
 | `PII_APPROVAL_HMAC_SECRET` | Signs preview receipts and approvals. Locally without it, previews fail | Open previews have to be repeated | secret |
 | `API_KEY_INDEX_PEPPER` | Finds API keys by their hash | All API keys stop working | secret |
 
-The enclave also needs `OPENAI_API_KEY`, `XAI_API_KEY`, `CLAUDE_API_KEY`, `GOOGLE_API_KEY`, `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` in its bundle, and the settings marked "required" below.
+The enclave also needs `OPENAI_API_KEY`, `XAI_API_KEY`, `CLAUDE_API_KEY`, `GOOGLE_API_KEY`, `STRIPE_WEBHOOK_SECRET` and, unless [Payment Links](STRIPE_BILLING_FRONTEND.md#without-a-stripe-key) sell the plans, `STRIPE_SECRET_KEY` in its bundle, and the settings marked "required" below.
 
 ## Start-up and addresses
 
@@ -75,6 +75,7 @@ The enclave also needs `OPENAI_API_KEY`, `XAI_API_KEY`, `CLAUDE_API_KEY`, `GOOGL
 
 | Variable | Default | Effect | Enclave |
 | --- | --- | --- | --- |
+| `PRYV_CLOSED_PROVIDERS` | empty | Takes the models of these providers out of the catalogue, separated by commas: `openai`, `anthropic`, `google`, `xai`. For an account without credit, or on terms that let the provider keep prompts. `openai` must stay open, because the default model is one of its own | settings |
 | `OPENAI_API_KEY`, `CLAUDE_API_KEY`, `GOOGLE_API_KEY`, `XAI_API_KEY` | empty | Without a key the models of that provider fail. The others work | secret |
 | `PRYV_REQUIRE_VERIFIED_INFERENCE` | `false` | Any other value: previews and prompts only through the [attested channel](SEALED_INFERENCE.md#enforcement) | build |
 | `PRYV_REQUIRE_PREVIEW` | `false` | Any other value: older chats, the public API, MPP and MCP also need a reviewed preview. Previews of the public API cost money, and older encrypted clients have to be updated first | build |
@@ -136,7 +137,9 @@ The [text](TEXT_PII_REDACTION_README.md), [picture](IMAGE_PII_REDACTION_README.m
 | --- | --- | --- | --- |
 | `PLAN_MAX_USD_SPENT_BASIC`, `PLAN_MAX_USD_SPENT_PRO` | `0` | What the models may cost in a month under each plan, in USD. `0` blocks every prompt | build, required |
 | `PLAN_MAX_USD_SPENT_FREE` | | Not read by the app: without a plan the limit is always 0. The build still demands a value | build, required |
-| `STRIPE_SECRET_KEY` | empty | Without it prices, checkout, the portal and subscription checks fail | secret |
+| `STRIPE_SECRET_KEY` | empty | Without it, and without `STRIPE_PAYMENT_LINKS`, prices, checkout, the portal and subscription checks fail | secret |
+| `STRIPE_PAYMENT_LINKS` | empty | Sells the plans without a Stripe key, through Payment Links: `{"basic": {"id": "plink_…", "url": "https://…", "unit_amount": 1000}, "pro": {…}}`, with the monthly price in US cents. Ignored when `STRIPE_SECRET_KEY` is set. [How it works](STRIPE_BILLING_FRONTEND.md#without-a-stripe-key) | settings |
+| `STRIPE_PORTAL_LOGIN_URL` | empty | Stripe's sign-in page of the customer portal, for plans sold through Payment Links | settings, required with them |
 | `STRIPE_WEBHOOK_SECRET` | empty | Without it every Stripe event is refused, so purchases never arrive. Several values, separated by commas, are allowed. Must have the same mode (live or test) as the key | secret |
 | `STRIPE_PRICE_ID_BASIC`, `STRIPE_PRICE_ID_PRO` | empty | A plan without a price id is not offered | build, required |
 | `STRIPE_PRODUCT_ID_BASIC`, `STRIPE_PRODUCT_ID_PRO` | empty | Kept with the plan. Nothing depends on them today | settings |

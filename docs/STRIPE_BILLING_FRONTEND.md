@@ -56,7 +56,17 @@ A second plan is refused with `409 ALREADY_SUBSCRIBED`. The portal that the serv
 
 `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_ID_BASIC`, `STRIPE_PRICE_ID_PRO`, `PLAN_MAX_USD_SPENT_BASIC`, `PLAN_MAX_USD_SPENT_PRO` and `PUBLIC_WEB_APP_URL`. [Configuration](CONFIGURATION.md#plans-stripe-apple-and-api-credits) says what each does. Restart the server after a change.
 
-**The webhook** must send `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `invoice.payment_succeeded` and `invoice.payment_failed` to `https://<DOMAIN_NAME>/stripe/webhook`, in the same mode (live or test) as the key. An event that could not be stored gets a 5xx, so failed deliveries in Stripe's dashboard after a storage problem are normal: Stripe sends them again.
+**The webhook** must send `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `invoice.payment_succeeded` and `invoice.payment_failed` to `https://<DOMAIN_NAME>/stripe/webhook`, in the same mode (live or test) as the key. An event that could not be stored gets a 5xx, so failed deliveries in Stripe's dashboard after a storage problem are normal: Stripe sends them again. A strict enclave needs [a relay in between](NITRO_DEPLOYMENT.md), because Stripe's sender offers no hybrid key exchange.
+
+## Without a Stripe key
+
+With `STRIPE_PAYMENT_LINKS` and `STRIPE_PORTAL_LOGIN_URL` set and `STRIPE_SECRET_KEY` left out, the server holds nothing that could charge, refund or look up a customer. Clients use the same calls:
+
+- `/stripe/create-checkout-session` returns the plan's Payment Link with the account as `client_reference_id`, and `sessionId: null`. Where Stripe sends the customer afterwards is a setting of the link, so `successRedirect` and `cancelRedirect` have no effect.
+- `/stripe/create-portal-session` returns `STRIPE_PORTAL_LOGIN_URL`. Customers sign in there with the email of their purchase.
+- Plans change only through the signed events `checkout.session.completed`, `checkout.session.async_payment_succeeded` and `customer.subscription.*`, in live mode. The newest event counts. A plan ends when Stripe says so, or when its paid period has been over for four days without an event.
+
+Each link must sell the price of `STRIPE_PRICE_ID_BASIC` or `STRIPE_PRICE_ID_PRO`, one per plan. API credits cannot be bought this way. A purchase through a link that was opened without an account is not assigned to anybody: the log has `paid without an account`, and the customer has to be refunded.
 
 ## Local tests
 

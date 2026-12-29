@@ -17,6 +17,7 @@ import copy
 from flask import current_app, has_request_context, request
 import time
 
+import stripe_links
 from crypto_functions import salt_wallet_address
 from data_structures import (
     ApiAccount,
@@ -3983,6 +3984,15 @@ def save_user_subscription(
                 )
                 return existing_data
 
+            # Without a Stripe key nobody can say what is true now, so the newest event counts. Of two from
+            # the same second, the one that keeps the plan on does: a purchase sends several at once.
+            if not other_subscription and (webhook_data or {}).get("events_only"):
+                said_at, heard_at = webhook_data["event_created"], existing_data.get("stripe_event_created") or 0
+                if said_at < heard_at or (
+                    said_at == heard_at and standing(provider, status, webhook_data) < stored_standing
+                ):
+                    return existing_data
+
         if provider == "apple" and isinstance(existing_data, dict):
             existing_provider = existing_data.get("provider") or "stripe"
             existing_environment = _apple_subscription_environment(existing_data)
@@ -4130,6 +4140,9 @@ def save_user_subscription(
             pause_collection = webhook_data.get("pause_collection")
             has_pending = "pending_update" in webhook_data
             pending_update = webhook_data.get("pending_update")
+
+            if webhook_data.get("events_only"):
+                subscription_record["stripe_event_created"] = webhook_data["event_created"]
 
             # Customer id (useful for portal and reconciliation)
             customer_id = webhook_data.get("customer")
@@ -4993,6 +5006,12 @@ def check_user_has_active_subscription(
     # Check if status indicates active subscription
     status = user_subscription.get("status")
     is_active = _subscription_status_has_entitlement(provider, status)
+    paid_until = user_subscription.get("current_period_end")
+    if (
+        is_active and provider == "stripe" and paid_until and now() > paid_until + stripe_links.SILENCE_LIMIT_MS
+        and stripe_links.payment_links()
+    ):
+        is_active, status = False, "past_due"
 
     # Derive tier and UI state
     plan_id = user_subscription.get("plan_id")
