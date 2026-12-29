@@ -1167,3 +1167,12 @@ def test_a_month_ends_on_the_last_day_when_the_next_one_is_shorter():
 def test_unclear_payment_links_are_refused(raw):
     with pytest.raises(ValueError):
         stripe_links.parse_payment_links(raw)
+
+
+def test_a_repeated_state_makes_older_events_stale(keyless):
+    _bought(keyless, at=1_000)
+    ends = int(time.time()) + 30 * 86_400
+    _changed(keyless, at=2_000, ends=ends)
+    _changed(keyless, at=5_000, ends=ends)  # nothing new, but newer
+    _changed(keyless, status="past_due", at=4_000, ends=ends)
+    assert _plan(keyless) == ("stripe", "active", "pro")

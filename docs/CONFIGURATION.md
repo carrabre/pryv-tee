@@ -42,6 +42,7 @@ With `PRYV_ENV=production` or in an enclave the app does not start without these
 | Variable | Purpose | If it changes | Enclave |
 | --- | --- | --- | --- |
 | `PNT_GATEWAY_HOST` | Pinata gateway of the storage account | | build |
+| `STORAGE_BASE_URL` | [A server of your own](../storage/cloudflare/README.md) that speaks Pinata's API, such as `https://pryv-store.example.workers.dev`. Set `PNT_GATEWAY_HOST` to its host name and `PNT_JWT` to its token | Pinata | settings |
 | `PNT_JWT` | Access to storage. Locally without it nothing is stored, and routes that need storage answer `503` or find nothing. [Limit what it may do and replace it regularly](NITRO_DEPLOYMENT.md#pinatas-api) | | secret |
 | `WALLET_HASH_SALT` | Turns wallet addresses into account ids | Every account loses its data: ids no longer match. Plan a migration | secret |
 | `PII_APPROVAL_HMAC_SECRET` | Signs preview receipts and approvals. Locally without it, previews fail | Open previews have to be repeated | secret |
