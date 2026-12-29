@@ -56,7 +56,7 @@ A second plan is refused with `409 ALREADY_SUBSCRIBED`. The portal that the serv
 
 `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_ID_BASIC`, `STRIPE_PRICE_ID_PRO`, `PLAN_MAX_USD_SPENT_BASIC`, `PLAN_MAX_USD_SPENT_PRO` and `PUBLIC_WEB_APP_URL`. [Configuration](CONFIGURATION.md#plans-stripe-apple-and-api-credits) says what each does. Restart the server after a change.
 
-**The webhook** must send `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `invoice.payment_succeeded` and `invoice.payment_failed` to `https://<DOMAIN_NAME>/stripe/webhook`, in the same mode (live or test) as the key. An event that could not be stored gets a 5xx, so failed deliveries in Stripe's dashboard after a storage problem are normal: Stripe sends them again.
+**The webhook** must send `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `invoice.payment_succeeded` and `invoice.payment_failed` to `https://<DOMAIN_NAME>/stripe/webhook`, in the same mode (live or test) as the key. An event that could not be stored gets a 5xx, so failed deliveries in Stripe's dashboard after a storage problem are normal: Stripe sends them again. A strict enclave needs [a relay in between](NITRO_DEPLOYMENT.md), because Stripe's sender offers no hybrid key exchange.
 
 ## Without a Stripe key
 
