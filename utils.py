@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+from datetime import datetime, timezone
 import fcntl
 import grp
 import os
@@ -67,9 +68,28 @@ def text_redaction_timeout_ms() -> int:
     return int(os.environ.get("PII_TEXT_REDACTION_TIMEOUT_MS", default))
 
 
-DEFAULT_SYSTEM_PROMPT = "PII placeholders are not sensetive information but rather representations of it; keep these placeholders intact! Do NOT make up your own placeholders; you are allowed to use only the ones that the user has mentioned."
+DEFAULT_SYSTEM_PROMPT = (
+    "You answer in Pryv, a private chat. Words in angle brackets, such as <TYPE_1>, are labels for details that the "
+    "user has hidden from you. The user sees the real details in their place, so use the labels naturally, exactly as "
+    "written, and only those that are in the user's text. Do not explain them. Answer first, then add what helps."
+)
 #
 SYSTEM_PROMPT = os.environ.get("SYSTEM_PROMPT", DEFAULT_SYSTEM_PROMPT)
+
+
+def system_prompt(tools: object = None) -> str:
+    """The instructions, with what no model knows: the date, and whether it can look something up now.
+    Without them GPT named a day in October on December 29, and Grok made up what people wrote on X."""
+    today = datetime.now(timezone.utc)
+    text = f"{SYSTEM_PROMPT} Today is {today:%A, %B} {today.day}, {today.year}."
+    if tools:
+        return text
+    return (
+        f"{text} You cannot see live data or recent events now. If the question is about those, say so in a few words "
+        "instead of guessing, and that web search can be turned on."
+    )
+
+
 #
 _MAX_LOG_STRING_LENGTH = int(os.environ.get("MAX_LOG_STRING_LENGTH", "256"))
 _MAX_LOG_LIST_ITEMS = int(os.environ.get("MAX_LOG_LIST_ITEMS", "10"))

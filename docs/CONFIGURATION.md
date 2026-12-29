@@ -80,7 +80,7 @@ The enclave also needs `OPENAI_API_KEY`, `XAI_API_KEY`, `CLAUDE_API_KEY`, `GOOGL
 | `OPENAI_API_KEY`, `CLAUDE_API_KEY`, `GOOGLE_API_KEY`, `XAI_API_KEY` | empty | Without a key the models of that provider fail. The others work | secret |
 | `PRYV_REQUIRE_VERIFIED_INFERENCE` | `false` | Any other value: previews and prompts only through the [attested channel](SEALED_INFERENCE.md#enforcement) | build |
 | `PRYV_REQUIRE_PREVIEW` | `false` | Any other value: older chats, the public API, MPP and MCP also need a reviewed preview. Previews of the public API cost money, and older encrypted clients have to be updated first | build |
-| `SYSTEM_PROMPT` | a sentence about labels | Replaces the instruction that tells models to keep the labels | settings |
+| `SYSTEM_PROMPT` | a few sentences about labels | Replaces the instructions that tell models to keep the labels. The date is always added, and without search a sentence that nothing can be looked up | settings |
 | `MAX_CONTEXT_LENGTH` | `1000000` | Characters of earlier messages that a request may carry | settings |
 | `CONTEXT_TOKEN_BUDGET` | `240000` | Tokens of earlier messages that are sent on. Of a longer history only the end is sent, without a message | settings |
 | `MAX_IMAGES_PER_REQUEST` | `5` | Pictures of one request | settings |
