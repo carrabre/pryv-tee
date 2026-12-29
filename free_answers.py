@@ -63,10 +63,14 @@ def _used(connection: sqlite3.Connection, account: str, user: dict) -> int:
     return max(claimed, booked)
 
 
+def offered() -> bool:
+    return bool(_setting("PRYV_FREE_ANSWERS") and _setting("PRYV_FREE_ANSWERS_A_DAY"))
+
+
 def left(account: str, user: dict) -> int:
     """How many answers an account without a plan can still get now."""
     allowed, a_day = _setting("PRYV_FREE_ANSWERS"), _setting("PRYV_FREE_ANSWERS_A_DAY")
-    if not allowed or not a_day:
+    if not offered():
         return 0
     try:
         with _claims() as connection:
@@ -79,7 +83,7 @@ def left(account: str, user: dict) -> int:
 def claim(account: str, user: dict) -> bool:
     """Take one of them, before anything is sent. Two requests at once cannot take the same one."""
     allowed, a_day = _setting("PRYV_FREE_ANSWERS"), _setting("PRYV_FREE_ANSWERS_A_DAY")
-    if not allowed or not a_day:
+    if not offered():
         return False
     try:
         with _claims() as connection:

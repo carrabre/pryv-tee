@@ -130,11 +130,22 @@ def test_a_provider_error_costs_no_free_answer(env):  # noqa: F811
     assert status == 200 and lines[-1]["freeAnswersLeft"] == 1
 
 
+def _shown(env) -> dict:  # noqa: F811
+    env.monkeypatch.setattr(app_module, "_require_user_auth", lambda user_id, **_kwargs: (user_id, None))
+    return env.client.get(f"/user?userHash={USER}").get_json()["user"]
+
+
 def test_a_plan_does_not_use_them(env):  # noqa: F811
+    assert _shown(env)["freeAnswersLeft"] == 2
     _subscribe(env, "sub_1", tier="basic")
     status, lines = _ask(env)
     assert status == 200 and "freeAnswersLeft" not in lines[-1]
     assert free_answers.left(USER, _user()) == 2
+    with env.app.app_context():  # an account record that lags behind the plan
+        user, file_id = pinata.get_user(USER)
+        pinata.save_user({**user, "tier": "free"}, USER, file_id)
+    pinata._forget_cached_profile(USER)
+    assert "freeAnswersLeft" not in _shown(env)
 
 
 def _finished(read: int, written: int, output=()):

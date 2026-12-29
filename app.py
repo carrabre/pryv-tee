@@ -3323,8 +3323,14 @@ def create_app():
         time_until_reset = max(MONTH_MILLISECONDS - current_time_in_period, 0)
         days_until_reset = round(time_until_reset / 1000 / 60 / 60 / 24, 1)
 
-        if user["tier"] == "free":
-            public_user["freeAnswersLeft"] = free_answers.left(user_hash, user)
+        if free_answers.offered():
+            # The plan decides, as in /prompt. The tier in the account record can lag behind it.
+            try:
+                has_plan = bool(check_user_has_active_subscription(user_hash).get("has_subscription"))
+            except Exception:
+                has_plan = True  # /prompt answers with the reason
+            if not has_plan:
+                public_user["freeAnswersLeft"] = free_answers.left(user_hash, user)
         public_user["usdSpentInPeriod"] = usd_spent
         public_user["maxUsdSpent"] = plan_limit
         public_user["usdLeftInPeriod"] = usd_left
