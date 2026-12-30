@@ -2859,7 +2859,7 @@ def create_app():
         sample = "warmup@example.com"
         try:
             results = [anonymize_prompt(sample)]  # loads the local models too, if this server uses them
-            is_first_name("Ada")  # and the list of public names, which takes a second
+            is_first_name("Ada")  # and the list of public names
             if normalize_text_redaction_engine(os.environ.get("PII_TEXT_REDACTION_ENGINE")) == "model":
                 if configured_directory():
                     raise RuntimeError("PII_TEXT_REDACTION_ENGINE=model needs PII_LOCAL_MODEL=off")

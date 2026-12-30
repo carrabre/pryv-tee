@@ -1,7 +1,7 @@
 """Names that are no secret: people known all over the world, their works, shops and brands.
 
 Hiding them protects nobody, and "What are the best <PERSON_1> songs?" has no useful answer.
-public_names.txt lists them; scripts/dev/public_names.py makes that file from Wikidata."""
+public_names.txt lists them; scripts/dev/public_names.py writes most of it from Wikidata."""
 from collections import Counter
 from functools import lru_cache
 from pathlib import Path
@@ -40,15 +40,13 @@ def _key(text: str) -> str:
 
 @lru_cache(maxsize=1)
 def _names() -> tuple[frozenset[str], frozenset[str]]:
-    """The names, and the first names among those of people."""
-    names, first, are_people = set(), Counter(), False
-    for line in (Path(__file__).parent / "public_names.txt").read_text("utf-8").splitlines():
-        if line.startswith("#"):
-            are_people = line.endswith("people")
-            continue
-        names.add(name := _key(line))
-        if are_people and " " in name:
-            first[name.partition(" ")[0]] += 1
+    """The names as _key() writes them, and the first names among those of people. The long parts of the file are
+    written that way already: to normalize them here takes a second, and minutes while other threads compute."""
+    by_hand, people, others = (Path(__file__).parent / "public_names.txt").read_text("utf-8").split("# From Wikidata")
+    people = people.splitlines()[1:]
+    names = {_key(line) for line in by_hand.splitlines() if line and not line.startswith("#")}
+    names.update(people, others.splitlines()[1:])
+    first = Counter(name.partition(" ")[0] for name in people if " " in name)
     return frozenset(names), frozenset(word for word, count in first.items() if count >= 10 and len(word) > 2) - _NOT_FIRST_NAMES
 
 
@@ -97,20 +95,20 @@ def without_public_names(text: str, hits: list, introduced) -> list:
     somebody's own: "My name is Elon Musk"."""
     if not any(hit.entity_type in _TYPES for hit in hits):
         return hits
-    private = introduced(text)
-    public = bytearray(len(text))
+    own, public = bytearray(len(text)), bytearray(len(text))
+    for start, end in introduced(text):
+        own[start:end] = b"\1" * (end - start)
     for start, end in _spans(text):
-        if not any(start < b and a < end for a, b in private):
+        if own.find(1, start, end) < 0:
             public[start:end] = b"\1" * (end - start)
 
     def is_public(hit) -> bool:
-        if any(hit.start < b and a < hit.end for a, b in private):
+        if own.find(1, hit.start, hit.end) >= 0:
             return False
         if hit.entity_type in ("ADDRESS", "LOCATION") and _STREET.search(text, hit.start, hit.end):
             return False
-        words = [match for match in _WORD.finditer(text, hit.start, hit.end)]
-        listed = [match for match in words if all(public[match.start():match.end()])]
-        return bool(listed) and all(match in listed or _plain(match[0]) in _BESIDE for match in words) or (
+        words = [(match, public.find(0, match.start(), match.end()) < 0) for match in _WORD.finditer(text, hit.start, hit.end)]
+        return any(listed for _, listed in words) and all(listed or _plain(match[0]) in _BESIDE for match, listed in words) or (
             _is_listed_without_spaces(text, hit.start, hit.end))
 
     return [hit for hit in hits if hit.entity_type not in _TYPES or not is_public(hit)]

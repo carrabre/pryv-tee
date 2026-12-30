@@ -1,6 +1,6 @@
 """Writes the names from Wikidata (public domain, CC0) into public_names.txt, below those that were added by hand.
 
-    python3 scripts/dev/public_names.py        about 15 minutes, a second run less
+    python scripts/dev/public_names.py        about 15 minutes, a second run less
 
 A name gets in if it is known and hardly any private person has it:
 - people with an article in at least 25 Wikipedias (15 if they are from Japan or South Korea). Athletes need 60, because
@@ -25,6 +25,10 @@ import urllib.parse
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+
+from public_names import _key  # noqa: E402
+
 LIST = ROOT / "public_names.txt"
 LANGUAGES = ("en", "mul", "de", "fr", "es", "it", "pt", "nl", "sv", "pl", "ja", "ko")
 EAST = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
@@ -170,11 +174,12 @@ def main() -> None:
                     families.get(word, 0) > 100 for word in (name, name.capitalize()))
             if wanted:
                 (chosen_people if is_person else chosen_things).add(name)
+    people, others = ({_key(name) for name in names} for names in (chosen_people, chosen_things))
     by_hand = LIST.read_text("utf-8").partition("# From Wikidata")[0]
     LIST.write_text("\n".join([
-        f"{by_hand}# From Wikidata (CC0): people", *sorted(chosen_people),
-        "# From Wikidata (CC0): works, characters, bands, companies", *sorted(chosen_things - chosen_people), ""]), "utf-8")
-    print(len(chosen_people), "names of people,", len(chosen_things - chosen_people), "others", file=sys.stderr)
+        f"{by_hand}# From Wikidata (CC0), as public_names.py compares them: people", *sorted(people),
+        "# From Wikidata (CC0): works, characters, bands, companies", *sorted(others - people), ""]), "utf-8")
+    print(len(people), "names of people,", len(others - people), "others", file=sys.stderr)
 
 
 if __name__ == "__main__":
