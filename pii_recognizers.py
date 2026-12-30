@@ -465,9 +465,16 @@ def analyze_private_text(analyzer, text: str, *, with_models: bool | str = True,
         results += _names_in_emails(text, results)
         results += _name_repeats(text, results)
 
+    # Every eleventh number of ten digits passes the check of an NHS number, also "888-555-0142".
+    has_nhs = "nhs" in text.casefold()
+
+    def label_order(hit):  # the same label in every process
+        score = hit.score if has_nhs or hit.entity_type != "UK_NHS" else min(hit.score, 0.4)
+        return hit.start, -hit.end, -score, hit.entity_type
+
     # Keeping just the highest scoring hit can expose the end of a longer one.
     merged = []
-    for hit in sorted(results, key=lambda r: (r.start, -r.end, -r.score, r.entity_type)):  # the same label in every process
+    for hit in sorted(results, key=label_order):
         if merged and hit.start < merged[-1].end:
             merged[-1].end = max(merged[-1].end, hit.end)
         else:
