@@ -13,10 +13,10 @@ from test_pii_preview import _make_payload, client, flask_app  # noqa: F401  (th
 def names(monkeypatch):
     """A model that takes every one of these words for a name."""
     words = ("Taylor Swift Joe Goethe Goethes Faust Rilke Harper Lee Maria Schiller Anna Weber Elon Musk Martin Luther King Jr Dr "
-             "Rewe Silvester Claude Ozempic Mickiewicza Adama Mann Lukas Brandner Seeblick").split()
+             "Rewe Silvester Claude Ozempic Mickiewicza Adama Mann Lukas Brandner Seeblick Sol Luna Plus Fable Flash").split()
     # The stand-in cuts words into pieces of six letters.
     _use(monkeypatch, {word[i:i + 6]: "PERSON" for word in words for i in range(0, len(word), 6)} | {
-        "大谷翔平の": "PERSON", "佐藤花子": "PERSON"})
+        "大谷翔平の": "PERSON", "佐藤花子": "PERSON", "Sol과": "PERSON"})
 
 
 @pytest.mark.parametrize("text", [
@@ -28,6 +28,10 @@ def names(monkeypatch):
     "Write about Dr. Martin Luther King Jr. in five sentences.",
     "Hat Rewe an Silvester offen?",
     "Is Claude better than ChatGPT?",
+    "Is GPT-6.2 Sol better than GPT-6 Luna?",
+    "Lohnt sich ChatGPT Plus, oder reicht Gemini 3.5 Flash?",
+    "What does Claude Fable 5.2 cost?",
+    "GPT-6.2 Sol과 GPT-6 Luna의 차이가 뭔가요?",
     "What is Ozempic?",
     "Dzieła Adama Mickiewicza",
     "Wer siegte im Zweiten Weltkrieg?",
@@ -47,6 +51,8 @@ def test_names_that_the_world_knows_stay(names, text):
     ("Kennst du Maria Schiller?", "Maria Schiller"),
     ("Anna Weber hat Diabetes.", "Anna Weber"),
     ("Is Claude late for dinner?", "Claude"),
+    ("ChatGPT helped my daughter Luna with her homework.", "Luna"),
+    ("I use GPT-6 at work. Luna Weber uses it, too.", "Luna Weber"),
     ("hi im Anna Weber", "Anna Weber"),
 ])
 def test_somebodys_own_name_is_hidden(names, text, hidden):

@@ -28,6 +28,11 @@ _STREET = regex.compile(
     r"|(?:stra(?:ß|ss)e|weg|platz|allee|straat|laan|gatan|vägen)\b", regex.I)
 # "Claude" is also a first name, except beside another assistant.
 _ASSISTANT = regex.compile(r"\b(?:chatgpt|gpt|openai|anthropic|gemini|grok|copilot|mistral|deepseek)\b", regex.I)
+# "GPT-6.2 Sol", "ChatGPT Plus", "Claude Fable 5.2": anywhere else, Sol, Luna and Claude are first names.
+_AI_MODEL = regex.compile(
+    r"\b(?:GPT[ -]?\d+(?:\.\d+)?|ChatGPT|Claude|Gemini|Grok)"
+    r"(?:[ -](?:\d+(?:\.\d+)?|Sol|Luna|Astra|Terra|Plus|Pro|Go|Max|Ultra|Business|Team|Free|Code|Opus|Sonnet|Haiku|Fable"
+    r"|Flash|Lite|Helium|Neon|Carbon|Hydrogen|Nano|Mini|Instant|Thinking))+(?!\p{Latin})", regex.I)
 
 
 def _plain(word: str) -> str:
@@ -98,7 +103,11 @@ def without_public_names(text: str, hits: list, introduced) -> list:
     own, public = bytearray(len(text)), bytearray(len(text))
     for start, end in introduced(text):
         own[start:end] = b"\1" * (end - start)
-    for start, end in _spans(text):
+    models = []
+    for match in _AI_MODEL.finditer(text):
+        particle = _PARTICLE.match(text, match.end())  # "Sol과"
+        models.append((match.start(), particle.end() if particle else match.end()))
+    for start, end in (*_spans(text), *models):
         if own.find(1, start, end) < 0:
             public[start:end] = b"\1" * (end - start)
 

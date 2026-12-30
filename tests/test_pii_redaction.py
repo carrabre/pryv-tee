@@ -456,6 +456,15 @@ def test_a_label_from_an_earlier_turn_is_not_hidden_again(text):
     assert "hunter2" not in mixed["clean_prompt"]
 
 
+@pytest.mark.parametrize(("text", "label"), [
+    ("Call 888-555-0142 now to get your refund.", "PHONE_NUMBER"),  # it passes the check of an NHS number, too
+    ("My NHS number is 888 555 0142.", "UK_NHS"),
+])
+def test_a_phone_number_is_no_health_number(text, label):
+    clean = anonymize_prompt(text)["clean_prompt"]
+    assert f"<{label}_1>" in clean and "0142" not in clean, clean
+
+
 def test_equal_scores_give_the_same_label_in_every_process():
     # Presidio returns hits in the order of a set, which another process can order differently.
     hits = [SimpleNamespace(start=4, end=12, entity_type=entity, score=0.7) for entity in ("RECEIPT_NUMBER", "NATIONAL_ID")]
