@@ -138,8 +138,10 @@ The [text](TEXT_PII_REDACTION_README.md), [picture](IMAGE_PII_REDACTION_README.m
 | --- | --- | --- | --- |
 | `PLAN_MAX_USD_SPENT_BASIC`, `PLAN_MAX_USD_SPENT_PRO` | `0` | What the models may cost in a month under each plan, in USD. `0` blocks every prompt. An answer counts with the tokens that OpenAI or xAI reports, so also with hidden reasoning, files and earlier messages, plus $0.01 per search. For xAI it counts with the cost that xAI reports | build, required |
 | `PLAN_MAX_USD_SPENT_FREE` | | Not read by the app: without a plan the limit is always 0. The build still demands a value | build, required |
-| `PRYV_FREE_ANSWERS` | `0` | Answers that an account without a plan gets in 30 days, to try the chat: text only, from GPT 6.2 Sol, GPT 6 Luna or Grok 4.3 at low effort, without search. Each ends when it has cost $0.01 | settings |
+| `PRYV_FREE_ANSWERS` | `0` | Answers from GPT 6.2 Sol or Grok 4.3 that an account without a plan gets in 30 days: text only, at low effort, without search. Each ends when it has cost $0.01 | settings |
 | `PRYV_FREE_ANSWERS_A_DAY` | `0` | How many of them all accounts together get a day. Anybody can make new accounts, so this is what limits the cost | settings |
+| `PRYV_FREE_LUNA_ANSWERS` | `0` | Answers from GPT 6 Luna that an account without a plan gets every day, with the same rules. Each ends when it has cost $0.002 | settings |
+| `PRYV_FREE_LUNA_ANSWERS_A_DAY` | `0` | How many of those all accounts together get a day | settings |
 | `STRIPE_SECRET_KEY` | empty | Without it, and without `STRIPE_PAYMENT_LINKS`, prices, checkout, the portal and subscription checks fail | secret |
 | `STRIPE_PAYMENT_LINKS` | empty | Sells the plans without a Stripe key, through Payment Links: `{"basic": {"id": "plink_…", "url": "https://…", "unit_amount": 1000}, "pro": {…}}`, with the monthly price in US cents. Ignored when `STRIPE_SECRET_KEY` is set. [How it works](STRIPE_BILLING_FRONTEND.md#without-a-stripe-key) | settings |
 | `STRIPE_PORTAL_LOGIN_URL` | empty | Stripe's sign-in page of the customer portal, for plans sold through Payment Links | settings, required with them |
