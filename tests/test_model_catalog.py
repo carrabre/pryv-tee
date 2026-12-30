@@ -1,7 +1,8 @@
 """The catalogue against the providers' own pages, read on 22 December 2026.
 
 Prices are USD per million tokens at the standard rate, and they feed billing. When a provider changes
-one, change it here and in models.py together, with the new date.
+one, change it here and in models.py together, with the new date. The older GPT models, and what OpenAI
+charges for input it has read before, were read on 30 December 2026.
 
 - OpenAI: https://developers.openai.com/api/docs/pricing, /api/docs/models/<id> and, for the levels,
   /api/docs/guides/reasoning and /api/docs/guides/deployment-checklist
@@ -24,6 +25,7 @@ import utils
 
 LOW_TO_MAX = ["low", "medium", "high", "xhigh", "max"]
 LOW_TO_XHIGH = ["low", "medium", "high", "xhigh"]
+LOW_TO_HIGH = ["low", "medium", "high"]
 
 # id: input, output, (longest input at that price, input, output beyond it), levels, level without a setting.
 # GPT-6.1 Terra, GPT-6 Luna and Grok 4.3 also take "none", which Pryv does not offer.
@@ -32,6 +34,12 @@ OFFICIAL = {
     "gpt-6.2-sol": (2.00, 10.00, (272_000, 4.00, 15.00), LOW_TO_MAX, "medium"),
     "gpt-6.1-terra": (1.00, 5.00, (272_000, 2.00, 7.50), LOW_TO_MAX, "medium"),
     "gpt-6-luna": (0.10, 0.50, (272_000, 0.20, 0.75), LOW_TO_MAX, "medium"),
+    "gpt-5.6-sol": (5.00, 30.00, (272_000, 10.00, 45.00), LOW_TO_MAX, "medium"),
+    "gpt-5.6-terra": (2.00, 12.00, (272_000, 4.00, 18.00), LOW_TO_MAX, "medium"),
+    "gpt-5.5": (5.00, 30.00, (272_000, 10.00, 45.00), LOW_TO_XHIGH, "medium"),
+    "gpt-5.1": (1.25, 10.00, None, LOW_TO_HIGH, "none"),
+    "gpt-4.1": (2.00, 8.00, None, [], "none"),
+    "gpt-4o-2024-11-20": (2.50, 10.00, None, [], "none"),
     "claude-fable-5-2": (8.00, 40.00, None, LOW_TO_MAX, "high"),
     "claude-opus-5-6": (4.00, 20.00, None, LOW_TO_MAX, "medium"),
     "claude-opus-5-5": (4.00, 20.00, None, LOW_TO_MAX, "medium"),
@@ -47,13 +55,16 @@ OFFICIAL = {
     "grok-4.3": (1.25, 2.50, (199_999, 2.50, 5.00), LOW_TO_XHIGH, "low"),
 }
 
+# OpenAI's prices for cached input.
+CACHED = {
+    "gpt-6.3-astra": 0.40, "gpt-6.2-sol": 0.10, "gpt-6.1-terra": 0.05, "gpt-6-luna": 0.01, "gpt-5.6-sol": 0.50,
+    "gpt-5.6-terra": 0.20, "gpt-5.5": 0.50, "gpt-5.1": 0.125, "gpt-4.1": 0.50, "gpt-4o-2024-11-20": 1.25,
+}
+
 # What the provider charges for an older id today, or charged last if it has shut it down.
 OLDER_PRICES = {
     "gpt-5.6": (5.00, 30.00),  # OpenAI's own alias of gpt-5.6-sol
-    "gpt-5.6-sol": (5.00, 30.00),
-    "gpt-5.6-terra": (2.00, 12.00),
     "gpt-5.6-luna": (0.20, 1.20),
-    "gpt-5.5": (5.00, 30.00),
     "gpt-5.5-pro": (30.00, 180.00),
     "gpt-5.4": (2.50, 15.00),
     "gpt-5.4-pro": (30.00, 180.00),
@@ -61,7 +72,7 @@ OLDER_PRICES = {
     "gpt-5.4-nano": (0.20, 1.25),
     "gpt-5.3": (1.75, 14.00),  # gpt-5.3-codex
     "gpt-5.2": (1.75, 14.00),
-    "gpt-5.1": (1.25, 10.00),
+    "gpt-4o": (2.50, 10.00),
     "claude-opus-5": (5.00, 25.00),
     "claude-opus-4-7": (5.00, 25.00),
     "claude-opus-4-6": (5.00, 25.00),
@@ -86,7 +97,7 @@ OLDER_PRICES = {
     "grok-4": (1.25, 2.50),
 }
 # OpenAI names GPT-6.2 Sol as the successor. Its input costs more, its output the same or less. Documented.
-DEARER_INPUT = {"gpt-5.1", "gpt-5.2", "gpt-5.3"}
+DEARER_INPUT = {"gpt-5.2", "gpt-5.3"}
 
 
 def test_prices_levels_and_defaults_are_the_providers():
@@ -97,6 +108,7 @@ def test_prices_levels_and_defaults_are_the_providers():
         listed = spec["long_context"]
         assert (tuple(listed.values()) if listed else None) == long_context, model_id
         assert (spec["reasoning_efforts"], spec["default_reasoning_effort"]) == (levels, default), model_id
+        assert spec.get("cached_input_price") == CACHED.get(model_id), model_id
     assert models.DEFAULT_MODEL_ID == "gpt-6.2-sol"
 
 

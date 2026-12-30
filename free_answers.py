@@ -1,8 +1,9 @@
 """Answers for accounts without a plan, so that people can use the chat before they pay for it.
 
-There are three offers. Each is off unless its settings are there:
+There are four offers. Each is off unless its settings are there:
 - TRIAL, a few answers from better models: PRYV_FREE_ANSWERS per account in 30 days.
 - ASTRA, answers from the largest model: PRYV_FREE_ASTRA_ANSWERS per account in 30 days.
+- OLDER, answers from the models that ChatGPT has dropped: PRYV_FREE_OLDER_ANSWERS per account in 30 days.
 - DAILY, answers from the small model: PRYV_FREE_LUNA_ANSWERS per account and day.
 
 All accounts together get ..._A_DAY of each, because anybody can make new accounts. An answer ends when
@@ -51,9 +52,11 @@ MAX_CHARACTERS = 4000  # of a message for a free answer, about a page and a half
 TRIAL = Offer("trial", ("gpt-6.2-sol", "grok-4.3"), 30, 0.01, "PRYV_FREE_ANSWERS")
 # About 900 words, so that people can compare before they choose a plan.
 ASTRA = Offer("astra", ("gpt-6.3-astra",), 30, 0.05, "PRYV_FREE_ASTRA_ANSWERS")
+# About 900 words from GPT 5.6 Sol, less when it thinks. The others cost a third of that.
+OLDER = Offer("older", ("gpt-5.6-sol", "gpt-5.1", "gpt-4.1", "gpt-4o-2024-11-20"), 30, 0.04, "PRYV_FREE_OLDER_ANSWERS")
 # About 3,000 words. A usual answer costs $0.0003.
 DAILY = Offer("daily", ("gpt-6-luna",), 1, 0.002, "PRYV_FREE_LUNA_ANSWERS")
-OFFERS = (TRIAL, ASTRA, DAILY)
+OFFERS = (TRIAL, ASTRA, OLDER, DAILY)
 
 
 def offer_of(model_id: str) -> Offer | None:
@@ -111,10 +114,11 @@ def left(account: str, user: dict) -> dict[str, int]:
             return {
                 "freeAnswersLeft": _left(connection, TRIAL, account, user),
                 "freeAstraLeft": _left(connection, ASTRA, account, user),
+                "freeOlderLeft": _left(connection, OLDER, account, user),
                 "freeDailyLeft": _left(connection, DAILY, account, user),
             }
     except (OSError, sqlite3.Error):
-        return {"freeAnswersLeft": 0, "freeAstraLeft": 0, "freeDailyLeft": 0}
+        return {"freeAnswersLeft": 0, "freeAstraLeft": 0, "freeOlderLeft": 0, "freeDailyLeft": 0}
 
 
 def claim(offer: Offer, account: str, user: dict) -> bool:
@@ -143,7 +147,7 @@ def give_back(offer: Offer, account: str) -> None:
 def refusal(request: dict, model_id: str, reasoning: dict | None, remaining: dict[str, int]) -> str | None:
     """Why a request cannot be a free answer, for the person who sent it."""
     offer = offer_of(model_id)
-    if offer is None or (offer is ASTRA and not offer.per_account):
+    if offer is None or (offer in (ASTRA, OLDER) and not offer.per_account):
         return "This model needs a plan. Free answers come from GPT 6.2 Sol, Grok 4.3 and GPT 6 Luna."
     if request.get("tools"):
         return "Web search needs a plan. Turn it off to use a free answer."
@@ -157,6 +161,8 @@ def refusal(request: dict, model_id: str, reasoning: dict | None, remaining: dic
         return "Your free answers from GPT 6.2 Sol and Grok 4.3 are used up. GPT 6 Luna still answers for free."
     if offer is ASTRA and not remaining["freeAstraLeft"]:
         return "There is no free answer from GPT 6.3 Astra left. A plan includes it."
+    if offer is OLDER and not remaining["freeOlderLeft"]:
+        return "There is no free answer from an older GPT model left. A plan includes them."
     if offer is DAILY and not remaining["freeDailyLeft"]:
         return "GPT 6 Luna has given all your free answers for today. GPT 6.2 Sol and Grok 4.3 still answer."
     return None

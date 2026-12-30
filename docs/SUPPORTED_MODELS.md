@@ -2,7 +2,7 @@
 
 `models.py` is the source of this list. A client should read it from the server: `GET /.well-known/pryv-models` (open to anyone, with names, abilities and older ids) or `GET /v1/models` (for API keys, ids only).
 
-Checked against the code and against the providers' own pages ([sources](#sources)) on 22 December 2026. No model was called for this: the levels, limits and prices are what the providers document.
+Checked against the code and against the providers' own pages ([sources](#sources)) on 22 December 2026, and for the GPT models before 6 on 30 December 2026. No model was called for the first table's levels, limits and prices: they are what the providers document.
 
 ## Models
 
@@ -14,6 +14,12 @@ Every model reads pictures, PDFs and tables, can search the web, and can describ
 | `gpt-6.2-sol` (default) | OpenAI | 922,000 | `low` to `max` | `medium` |
 | `gpt-6.1-terra` | OpenAI | 922,000 | `low` to `max` | `medium` |
 | `gpt-6-luna` | OpenAI | 922,000 | `low` to `max` | `medium` |
+| `gpt-5.6-sol` | OpenAI | 922,000 | `low` to `max` | `medium` |
+| `gpt-5.6-terra` | OpenAI | 922,000 | `low` to `max` | `medium` |
+| `gpt-5.5` | OpenAI | 922,000 | `low` to `xhigh` | `medium` |
+| `gpt-5.1` | OpenAI | 272,000 | `low` to `high` | does not think |
+| `gpt-4.1` | OpenAI | 1,014,000 | | cannot think |
+| `gpt-4o-2024-11-20` | OpenAI | 111,000 | | cannot think |
 | `claude-fable-5-2` | Anthropic | 1,000,000 | `low` to `max` | `high` |
 | `claude-opus-5-6` | Anthropic | 1,000,000 | `low` to `max` | `medium` |
 | `claude-opus-5-5` | Anthropic | 1,000,000 | `low` to `max` | `medium` |
@@ -30,6 +36,7 @@ Every model reads pictures, PDFs and tables, can search the web, and can describ
 
 All of them are released versions, not previews. The input is in tokens.
 
+- **ChatGPT has dropped the GPT models before 6,** and people still want them: GPT-4o and GPT-4.1 on 13 February 2026, GPT-5.1 on 11 March, GPT-5.5 on 14 October and GPT-5.6 on 23 December. OpenAI switches `gpt-4o-2024-11-20` and `gpt-4.1` off in the API on **14 January 2027** and `gpt-5.1` on **1 April 2027**. Take each out of `models.py` before its day.
 - **Levels** are `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. A level that a model does not have is refused with the list of those it has.
 - **`none`, or no value, does not turn thinking off.** It sends no setting, and the model uses the level in the last column. Most of these models cannot stop thinking, and those that can (GPT-6.1 Terra, GPT-6 Luna, Claude Haiku 5.5 and Grok 4.3) are not asked to. For a fast answer name `low`, or `minimal` where it exists.
 - **`grok-4.3` above `medium`:** xAI's pages disagree. The model's page lists `high` and `xhigh`, the guide on reasoning does not. Pryv follows the model's page, so these two levels may not make it think more.
@@ -47,6 +54,12 @@ What the server counts for text, in USD per million tokens. The paid API multipl
 | `gpt-6.2-sol` | 2.00 | 10.00 | 4.00 | 15.00 | over 272,000 tokens |
 | `gpt-6.1-terra` | 1.00 | 5.00 | 2.00 | 7.50 | over 272,000 tokens |
 | `gpt-6-luna` | 0.10 | 0.50 | 0.20 | 0.75 | over 272,000 tokens |
+| `gpt-5.6-sol` | 5.00 | 30.00 | 10.00 | 45.00 | over 272,000 tokens |
+| `gpt-5.6-terra` | 2.00 | 12.00 | 4.00 | 18.00 | over 272,000 tokens |
+| `gpt-5.5` | 5.00 | 30.00 | 10.00 | 45.00 | over 272,000 tokens |
+| `gpt-5.1` | 1.25 | 10.00 | | | |
+| `gpt-4.1` | 2.00 | 8.00 | | | |
+| `gpt-4o-2024-11-20` | 2.50 | 10.00 | | | |
 | `claude-fable-5-2` | 8.00 | 40.00 | | | |
 | `claude-opus-5-6` | 4.00 | 20.00 | | | |
 | `claude-opus-5-5` | 4.00 | 20.00 | | | |
@@ -62,23 +75,23 @@ What the server counts for text, in USD per million tokens. The paid API multipl
 | `grok-4.3` | 1.25 | 2.50 | 2.50 | 5.00 | from 200,000 tokens |
 
 - **A long request costs more as a whole,** its input and its answer. That applies to the public API, machine payments and MCP chats. With the usual `CONTEXT_TOKEN_BUDGET` no request to OpenAI gets that long.
-- **These are not the provider's invoice.** The server estimates tokens from the redacted text. It does not count pictures, thinking, searches or cached input, which the providers bill. In the app's own chats it counts the new message and the answer, not the earlier messages.
+- **In the app's own chats the provider counts.** An answer from OpenAI or xAI costs the plan what the provider reports, with thinking, files, searches and earlier messages. Input that OpenAI has read before costs 5 to 50% of the price above, and keeping new input for the next message costs a quarter more from GPT-5.6 on.
+- **The paid API estimates** tokens from the redacted text. It does not count pictures, thinking, searches or cached input, which the providers bill.
 
 ## Older ids
 
-Saved chats and older clients may name models that Pryv offered before. Such an id leads to a successor. It never leads to a model with a higher output price, and to one with a higher input price only where OpenAI itself names that successor: `gpt-5.1`, `gpt-5.2` and `gpt-5.3`.
+Saved chats and older clients may name models that Pryv offered before. Such an id leads to a successor. It never leads to a model with a higher output price, and to one with a higher input price only where OpenAI itself names that successor: `gpt-5.2` and `gpt-5.3`.
 
 Prices are input and output, in USD per million tokens. The left ones are what the provider charges for the older id now, or charged last.
 
 | Older id | Its price | Leads to | Price there |
 | --- | ---: | --- | ---: |
-| `gpt-5.6`, `gpt-5.6-sol`, `gpt-5.5` | 5.00, 30.00 | `gpt-6.2-sol` | 2.00, 10.00 |
+| `gpt-5.6` | 5.00, 30.00 | `gpt-5.6-sol` | 5.00, 30.00 |
 | `gpt-5.5-pro` | 30.00, 180.00 | `gpt-6.3-astra`, level `high` | 8.00, 40.00 |
 | `gpt-5.4-pro` | 30.00, 180.00 | `gpt-6.2-sol`, level `high` | 2.00, 10.00 |
 | `gpt-5.4` | 2.50, 15.00 | `gpt-6.2-sol` | 2.00, 10.00 |
-| `gpt-5.6-terra` | 2.00, 12.00 | `gpt-6.2-sol` | 2.00, 10.00 |
 | `gpt-5.3`, `gpt-5.2` | 1.75, 14.00 | `gpt-6.2-sol` | **2.00**, 10.00 |
-| `gpt-5.1` | 1.25, 10.00 | `gpt-6.2-sol` | **2.00**, 10.00 |
+| `gpt-4o` | 2.50, 10.00 | `gpt-4o-2024-11-20` | 2.50, 10.00 |
 | `gpt-5.4-mini` | 0.75, 4.50 | `gpt-6-luna` | 0.10, 0.50 |
 | `gpt-5.6-luna`, `gpt-5.4-nano` | 0.20, 1.20 and 1.25 | `gpt-6-luna` | 0.10, 0.50 |
 | `claude-opus-5`, `claude-opus-4-7`, `claude-opus-4-6`, `claude-opus-4-5` | 5.00, 25.00 | `claude-opus-5-5` | 4.00, 20.00 |
@@ -95,7 +108,7 @@ Prices are input and output, in USD per million tokens. The left ones are what t
 
 - Google itself answers `gemini-2.5-pro` with 3.8 Flash and `gemini-2.5-flash` with 3.5 Flash-Lite, and xAI answers the three older Grok ids with Grok 4.3, at those models' prices.
 - Older Opus ids lead to Opus 5.5, not 5.6, because Opus 5.6 [requires 30 days of retention](#what-each-provider-keeps).
-- Anthropic retires `claude-opus-4-5` on 22 January 2027. None of the models in the first table has a retirement date. For the Claude models Anthropic promises at least until September 2027.
+- Anthropic retires `claude-opus-4-5` on 22 January 2027. Apart from the three older GPT models above, none of the models in the first table has a retirement date. For the Claude models Anthropic promises at least until September 2027.
 
 ## What each provider keeps
 
