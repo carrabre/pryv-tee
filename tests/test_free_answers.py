@@ -15,43 +15,67 @@ import pinata
 from test_billing_integrity import USER, _subscribe, _wait_for, env  # noqa: F401
 
 
+TRIAL, DAILY = free_answers.TRIAL, free_answers.DAILY
+
+
 @pytest.fixture(autouse=True)
 def settings(monkeypatch, tmp_path):
     monkeypatch.setenv("PRYV_WALLET_AUTH_STATE_DIR", str(tmp_path / "auth"))
     monkeypatch.setenv("PRYV_FREE_ANSWERS", "2")
     monkeypatch.setenv("PRYV_FREE_ANSWERS_A_DAY", "5")
+    monkeypatch.setenv("PRYV_FREE_LUNA_ANSWERS", "3")
+    monkeypatch.setenv("PRYV_FREE_LUNA_ANSWERS_A_DAY", "4")
 
 
 def _user(**changes) -> dict:
     return {"period_begin_time": int(time.time() * 1000), "requests_by_model": {}, "usd_spent_in_period": 0, **changes}
 
 
+def _left(account: str = "a", **changes) -> tuple[int, int]:
+    left = free_answers.left(account, _user(**changes))
+    return left["freeAnswersLeft"], left["freeDailyLeft"]
+
+
+def _claims(offer, accounts: str) -> list[bool]:
+    return [free_answers.claim(offer, account, _user()) for account in accounts]
+
+
 def test_an_account_gets_a_few_and_everybody_together_a_limited_number(monkeypatch):
-    assert [free_answers.claim("a", _user()) for _ in range(3)] == [True, True, False]
-    assert free_answers.left("a", _user()) == 0 and free_answers.left("b", _user()) == 2
-    assert [free_answers.claim(name, _user()) for name in "bbcc"] == [True, True, True, False]  # five a day
-    assert free_answers.left("d", _user()) == 0
+    assert _claims(TRIAL, "aaa") == [True, True, False]
+    assert _left("a") == (0, 3) and _left("b") == (2, 3)
+    assert _claims(TRIAL, "bbcc") == [True, True, True, False]  # five a day
+    assert _left("d") == (0, 3)
     tomorrow = free_answers._today() + 1
     monkeypatch.setattr(free_answers, "_today", lambda: tomorrow)
-    assert free_answers.claim("d", _user()) and not free_answers.claim("a", _user())
+    assert _claims(TRIAL, "da") == [True, False]
+
+
+def test_the_small_model_answers_again_every_day(monkeypatch):
+    assert _claims(DAILY, "aaaa") == [True, True, True, False]
+    assert _left("a") == (2, 0)
+    assert _claims(DAILY, "bb") == [True, False]  # four a day
+    tomorrow = free_answers._today() + 1
+    monkeypatch.setattr(free_answers, "_today", lambda: tomorrow)
+    assert _left("a") == (2, 3) and _claims(DAILY, "a") == [True]
 
 
 def test_they_are_off_by_default(monkeypatch):
-    for name in ("PRYV_FREE_ANSWERS", "PRYV_FREE_ANSWERS_A_DAY"):
+    for name in ("PRYV_FREE_ANSWERS", "PRYV_FREE_LUNA_ANSWERS_A_DAY"):
         monkeypatch.setenv(name, "")
-        assert free_answers.left("a", _user()) == 0 and not free_answers.claim("a", _user())
+    assert _left() == (0, 0) and _claims(TRIAL, "a") == _claims(DAILY, "a") == [False]
+    assert not free_answers.offered()
 
 
 def test_booked_answers_count_after_a_restart_and_for_a_month():
-    assert free_answers.left("a", _user(requests_by_model={"gpt-6-luna": 1})) == 1
-    assert free_answers.left("a", _user(requests_by_model={"gpt-6-luna": 9})) == 0
+    assert _left(requests_by_model={"gpt-6.2-sol": 1}) == (1, 3)
+    assert _left(requests_by_model={"gpt-6.2-sol": 1, "grok-4.3": 8, "gpt-6-luna": 9}) == (0, 3)
     long_ago = int(time.time() * 1000) - 31 * 24 * 60 * 60 * 1000
-    assert free_answers.left("a", _user(requests_by_model={"gpt-6-luna": 9}, period_begin_time=long_ago)) == 2
+    assert _left(requests_by_model={"gpt-6.2-sol": 9}, period_begin_time=long_ago) == (2, 3)
 
 
 def test_requests_at_the_same_time_cannot_take_the_same_one():
     taken = []
-    threads = [threading.Thread(target=lambda: taken.append(free_answers.claim("a", _user()))) for _ in range(12)]
+    threads = [threading.Thread(target=lambda: taken.extend(_claims(TRIAL, "a"))) for _ in range(12)]
     for thread in threads:
         thread.start()
     for thread in threads:
@@ -60,21 +84,29 @@ def test_requests_at_the_same_time_cannot_take_the_same_one():
 
 
 def test_a_failed_answer_is_given_back_but_counts_for_the_day():
-    assert free_answers.claim("a", _user())
-    free_answers.give_back("a")
-    assert free_answers.left("a", _user()) == 2
-    assert [free_answers.claim(name, _user()) for name in "bbcca"] == [True, True, True, True, False]
+    assert _claims(DAILY, "a") == _claims(TRIAL, "a") == [True]
+    free_answers.give_back(TRIAL, "a")
+    assert _left("a") == (2, 2)
+    assert _claims(TRIAL, "bbcca") == [True, True, True, True, False]
 
 
 @pytest.mark.parametrize("request_, model, effort, word", [
     ({}, "gpt-6.2-sol", "low", None), ({}, "gpt-6-luna", None, None), ({}, "grok-4.3", "low", None),
     ({}, "gpt-6.3-astra", "low", "model"), ({"tools": [{"type": "web_search"}]}, "gpt-6.2-sol", "low", "Web search"),
-    ({"images": [{}]}, "gpt-6.2-sol", "low", "Files"), ({"pdfs": [{}]}, "gpt-6.2-sol", "low", "Files"),
+    ({"images": [{}]}, "gpt-6.2-sol", "low", "Files"), ({"pdfs": [{}]}, "gpt-6-luna", "low", "Files"),
     ({}, "gpt-6.2-sol", "high", "thinking"),
 ])
 def test_only_short_text_is_free(request_, model, effort, word):
-    said = free_answers.refusal(request_, model, {"effort": effort} if effort else None)
+    remaining = {"freeAnswersLeft": 1, "freeDailyLeft": 1}
+    said = free_answers.refusal(request_, model, {"effort": effort} if effort else None, remaining)
     assert said is None if word is None else word in said
+
+
+def test_the_other_offer_is_named_when_one_is_used_up():
+    said = free_answers.refusal({}, "grok-4.3", None, {"freeAnswersLeft": 0, "freeDailyLeft": 1})
+    assert "GPT 6 Luna still answers" in said
+    said = free_answers.refusal({}, "gpt-6-luna", None, {"freeAnswersLeft": 1, "freeDailyLeft": 0})
+    assert "for today" in said
 
 
 def _ask(env, answer=("Hello", "there"), **changes):  # noqa: F811
@@ -109,7 +141,10 @@ def test_somebody_without_a_plan_can_ask_twice(env):  # noqa: F811
     assert status == 200 and lines[-1]["freeAnswersLeft"] == 0
     status, lines = _ask(env)
     assert status == 402 and lines[0]["code"] == "SUBSCRIPTION_REQUIRED" and lines[0]["freeAnswersLeft"] == 0
-    _wait_for(lambda: _requests(env) == 2)
+    assert lines[0]["freeDailyLeft"] == 3 and "GPT 6 Luna still answers" in lines[0]["error"]
+    status, lines = _ask(env, modelId="gpt-6-luna")
+    assert status == 200 and (lines[-1]["freeAnswersLeft"], lines[-1]["freeDailyLeft"]) == (0, 2)
+    _wait_for(lambda: _requests(env) == 3)
 
 
 def test_a_free_answer_ends_at_its_own_limit(env):  # noqa: F811
@@ -136,11 +171,12 @@ def _shown(env) -> dict:  # noqa: F811
 
 
 def test_a_plan_does_not_use_them(env):  # noqa: F811
-    assert _shown(env)["freeAnswersLeft"] == 2
+    shown = _shown(env)
+    assert (shown["freeAnswersLeft"], shown["freeDailyLeft"]) == (2, 3)
     _subscribe(env, "sub_1", tier="basic")
     status, lines = _ask(env)
     assert status == 200 and "freeAnswersLeft" not in lines[-1]
-    assert free_answers.left(USER, _user()) == 2
+    assert _left(USER) == (2, 3)
     with env.app.app_context():  # an account record that lags behind the plan
         user, file_id = pinata.get_user(USER)
         pinata.save_user({**user, "tier": "free"}, USER, file_id)

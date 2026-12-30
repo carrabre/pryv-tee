@@ -299,7 +299,7 @@ If the connection breaks, the prompt goes on. Send every prompt with an `X-Reque
 
 **Asynchronous.** With the header `Prefer: respond-async` the answer is `202` with `jobId`, `requestId` and `assistantMessageId`. Then read the state until `status` is `completed`, `failed` or `canceled`. With encrypted chats the finished answer is in `encryptedResult`, encrypted with the key from `resultEncryption`. With older chats it is in the stored chat.
 
-**The plan.** Without a plan the answer is `402 SUBSCRIPTION_REQUIRED`, unless the server gives away some answers (`PRYV_FREE_ANSWERS`). Then `freeAnswersLeft` in that refusal, in the last line of a free answer and in `GET /user` says how many are left, and `error` says why a request cannot be free. If the month's cap is used up, it is `200` with `{"limit_reached": true, "timeUntilReset": ..., "daysUntilReset": ...}` and no stream.
+**The plan.** Without a plan the answer is `402 SUBSCRIPTION_REQUIRED`, unless the server gives away some answers (`PRYV_FREE_ANSWERS`, `PRYV_FREE_LUNA_ANSWERS`). Then that refusal, the last line of a free answer and `GET /user` say how many are left: `freeAnswersLeft` from GPT 6.2 Sol and Grok 4.3, `freeDailyLeft` from GPT 6 Luna today. `error` says why a request cannot be free. If the month's cap is used up, it is `200` with `{"limit_reached": true, "timeUntilReset": ..., "daysUntilReset": ...}` and no stream.
 
 ## Limits
 

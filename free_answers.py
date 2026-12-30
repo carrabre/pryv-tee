@@ -1,8 +1,11 @@
-"""A few answers for accounts without a plan, so that people can try the chat before they pay for it.
+"""Answers for accounts without a plan, so that people can use the chat before they pay for it.
 
-Off unless PRYV_FREE_ANSWERS is set. An account gets that many answers in 30 days, and all accounts
-together get PRYV_FREE_ANSWERS_A_DAY, because anybody can make new accounts. An answer ends when it has
-cost MAX_USD, so a day costs at most PRYV_FREE_ANSWERS_A_DAY * MAX_USD, plus what the last word costs.
+There are two offers. Each is off unless its settings are there:
+- TRIAL, a few answers from better models: PRYV_FREE_ANSWERS per account in 30 days.
+- DAILY, answers from the small model: PRYV_FREE_LUNA_ANSWERS per account and day.
+
+All accounts together get ..._A_DAY of each, because anybody can make new accounts. An answer ends when
+it has cost max_usd, so a day costs at most ..._A_DAY * max_usd, plus what the last word costs.
 """
 
 from __future__ import annotations
@@ -11,15 +14,12 @@ import contextlib
 import os
 import sqlite3
 import time
+from typing import NamedTuple
 
 from utils import ensure_private_db_file
 from wallet_auth import auth_state_directory
 
-# Enough for about 700 words from GPT 6.2 Sol. The other two cost less.
-MAX_USD = 0.01
-MODELS = ("gpt-6.2-sol", "gpt-6-luna", "grok-4.3")
 _DAY_MS = 24 * 60 * 60 * 1000
-_PERIOD_DAYS = 30
 
 
 def _setting(name: str) -> int:
@@ -29,6 +29,32 @@ def _setting(name: str) -> int:
         return 0
 
 
+class Offer(NamedTuple):
+    name: str
+    models: tuple[str, ...]
+    days: int
+    max_usd: float
+    setting: str
+
+    @property
+    def per_account(self) -> int:
+        return _setting(self.setting)
+
+    @property
+    def a_day(self) -> int:
+        return _setting(f"{self.setting}_A_DAY")
+
+
+# Enough for about 700 words from GPT 6.2 Sol. Grok 4.3 costs less.
+TRIAL = Offer("trial", ("gpt-6.2-sol", "grok-4.3"), 30, 0.01, "PRYV_FREE_ANSWERS")
+# About 3,000 words. A usual answer costs $0.0003.
+DAILY = Offer("daily", ("gpt-6-luna",), 1, 0.002, "PRYV_FREE_LUNA_ANSWERS")
+
+
+def offer_of(model_id: str) -> Offer | None:
+    return next((offer for offer in (TRIAL, DAILY) if model_id in offer.models), None)
+
+
 @contextlib.contextmanager
 def _claims():
     """The claims of the last 30 days, shared by all workers. They live as long as this instance."""
@@ -36,7 +62,9 @@ def _claims():
     ensure_private_db_file(path)
     connection = sqlite3.connect(path, timeout=5.0, isolation_level=None)
     try:
-        connection.execute("CREATE TABLE IF NOT EXISTS claims (day INTEGER NOT NULL, account TEXT NOT NULL)")
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS claims (day INTEGER NOT NULL, offer TEXT NOT NULL, account TEXT NOT NULL)"
+        )
         connection.execute("BEGIN IMMEDIATE")
         try:
             yield connection
@@ -52,67 +80,73 @@ def _today() -> int:
     return int(time.time() * 1000) // _DAY_MS
 
 
-def _used(connection: sqlite3.Connection, account: str, user: dict) -> int:
-    """Claims are gone after a restart, and the account's own record is written only after an answer."""
+def _left(connection: sqlite3.Connection, offer: Offer, account: str, user: dict) -> int:
     (claimed,) = connection.execute(
-        "SELECT COUNT(*) FROM claims WHERE account = ? AND day > ?", (account, _today() - _PERIOD_DAYS)
+        "SELECT COUNT(*) FROM claims WHERE account = ? AND offer = ? AND day > ?",
+        (account, offer.name, _today() - offer.days),
+    ).fetchone()
+    (today,) = connection.execute(
+        "SELECT COUNT(*) FROM claims WHERE day = ? AND offer = ?", (_today(), offer.name)
     ).fetchone()
     booked = 0
-    if time.time() * 1000 - (user.get("period_begin_time") or 0) <= _PERIOD_DAYS * _DAY_MS:
-        booked = sum(int(count or 0) for count in (user.get("requests_by_model") or {}).values())
-    return max(claimed, booked)
+    # Claims are gone after a restart. The account's own record has the answers of the last 30 days.
+    if offer is TRIAL and time.time() * 1000 - (user.get("period_begin_time") or 0) <= offer.days * _DAY_MS:
+        booked = sum(int((user.get("requests_by_model") or {}).get(model) or 0) for model in offer.models)
+    return max(0, min(offer.per_account - max(claimed, booked), offer.a_day - today))
 
 
 def offered() -> bool:
-    return bool(_setting("PRYV_FREE_ANSWERS") and _setting("PRYV_FREE_ANSWERS_A_DAY"))
+    return any(offer.per_account and offer.a_day for offer in (TRIAL, DAILY))
 
 
-def left(account: str, user: dict) -> int:
-    """How many answers an account without a plan can still get now."""
-    allowed, a_day = _setting("PRYV_FREE_ANSWERS"), _setting("PRYV_FREE_ANSWERS_A_DAY")
-    if not offered():
-        return 0
+def left(account: str, user: dict) -> dict[str, int]:
+    """How many answers an account without a plan can still get now, as the app shows them."""
     try:
         with _claims() as connection:
-            (today,) = connection.execute("SELECT COUNT(*) FROM claims WHERE day = ?", (_today(),)).fetchone()
-            return max(0, min(allowed - _used(connection, account, user), a_day - today))
+            return {
+                "freeAnswersLeft": _left(connection, TRIAL, account, user),
+                "freeDailyLeft": _left(connection, DAILY, account, user),
+            }
     except (OSError, sqlite3.Error):
-        return 0
+        return {"freeAnswersLeft": 0, "freeDailyLeft": 0}
 
 
-def claim(account: str, user: dict) -> bool:
-    """Take one of them, before anything is sent. Two requests at once cannot take the same one."""
-    allowed, a_day = _setting("PRYV_FREE_ANSWERS"), _setting("PRYV_FREE_ANSWERS_A_DAY")
-    if not offered():
-        return False
+def claim(offer: Offer, account: str, user: dict) -> bool:
+    """Take one, before anything is sent. Two requests at once cannot take the same one."""
     try:
         with _claims() as connection:
-            connection.execute("DELETE FROM claims WHERE day <= ?", (_today() - _PERIOD_DAYS,))
-            (today,) = connection.execute("SELECT COUNT(*) FROM claims WHERE day = ?", (_today(),)).fetchone()
-            if today >= a_day or _used(connection, account, user) >= allowed:
+            connection.execute("DELETE FROM claims WHERE day <= ?", (_today() - TRIAL.days,))
+            if not _left(connection, offer, account, user):
                 return False
-            connection.execute("INSERT INTO claims VALUES (?, ?)", (_today(), account))
+            connection.execute("INSERT INTO claims VALUES (?, ?, ?)", (_today(), offer.name, account))
             return True
     except (OSError, sqlite3.Error):
         return False
 
 
-def give_back(account: str) -> None:
+def give_back(offer: Offer, account: str) -> None:
     """The answer failed. It still counts for the day, as it may have cost something."""
     with contextlib.suppress(OSError, sqlite3.Error), _claims() as connection:
         connection.execute(
-            "UPDATE claims SET account = '' WHERE rowid = (SELECT MAX(rowid) FROM claims WHERE account = ?)", (account,)
+            "UPDATE claims SET account = '' WHERE rowid ="
+            " (SELECT MAX(rowid) FROM claims WHERE account = ? AND offer = ?)",
+            (account, offer.name),
         )
 
 
-def refusal(request: dict, model_id: str, reasoning: dict | None) -> str | None:
+def refusal(request: dict, model_id: str, reasoning: dict | None, remaining: dict[str, int]) -> str | None:
     """Why a request cannot be a free answer, for the person who sent it."""
-    if model_id not in MODELS:
-        return "This model needs a plan. Free answers come from GPT 6.2 Sol, GPT 6 Luna and Grok 4.3."
+    offer = offer_of(model_id)
+    if offer is None:
+        return "This model needs a plan. Free answers come from GPT 6.2 Sol, Grok 4.3 and GPT 6 Luna."
     if request.get("tools"):
         return "Web search needs a plan. Turn it off to use a free answer."
     if any(request.get(kind) for kind in ("images", "pdfs", "csvs", "urls", "attachment_ids")):
         return "Files and links need a plan. Free answers are for text."
     if (reasoning or {}).get("effort") not in (None, "none", "minimal", "low"):
         return "Longer thinking needs a plan. Set it to Low to use a free answer."
+    if offer is TRIAL and not remaining["freeAnswersLeft"]:
+        return "Your free answers from GPT 6.2 Sol and Grok 4.3 are used up. GPT 6 Luna still answers for free."
+    if offer is DAILY and not remaining["freeDailyLeft"]:
+        return "GPT 6 Luna has given all your free answers for today. GPT 6.2 Sol and Grok 4.3 still answer."
     return None
