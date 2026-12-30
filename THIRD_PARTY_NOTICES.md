@@ -32,6 +32,10 @@ Both were made from [mmBERT-base](https://huggingface.co/jhu-clsp/mmBERT-base) (
 
 **Optional.** `requirements-pii-model.txt` (GLiNER, PyTorch, Transformers, sentence-transformers) is not installed by default. The checkpoint has a license of its own: check it when you choose one.
 
+## Data
+
+The second part of `public_names.txt` comes from [Wikidata](https://www.wikidata.org/wiki/Wikidata:Licensing), which is in the public domain (CC0 1.0).
+
 ## Node packages of `mpp-gateway/`
 
 better-sqlite3, express, mppx, ox, viem, `@noble/ciphers` and `@panva/hkdf`: MIT.

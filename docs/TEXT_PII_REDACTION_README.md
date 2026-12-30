@@ -107,6 +107,19 @@ On a server without the models also:
 
 A later mention of a person can get a label of its own: "John Smith" and "Smith" become `<PERSON_1>` and `<PERSON_2>`. The model then cannot tell that both are the same person.
 
+## Names that stay visible
+
+Hiding "Taylor Swift" in "What are the best Taylor Swift songs?" protects nobody and leaves no question. [public_names.txt](../public_names.txt) lists names that the detectors may leave alone: people known in many countries, their works, characters, bands, shops and brands.
+
+- **Only names that hardly any private person has.** Wikidata counts 102 people called Thomas Müller, so that name is hidden although one of them is famous. A single word is on the list only if it is no first name.
+- **Not where the text says whose name it is.** After "My name is", "Dear", "Patient:" or "my boss", and beside an email address with the same name, a listed name is hidden like any other. So is "Maria Schiller", although "Schiller" alone is the poet.
+- **Only for names.** A password "Einstein" is still a password.
+- **Everywhere** that text is searched: messages, tables, pictures and PDF pages.
+
+The first part of the file is written by hand, and `python3 scripts/dev/public_names.py` writes the second one from Wikidata. Run it again when new names matter. In 188 everyday questions about famous people, books and shops in eleven languages, the detectors hide something in 73 without the list and in 3 with it. Of 228 private details in 132 other messages, 225 are hidden either way (2026-12-30).
+
+On `/prompt` and `/pii/preview`, the client can also name texts without anything to hide, in the field `visible`. A detected value that stands in one of them as a whole word stays visible. Two things belong there: **what the model wrote itself** earlier in the chat, with its labels (after three restaurants with their addresses, "the second one" must still mean something), and **values that the user decided to show**. A value that `chatPiiParameters` names stays hidden all the same. The preview shows the result, and its digest covers it.
+
 ## Options of a request
 
 Names may be camelCase or snake_case on every route.

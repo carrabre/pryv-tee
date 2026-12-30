@@ -62,7 +62,8 @@ import free_answers
 import sealed_inference
 import stripe_links
 from image_ocr import models_directory as picture_models_directory
-from pii_recognizers import REDACTION_ACCOUNT, REDACTION_DEADLINE
+from pii_recognizers import REDACTION_ACCOUNT, REDACTION_DEADLINE, REDACTION_VISIBLE
+from public_names import is_first_name
 from pii_model_redaction import (
     anonymize_prompt_with_model,
     model_pii_taxonomy_metadata,
@@ -1470,6 +1471,7 @@ def _anonymize_prompt_with_timeout(
         timeout_s = max(0.0, min(timeout_s, deadline - started_at))
     context = contextvars.Context()
     context.run(REDACTION_ACCOUNT.set, REDACTION_ACCOUNT.get())
+    context.run(REDACTION_VISIBLE.set, REDACTION_VISIBLE.get())
     context.run(REDACTION_DEADLINE.set, started_at + timeout_s)  # the thread itself stops then, too
     future = PROMPT_FETCH_EXECUTOR.submit(context.run, _run_anonymizer)
     try:
@@ -2857,6 +2859,7 @@ def create_app():
         sample = "warmup@example.com"
         try:
             results = [anonymize_prompt(sample)]  # loads the local models too, if this server uses them
+            is_first_name("Ada")  # and the list of public names, which takes a second
             if normalize_text_redaction_engine(os.environ.get("PII_TEXT_REDACTION_ENGINE")) == "model":
                 if configured_directory():
                     raise RuntimeError("PII_TEXT_REDACTION_ENGINE=model needs PII_LOCAL_MODEL=off")
@@ -3635,10 +3638,21 @@ def create_app():
     def _build_redacted_payload_and_content_for_model(*, account: str | None = None, **request_fields) -> dict:
         """_build_redacted_payload for one account, which can reuse its own earlier results. `account`
         must be the signed-in one, never a name that the request only claims."""
-        previous = REDACTION_ACCOUNT.set(account)
+        # The model's own answers in this chat, and values that the user decided to show. The preview shows the
+        # result, and its digest covers it.
+        visible = request_fields["json_data"].get("visible") or []
+        if not isinstance(visible, list) or not all(isinstance(text, str) for text in visible):
+            raise _PromptBuildError("visible must be a list of texts", code="INVALID_VISIBLE_TEXTS", status=400)
+        visible = "\n".join(visible)
+        if len(visible) > MAX_CONTEXT_LENGTH:
+            raise _PromptBuildError(
+                _over_limit("The visible texts have", len(visible), MAX_CONTEXT_LENGTH), code="VISIBLE_TEXTS_TOO_LONG", status=400
+            )
+        previous, shown = REDACTION_ACCOUNT.set(account), REDACTION_VISIBLE.set(visible)
         try:
             return _build_redacted_payload(**request_fields)
         finally:
+            REDACTION_VISIBLE.reset(shown)
             REDACTION_ACCOUNT.reset(previous)
 
     def _build_redacted_payload(
