@@ -15,7 +15,7 @@ import pinata
 from test_billing_integrity import USER, _subscribe, _wait_for, env  # noqa: F401
 
 
-TRIAL, DAILY = free_answers.TRIAL, free_answers.DAILY
+TRIAL, ASTRA, DAILY = free_answers.OFFERS
 
 
 @pytest.fixture(autouse=True)
@@ -57,6 +57,22 @@ def test_the_small_model_answers_again_every_day(monkeypatch):
     tomorrow = free_answers._today() + 1
     monkeypatch.setattr(free_answers, "_today", lambda: tomorrow)
     assert _left("a") == (2, 3) and _claims(DAILY, "a") == [True]
+
+
+def test_the_largest_model_answers_once(monkeypatch):
+    assert free_answers.left("a", _user())["freeAstraLeft"] == 0
+    assert "needs a plan" in free_answers.refusal({}, "gpt-6.3-astra", None, free_answers.left("a", _user()))
+    monkeypatch.setenv("PRYV_FREE_ASTRA_ANSWERS", "1")
+    monkeypatch.setenv("PRYV_FREE_ASTRA_ANSWERS_A_DAY", "2")
+    assert free_answers.refusal({}, "gpt-6.3-astra", None, free_answers.left("a", _user())) is None
+    assert _claims(ASTRA, "aabc") == [True, False, True, False]  # two a day
+    assert _left("a") == (2, 3)
+    assert "no free answer from GPT 6.3 Astra left" in free_answers.refusal(
+        {}, "gpt-6.3-astra", None, free_answers.left("a", _user()))
+    tomorrow = free_answers._today() + 1
+    monkeypatch.setattr(free_answers, "_today", lambda: tomorrow)
+    assert free_answers.left("c", _user())["freeAstraLeft"] == 1
+    assert free_answers.left("c", _user(requests_by_model={"gpt-6.3-astra": 1}))["freeAstraLeft"] == 0
 
 
 def test_they_are_off_by_default(monkeypatch):
