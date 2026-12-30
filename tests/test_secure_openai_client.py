@@ -77,7 +77,7 @@ def test_stream_ai_response_logs_openai_provider_status_and_body(monkeypatch):
         list(
             ai_functions.stream_ai_response(
                 "hello",
-                "gpt-5.5",
+                "gpt-5.4",
                 None,
                 None,
                 None,
@@ -173,7 +173,7 @@ def test_stream_ai_response_logs_openai_stream_lifecycle(monkeypatch):
     chunks = list(
         ai_functions.stream_ai_response(
             "hello",
-            "gpt-5.5",
+            "gpt-5.4",
             None,
             None,
             None,
@@ -380,7 +380,7 @@ def test_stream_ai_response_errors_when_create_fallback_fails(monkeypatch):
         list(
             ai_functions.stream_ai_response(
                 "hello",
-                "gpt-5.5",
+                "gpt-5.4",
                 None,
                 None,
                 None,
