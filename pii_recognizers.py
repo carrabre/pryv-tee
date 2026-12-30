@@ -293,7 +293,7 @@ _SOMEBODY_KNOWN = regex.compile(
 
 @lru_cache(maxsize=1)
 def _introductions() -> list:
-    names = {"NAME_AFTER_LABEL", "NAME_AFTER_PHRASE", "NAME_AFTER_I_AM", "NAME_AFTER_GREETING", "NAME_AFTER_SIGN_OFF",
+    names = {"NAME_AFTER_LABEL", "NAME_AFTER_PHRASE", "NAME_AFTER_MY_NAME_IS", "NAME_AFTER_I_AM", "NAME_AFTER_GREETING", "NAME_AFTER_SIGN_OFF",
              "NAME_IN_SIGN_OFF_LINE", "NAME_UNDER_LABEL", "NAME_OF_DEVICE"}
     rules = [pattern.regex for pattern in create_name_context_recognizer().patterns if pattern.name in names]
     return [regex.compile(rule, regex.I | regex.M | regex.S) for rule in rules] + [_SOMEBODY_KNOWN]
@@ -763,6 +763,8 @@ def create_address_recognizer() -> PatternRecognizer:
         Pattern("STREET_JA", r"(?:住所|宛先|所在地|送付先)[は：:\h]*\K[^。、，,\r\n]{1,90}?(?=です|[。、，,\r\n]|$)", 0.9),
         Pattern("ADDRESS_JA", r"(?:〒?\d{3}-\d{4}\h*)?(?:東京都|北海道|(?:大阪|京都)府|\p{Han}{2,3}県)[\p{Han}\p{Hiragana}\p{Katakana}ー]{1,30}[\d０-９]+(?:丁目|番地?|号室?|棟|階|[-ー−‐－]\d+|[\d０-９]+)*(?:\h*[\p{Han}\p{Katakana}ー]{0,12}\d{1,4}号室)?", 0.9),
         Pattern("ADDRESS_ZH", r"(?:\p{Han}{2,8}省)?(?:\p{Han}{2,6}市)?(?:\p{Han}{1,6}[区县镇])?\p{Han}{1,10}(?:路|街|道|巷|弄|大厦)\h*\d+\h*[号弄](?:\h*(?:\d+|[A-Z])\h*(?:号|栋|幢|座|单元|楼|层|室))*(?:\h*\d+室?)?", 0.85),
+        # 新北市板橋區文化路一段168巷7號3樓
+        Pattern("ADDRESS_TW", r"(?:\d{3,6}\h*)?(?![在住是於到去從寄給的])(?:\p{Han}{2}[市縣])?(?:\p{Han}{1,3}[區鄉鎮市])?(?:\p{Han}{1,4}[里村])?(?![在住是於到去從寄給的])\p{Han}{1,6}(?:路|街|大道)(?:[一二三四五六七八九十\d]{1,3}段)?(?:\h*\d+巷)?(?:\h*\d+弄)?\h*\d+(?:之\d+)?\h*號(?:\h*(?:地下)?\h*\d{1,3}\h*樓(?:之\d+)?)?(?:\h*\d+\h*室)?", 0.9),
         Pattern("ADDRESS_KO", r"(?:\p{Hangul}{2,7}(?:특별시|광역시|특별자치시|특별자치도|도|시)\h+)?(?:\p{Hangul}{1,6}[시군구]\h+){1,2}(?:\p{Hangul}{1,6}[읍면동]\h+)?\p{Hangul}[\p{Hangul}\d]{0,12}(?:로|길|동)\h*\d+(?:-\d+)?(?:\h*(?:번길|길)\h*\d+(?:-\d+)?)?(?:,?\h*\d+\h*(?:동|층|호))*", 0.9),
         Pattern("ADDRESS_HI", r"(?:(?:मकान|फ्लैट|प्लॉट|घर)\h*(?:नंबर|नं\.?|संख्या)?\h*\d{1,5}|\d{1,5},?\h+(?=[\p{Devanagari}\p{M}\h]{2,40}(?:रोड|मार्ग|नगर|गली|कॉलोनी|विहार|सेक्टर)))(?:,?\h*[\p{Devanagari}\p{M}]{1,20}+|\h\d{1,3}(?!\d)){0,16}?(?:\h+\d{6}|(?=\h+(?:में|पर|को|से|है)(?!\p{Devanagari}))|(?=[,।\n]\h*+[^\p{Devanagari}\h])|(?=[।\n]|$))", 0.8),
         Pattern("ADDRESS_RU", r"(?-i:(?:г\.\h*\p{Lu}[\p{L}-]{1,40},?\h+)?(?:(?:ул\.|улица|проспект|просп\.|пр-т|пер\.|переулок|шоссе|наб\.|набережная|бульвар|б-р|площадь|пл\.)\h+\p{Lu}[\p{L}\h-]{2,40}?|\p{Lu}[\p{L}-]{1,40}\h+(?:проспект|улица|шоссе|бульвар|переулок|набережная|площадь)),?\h+(?:д(?:ом|\.)\h*)?\d+[а-я]?(?:,?\h*(?:корп|к|стр|кв|оф)\.?\h*\d+)*(?:,?\h+(?:г\.\h*)?\p{Lu}[\p{L}]+(?:-\p{L}+)*)?)", 0.9),
@@ -794,6 +796,10 @@ def create_card_last4_recognizer() -> PatternRecognizer:
         Pattern("CARD_MASKED", r'\*{4}\s?\*{4}\s?\*{4}\s?\d{4}', 0.95),
         # x's format: xxxx xxxx xxxx 1234
         Pattern("CARD_X_FORMAT", r'x{4}\s?x{4}\s?x{4}\s?\d{4}', 0.95),
+        # The same in other languages: "endet auf 1234", "ender på 1234", "末四碼 1234"
+        Pattern("CARD_ENDING_LOCAL", r"(?:\b(?:endet\h+auf|endend\h+auf|(?:ender|slutar|slutter)\h+på|eindig(?:t|end)\h+op|termin(?:e|ée|ant)\h+par"
+                r"|(?:termina|terminada|acaba)\h+en|(?:termina|terminata|finisce)\h+(?:con|in)|termina\h+em|kończ\p{L}+\h+się\h+na|konč\p{L}+\h+na"
+                r"|végződ\p{L}+|termin\p{L}+\h+în|λήγει\h+σε|закінчується\h+на|berakhiran|kết\h+thúc\h+bằng)|(?:末|後|尾)[四4][碼位]|下4桁|끝자리)\h*[:：]?\h*\K\d{4}(?!\d)", 0.85),
         # Ending in: ending in 1234
         Pattern("CARD_ENDING", r'(?:ending\s+in|last\s+\d+\s+digits?)\s*:?\s*\d{4}|\b(?:card|visa|mastercard|amex|account|ssn)\s+ending\s+\d{4}\b', 0.85),
     ]
@@ -858,6 +864,14 @@ def create_name_context_recognizer() -> PatternRecognizer:
             rf"\h+\K{_FULL_NAME}(?![\p{{L}}\p{{M}}])",
             0.9,
         ),
+        # Who writes "my name is anna" in small letters still means a name.
+        Pattern(
+            "NAME_AFTER_MY_NAME_IS",
+            r"\b(?:my\h+name\h+is|ich\h+hei(?:ß|ss)e|je\h+m['’]appelle|me\h+llamo|mi\h+chiamo|(?:o\h+)?meu\h+nome\h+é|me\h+chamo|nazywam\h+się|mam\h+na\h+imię"
+            r"|ik\h+heet|jeg\h+hedder|jeg\h+heter|jag\h+heter|nimeni\h+on|jmenuj[iu]\h+se|a\h+nevem|m[ăa]\h+numesc|m[ăa]\h+cheam[ăa]|με\h+λένε|ονομάζομαι"
+            r"|benim\h+ad[ıi]m|nama\h+saya|(?:em|tôi|mình|con|cháu|bé)\h+tên(?:\h+là)?|tên\h+(?:em|tôi|mình|con|cháu|bé)\h+là|мене\h+звати)"
+            r"\h+\K(?!(?:not|nicht|nur|pas|non|la|el|lo|nie|niet|ikke|inte|ei|není|nem|nu|δεν|değil|bukan|không|не)\b)\p{L}[\p{L}\p{M}’'-]{1,30}"
+            r"(?:\h+(?-i:\p{Lu})[\p{L}\p{M}’'-]{1,30}){0,2}", 0.85),
         Pattern("NAME_AFTER_I_AM", rf"\b(?:i['’]?m|i\h+am|this\h+is|soy|je\h+suis|ich\h+bin|eu\h+sou|sono|signed|sincerely)\h*,?\h+\K{_TWO_NAMES}\b", 0.7),
         Pattern(
             "NAME_AFTER_GREETING",
