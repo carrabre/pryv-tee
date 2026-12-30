@@ -18,6 +18,7 @@ from presidio_analyzer import AnalyzerEngine
 
 from models import (
     GPT_REASONING_MODEL_IDS,
+    OLDER_GPT_MODEL_IDS,
     XAI_API_KEY,
     ModelId,
     ReasoningConfig,
@@ -695,6 +696,15 @@ def _extract_openai_response_text(response: object) -> str:
     return ""
 
 
+_HIDDEN = regex.compile(r"<[A-Z][A-Z0-9_]*_\d+>")
+
+
+def _has_hidden_details(context: str | None, prompt: str | list) -> bool:
+    """A label such as "<PERSON_1>", which the model has to be told about."""
+    parts = [prompt] if isinstance(prompt, str) else [part.get("text") for part in prompt if isinstance(part, dict)]
+    return any(_HIDDEN.search(text) for text in (context, *parts) if isinstance(text, str))
+
+
 def _build_openai_responses_request_kwargs(
     *,
     clean_prompt: str | list,
@@ -706,6 +716,9 @@ def _build_openai_responses_request_kwargs(
     include_attachments: bool,
 ) -> dict[str, object]:
     model = models[model_id]
+    instructions = system_prompt(
+        tools, about_pryv=model_id not in OLDER_GPT_MODEL_IDS or _has_hidden_details(context, clean_prompt)
+    )
     request_kwargs: dict[str, object] = {
         "model": model["id"],
         # Providers keep Responses API input and output for 30 days unless told
@@ -768,7 +781,7 @@ def _build_openai_responses_request_kwargs(
             openai_content = clean_prompt
 
         msgs: list[ChatCompletionMessageParam] = [
-            {"role": "system", "content": system_prompt(tools)},
+            {"role": "system", "content": instructions},
         ]
         if context:
             msgs.insert(1, {"role": "assistant", "content": context})
@@ -820,7 +833,7 @@ def _build_openai_responses_request_kwargs(
     else:
         final_input = f"{context}\n\n{clean_prompt}" if context else clean_prompt  # type: ignore[str-bytes-safe]
         request_kwargs["input"] = final_input
-        request_kwargs["instructions"] = system_prompt(tools)
+        request_kwargs["instructions"] = instructions
 
     try:
         if tools and models[model_id].get("supports_web_search"):

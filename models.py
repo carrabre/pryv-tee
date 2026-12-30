@@ -566,6 +566,8 @@ LEGACY_GPT_5_5_PRO_MODEL_ID = "gpt-5.5-pro"
 
 ALL_REASONING_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 GPT_5_4_REASONING_EFFORTS = {"none", "low", "medium", "high", "xhigh"}
+# People choose these for the way they write (utils.system_prompt).
+OLDER_GPT_MODEL_IDS = {model_id for model_id in models if model_id.startswith(("gpt-4", "gpt-5"))}
 GPT_REASONING_MODEL_IDS = {model_id for model_id, spec in models.items() if spec["reasoning_efforts"]}
 
 # Ids that Pryv offered before. An older id must not lead to a model that costs more than it did, unless

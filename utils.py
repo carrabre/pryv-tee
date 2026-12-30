@@ -77,11 +77,16 @@ DEFAULT_SYSTEM_PROMPT = (
 SYSTEM_PROMPT = os.environ.get("SYSTEM_PROMPT", DEFAULT_SYSTEM_PROMPT)
 
 
-def system_prompt(tools: object = None) -> str:
+def system_prompt(tools: object = None, *, about_pryv: bool = True) -> str:
     """The instructions, with what no model knows: the date, and whether it can look something up now.
-    Without them GPT named a day in October on December 29, and Grok made up what people wrote on X."""
+    Without them GPT named a day in October on December 29, and Grok made up what people wrote on X.
+
+    Without `about_pryv` they are only that. People choose an older model for the way it writes, and every other
+    sentence changes it: GPT-4o wrote 317 words on average with these two, 184 with all, and 346 without any."""
     today = datetime.now(timezone.utc)
-    text = f"{SYSTEM_PROMPT} Today is {today:%A, %B} {today.day}, {today.year}."
+    text = f"Today is {today:%A, %B} {today.day}, {today.year}."
+    if about_pryv:
+        text = f"{SYSTEM_PROMPT} {text}"
     if tools:
         return text
     return (

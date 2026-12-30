@@ -126,6 +126,9 @@ def test_a_failed_answer_is_given_back_but_counts_for_the_day():
     ({}, "gpt-6.2-sol", "high", "thinking"),
     ({"message": {"content": "x" * 4000}}, "gpt-6-luna", "low", None),
     ({"message": {"content": "x" * 4001}}, "gpt-6-luna", "low", "4,000 characters"),
+    ({"context": "x" * 40_000}, "gpt-6.2-sol", "low", None),
+    ({"context": "x" * 40_001}, "gpt-6.2-sol", "low", "conversation"),
+    ({"context": ["x" * 40_001]}, "gpt-6-luna", "low", "conversation"),
 ])
 def test_only_short_text_is_free(request_, model, effort, word):
     remaining = {"freeAnswersLeft": 1, "freeDailyLeft": 1}

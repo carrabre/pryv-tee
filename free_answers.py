@@ -7,7 +7,8 @@ There are four offers. Each is off unless its settings are there:
 - DAILY, answers from the small model: PRYV_FREE_LUNA_ANSWERS per account and day.
 
 All accounts together get ..._A_DAY of each, because anybody can make new accounts. An answer ends when
-it has cost max_usd, so a day costs at most ..._A_DAY * max_usd, plus what the last word costs.
+it has cost max_usd, so a day costs at most ..._A_DAY * max_usd, plus the earlier messages
+(MAX_CONTEXT_CHARACTERS) and what the last word costs.
 """
 
 from __future__ import annotations
@@ -48,6 +49,8 @@ class Offer(NamedTuple):
 
 
 MAX_CHARACTERS = 4000  # of a message for a free answer, about a page and a half
+# Of the earlier messages, which the model reads again: $0.05 at the price of GPT 5.6 Sol.
+MAX_CONTEXT_CHARACTERS = 40_000
 # Enough for about 700 words from GPT 6.2 Sol. Grok 4.3 costs less.
 TRIAL = Offer("trial", ("gpt-6.2-sol", "grok-4.3"), 30, 0.01, "PRYV_FREE_ANSWERS")
 # About 900 words, so that people can compare before they choose a plan.
@@ -157,6 +160,9 @@ def refusal(request: dict, model_id: str, reasoning: dict | None, remaining: dic
         return "Longer thinking needs a plan. Set it to Low to use a free answer."
     if len((request.get("message") or {}).get("content") or "") > MAX_CHARACTERS:
         return f"Messages of more than {MAX_CHARACTERS:,} characters need a plan. Shorten this one to use a free answer."
+    context = request.get("context")
+    if context and (not isinstance(context, str) or len(context) > MAX_CONTEXT_CHARACTERS):
+        return "This conversation has become too long for a free answer. Start a new one, or choose a plan."
     if offer is TRIAL and not remaining["freeAnswersLeft"]:
         return "Your free answers from GPT 6.2 Sol and Grok 4.3 are used up. GPT 6 Luna still answers for free."
     if offer is ASTRA and not remaining["freeAstraLeft"]:

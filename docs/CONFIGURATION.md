@@ -138,7 +138,7 @@ The [text](TEXT_PII_REDACTION_README.md), [picture](IMAGE_PII_REDACTION_README.m
 | --- | --- | --- | --- |
 | `PLAN_MAX_USD_SPENT_BASIC`, `PLAN_MAX_USD_SPENT_PRO` | `0` | What the models may cost in a month under each plan, in USD. `0` blocks every prompt. An answer counts with the tokens that OpenAI or xAI reports, so also with hidden reasoning, files and earlier messages (at OpenAI’s lower price for input it has read before), plus $0.01 per search. For xAI it counts with the cost that xAI reports | build, required |
 | `PLAN_MAX_USD_SPENT_FREE` | | Not read by the app: without a plan the limit is always 0. The build still demands a value | build, required |
-| `PRYV_FREE_ANSWERS` | `0` | Answers from GPT 6.2 Sol or Grok 4.3 that an account without a plan gets in 30 days: text only, at low effort, without search. Each ends when it has cost $0.01 | settings |
+| `PRYV_FREE_ANSWERS` | `0` | Answers from GPT 6.2 Sol or Grok 4.3 that an account without a plan gets in 30 days: text only, at low effort, without search, after at most 40,000 characters of earlier messages. Each ends when it has cost $0.01 | settings |
 | `PRYV_FREE_ANSWERS_A_DAY` | `0` | How many of them all accounts together get a day. Anybody can make new accounts, so this is what limits the cost | settings |
 | `PRYV_FREE_ASTRA_ANSWERS` | `0` | Answers from GPT 6.3 Astra that an account without a plan gets in 30 days, with the same rules. Each ends when it has cost $0.05 | settings |
 | `PRYV_FREE_ASTRA_ANSWERS_A_DAY` | `0` | How many of those all accounts together get a day | settings |
