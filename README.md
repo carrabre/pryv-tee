@@ -3,12 +3,12 @@
 Pryv TEE is a self-hosted Flask backend for privacy-aware AI applications. It hides personal data in prompts, pictures, PDFs and tables before a model provider sees them, puts it back into the answers, and handles sign-in, encrypted chat storage, subscriptions and a paid developer API.
 
 > [!TIP]
-> **Don’t want to self-host or manage enclaves?** Reserve [Hosted Pryv — Founding Access ($20 one-time)](https://www.pryv.ai/hosted) or [Enterprise Hosted ($500 one-time, dedicated instance & guided onboarding)](https://www.pryv.ai/enterprise). Both are one-time refundable Stripe pre-orders (no subscription; 100% refundable anytime before launch).
+> **Want to try it first?** [Ask GPT or Grok in the hosted version](https://www.pryv.ai/tools/ai-chat-no-sign-up), free and without an account. You see what is hidden before anything is sent. [Plans](https://www.pryv.ai/hosted) with all models, web search, photos and PDFs start at $10 a month.
 
 Production runs in an [AWS Nitro Enclave](docs/NITRO_DEPLOYMENT.md). For development it runs on your computer.
 
 > [!IMPORTANT]
-> This project handles sign-in, payments and sensitive data. It has not received an independent security audit, and this version of the enclave deployment has run only in an emulator, not on real Nitro hardware. Redaction misses some values ([measured rates](docs/TEXT_PII_REDACTION_README.md#measured-accuracy)). Read the [security policy](SECURITY.md) and the [architecture](docs/ARCHITECTURE.md) before you expose it to untrusted traffic.
+> This project handles sign-in, payments and sensitive data. It has not received an independent security audit. The hosted version has run in an AWS Nitro Enclave since December 28, 2026. Redaction misses some values ([measured rates](docs/TEXT_PII_REDACTION_README.md#measured-accuracy)). Read the [security policy](SECURITY.md) and the [architecture](docs/ARCHITECTURE.md) before you expose it to untrusted traffic.
 
 ## What is included
 
@@ -16,7 +16,7 @@ Production runs in an [AWS Nitro Enclave](docs/NITRO_DEPLOYMENT.md). For develop
 - Models of OpenAI, Anthropic, Google and xAI
 - A [paid API](docs/PUBLIC_API_README.md) with OpenAI-style chat requests. It supports part of the OpenAI API, without function calling
 - Sign-in with wallet signatures, and with Clerk for the mobile app
-- [Encrypted chats](docs/ENCRYPTED_CHAT_V2.md) stored at Pinata, with an offline archive tool
+- [Encrypted chats](docs/ENCRYPTED_CHAT_V2.md), stored at Pinata or on [a server of your own](storage/cloudflare/README.md), with an offline archive tool
 - An attested, post-quantum [sealed channel](docs/SEALED_INFERENCE.md) between client and enclave
 - Stripe subscriptions, Apple in-app purchases and prepaid credits
 - A build with two signatures (one of them ML-DSA-65) and TLS with hybrid X25519MLKEM768 key exchange for incoming and, in strict releases, all outgoing app connections, with [named exceptions](docs/NITRO_DEPLOYMENT.md#outgoing-connections)
@@ -28,7 +28,7 @@ flowchart LR
     D["Developer programs"] --> A
     A --> P["Preview and redaction"]
     P --> M["Model providers"]
-    A --> S["Pinata storage"]
+    A --> S["Pinata or your own storage"]
     A --> B["Stripe and Apple"]
 ```
 
