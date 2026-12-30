@@ -16,7 +16,8 @@ def names(monkeypatch):
              "Rewe Silvester Claude Ozempic Mickiewicza Adama Mann Lukas Brandner Seeblick Sol Luna Plus Fable Flash").split()
     # The stand-in cuts words into pieces of six letters.
     _use(monkeypatch, {word[i:i + 6]: "PERSON" for word in words for i in range(0, len(word), 6)} | {
-        "大谷翔平の": "PERSON", "佐藤花子": "PERSON", "Sol과": "PERSON"})
+        "大谷翔平の": "PERSON", "佐藤花子": "PERSON", "Sol과": "PERSON",
+        "제미나이와": "PERSON", "그록": "PERSON", "グロック": "PERSON", "ジェミニ": "PERSON", "克勞德": "PERSON"})
 
 
 @pytest.mark.parametrize("text", [
@@ -32,6 +33,9 @@ def names(monkeypatch):
     "Lohnt sich ChatGPT Plus, oder reicht Gemini 3.5 Flash?",
     "What does Claude Fable 5.2 cost?",
     "GPT-6.2 Sol과 GPT-6 Luna의 차이가 뭔가요?",
+    "제미나이와 그록 중에 뭐가 더 좋아요?",
+    "グロックとジェミニはどっちがいい？",
+    "克勞德和 Grok 哪個比較好？",
     "What is Ozempic?",
     "Dzieła Adama Mickiewicza",
     "Wer siegte im Zweiten Weltkrieg?",

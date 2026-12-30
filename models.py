@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from typing import Literal, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
 
 # Make environment variables optional for testing and to avoid import-time crashes
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
@@ -23,6 +23,13 @@ ModelId = Literal[
     "gpt-6.2-sol",
     "gpt-6.1-terra",
     "gpt-6-luna",
+    # Models that ChatGPT has dropped and OpenAI's API still has
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-5.5",
+    "gpt-5.1",
+    "gpt-4.1",
+    "gpt-4o-2024-11-20",
     # Anthropic Claude 5.x identifiers
     "claude-fable-5-2",
     "claude-opus-5-6",
@@ -66,6 +73,8 @@ class Model(TypedDict):
     base_url: str
     api_key: str | None
     input_price: float
+    # What OpenAI charges for input it has read before, such as the earlier messages of a chat.
+    cached_input_price: NotRequired[float]
     output_price: float
     long_context: LongContext | None
     supports_web_search: bool
@@ -94,6 +103,7 @@ models: dict[ModelId, Model] = {
         "base_url": OPENAI_BASE_URL,
         "api_key": OPENAI_API_KEY,
         "input_price": 8.0,
+        "cached_input_price": 0.40,
         "output_price": 40.0,
         "long_context": {"over_tokens": 272_000, "input_price": 16.0, "output_price": 60.0},
         "supports_web_search": True,
@@ -113,6 +123,7 @@ models: dict[ModelId, Model] = {
         "base_url": OPENAI_BASE_URL,
         "api_key": OPENAI_API_KEY,
         "input_price": 2.0,
+        "cached_input_price": 0.10,
         "output_price": 10.0,
         "long_context": {"over_tokens": 272_000, "input_price": 4.0, "output_price": 15.0},
         "supports_web_search": True,
@@ -132,6 +143,7 @@ models: dict[ModelId, Model] = {
         "base_url": OPENAI_BASE_URL,
         "api_key": OPENAI_API_KEY,
         "input_price": 1.0,
+        "cached_input_price": 0.05,
         "output_price": 5.0,
         "long_context": {"over_tokens": 272_000, "input_price": 2.0, "output_price": 7.50},
         "supports_web_search": True,
@@ -151,6 +163,7 @@ models: dict[ModelId, Model] = {
         "base_url": OPENAI_BASE_URL,
         "api_key": OPENAI_API_KEY,
         "input_price": 0.10,
+        "cached_input_price": 0.01,
         "output_price": 0.50,
         "long_context": {"over_tokens": 272_000, "input_price": 0.20, "output_price": 0.75},
         "supports_web_search": True,
@@ -161,6 +174,129 @@ models: dict[ModelId, Model] = {
         "supports_reasoning": True,
         "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
         "default_reasoning_effort": "medium",
+    },
+    # ChatGPT dropped these: GPT-4o and GPT-4.1 on 13 February 2026, GPT-5.1 on 11 March, GPT-5.5 on
+    # 14 October and GPT-5.6 on 23 December. OpenAI switches GPT-4o and GPT-4.1 off here, too, on
+    # 14 January 2027, and GPT-5.1 on 1 April 2027. The others have no such date.
+    "gpt-5.6-sol": {
+        "id": "gpt-5.6-sol",
+        "name": "GPT 5.6 Sol",
+        "description": "In ChatGPT until December 23, 2026",
+        "provider": "openai",
+        "base_url": OPENAI_BASE_URL,
+        "api_key": OPENAI_API_KEY,
+        "input_price": 5.0,
+        "cached_input_price": 0.50,
+        "output_price": 30.0,
+        "long_context": {"over_tokens": 272_000, "input_price": 10.0, "output_price": 45.0},
+        "supports_web_search": True,
+        "supports_vision": True,
+        "supports_pdf": True,
+        "supports_csv": False,
+        "supports_video": True,
+        "supports_reasoning": True,
+        "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
+        "default_reasoning_effort": "medium",
+    },
+    "gpt-5.6-terra": {
+        "id": "gpt-5.6-terra",
+        "name": "GPT 5.6 Terra",
+        "description": "In ChatGPT Work until December 23, 2026",
+        "provider": "openai",
+        "base_url": OPENAI_BASE_URL,
+        "api_key": OPENAI_API_KEY,
+        "input_price": 2.0,
+        "cached_input_price": 0.20,
+        "output_price": 12.0,
+        "long_context": {"over_tokens": 272_000, "input_price": 4.0, "output_price": 18.0},
+        "supports_web_search": True,
+        "supports_vision": True,
+        "supports_pdf": True,
+        "supports_csv": False,
+        "supports_video": True,
+        "supports_reasoning": True,
+        "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
+        "default_reasoning_effort": "medium",
+    },
+    "gpt-5.5": {
+        "id": "gpt-5.5",
+        "name": "GPT 5.5",
+        "description": "In ChatGPT until October 14, 2026",
+        "provider": "openai",
+        "base_url": OPENAI_BASE_URL,
+        "api_key": OPENAI_API_KEY,
+        "input_price": 5.0,
+        "cached_input_price": 0.50,
+        "output_price": 30.0,
+        "long_context": {"over_tokens": 272_000, "input_price": 10.0, "output_price": 45.0},
+        "supports_web_search": True,
+        "supports_vision": True,
+        "supports_pdf": True,
+        "supports_csv": False,
+        "supports_video": True,
+        "supports_reasoning": True,
+        "reasoning_efforts": ["low", "medium", "high", "xhigh"],
+        "default_reasoning_effort": "medium",
+    },
+    "gpt-5.1": {
+        "id": "gpt-5.1",
+        "name": "GPT 5.1",
+        "description": "In ChatGPT until March 11, 2026",
+        "provider": "openai",
+        "base_url": OPENAI_BASE_URL,
+        "api_key": OPENAI_API_KEY,
+        "input_price": 1.25,
+        "cached_input_price": 0.125,
+        "output_price": 10.0,
+        "long_context": None,
+        "supports_web_search": True,
+        "supports_vision": True,
+        "supports_pdf": True,
+        "supports_csv": False,
+        "supports_video": True,
+        "supports_reasoning": True,
+        "reasoning_efforts": ["low", "medium", "high"],
+        "default_reasoning_effort": "none",
+    },
+    "gpt-4.1": {
+        "id": "gpt-4.1",
+        "name": "GPT 4.1",
+        "description": "In ChatGPT until February 13, 2026",
+        "provider": "openai",
+        "base_url": OPENAI_BASE_URL,
+        "api_key": OPENAI_API_KEY,
+        "input_price": 2.0,
+        "cached_input_price": 0.50,
+        "output_price": 8.0,
+        "long_context": None,
+        "supports_web_search": True,
+        "supports_vision": True,
+        "supports_pdf": True,
+        "supports_csv": False,
+        "supports_video": True,
+        "supports_reasoning": False,
+        "reasoning_efforts": [],
+        "default_reasoning_effort": "none",
+    },
+    "gpt-4o-2024-11-20": {
+        "id": "gpt-4o-2024-11-20",
+        "name": "GPT 4o",
+        "description": "In ChatGPT until February 13, 2026",
+        "provider": "openai",
+        "base_url": OPENAI_BASE_URL,
+        "api_key": OPENAI_API_KEY,
+        "input_price": 2.50,
+        "cached_input_price": 1.25,
+        "output_price": 10.0,
+        "long_context": None,
+        "supports_web_search": True,
+        "supports_vision": True,
+        "supports_pdf": True,
+        "supports_csv": False,
+        "supports_video": True,
+        "supports_reasoning": False,
+        "reasoning_efforts": [],
+        "default_reasoning_effort": "none",
     },
     "claude-fable-5-2": {
         "id": "claude-fable-5-2",
@@ -430,25 +566,22 @@ LEGACY_GPT_5_5_PRO_MODEL_ID = "gpt-5.5-pro"
 
 ALL_REASONING_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 GPT_5_4_REASONING_EFFORTS = {"none", "low", "medium", "high", "xhigh"}
-GPT_REASONING_MODEL_IDS = set(models.keys())
+GPT_REASONING_MODEL_IDS = {model_id for model_id, spec in models.items() if spec["reasoning_efforts"]}
 
 # Ids that Pryv offered before. An older id must not lead to a model that costs more than it did, unless
 # the provider itself has named that successor (tests/test_model_catalog.py, docs/SUPPORTED_MODELS.md).
 # Older Opus ids stay on Opus 5.5: Anthropic requires 30 days of retention for Opus 5.6.
 LEGACY_MODEL_ALIASES: dict[str, ModelId] = {
-    "gpt-5.6": "gpt-6.2-sol",
-    "gpt-5.6-sol": "gpt-6.2-sol",
-    "gpt-5.5": "gpt-6.2-sol",
+    "gpt-5.6": "gpt-5.6-sol",
     "gpt-5.5-pro": "gpt-6.3-astra",
-    "gpt-5.6-terra": "gpt-6.2-sol",
     "gpt-5.4": "gpt-6.2-sol",
     "gpt-5.3": "gpt-6.2-sol",
     "gpt-5.2": "gpt-6.2-sol",
-    "gpt-5.1": "gpt-6.2-sol",
     "gpt-5.4-pro": "gpt-6.2-sol",
     "gpt-5.6-luna": "gpt-6-luna",
     "gpt-5.4-mini": "gpt-6-luna",
     "gpt-5.4-nano": "gpt-6-luna",
+    "gpt-4o": "gpt-4o-2024-11-20",
     "claude-opus-5": "claude-opus-5-5",
     "claude-opus-4-7": "claude-opus-5-5",
     "claude-opus-4-6": "claude-opus-5-5",

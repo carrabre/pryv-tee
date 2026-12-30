@@ -384,6 +384,9 @@ def _summarize_response_usage(usage: object) -> dict | None:
     cached_tokens = _usage_value(input_details, "cached_tokens")
     if isinstance(cached_tokens, int):
         summary["cached_input_tokens"] = cached_tokens
+    cache_write_tokens = _usage_value(input_details, "cache_write_tokens")
+    if isinstance(cache_write_tokens, int):
+        summary["cache_write_tokens"] = cache_write_tokens
 
     return summary or None
 
@@ -1142,6 +1145,8 @@ _ANSWER_COSTS_MAX_ENTRIES = 1024
 SEARCH_USD = 0.01
 # xAI reports the exact cost. It charges for every post that a search on X returns, which nothing else shows.
 _USD_TICKS = 10_000_000_000
+# From GPT-5.6 on, OpenAI charges this much more for input that it keeps for the next request.
+_CACHE_WRITE_FACTOR = 1.25
 
 
 def _note_answer_cost(request_id: str | None, model_id: ModelId, event: object) -> None:
@@ -1157,8 +1162,13 @@ def _note_answer_cost(request_id: str | None, model_id: ModelId, event: object) 
     searches = sum(
         str(_usage_value(item, "type")).endswith("search_call") for item in (output if isinstance(output, list) else [])
     )
+    model = models[normalize_model_id(model_id)]  # type: ignore[index]
+    known, kept = usage.get("cached_input_tokens") or 0, usage.get("cache_write_tokens") or 0
+    known_share = model.get("cached_input_price", model["input_price"]) / model["input_price"]
+    # As many new words at the full price as this request costs.
+    paid_as = read - known - kept + known * known_share + kept * _CACHE_WRITE_FACTOR
     cost = (
-        calculate_price_for_text("", "input", model_id, token_count=read)
+        calculate_price_for_text("", "input", model_id, token_count=read) * paid_as / max(read, 1)
         + calculate_price_for_text("", "output", model_id, token_count=written, prompt_tokens=read)
         + searches * SEARCH_USD
     )

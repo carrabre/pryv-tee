@@ -4,6 +4,7 @@ Hiding them protects nobody, and "What are the best <PERSON_1> songs?" has no us
 public_names.txt lists them; scripts/dev/public_names.py writes most of it from Wikidata."""
 from collections import Counter
 from functools import lru_cache
+from itertools import chain
 from pathlib import Path
 import unicodedata
 
@@ -33,6 +34,9 @@ _AI_MODEL = regex.compile(
     r"\b(?:GPT[ -]?\d+(?:\.\d+)?|ChatGPT|Claude|Gemini|Grok)"
     r"(?:[ -](?:\d+(?:\.\d+)?|Sol|Luna|Astra|Terra|Plus|Pro|Go|Max|Ultra|Business|Team|Free|Code|Opus|Sonnet|Haiku|Fable"
     r"|Flash|Lite|Helium|Neon|Carbon|Hydrogen|Nano|Mini|Instant|Thinking))+(?!\p{Latin})", regex.I)
+# The assistants as they are written in Japanese, Korean and Chinese, but not Claude Monet.
+_ASSISTANT_ABROAD = regex.compile(
+    r"グロック|ジェミニ|クロード(?![・･=＝])|チャッピー|チャットGPT|그록|제미나이|클로드|챗(?:지피티|GPT)|克[勞劳]德", regex.I)
 
 
 def _plain(word: str) -> str:
@@ -104,7 +108,7 @@ def without_public_names(text: str, hits: list, introduced) -> list:
     for start, end in introduced(text):
         own[start:end] = b"\1" * (end - start)
     models = []
-    for match in _AI_MODEL.finditer(text):
+    for match in chain(_AI_MODEL.finditer(text), _ASSISTANT_ABROAD.finditer(text)):
         particle = _PARTICLE.match(text, match.end())  # "Sol과"
         models.append((match.start(), particle.end() if particle else match.end()))
     for start, end in (*_spans(text), *models):

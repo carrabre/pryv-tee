@@ -57,14 +57,16 @@ This round follows an internal review of security, accuracy, billing and documen
 
 ### Models
 
+- GPT models that ChatGPT has dropped: GPT-5.6 Sol and Terra, GPT-5.5, GPT-5.1, GPT-4.1 and GPT-4o. OpenAI's API still has them ([until when](docs/SUPPORTED_MODELS.md#models)). `PRYV_FREE_OLDER_ANSWERS` gives accounts without a plan some answers from them.
 - New: Claude Opus 5.6 and Sonnet 5.6, Gemini Helium and Gemini 3.5 Flash-Lite. Prices and levels are compared with the providers' own pages, and a test pins them.
 - Levels are those the provider has: `max` for all OpenAI models, `minimal` for Gemini Helium and Flash-Lite. `none` is no longer listed, because most models then think at `medium` or `high`. It is still accepted.
-- [Older ids](docs/SUPPORTED_MODELS.md#older-ids) no longer lead to more expensive models: `gpt-5.5` and `gpt-5.6` become GPT-6.2 Sol, and older Gemini ids Helium or Flash-Lite.
+- [Older ids](docs/SUPPORTED_MODELS.md#older-ids) no longer lead to more expensive models: `gpt-5.4` becomes GPT-6.2 Sol, and older Gemini ids Helium or Flash-Lite.
 - Google and xAI are told not to keep prompts, answers and reasoning for later use. [What each provider still keeps](docs/SUPPORTED_MODELS.md#what-each-provider-keeps) is documented.
 - Grok gets pictures and PDF pages in the form that its API documents. A Claude answer has room for the thinking before it, a refusal is an error instead of an empty answer, and Gemini may think for longer than a minute.
 
 ### Billing
 
+- Earlier messages of a chat that OpenAI has read before count with its lower price for cached input.
 - An enclave counts the tokens of OpenAI and xAI models with OpenAI's own table, which is now part of its image. It could only estimate them before, because it cannot reach the server that publishes the table.
 - Long requests count at the provider's higher price: Claude Haiku 5.5 above 100,000 tokens and Grok from 200,000.
 - Balances, monthly use and purchases stay exact when many requests, workers or repeated payment events arrive at once.

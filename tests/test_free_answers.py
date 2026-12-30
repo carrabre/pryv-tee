@@ -15,7 +15,7 @@ import pinata
 from test_billing_integrity import USER, _subscribe, _wait_for, env  # noqa: F401
 
 
-TRIAL, ASTRA, DAILY = free_answers.OFFERS
+TRIAL, ASTRA, OLDER, DAILY = free_answers.OFFERS
 
 
 @pytest.fixture(autouse=True)
@@ -73,6 +73,19 @@ def test_the_largest_model_answers_once(monkeypatch):
     monkeypatch.setattr(free_answers, "_today", lambda: tomorrow)
     assert free_answers.left("c", _user())["freeAstraLeft"] == 1
     assert free_answers.left("c", _user(requests_by_model={"gpt-6.3-astra": 1}))["freeAstraLeft"] == 0
+
+
+def test_the_older_models_have_answers_of_their_own(monkeypatch):
+    assert "needs a plan" in free_answers.refusal({}, "gpt-5.6-sol", None, free_answers.left("a", _user()))
+    monkeypatch.setenv("PRYV_FREE_OLDER_ANSWERS", "2")
+    monkeypatch.setenv("PRYV_FREE_OLDER_ANSWERS_A_DAY", "9")
+    for model in ("gpt-5.6-sol", "gpt-5.1", "gpt-4.1", "gpt-4o-2024-11-20"):
+        assert free_answers.offer_of(model) is OLDER
+        assert free_answers.refusal({}, model, None, free_answers.left("a", _user())) is None
+    assert _claims(OLDER, "aaa") == [True, True, False]
+    assert _left("a") == (2, 3)
+    assert "older GPT model" in free_answers.refusal({}, "gpt-5.1", None, free_answers.left("a", _user()))
+    assert free_answers.left("b", _user(requests_by_model={"gpt-5.6-sol": 1}))["freeOlderLeft"] == 1
 
 
 def test_they_are_off_by_default(monkeypatch):
@@ -216,6 +229,11 @@ def test_an_answer_costs_what_the_provider_counted():
     xai.response.usage.cost_in_usd_ticks = 624_442_500
     ai_functions._note_answer_cost("r3", "grok-4.3", xai)
     assert ai_functions.take_answer_cost("r3") == pytest.approx(0.06244425)
+    # Earlier messages of a chat, which OpenAI has read before, cost less, and keeping the new ones a quarter more.
+    chat = _finished(100_000, 0)
+    chat.response.usage.input_tokens_details = {"cached_tokens": 80_000, "cache_write_tokens": 15_000}
+    ai_functions._note_answer_cost("r4", "gpt-5.6-sol", chat)
+    assert ai_functions.take_answer_cost("r4") == pytest.approx(0.08 * 0.50 + 0.015 * 6.25 + 0.005 * 5.00)
     ai_functions._note_answer_cost("r2", "gpt-6.2-sol", SimpleNamespace(type="response.completed", response=None))
     assert ai_functions.take_answer_cost("r2") == 0 and ai_functions.take_answer_cost(None) == 0
 
