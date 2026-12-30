@@ -895,17 +895,17 @@ def _refusal(env, path: str, body: dict, **kwargs) -> tuple[int, str]:
 
 def test_a_message_that_is_too_long_is_told_the_limit(env, monkeypatch):
     monkeypatch.setattr(app_module, "_require_user_auth", lambda user_id, **_kwargs: (user_id, None))
-    long = "a" * 4001
+    long = "a" * 20_001
     message = {"id": str(uuid.uuid4()), "content": long, "role": "user", "createdAt": int(time.time() * 1000)}
     prompt = {"message": message, "modelId": "gpt-6.2-sol", "userId": USER, "chatId": str(uuid.uuid4())}
     for path in ("/prompt", "/pii/preview"):
-        assert _refusal(env, path, prompt) == (400, "This message has 4,001 characters. The limit is 4,000."), path
+        assert _refusal(env, path, prompt) == (400, "This message has 20,001 characters. The limit is 20,000."), path
         details = env.client.post(path, json=prompt).get_json()
-        assert (details["code"], details["details"]["max"], details["details"]["length"]) == ("MESSAGE_TOO_LONG", 4000, 4001)
+        assert (details["code"], details["details"]["max"], details["details"]["length"]) == ("MESSAGE_TOO_LONG", 20_000, 20_001)
     key = {"headers": {"Authorization": f"Bearer {_api_key(env, 1)}"}}
     assert _refusal(env, "/v1/chat/completions", {"model": "gpt-6.2-sol", "messages": [{"role": "user", "content": long}]}, **key) == (
-        400, "The last message has 4,001 characters. The limit is 4,000.")
-    assert _refusal(env, "/v1/pii/redact", {"text": long}, **key) == (400, "The text has 4,001 characters. The limit is 4,000.")
+        400, "The last message has 20,001 characters. The limit is 20,000.")
+    assert _refusal(env, "/v1/pii/redact", {"text": long}, **key) == (400, "The text has 20,001 characters. The limit is 20,000.")
 
 
 @pytest.mark.parametrize(("attachments", "status", "text"), [

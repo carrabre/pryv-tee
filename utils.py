@@ -35,7 +35,7 @@ from spacy_runtime import detect_spacy_model_name
 DEBUG = os.environ.get("FLASK_DEBUG", "0") == "1"
 
 MONTH_MILLISECONDS = 2_592_000_000
-MAX_USER_PROMPT_LENGTH = 4000  # characters of one message; earlier messages count in MAX_CONTEXT_LENGTH
+MAX_USER_PROMPT_LENGTH = 20_000  # characters of one message, about 8 pages. The local models read 1,000 to 1,500 in a second
 MIN_USER_ID_LENGTH = 10
 MIN_UUID_LENGTH = 10
 MIN_CREATION_TIME = 1753700000000  # Jul 28 2025

@@ -141,7 +141,8 @@ def _load(root):
         raise ValueError("Tokenizer truncation is not allowed")
     tokenizer.model._resize_cache(0)  # it would keep the last 10,000 words that anyone typed
     opts = ort.SessionOptions()
-    opts.intra_op_num_threads = 2
+    # One for each core: a second thread on the same core gains nothing.
+    opts.intra_op_num_threads = min(4, max(2, (os.cpu_count() or 4) // 2))
     opts.add_session_config_entry("session.intra_op.allow_spinning", "0")  # idle threads must not burn CPU
     models = []
     if nym:
