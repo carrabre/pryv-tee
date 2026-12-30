@@ -273,7 +273,7 @@ Redacts a text, pictures, PDFs and tables, and returns them. It asks no model an
 
 | Field | Meaning |
 | --- | --- |
-| `text` | At most 4,000 characters |
+| `text` | At most 20,000 characters |
 | `images` | Up to 5 of `{url, detail?, fileName?}` |
 | `pdfs` | Up to 3 of `{base64, fileName?}` |
 | `csvs` | Up to 5 of `{text, fileName?, rowCount?, columnCount?}` |
@@ -333,7 +333,7 @@ It is on for every call, and a call fails if redaction fails. What it finds is d
 
 ## Limits
 
-- Last message, and `text` of `/v1/pii/redact`: 4,000 characters. Earlier messages: 1,000,000 characters together
+- Last message, and `text` of `/v1/pii/redact`: 20,000 characters. Earlier messages: 1,000,000 characters together
 - Pictures: 5 per request, 1.5 MiB each (`media.images.maxBytes` in the capabilities), 40 megapixels each
 - PDFs: 3 per request, 20 pages each, 35 MiB together. 15 MiB per file for Gemini models, 32 MiB for Claude models
 - Tables of `/v1/pii/redact`: 5 per request, 200,000 characters together
@@ -343,7 +343,7 @@ It is on for every call, and a call fails if redaction fails. What it finds is d
 ## Errors
 
 ```json
-{"error": {"message": "The last message has 4,001 characters. The limit is 4,000.", "type": "invalid_request_error", "code": "invalid_params", "details": {"max": 4000}}}
+{"error": {"message": "The last message has 20,001 characters. The limit is 20,000.", "type": "invalid_request_error", "code": "invalid_params", "details": {"max": 4000}}}
 ```
 
 | Status | Code | Meaning |

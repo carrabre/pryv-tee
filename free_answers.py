@@ -45,6 +45,7 @@ class Offer(NamedTuple):
         return _setting(f"{self.setting}_A_DAY")
 
 
+MAX_CHARACTERS = 4000  # of a message for a free answer, about a page and a half
 # Enough for about 700 words from GPT 6.2 Sol. Grok 4.3 costs less.
 TRIAL = Offer("trial", ("gpt-6.2-sol", "grok-4.3"), 30, 0.01, "PRYV_FREE_ANSWERS")
 # About 3,000 words. A usual answer costs $0.0003.
@@ -145,6 +146,8 @@ def refusal(request: dict, model_id: str, reasoning: dict | None, remaining: dic
         return "Files and links need a plan. Free answers are for text."
     if (reasoning or {}).get("effort") not in (None, "none", "minimal", "low"):
         return "Longer thinking needs a plan. Set it to Low to use a free answer."
+    if len((request.get("message") or {}).get("content") or "") > MAX_CHARACTERS:
+        return f"Messages of more than {MAX_CHARACTERS:,} characters need a plan. Shorten this one to use a free answer."
     if offer is TRIAL and not remaining["freeAnswersLeft"]:
         return "Your free answers from GPT 6.2 Sol and Grok 4.3 are used up. GPT 6 Luna still answers for free."
     if offer is DAILY and not remaining["freeDailyLeft"]:

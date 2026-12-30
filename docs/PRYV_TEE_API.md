@@ -246,7 +246,7 @@ Answer: Local stub reply (gpt-6.2-sol): I am Ada Lovelace. Write to ada@example.
 | --- | --- | --- |
 | `userId`, `chatId` | yes | The account id, and an id of the chat with at least 10 characters |
 | `modelId` | yes | See [Supported models](SUPPORTED_MODELS.md) |
-| `message` | yes | `id` (at least 10 characters), `role` (`user`), `content` (1 to 4,000 characters), `createdAt` (milliseconds) |
+| `message` | yes | `id` (at least 10 characters), `role` (`user`), `content` (1 to 20,000 characters), `createdAt` (milliseconds) |
 | `context` | no | Earlier messages as one text, at most 1,000,000 characters. It is redacted too |
 | `reasoning` | no | `{"effort": "low"}` or another level that [the model has](SUPPORTED_MODELS.md#models). Without it the provider decides |
 | `tools` | no | Only web search: `["web_search"]` or `[{"type": "web_search"}]`. xAI models then also search X |
@@ -306,7 +306,7 @@ If the connection breaks, the prompt goes on. Send every prompt with an `X-Reque
 
 | What | Limit | Answer |
 | --- | --- | --- |
-| Message | 4,000 characters | `400 MESSAGE_TOO_LONG` with `details.max` |
+| Message | 20,000 characters, 4,000 for a free answer | `400 MESSAGE_TOO_LONG` with `details.max`, or `402 SUBSCRIPTION_REQUIRED` for a free one |
 | Earlier messages (`context`) | 1,000,000 characters (`MAX_CONTEXT_LENGTH`) | `400 CONTEXT_TOO_LONG` |
 | Pictures | 5 (`MAX_IMAGES_PER_REQUEST`), 1.5 MiB and 40 megapixels each | `400 TOO_MANY_IMAGES`, `413 IMAGE_TOO_LARGE` |
 | PDFs | 3, 20 pages each (`PII_PDF_MAX_PAGES`), 35 MiB together, 15 MiB per file for Gemini models and 32 MiB for Claude models | `400 TOO_MANY_PDFS`, `400 PDF_TOO_MANY_PAGES`, `413 PDFS_TOO_LARGE`, `413 PDF_TOO_LARGE` |

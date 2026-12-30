@@ -1191,6 +1191,10 @@ Vinted
 Temu
 Shein
 Etsy
+GPT 6 Luna
+GPT 6.1 Terra
+GPT 6.2 Sol
+GPT 6.3 Astra
 Claude AI
 Claude Code
 Claude Opus
