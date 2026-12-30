@@ -705,6 +705,25 @@ def _has_hidden_details(context: str | None, prompt: str | list) -> bool:
     return any(_HIDDEN.search(text) for text in (context, *parts) if isinstance(text, str))
 
 
+# From GPT-5.6 on, OpenAI keeps what a request reads for the next one, for a quarter of the price more, and
+# then charges a tenth or less for it. It finds a conversation again only at a mark, and only if every
+# earlier mark is where it was. So each exchange has one. Without marks, each request would be kept and
+# never be found.
+_OPENAI_NEEDS_MARKS = regex.compile(r"gpt-(?:5\.6|6)")
+_NEXT_EXCHANGE = regex.compile(r"\n(?=User: |New message from the user:\Z)")
+
+
+def _marked_conversation(context: str) -> list[dict[str, object]]:
+    """The conversation so far (lib/chat/context.ts in pryv-chat-ui), word for word, one part per exchange."""
+    first, *rest = _NEXT_EXCHANGE.split(context)
+    return [
+        {"type": "input_text", "text": text}
+        if text == "\nNew message from the user:"
+        else {"type": "input_text", "text": text, "prompt_cache_breakpoint": {"mode": "explicit"}}
+        for text in (first, *(f"\n{exchange}" for exchange in rest))
+    ]
+
+
 def _build_openai_responses_request_kwargs(
     *,
     clean_prompt: str | list,
@@ -725,6 +744,9 @@ def _build_openai_responses_request_kwargs(
         # otherwise. History is resent on every turn, so nothing relies on it.
         "store": False,
     }
+    has_marks = bool(_OPENAI_NEEDS_MARKS.match(model["id"]))
+    if has_marks:
+        request_kwargs["extra_body"] = {"prompt_cache_options": {"mode": "explicit"}}
 
     if isinstance(clean_prompt, list):
         openai_content = []
@@ -783,7 +805,9 @@ def _build_openai_responses_request_kwargs(
         msgs: list[ChatCompletionMessageParam] = [
             {"role": "system", "content": instructions},
         ]
-        if context:
+        if context and has_marks:
+            openai_content = [*_marked_conversation(context), *openai_content]
+        elif context:
             msgs.insert(1, {"role": "assistant", "content": context})
         msgs.append({"role": "user", "content": openai_content})  # type: ignore[arg-type]
         request_kwargs["input"] = msgs
@@ -831,8 +855,11 @@ def _build_openai_responses_request_kwargs(
         except Exception as e:
             dbg("openai_request_logging_error", str(e))
     else:
-        final_input = f"{context}\n\n{clean_prompt}" if context else clean_prompt  # type: ignore[str-bytes-safe]
-        request_kwargs["input"] = final_input
+        if context and has_marks:
+            question = {"type": "input_text", "text": f"\n\n{clean_prompt}"}
+            request_kwargs["input"] = [{"role": "user", "content": [*_marked_conversation(context), question]}]
+        else:
+            request_kwargs["input"] = f"{context}\n\n{clean_prompt}" if context else clean_prompt
         request_kwargs["instructions"] = instructions
 
     try:
