@@ -140,6 +140,8 @@ The [text](TEXT_PII_REDACTION_README.md), [picture](IMAGE_PII_REDACTION_README.m
 | `PLAN_MAX_USD_SPENT_FREE` | | Not read by the app: without a plan the limit is always 0. The build still demands a value | build, required |
 | `PRYV_FREE_ANSWERS` | `0` | Answers from GPT 6.2 Sol or Grok 4.3 that an account without a plan gets in 30 days: text only, at low effort, without search. Each ends when it has cost $0.01 | settings |
 | `PRYV_FREE_ANSWERS_A_DAY` | `0` | How many of them all accounts together get a day. Anybody can make new accounts, so this is what limits the cost | settings |
+| `PRYV_FREE_ASTRA_ANSWERS` | `0` | Answers from GPT 6.3 Astra that an account without a plan gets in 30 days, with the same rules. Each ends when it has cost $0.05 | settings |
+| `PRYV_FREE_ASTRA_ANSWERS_A_DAY` | `0` | How many of those all accounts together get a day | settings |
 | `PRYV_FREE_LUNA_ANSWERS` | `0` | Answers from GPT 6 Luna that an account without a plan gets every day, with the same rules. Each ends when it has cost $0.002 | settings |
 | `PRYV_FREE_LUNA_ANSWERS_A_DAY` | `0` | How many of those all accounts together get a day | settings |
 | `STRIPE_SECRET_KEY` | empty | Without it, and without `STRIPE_PAYMENT_LINKS`, prices, checkout, the portal and subscription checks fail | secret |

@@ -6162,7 +6162,7 @@ def create_app():
         free_offer = free_answers.offer_of(model_id)
         if free_answer:
             # Without a plan there are only the free answers, for text.
-            free_left = {"freeAnswersLeft": 0, "freeDailyLeft": 0}
+            free_left = {"freeAnswersLeft": 0, "freeAstraLeft": 0, "freeDailyLeft": 0}
             if not wants_async and video_upload is None:
                 free_left = free_answers.left(user_id, user)
             refused = "Active subscription required."

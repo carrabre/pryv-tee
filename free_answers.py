@@ -1,7 +1,8 @@
 """Answers for accounts without a plan, so that people can use the chat before they pay for it.
 
-There are two offers. Each is off unless its settings are there:
+There are three offers. Each is off unless its settings are there:
 - TRIAL, a few answers from better models: PRYV_FREE_ANSWERS per account in 30 days.
+- ASTRA, answers from the largest model: PRYV_FREE_ASTRA_ANSWERS per account in 30 days.
 - DAILY, answers from the small model: PRYV_FREE_LUNA_ANSWERS per account and day.
 
 All accounts together get ..._A_DAY of each, because anybody can make new accounts. An answer ends when
@@ -48,12 +49,15 @@ class Offer(NamedTuple):
 MAX_CHARACTERS = 4000  # of a message for a free answer, about a page and a half
 # Enough for about 700 words from GPT 6.2 Sol. Grok 4.3 costs less.
 TRIAL = Offer("trial", ("gpt-6.2-sol", "grok-4.3"), 30, 0.01, "PRYV_FREE_ANSWERS")
+# About 900 words, so that people can compare before they choose a plan.
+ASTRA = Offer("astra", ("gpt-6.3-astra",), 30, 0.05, "PRYV_FREE_ASTRA_ANSWERS")
 # About 3,000 words. A usual answer costs $0.0003.
 DAILY = Offer("daily", ("gpt-6-luna",), 1, 0.002, "PRYV_FREE_LUNA_ANSWERS")
+OFFERS = (TRIAL, ASTRA, DAILY)
 
 
 def offer_of(model_id: str) -> Offer | None:
-    return next((offer for offer in (TRIAL, DAILY) if model_id in offer.models), None)
+    return next((offer for offer in OFFERS if model_id in offer.models), None)
 
 
 @contextlib.contextmanager
@@ -91,13 +95,13 @@ def _left(connection: sqlite3.Connection, offer: Offer, account: str, user: dict
     ).fetchone()
     booked = 0
     # Claims are gone after a restart. The account's own record has the answers of the last 30 days.
-    if offer is TRIAL and time.time() * 1000 - (user.get("period_begin_time") or 0) <= offer.days * _DAY_MS:
+    if offer is not DAILY and time.time() * 1000 - (user.get("period_begin_time") or 0) <= offer.days * _DAY_MS:
         booked = sum(int((user.get("requests_by_model") or {}).get(model) or 0) for model in offer.models)
     return max(0, min(offer.per_account - max(claimed, booked), offer.a_day - today))
 
 
 def offered() -> bool:
-    return any(offer.per_account and offer.a_day for offer in (TRIAL, DAILY))
+    return any(offer.per_account and offer.a_day for offer in OFFERS)
 
 
 def left(account: str, user: dict) -> dict[str, int]:
@@ -106,10 +110,11 @@ def left(account: str, user: dict) -> dict[str, int]:
         with _claims() as connection:
             return {
                 "freeAnswersLeft": _left(connection, TRIAL, account, user),
+                "freeAstraLeft": _left(connection, ASTRA, account, user),
                 "freeDailyLeft": _left(connection, DAILY, account, user),
             }
     except (OSError, sqlite3.Error):
-        return {"freeAnswersLeft": 0, "freeDailyLeft": 0}
+        return {"freeAnswersLeft": 0, "freeAstraLeft": 0, "freeDailyLeft": 0}
 
 
 def claim(offer: Offer, account: str, user: dict) -> bool:
@@ -138,7 +143,7 @@ def give_back(offer: Offer, account: str) -> None:
 def refusal(request: dict, model_id: str, reasoning: dict | None, remaining: dict[str, int]) -> str | None:
     """Why a request cannot be a free answer, for the person who sent it."""
     offer = offer_of(model_id)
-    if offer is None:
+    if offer is None or (offer is ASTRA and not offer.per_account):
         return "This model needs a plan. Free answers come from GPT 6.2 Sol, Grok 4.3 and GPT 6 Luna."
     if request.get("tools"):
         return "Web search needs a plan. Turn it off to use a free answer."
@@ -150,6 +155,8 @@ def refusal(request: dict, model_id: str, reasoning: dict | None, remaining: dic
         return f"Messages of more than {MAX_CHARACTERS:,} characters need a plan. Shorten this one to use a free answer."
     if offer is TRIAL and not remaining["freeAnswersLeft"]:
         return "Your free answers from GPT 6.2 Sol and Grok 4.3 are used up. GPT 6 Luna still answers for free."
+    if offer is ASTRA and not remaining["freeAstraLeft"]:
+        return "There is no free answer from GPT 6.3 Astra left. A plan includes it."
     if offer is DAILY and not remaining["freeDailyLeft"]:
         return "GPT 6 Luna has given all your free answers for today. GPT 6.2 Sol and Grok 4.3 still answer."
     return None
