@@ -472,8 +472,8 @@ def analyze_private_text(analyzer, text: str, *, with_models: bool | str = True,
             merged[-1].end = max(merged[-1].end, hit.end)
         else:
             merged.append(hit)
-    for hit in merged:  # some rules match the space before a value, which would come back with it
-        while hit.start < hit.end - 1 and text[hit.start].isspace():
+    for hit in merged:  # some rules match a space or a bracket before a value, which would come back with it
+        while hit.start < hit.end - 1 and (text[hit.start].isspace() or text[hit.start] == "(" and ")" not in text[hit.start:hit.end]):
             hit.start += 1
     # A label from an earlier turn ("my password is <SECRET_1>") is not a new value.
     return [hit for hit in merged if not _ONLY_A_LABEL.fullmatch(text[hit.start:hit.end])]
@@ -789,7 +789,7 @@ def create_card_last4_recognizer() -> PatternRecognizer:
         # Card type followed by last 4: Mastercard - 1137
         Pattern(
             "CARD_TYPE_LAST4",
-            r'(?:Mastercard|Visa|American\s*Express|Amex|Discover|Card)[\s\-]+\d{4}',
+            r'(?:Mastercard|Visa|American\s*Express|Amex|Discover|Card)[\s\-]+\d{4}(?![\s-]?\d)',  # not the start of a whole number
             0.9
         ),
         # Masked format: **** **** **** 1234

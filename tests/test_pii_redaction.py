@@ -403,6 +403,16 @@ def test_placeholders_do_not_swallow_the_spaces_around_a_value():
     assert result["clean_prompt"] == "My NI number is <UK_NINO_1> and I live at <ADDRESS_2>, <ADDRESS_1>"
 
 
+@pytest.mark.parametrize(("text", "clean"), [
+    ("Write to sam.rivera@acme.com (+1 415-555-0192): we refunded $420 to card 4111 1111 1111 1111 today.",
+     "Write to <EMAIL_ADDRESS_1> (<PHONE_NUMBER_1>): we refunded $420 to card <CREDIT_CARD_1> today."),
+    ("call (415) 555-0192 please", "call <PHONE_NUMBER_1> please"),
+    ("paid with Mastercard - 1137 today", "paid with <CREDIT_CARD_LAST4_1> today"),
+])
+def test_a_label_takes_no_word_or_bracket_beside_the_value(text, clean):
+    assert anonymize_prompt(text, get_aggressive_entities())["clean_prompt"] == clean
+
+
 def test_later_mentions_of_a_known_person_are_hidden_too():
     text = "John Smith called. Smith's lease ends soon, so john smith wants a reply."
     clean = anonymize_prompt(text, get_aggressive_entities())["clean_prompt"].lower()
