@@ -256,6 +256,7 @@ Answer: Local stub reply (gpt-6.2-sol): I am Ada Lovelace. Write to ada@example.
 | `urls` | no | Links that a Gemini model may open. See [Links](TEXT_PII_REDACTION_README.md#links) |
 | `piiEntities`, `piiConfig` | no | [What to hide](#what-is-hidden) |
 | `chatPiiParameters` | no | Values hidden earlier in this chat, `{"<PERSON_1>": "Ada Lovelace"}`, so that they stay hidden and labels keep their meaning |
+| `visible` | no | Texts without anything to hide, as a list: the model's own answers in this chat, with their labels, and values that the user decided to show ([details](TEXT_PII_REDACTION_README.md#names-that-stay-visible)). At most 1,000,000 characters together. Send the same list with the preview and the prompt |
 | `privacyMode` | with encrypted chats | `confidential_compute`. `e2ee_private_archive` is refused with `409`, because no server may read such a chat. Without it: `legacy_plaintext` |
 | `encryptedChatV2`, `noSave` | with encrypted chats | both `true` |
 | `previewDigest`, `previewReceipt` | `/prompt` with encrypted chats | `draftDigest` and `previewReceipt` of the preview, unchanged |

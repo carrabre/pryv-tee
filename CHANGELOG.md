@@ -33,6 +33,7 @@ This round follows an internal review of security, accuracy, billing and documen
 
 ### Redaction
 
+- Names that the whole world knows stay visible, so that "What are the best Taylor Swift songs?" keeps its meaning, unless the text says that somebody in it has the name. A client can also name the model's own earlier words and values that the user decided to show. ["Names that stay visible"](docs/TEXT_PII_REDACTION_README.md#names-that-stay-visible).
 - Two small multilingual models read every text next to the rules, on this server and without network. The reports that their library, ONNX Runtime, sends to Microsoft are switched off. In 250 prompts that nobody had seen before, 97 of 100 private values are hidden, and 70 without the models. Earlier versions hid about 66 in a comparable test. [Figures and their limits](docs/TEXT_PII_REDACTION_README.md#measured-accuracy), [what is still missed](docs/TEXT_PII_REDACTION_README.md#often-missed).
 - New default types: `SECRET`, `USERNAME`, `NATIONAL_ID`, `VEHICLE_PLATE` and `MAC_ADDRESS`. Every advertised type has a detector.
 - Tables reach every provider in full, up to `PII_CSV_MAX_CHARS`, and are read column by column.

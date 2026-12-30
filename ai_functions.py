@@ -1006,6 +1006,14 @@ def _replace_hidden(text: str, spans: list[tuple[int, int]], labels: dict[str, s
     return "".join(pieces)
 
 
+def _stands_in(texts: str, value: str) -> bool:
+    """Is the value in the texts, and not only as a part of a longer word?"""
+    start = texts.find(value)
+    while start >= 0 and (_INSIDE_WORD.match(texts, start) or _INSIDE_WORD.match(texts, start + len(value))):
+        start = texts.find(value, start + 1)
+    return start >= 0
+
+
 def anonymize_prompt(prompt: str, entities: list[str] | None = None):
     """
     Anonymize PII in a text prompt using Microsoft Presidio.
@@ -1064,13 +1072,15 @@ def anonymize_prompt(prompt: str, entities: list[str] | None = None):
             # fmt: on
         ]
     
-    from pii_recognizers import analyze_private_text
+    from pii_recognizers import REDACTION_VISIBLE, analyze_private_text
 
     results = analyze_private_text(
         get_analyzer(), prompt,
         entities=entities,
         language="en",
     )
+    if visible := REDACTION_VISIBLE.get():
+        results = [result for result in results if not _stands_in(visible, prompt[result.start:result.end])]
 
     # Sort by score so that most credible get replaced first.
     results.sort(key=lambda result: result.score, reverse=True)

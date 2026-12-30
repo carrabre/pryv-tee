@@ -17,6 +17,7 @@ import zlib
 from collections import OrderedDict
 from collections.abc import Callable
 from contextvars import ContextVar, copy_context
+from functools import lru_cache
 from typing import List
 
 import regex
@@ -27,6 +28,8 @@ from presidio_analyzer import (
     predefined_recognizers,
 )
 from presidio_analyzer.nlp_engine import NlpArtifacts
+
+from public_names import is_first_name, without_public_names
 
 # Passed instead of a spaCy analysis when only the pattern rules should run.
 _NO_NLP = NlpArtifacts([], [], [], [], None, "en")
@@ -234,9 +237,22 @@ _TECHNICAL_CODE = regex.compile(
 )
 
 
+_BARE_IM = regex.compile(r"(?<!\p{L})im\h+$", regex.I)
+_ZU = regex.compile(r"zu\h+\p{Lu}\p{Ll}+")
+
+
+def _is_german_phrase(text: str, start: int, value: str) -> bool:
+    """"im Zweiten Weltkrieg", which reads like "im John Smith", and "mein Freund zu Weihnachten"."""
+    if _ZU.fullmatch(value):
+        return True
+    return bool(_BARE_IM.search(text[max(0, start - 6):start])) and not is_first_name(value.split()[0])
+
+
 def _is_code_or_count(hit, text: str) -> bool:
     """Known false alarms of the built-in pattern rules."""
     value = text[hit.start:hit.end]
+    if hit.entity_type == "PERSON" and _is_german_phrase(text, hit.start, value):
+        return True
     stripped = value.strip().strip("'\"`")
     if hit.entity_type != "SECRET" and stripped and _TECHNICAL_CODE.fullmatch(stripped):
         return True
@@ -266,6 +282,27 @@ _NOT_AN_OWNER = frozenset(
 
 def _plain_letters(word: str) -> str:
     return "".join(filter(str.isalpha, unicodedata.normalize("NFKD", word))).casefold()
+
+
+# "my boss Harper Lee": somebody that the user knows. Only German has a capital letter in "Mein Nachbar".
+_SOMEBODY_KNOWN = regex.compile(
+    r"\b(?:(?:mein|unser)\p{L}{0,2}\h+\p{L}+"
+    r"|(?:my|our|mon|ma|notre|mi|nuestr[oa]|mio|mia|nostr[oa]|m[oó]j|moja|mijn|onze|min|mitt|vår|meu|minha|noss[oa])\h+(?-i:\p{Ll})\p{L}+)"
+    r",?\h+\K\p{L}+", regex.I)
+
+
+@lru_cache(maxsize=1)
+def _introductions() -> list:
+    names = {"NAME_AFTER_LABEL", "NAME_AFTER_PHRASE", "NAME_AFTER_I_AM", "NAME_AFTER_GREETING", "NAME_AFTER_SIGN_OFF",
+             "NAME_IN_SIGN_OFF_LINE", "NAME_UNDER_LABEL", "NAME_OF_DEVICE"}
+    rules = [pattern.regex for pattern in create_name_context_recognizer().patterns if pattern.name in names]
+    return [regex.compile(rule, regex.I | regex.M | regex.S) for rule in rules] + [_SOMEBODY_KNOWN]
+
+
+def _introduced(text: str) -> list:
+    """Where the text says whose name it is: "My name is …", "Dear …", "Patient: …"."""
+    found = [match for rule in _introductions() for match in rule.finditer(text) if match[0]]
+    return [match.span() for match in found if not _is_german_phrase(text, match.start(), match[0])]
 
 
 def _names_in_emails(text: str, hits: list) -> list:
@@ -307,10 +344,12 @@ def _name_repeats(text: str, hits: list) -> list:
     return [RecognizerResult("PERSON", start, end, 0.8) for start, end in found]
 
 
-# app.py sets these for the text of one request: when to give up, in time.monotonic() seconds, and the
-# signed-in account.
+# app.py sets these for the text of one request: when to give up, in time.monotonic() seconds, the
+# signed-in account, and texts without anything to hide.
 REDACTION_DEADLINE: ContextVar[float | None] = ContextVar("redaction_deadline", default=None)
 REDACTION_ACCOUNT: ContextVar[str | None] = ContextVar("redaction_account", default=None)
+# What the model may see as it is: its own earlier answers, and values that the user decided to show.
+REDACTION_VISIBLE: ContextVar[str] = ContextVar("redaction_visible", default="")
 
 
 def check_deadline() -> None:
@@ -421,6 +460,7 @@ def analyze_private_text(analyzer, text: str, *, with_models: bool | str = True,
         results += _long_values(analyzer, text, options.get("entities"))
     if models is not None and with_models != "elsewhere":
         results += _model_hits(text, models, options.get("entities"), results)
+    results = without_public_names(text, results, _introduced)
     if "PERSON" in (options.get("entities") or ["PERSON"]):
         results += _names_in_emails(text, results)
         results += _name_repeats(text, results)
