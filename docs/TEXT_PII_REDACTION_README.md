@@ -116,7 +116,7 @@ Hiding "Taylor Swift" in "What are the best Taylor Swift songs?" protects nobody
 - **Only for names.** A password "Einstein" is still a password.
 - **Everywhere** that text is searched: messages, tables, pictures and PDF pages.
 
-The first part of the file is written by hand, and `python scripts/dev/public_names.py` writes the second one from Wikidata. Run it again when new names matter. In 188 everyday questions about famous people, books and shops in eleven languages, the detectors hide something in 73 without the list and in 3 with it. Of 228 private details in 132 other messages, 225 are hidden either way (2026-12-30).
+The first part of the file is written by hand, and `python scripts/dev/public_names.py` writes the second one from Wikidata. Run it again when new names matter. In 188 everyday questions about famous people, books and shops in eleven languages, the detectors hide something in 73 without the list and in 3 with it. Of 500 private details in 287 other messages in 24 languages, 487 are hidden (2026-12-30). The 13 others are first names in lower case.
 
 On `/prompt` and `/pii/preview`, the client can also name texts without anything to hide, in the field `visible`. A detected value that stands in one of them as a whole word stays visible. Two things belong there: **what the model wrote itself** earlier in the chat, with its labels (after three restaurants with their addresses, "the second one" must still mean something), and **values that the user decided to show**. A value that `chatPiiParameters` names stays hidden all the same. The preview shows the result, and its digest covers it.
 

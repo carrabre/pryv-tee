@@ -316,6 +316,15 @@ def test_credentials_are_hidden_by_default(secret, entities):
     ("the combination to my bike lock is 31-7-19", "31-7-19"),
     ("guest list\nTunde Bakare tunde.bakare@example.com M\nCarys Beddoe carysbeddoe@example.org S", "Carys Beddoe"),
     ("reply to Noor Haddad, nhaddad@example.com", "Noor Haddad"),
+    ("我住在新北市板橋區文化路一段168巷7號3樓，天花板漏水", "新北市板橋區文化路一段168巷7號3樓"),
+    ("寄到 110 台北市信義區松仁路 28 號", "台北市信義區松仁路 28 號"),
+    ("kortet ender på 6042", "6042"),
+    ("die Karte endet auf 6042", "6042"),
+    ("卡片末四碼 6042", "6042"),
+    ("με λένε στέλιο και το νοίκι ανεβαίνει", "στέλιο"),
+    ("mình tên là mít, năm nay mười tuổi", "mít"),
+    ("jmenuju se petra a potřebuju poradit", "petra"),
+    ("jeg heter ingvild og trenger hjelp", "ingvild"),
 ])
 def test_values_that_hand_written_prompts_left_visible(text, value):
     assert _visible_part(text, value) == ""
@@ -381,6 +390,9 @@ def test_credentials_in_a_sentence_are_hidden(text, value):
     "is it 1200 or 1500 calories a day",
     "Bitte erkläre mir die Bedeutung dieser Fehlermeldung und gib ein Beispiel.",
     "¿Cuál es la diferencia entre una lista y una tupla en Python?",
+    "me llamo la atención ese color",
+    "我住在台北，想去一條安靜的街走走",
+    "Det ender på en god måde i 2027",
 ])
 def test_ordinary_prompts_reach_the_model_unchanged(text):
     assert anonymize_prompt(text, get_aggressive_entities())["clean_prompt"] == text
