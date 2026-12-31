@@ -4,6 +4,8 @@ Pryv TEE is a self-hosted Flask backend for privacy-aware AI applications. It hi
 
 > [!TIP]
 > **Want to try it first?** [Ask GPT or Grok in the hosted version](https://www.pryv.ai/tools/ai-chat-no-sign-up), free and without an account. You see what is hidden before anything is sent. [Plans](https://www.pryv.ai/hosted) with all models, web search, photos and PDFs start at $10 a month.
+>
+> **For teams** — [Compare self-hosting with a dedicated instance](https://www.pryv.ai/enterprise?utm_source=github&utm_medium=referral&utm_campaign=pryv_tee#compare-plans) or [review the $500 reservation](https://www.pryv.ai/enterprise?utm_source=github&utm_medium=referral&utm_campaign=pryv_tee#reserve). It’s fully refundable before launch. The reservation gives no immediate access. We haven’t set a launch date or ongoing price.
 
 Production runs in an [AWS Nitro Enclave](docs/NITRO_DEPLOYMENT.md). For development it runs on your computer.
 
